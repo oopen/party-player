@@ -31,6 +31,9 @@ tempfile = "3.27.0"
 innertube-rs = "=0.15.0"
 tokio = { version = "1.55.0", features = ["rt-multi-thread"] }
 rodio = "0.23.0"
+symphonia = { version = "=0.6.1", default-features = false, features = ["mkv", "ogg"] }
+opus-decoder = "=0.1.1"
+biquad = "=0.6.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
