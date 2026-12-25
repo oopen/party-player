@@ -93,6 +93,9 @@
 	let audioBusy = $state(false);
 	let guest = $state<GuestServerStatus | null>(null);
 	let guestBusy = $state(false);
+	let autoPlay = $state(true);
+	let autoAdvancing = $state(false);
+	let suppressAutoAdvance = false;
 
 	const joinPolicies: { value: JoinPolicy; label: string; hint: string }[] = [
 		{ value: 'open', label: 'Open', hint: 'Guests join instantly' },
@@ -134,7 +137,28 @@
 
 	onMount(() => {
 		void bootstrap();
+		const timer = setInterval(() => void pollPlayback(), 1200);
+		return () => clearInterval(timer);
 	});
+
+	async function pollPlayback() {
+		if (audioBusy || autoAdvancing) return;
+		try {
+			const status = await getPlaybackStatus();
+			const wasPlaying = playback?.playing ?? false;
+			playback = status;
+			if (status.playing) {
+				suppressAutoAdvance = false;
+				return;
+			}
+			if (wasPlaying && autoPlay && !suppressAutoAdvance && !busy) {
+				suppressAutoAdvance = true;
+				await autoAdvance();
+			}
+		} catch {
+			// Transient IPC/status error: retry on next tick.
+		}
+	}
 
 	async function bootstrap() {
 		try {
@@ -248,6 +272,7 @@
 		error = null;
 		try {
 			playback = await playCurrent();
+			suppressAutoAdvance = false;
 		} catch (err) {
 			error = errorMessage(err);
 		} finally {
@@ -265,6 +290,7 @@
 	}
 
 	async function stopAudio() {
+		suppressAutoAdvance = true;
 		error = null;
 		try {
 			playback = await stopPlayback(1.5);
@@ -273,14 +299,84 @@
 		}
 	}
 
+	async function startNextAudio() {
+		suppressAutoAdvance = true;
+		audioBusy = true;
+		error = null;
+		try {
+			playback = await playCurrent();
+			suppressAutoAdvance = false;
+		} catch (err) {
+			error = errorMessage(err);
+		} finally {
+			audioBusy = false;
+		}
+	}
+
 	async function advanceTurn() {
+		suppressAutoAdvance = true;
+		const before = snapshot?.current_playback?.playback_id ?? null;
 		await perform(() => nextTurn());
-		await refreshPlayback();
+		const current = snapshot?.current_playback;
+		if (autoPlay && current && current.playback_id !== before && current.provider === 'youtube') {
+			await startNextAudio();
+		} else {
+			await refreshPlayback();
+		}
 	}
 
 	async function forceSkipCurrent() {
+		suppressAutoAdvance = true;
 		await perform(() => hostSkipCurrent());
 		await refreshPlayback();
+	}
+
+	async function autoAdvance() {
+		if (autoAdvancing) return;
+		autoAdvancing = true;
+		try {
+			let snap = snapshot;
+			if (!snap) return;
+			const previousId = snap.current_playback?.playback_id ?? null;
+			if (!snap.current_round) {
+				if (snap.pending_proposals.length === 0) return;
+				snap = await startNextRound();
+				snapshot = snap;
+			}
+			let nextSnap = await nextTurn();
+			let newId = nextSnap.current_playback?.playback_id ?? null;
+			if (newId === previousId && nextSnap.pending_proposals.length > 0) {
+				nextSnap = await startNextRound();
+				nextSnap = await nextTurn();
+				newId = nextSnap.current_playback?.playback_id ?? null;
+			}
+			snapshot = nextSnap;
+			const currentPlayback = nextSnap.current_playback;
+			if (
+				currentPlayback &&
+				newId &&
+				newId !== previousId &&
+				currentPlayback.provider === 'youtube'
+			) {
+				audioBusy = true;
+				error = null;
+				try {
+					playback = await playCurrent();
+					suppressAutoAdvance = false;
+				} catch (err) {
+					error = errorMessage(err);
+				} finally {
+					audioBusy = false;
+				}
+			} else {
+				playback = await getPlaybackStatus();
+			}
+		} catch (err) {
+			error = errorMessage(err);
+		} finally {
+			autoAdvancing = false;
+			if (!playback?.playing) suppressAutoAdvance = true;
+		}
 	}
 
 	async function perform(action: () => Promise<PartySnapshot>, onSuccess?: () => void) {
@@ -910,6 +1006,14 @@
 								>
 									<SkipForward class="h-3.5 w-3.5" />
 									Next turn
+								</button>
+								<button
+									class={buttonClass(autoPlay ? 'success' : 'secondary', 'sm')}
+									onclick={() => (autoPlay = !autoPlay)}
+									title="Automatically start the next YouTube turn when the current track ends"
+								>
+									<Sparkles class="h-3.5 w-3.5" />
+									Auto-play {autoPlay ? 'on' : 'off'}
 								</button>
 								{#if current}
 									<button
