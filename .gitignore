@@ -1,0 +1,50 @@
+# Rust
+/target/
+**/target/
+*.rs.bk
+*.pdb
+
+# Node / SvelteKit
+node_modules/
+.pnpm-store/
+**/.svelte-kit/
+**/build/
+**/dist/
+**/.vercel/
+**/.output/
+*.tsbuildinfo
+
+# Tauri
+**/src-tauri/gen/
+**/src-tauri/target/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.keystore
+
+# Local toolchain / models / caches (runtime data)
+/.party-player/
+/models/*.onnx
+
+# Editors / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+
+# Logs / coverage
+*.log
+coverage/
+lcov.info
+
+# OpenCode local state (Spec Kit commands are tracked)
+.opencode/node_modules/
+.opencode/cache/
+.opencode/state/
