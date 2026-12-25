@@ -1,0 +1,829 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="robots" content="noindex, nofollow">
+<title>Party Player</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --surface: #141b24;
+    --surface-2: #1b2430;
+    --border: #27313f;
+    --text: #eef2f7;
+    --muted: #9aa7b8;
+    --accent: #5eead4;
+    --accent-ink: #042f2e;
+    --yes: #34d399;
+    --no: #fb7185;
+    --warn: #fbbf24;
+    --danger-bg: #3b1219;
+    --danger-border: #7f1d2d;
+    --danger-text: #ffe4e6;
+    --radius: 16px;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: radial-gradient(1200px 600px at 50% -10%, #13202b 0%, var(--bg) 55%);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    font-size: 16px;
+    line-height: 1.45;
+  }
+  main {
+    width: 100%;
+    max-width: 640px;
+    margin: 0 auto;
+    padding: 20px 16px calc(32px + env(safe-area-inset-bottom));
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  header { padding: 4px 2px 2px; }
+  .eyebrow {
+    margin: 0;
+    font-size: 0.75rem;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--accent);
+    font-weight: 700;
+  }
+  h1 { margin: 4px 0 6px; font-size: 1.65rem; line-height: 1.15; overflow-wrap: anywhere; }
+  h2 { margin: 0 0 8px; font-size: 1.08rem; line-height: 1.25; }
+  p { margin: 0; }
+  .status {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.82rem;
+    color: var(--muted);
+  }
+  .status::before {
+    content: "";
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--warn);
+  }
+  .status.live { color: var(--accent); }
+  .status.live::before { background: var(--accent); }
+  .banner {
+    padding: 12px 14px;
+    border-radius: 12px;
+    border: 1px solid var(--danger-border);
+    background: var(--danger-bg);
+    color: var(--danger-text);
+    font-size: 0.95rem;
+    overflow-wrap: anywhere;
+  }
+  .card {
+    background: linear-gradient(180deg, var(--surface-2), var(--surface));
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px;
+  }
+  .card.accent { border-color: #2c5f5a; }
+  .card.danger { border-color: #5b2a3a; }
+  .muted { color: var(--muted); font-size: 0.92rem; }
+  .stack { display: flex; flex-direction: column; gap: 10px; }
+  label { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 6px; }
+  input[type="text"] {
+    width: 100%;
+    min-height: 48px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    background: #0d141c;
+    color: var(--text);
+    font: inherit;
+    font-size: 16px;
+  }
+  input[type="text"]::placeholder { color: #64748b; }
+  input[type="text"]:focus-visible,
+  button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  button {
+    min-height: 48px;
+    padding: 10px 16px;
+    border-radius: 12px;
+    border: 1px solid transparent;
+    background: var(--accent);
+    color: var(--accent-ink);
+    font: inherit;
+    font-weight: 700;
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .vote-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 12px; }
+  .vote-yes { background: var(--yes); color: #052e1c; }
+  .vote-no { background: var(--no); color: #3b0512; }
+  .counts { font-variant-numeric: tabular-nums; font-weight: 600; margin-top: 8px; }
+  .outcome { margin-top: 6px; color: var(--muted); font-size: 0.92rem; }
+  .hint { margin-top: 8px; color: var(--warn); font-size: 0.88rem; }
+  .track-title { font-size: 1.12rem; font-weight: 700; overflow-wrap: anywhere; }
+  .track-meta { color: var(--muted); font-size: 0.9rem; margin-top: 4px; overflow-wrap: anywhere; }
+  ul.list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  ul.list li {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: #0f161f;
+    border: 1px solid var(--border);
+  }
+  .item-main { min-width: 0; overflow-wrap: anywhere; }
+  .item-meta { color: var(--muted); font-size: 0.82rem; flex-shrink: 0; text-align: right; }
+  .you { color: var(--accent); font-weight: 700; }
+  .empty { color: var(--muted); font-size: 0.92rem; }
+  .pending-dot { color: var(--warn); }
+</style>
+</head>
+<body>
+<main id="app">
+  <header>
+    <p class="eyebrow">Party Player</p>
+    <h1 id="party-name">Loading party...</h1>
+    <p id="connection-status" class="status">Connecting...</p>
+  </header>
+
+  <div id="error-banner" class="banner" role="alert" hidden></div>
+
+  <section id="setup-card" class="card">
+    <h2>Checking your invite</h2>
+    <p id="setup-message" class="muted">One moment...</p>
+  </section>
+
+  <section id="join-card" class="card" hidden>
+    <h2>Join the party</h2>
+    <p class="muted">Pick a display name so the host can admit you and everyone knows who proposed what.</p>
+    <form id="join-form" class="stack" autocomplete="off" style="margin-top: 12px;">
+      <div>
+        <label for="display-name">Display name</label>
+        <input id="display-name" name="display_name" type="text" maxlength="40" placeholder="e.g. Alice" enterkeyhint="go" required>
+      </div>
+      <button type="submit">Ask to join</button>
+    </form>
+  </section>
+
+  <section id="pending-card" class="card accent" hidden>
+    <h2>Waiting for approval</h2>
+    <p id="pending-text" class="muted">The host has been notified. You can propose and vote once you are admitted.</p>
+  </section>
+
+  <section id="now-playing-card" class="card" hidden>
+    <h2>Now playing</h2>
+    <div id="now-playing-title" class="track-title">Nothing playing yet</div>
+    <div id="now-playing-meta" class="track-meta"></div>
+  </section>
+
+  <section id="skip-card" class="card" hidden>
+    <h2>Skip this track?</h2>
+    <div id="skip-counts" class="counts"></div>
+    <div id="skip-outcome" class="outcome"></div>
+    <div class="vote-row">
+      <button id="vote-yes" class="vote-yes" type="button">Vote Yes</button>
+      <button id="vote-no" class="vote-no" type="button">Vote No</button>
+    </div>
+    <p id="skip-hint" class="hint" hidden></p>
+  </section>
+
+  <section id="propose-card" class="card" hidden>
+    <h2>Propose a track</h2>
+    <p class="muted">Media search is coming soon. For now, enter the title of the track you want to hear.</p>
+    <form id="propose-form" class="stack" autocomplete="off" style="margin-top: 12px;">
+      <div>
+        <label for="proposal-title">Track title</label>
+        <input id="proposal-title" name="title" type="text" maxlength="120" placeholder="Artist - Track" enterkeyhint="send" required>
+      </div>
+      <button type="submit">Add to queue</button>
+    </form>
+  </section>
+
+  <section id="queue-card" class="card" hidden>
+    <h2>Up next</h2>
+    <p id="queue-empty" class="empty">The queue is empty. Be the first to propose a track!</p>
+    <ol id="queue-list" class="list"></ol>
+  </section>
+
+  <section id="members-card" class="card" hidden>
+    <h2>Members</h2>
+    <p id="members-empty" class="empty">No approved members yet.</p>
+    <ul id="members-list" class="list"></ul>
+  </section>
+</main>
+
+<script>
+(function () {
+  'use strict';
+
+  var PARTICIPANT_KEY = 'party-player.participant-id';
+  var POLL_MS = 1500;
+
+  var el = {
+    partyName: document.getElementById('party-name'),
+    connection: document.getElementById('connection-status'),
+    errorBanner: document.getElementById('error-banner'),
+    setupCard: document.getElementById('setup-card'),
+    setupMessage: document.getElementById('setup-message'),
+    joinCard: document.getElementById('join-card'),
+    joinForm: document.getElementById('join-form'),
+    displayName: document.getElementById('display-name'),
+    pendingCard: document.getElementById('pending-card'),
+    pendingText: document.getElementById('pending-text'),
+    nowPlayingCard: document.getElementById('now-playing-card'),
+    nowPlayingTitle: document.getElementById('now-playing-title'),
+    nowPlayingMeta: document.getElementById('now-playing-meta'),
+    skipCard: document.getElementById('skip-card'),
+    skipCounts: document.getElementById('skip-counts'),
+    skipOutcome: document.getElementById('skip-outcome'),
+    voteYes: document.getElementById('vote-yes'),
+    voteNo: document.getElementById('vote-no'),
+    skipHint: document.getElementById('skip-hint'),
+    proposeCard: document.getElementById('propose-card'),
+    proposeForm: document.getElementById('propose-form'),
+    proposalTitle: document.getElementById('proposal-title'),
+    queueCard: document.getElementById('queue-card'),
+    queueEmpty: document.getElementById('queue-empty'),
+    queueList: document.getElementById('queue-list'),
+    membersCard: document.getElementById('members-card'),
+    membersEmpty: document.getElementById('members-empty'),
+    membersList: document.getElementById('members-list')
+  };
+
+  var state = {
+    snapshot: null,
+    myParticipantId: null,
+    pendingJoinName: null,
+    myVote: null,
+    ws: null,
+    wsRetryMs: 1000,
+    reconnectTimer: null,
+    pollTimer: null,
+    sessionReady: false,
+    errorTimer: null
+  };
+
+  function loadStoredParticipant() {
+    try {
+      return sessionStorage.getItem(PARTICIPANT_KEY);
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function storeParticipant(id) {
+    state.myParticipantId = id || null;
+    try {
+      if (id) {
+        sessionStorage.setItem(PARTICIPANT_KEY, id);
+      } else {
+        sessionStorage.removeItem(PARTICIPANT_KEY);
+      }
+    } catch (err) {
+      /* Storage can be unavailable in private modes; the in-memory id still works. */
+    }
+  }
+
+  function setHidden(node, hidden) {
+    node.hidden = Boolean(hidden);
+  }
+
+  function clearChildren(node) {
+    while (node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
+
+  function showError(message) {
+    el.errorBanner.textContent = String(message || 'Something went wrong.');
+    el.errorBanner.hidden = false;
+    if (state.errorTimer) {
+      clearTimeout(state.errorTimer);
+    }
+    state.errorTimer = setTimeout(function () {
+      el.errorBanner.hidden = true;
+      state.errorTimer = null;
+    }, 8000);
+  }
+
+  function setConnectionStatus(connected) {
+    el.connection.classList.toggle('live', Boolean(connected));
+    el.connection.textContent = connected ? 'Live' : 'Reconnecting...';
+  }
+
+  function readTokenFromHash() {
+    var raw = location.hash ? location.hash.replace(/^#/, '') : '';
+    if (raw.indexOf('t=') === 0) {
+      raw = raw.slice(2);
+    }
+    try {
+      raw = decodeURIComponent(raw);
+    } catch (err) {
+      /* Keep the raw value if it is not valid percent-encoding. */
+    }
+    return raw.trim();
+  }
+
+  function clearUrlFragment() {
+    try {
+      history.replaceState(null, '', location.pathname + location.search);
+    } catch (err) {
+      /* Non-fatal: the token is only in this tab's address bar. */
+    }
+  }
+
+  function displayNameFor(entries, participantId) {
+    for (var i = 0; i < entries.length; i += 1) {
+      if (entries[i] && entries[i].participant === participantId) {
+        return entries[i].display_name || '';
+      }
+    }
+    return '';
+  }
+
+  function renderNowPlaying(data) {
+    var playback = data.current_playback;
+    if (playback && typeof playback === 'object') {
+      el.nowPlayingTitle.textContent = playback.title || 'Untitled';
+      var meta = playback.display_name ? 'Proposed by ' + playback.display_name : 'Proposed by a guest';
+      if (playback.provider) {
+        meta += ' - ' + playback.provider;
+      }
+      el.nowPlayingMeta.textContent = meta;
+    } else {
+      el.nowPlayingTitle.textContent = 'Nothing playing yet';
+      if (data.current_round && typeof data.current_round === 'object' && data.current_round.number) {
+        el.nowPlayingMeta.textContent = 'Round ' + data.current_round.number + ' is in progress.';
+      } else {
+        el.nowPlayingMeta.textContent = 'The host has not started playback.';
+      }
+    }
+  }
+
+  function renderSkip(data, isMember) {
+    var skip = data.skip;
+    if (!skip || typeof skip !== 'object') {
+      setHidden(el.skipCard, true);
+      return;
+    }
+    setHidden(el.skipCard, false);
+
+    var open = Boolean(skip.open);
+    var yes = Number(skip.yes_votes) || 0;
+    var no = Number(skip.no_votes) || 0;
+    var cast = Number(skip.votes_cast) || 0;
+    var eligible = Number(skip.eligible_voters) || 0;
+    el.skipCounts.textContent = 'Yes ' + yes + ' / No ' + no + ' (' + cast + ' of ' + eligible + ' voted)';
+
+    var text;
+    if (open) {
+      text = 'Voting is open for the current track.';
+    } else if (skip.outcome === 'passed') {
+      text = 'The vote passed - the track will be skipped.';
+    } else if (skip.outcome === 'rejected') {
+      text = 'The vote was rejected - the track stays on.';
+    } else if (skip.outcome === 'expired') {
+      text = 'The vote expired when the track changed.';
+    } else {
+      text = 'Voting is closed.';
+    }
+
+    var myVote = null;
+    if (state.myVote && state.myVote.playbackId === skip.playback_id) {
+      myVote = state.myVote.choice;
+    }
+    if (myVote) {
+      text += ' You voted ' + (myVote === 'yes' ? 'Yes' : 'No') + '.';
+    }
+    var waitingForAdmission = open && !isMember && Boolean(state.myParticipantId);
+    if (waitingForAdmission) {
+      text += ' You can vote once the host admits you.';
+    }
+    el.skipOutcome.textContent = text;
+
+    var canVote = open && isMember && !myVote;
+    el.voteYes.disabled = !canVote;
+    el.voteNo.disabled = !canVote;
+    setHidden(el.skipHint, !(open && !state.myParticipantId));
+    el.skipHint.textContent = open && !state.myParticipantId ? 'Join the party to vote on skipping.' : '';
+  }
+
+  function renderQueue(queue) {
+    clearChildren(el.queueList);
+    if (queue.length === 0) {
+      el.queueEmpty.hidden = false;
+      return;
+    }
+    el.queueEmpty.hidden = true;
+    queue.forEach(function (proposal) {
+      var item = document.createElement('li');
+      var main = document.createElement('span');
+      main.className = 'item-main';
+      main.textContent = proposal && proposal.title ? String(proposal.title) : 'Untitled';
+      var meta = document.createElement('span');
+      meta.className = 'item-meta';
+      meta.textContent = proposal && proposal.display_name ? String(proposal.display_name) : '';
+      item.appendChild(main);
+      item.appendChild(meta);
+      el.queueList.appendChild(item);
+    });
+  }
+
+  function renderMembers(members) {
+    clearChildren(el.membersList);
+    if (members.length === 0) {
+      el.membersEmpty.hidden = false;
+      return;
+    }
+    el.membersEmpty.hidden = true;
+    members.forEach(function (member) {
+      if (!member) {
+        return;
+      }
+      var item = document.createElement('li');
+      var main = document.createElement('span');
+      main.className = 'item-main';
+      main.textContent = member.display_name ? String(member.display_name) : 'Guest';
+      if (state.myParticipantId && member.participant === state.myParticipantId) {
+        var you = document.createElement('span');
+        you.className = 'you';
+        you.textContent = ' (you)';
+        main.appendChild(you);
+      }
+      var meta = document.createElement('span');
+      meta.className = 'item-meta';
+      var queued = Number(member.pending_count) || 0;
+      meta.textContent = queued > 0 ? queued + ' queued' : 'member';
+      item.appendChild(main);
+      item.appendChild(meta);
+      el.membersList.appendChild(item);
+    });
+  }
+
+  function applySnapshot(data) {
+    if (!data || typeof data !== 'object') {
+      return;
+    }
+    state.snapshot = data;
+
+    var pending = Array.isArray(data.pending_joins) ? data.pending_joins : [];
+    var members = Array.isArray(data.members) ? data.members : [];
+    var queue = Array.isArray(data.pending_proposals) ? data.pending_proposals : [];
+
+    if (!state.myParticipantId && state.pendingJoinName) {
+      var wanted = state.pendingJoinName;
+      var joined = null;
+      for (var i = 0; i < members.length; i += 1) {
+        if (members[i] && members[i].display_name === wanted) {
+          joined = members[i];
+          break;
+        }
+      }
+      if (!joined) {
+        for (var j = 0; j < pending.length; j += 1) {
+          if (pending[j] && pending[j].display_name === wanted) {
+            joined = pending[j];
+            break;
+          }
+        }
+      }
+      if (joined && typeof joined.participant === 'string') {
+        storeParticipant(joined.participant);
+        state.pendingJoinName = null;
+      }
+    }
+
+    if (state.myParticipantId) {
+      var stillKnown = members.some(function (m) { return m && m.participant === state.myParticipantId; }) ||
+        pending.some(function (p) { return p && p.participant === state.myParticipantId; });
+      if (!stillKnown) {
+        storeParticipant(null);
+        state.myVote = null;
+      }
+    }
+
+    var isMember = Boolean(state.myParticipantId) && members.some(function (m) {
+      return m && m.participant === state.myParticipantId;
+    });
+    var isPending = Boolean(state.myParticipantId) && pending.some(function (p) {
+      return p && p.participant === state.myParticipantId;
+    });
+
+    if (!data.skip || !data.skip.open) {
+      state.myVote = null;
+    }
+
+    var partyName = typeof data.party_name === 'string' && data.party_name ? data.party_name : 'Party';
+    el.partyName.textContent = partyName;
+    document.title = partyName + ' - Party Player';
+
+    setHidden(el.joinCard, Boolean(state.myParticipantId));
+    setHidden(el.pendingCard, !isPending);
+    setHidden(el.proposeCard, !isMember);
+    if (isPending) {
+      var pendingName = displayNameFor(pending, state.myParticipantId);
+      el.pendingText.textContent = (pendingName ? 'You asked to join as ' + pendingName + '. ' : '') +
+        'The host has been notified. You can propose and vote once you are admitted.';
+    }
+
+    setHidden(el.nowPlayingCard, false);
+    renderNowPlaying(data);
+    renderSkip(data, isMember);
+    setHidden(el.queueCard, false);
+    renderQueue(queue);
+    setHidden(el.membersCard, false);
+    renderMembers(members);
+  }
+
+  async function fetchState() {
+    try {
+      var response = await fetch('/api/state', {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { 'Accept': 'application/json' },
+        cache: 'no-store'
+      });
+      if (response.status === 401) {
+        return { status: 'unauthorized' };
+      }
+      if (!response.ok) {
+        return { status: 'error' };
+      }
+      var data = await response.json();
+      return { status: 'ok', data: data };
+    } catch (err) {
+      return { status: 'error' };
+    }
+  }
+
+  function stopSession(message) {
+    state.sessionReady = false;
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+    if (state.reconnectTimer) {
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = null;
+    }
+    if (state.ws) {
+      var socket = state.ws;
+      state.ws = null;
+      try {
+        socket.close();
+      } catch (err) {
+        /* Ignore close errors. */
+      }
+    }
+    setConnectionStatus(false);
+    el.setupMessage.textContent = message;
+    el.setupCard.hidden = false;
+    el.joinCard.hidden = true;
+    el.pendingCard.hidden = true;
+    el.proposeCard.hidden = true;
+    el.skipCard.hidden = true;
+  }
+
+  function pollState() {
+    if (!state.sessionReady) {
+      return;
+    }
+    fetchState().then(function (result) {
+      if (!state.sessionReady) {
+        return;
+      }
+      if (result.status === 'ok') {
+        applySnapshot(result.data);
+      } else if (result.status === 'unauthorized') {
+        stopSession('Your session has ended. Scan the QR code again to rejoin.');
+      }
+    });
+  }
+
+  function startPolling() {
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+    }
+    state.pollTimer = setInterval(pollState, POLL_MS);
+  }
+
+  function scheduleReconnect() {
+    if (!state.sessionReady || state.reconnectTimer) {
+      return;
+    }
+    var delay = state.wsRetryMs;
+    state.wsRetryMs = Math.min(state.wsRetryMs * 2, 5000);
+    state.reconnectTimer = setTimeout(function () {
+      state.reconnectTimer = null;
+      connectWebSocket();
+    }, delay);
+  }
+
+  function handleServerError(message) {
+    state.pendingJoinName = null;
+    if (state.myVote) {
+      state.myVote = null;
+      if (state.snapshot) {
+        applySnapshot(state.snapshot);
+      }
+    }
+    showError(message || 'The server reported an error.');
+  }
+
+  function connectWebSocket() {
+    if (!state.sessionReady) {
+      return;
+    }
+    if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    var scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    var socket;
+    try {
+      socket = new WebSocket(scheme + '//' + location.host + '/ws');
+    } catch (err) {
+      setConnectionStatus(false);
+      scheduleReconnect();
+      return;
+    }
+    state.ws = socket;
+    socket.onopen = function () {
+      if (state.ws === socket) {
+        state.wsRetryMs = 1000;
+        setConnectionStatus(true);
+      }
+    };
+    socket.onmessage = function (event) {
+      var message;
+      try {
+        message = JSON.parse(event.data);
+      } catch (err) {
+        return;
+      }
+      if (!message || typeof message !== 'object') {
+        return;
+      }
+      if (message.type === 'snapshot' && message.data) {
+        applySnapshot(message.data);
+      } else if (message.type === 'error') {
+        handleServerError(typeof message.message === 'string' ? message.message : 'The server reported an error.');
+      }
+    };
+    socket.onclose = function () {
+      if (state.ws === socket) {
+        state.ws = null;
+        setConnectionStatus(false);
+      }
+      scheduleReconnect();
+    };
+    socket.onerror = function () {
+      try {
+        socket.close();
+      } catch (err) {
+        /* onclose handles reconnection. */
+      }
+    };
+  }
+
+  function sendMessage(payload) {
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      showError('Not connected to the party yet. Reconnecting...');
+      return false;
+    }
+    try {
+      state.ws.send(JSON.stringify(payload));
+      return true;
+    } catch (err) {
+      showError('Could not send that to the party. Reconnecting...');
+      return false;
+    }
+  }
+
+  function beginSession() {
+    state.sessionReady = true;
+    state.wsRetryMs = 1000;
+    el.setupCard.hidden = true;
+    if (state.reconnectTimer) {
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = null;
+    }
+    startPolling();
+    connectWebSocket();
+  }
+
+  async function exchangeToken(token) {
+    el.setupMessage.textContent = 'Checking your invite...';
+    el.setupCard.hidden = false;
+    try {
+      var response = await fetch('/api/session', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({ token: token })
+      });
+      if (!response.ok) {
+        if (response.status === 401) {
+          el.setupMessage.textContent = 'This invite link is invalid or has expired. Scan the host\'s QR code again.';
+        } else {
+          el.setupMessage.textContent = 'Could not start a session. Scan the QR code again or ask the host for help.';
+        }
+        return;
+      }
+      clearUrlFragment();
+      // A freshly exchanged invite starts a new session; forget any participant id from a
+      // previous session in this tab.
+      storeParticipant(null);
+      var initial = await fetchState();
+      if (initial.status === 'ok') {
+        applySnapshot(initial.data);
+      }
+      beginSession();
+    } catch (err) {
+      el.setupMessage.textContent = 'Network error while contacting the party. Check that you are on the same Wi-Fi and reload.';
+    }
+  }
+
+  async function start() {
+    setConnectionStatus(false);
+    var token = readTokenFromHash();
+    if (token) {
+      await exchangeToken(token);
+      return;
+    }
+    // No token in the URL: resume an existing session cookie (for example after a page reload).
+    var result = await fetchState();
+    if (result.status === 'ok') {
+      storeParticipant(loadStoredParticipant());
+      applySnapshot(result.data);
+      beginSession();
+    } else if (result.status === 'unauthorized') {
+      el.setupMessage.textContent = 'This page needs an invite link. Scan the QR code shown by the host.';
+    } else {
+      el.setupMessage.textContent = 'Could not reach the party server. Check your Wi-Fi connection and reload.';
+    }
+  }
+
+  el.joinForm.addEventListener('submit', function (event) {
+    event.preventDefault();
+    var name = el.displayName.value.trim();
+    if (!name) {
+      showError('Enter a display name first.');
+      return;
+    }
+    state.pendingJoinName = name;
+    if (!sendMessage({ type: 'join', display_name: name })) {
+      state.pendingJoinName = null;
+    }
+  });
+
+  el.proposeForm.addEventListener('submit', function (event) {
+    event.preventDefault();
+    var title = el.proposalTitle.value.trim();
+    if (!title) {
+      showError('Enter a track title first.');
+      return;
+    }
+    if (sendMessage({ type: 'submit_proposal', title: title })) {
+      el.proposalTitle.value = '';
+    }
+  });
+
+  function castVote(choice) {
+    if (!state.snapshot || !state.snapshot.skip || !state.snapshot.skip.open) {
+      return;
+    }
+    if (!state.myParticipantId) {
+      showError('Join the party before voting.');
+      return;
+    }
+    if (sendMessage({ type: 'vote', choice: choice })) {
+      state.myVote = { playbackId: state.snapshot.skip.playback_id, choice: choice };
+      applySnapshot(state.snapshot);
+    }
+  }
+
+  el.voteYes.addEventListener('click', function () { castVote('yes'); });
+  el.voteNo.addEventListener('click', function () { castVote('no'); });
+
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden && state.sessionReady) {
+      pollState();
+    }
+  });
+
+  start();
+})();
+</script>
+</body>
+</html>
