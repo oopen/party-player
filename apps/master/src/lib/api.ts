@@ -105,6 +105,30 @@ export interface YouTubeSearchResult {
 	url: string | null;
 }
 
+export interface GuestServerInfo {
+	base_url: string;
+	local_url: string;
+	invite_url: string;
+	qr_svg: string;
+	port: number;
+	mdns_service_name: string | null;
+	mdns_host: string | null;
+	mdns_error: string | null;
+}
+
+export interface TunnelStatus {
+	active: boolean;
+	public_url: string | null;
+	provider: string;
+	error: string | null;
+}
+
+export interface GuestServerStatus {
+	running: boolean;
+	info: GuestServerInfo | null;
+	tunnel: TunnelStatus;
+}
+
 export const getSnapshot = () => invoke<PartySnapshot>('get_snapshot');
 export const requestJoin = (displayName: string) =>
 	invoke<PartySnapshot>('request_join', { displayName });
@@ -133,6 +157,12 @@ export const playCurrent = () => invoke<PlaybackStatus>('play_current');
 export const stopPlayback = (fadeOutSecs = 2) =>
 	invoke<PlaybackStatus>('stop_playback', { fadeOutSecs });
 export const getPlaybackStatus = () => invoke<PlaybackStatus>('get_playback_status');
+export const openKioskWindow = () => invoke<void>('open_kiosk_window');
+export const getGuestServerStatus = () => invoke<GuestServerStatus>('get_guest_server_status');
+export const startGuestServer = () => invoke<GuestServerStatus>('start_guest_server');
+export const stopGuestServer = () => invoke<GuestServerStatus>('stop_guest_server');
+export const startTunnel = () => invoke<GuestServerStatus>('start_tunnel');
+export const stopTunnel = () => invoke<GuestServerStatus>('stop_tunnel');
 
 export function formatDuration(seconds: number | null): string {
 	if (seconds == null) return '—';

@@ -6,11 +6,13 @@ local network or through an optional OpenTunnel route. Guests join by scanning a
 search music, propose tracks, and vote to skip only the currently playing track.
 
 > Status: **Linux arm64 Master app builds and runs (Tauri 2 + SvelteKit 3 console).** Includes
-> fair queue, lobby, skip votes, audit, Auto-DJ planner, innertube-rs search, cached AAC/M4A
-> download and real rodio/cpal playback with fades. M0: W1 passed, G1/G5 partial evidence,
-> G2–G4/G6–G7 pending. `001-core-fair-queue` and `002-toolchain-manager` implemented;
-> `party-media`, `party-audio` and `party-node` are the first vertical slices. See
-> [`docs/architecture.md`](docs/architecture.md), [`docs/build-linux-arm64.md`](docs/build-linux-arm64.md),
+> fair queue, lobby, skip votes, audit, innertube-rs search, cached Opus/WebM (pure-Rust decode)
+> and AAC/M4A playback via rodio/cpal with fades, Auto-DJ transition automation, embedded guest
+> web server with QR invite/sessions/mDNS, opt-in OpenTunnel remote access and a read-only kiosk
+> window. M0: W1 passed, G1/G5 partial evidence, G2–G4/G6–G7 pending. Vertical slices exist for
+> `party-core`, `party-node`, `party-media`, `party-audio`, `party-server`, `party-tunnel` and
+> `party-toolchain`. See [`docs/architecture.md`](docs/architecture.md),
+> [`docs/build-linux-arm64.md`](docs/build-linux-arm64.md),
 > [`docs/research/innertube-rs-spike.md`](docs/research/innertube-rs-spike.md) and `specs/`.
 
 ## Repository layout

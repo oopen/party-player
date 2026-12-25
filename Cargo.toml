@@ -6,6 +6,8 @@ members = [
     "crates/party-media",
     "crates/party-audio",
     "crates/party-toolchain",
+    "crates/party-server",
+    "crates/party-tunnel",
 ]
 
 [workspace.package]
@@ -29,8 +31,19 @@ tar = "0.4.47"
 xz2 = "0.1.7"
 tempfile = "3.27.0"
 innertube-rs = "=0.15.0"
+opentunnel = "=0.7.0"
+rand = "0.10.3"
 tokio = { version = "1.55.0", features = ["rt-multi-thread"] }
 rodio = "0.23.0"
+axum = { version = "0.8.9", features = ["ws"] }
+mdns-sd = "0.23.1"
+qrcode = { version = "0.15.0", default-features = false, features = ["std", "svg"] }
+getrandom = "0.4.4"
+futures-util = "0.3.34"
+tokio-tungstenite = "0.30.0"
+symphonia = { version = "=0.6.1", default-features = false, features = ["mkv", "ogg"] }
+opus-decoder = "=0.1.1"
+biquad = "=0.6.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

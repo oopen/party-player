@@ -1,0 +1,922 @@
+//! Offline integration tests for the embedded guest server.
+//!
+//! Every server binds an ephemeral loopback port and uses `advertised_host = "127.0.0.1"`, so
+//! no test depends on LAN interfaces, multicast DNS, or internet access.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use party_core::VoteOutcome;
+use party_node::{PartyService, PartySnapshot};
+use party_server::{
+    GuestServer, GuestServerConfig, GuestServerHandle, GuestServerInfo, SharedParty, qr_svg,
+};
+use serde_json::{Value, json};
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+struct TestServer {
+    party: SharedParty,
+    handle: Option<GuestServerHandle>,
+    token: String,
+    agent: ureq::Agent,
+}
+
+impl TestServer {
+    fn start_with(enable_mdns: bool, advertised_host: Option<&str>, bind_addr: IpAddr) -> Self {
+        let party = Arc::new(Mutex::new(PartyService::new("Test Party")));
+        let config = GuestServerConfig {
+            bind_addr,
+            port: 0,
+            enable_mdns,
+            advertised_host: advertised_host.map(str::to_owned),
+        };
+        let handle = GuestServer::start(Arc::clone(&party), config).expect("start guest server");
+        let token = handle
+            .info()
+            .invite_url
+            .split_once("/join#")
+            .expect("invite URL fragment")
+            .1
+            .to_owned();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(10)))
+            .build()
+            .into();
+        Self {
+            party,
+            handle: Some(handle),
+            token,
+            agent,
+        }
+    }
+
+    fn start() -> Self {
+        Self::start_with(false, Some("127.0.0.1"), IpAddr::V4(Ipv4Addr::LOCALHOST))
+    }
+
+    fn handle(&self) -> &GuestServerHandle {
+        self.handle.as_ref().expect("server handle")
+    }
+
+    fn info(&self) -> &GuestServerInfo {
+        self.handle().info()
+    }
+
+    fn port(&self) -> u16 {
+        self.info().port
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.info().base_url, path)
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.shutdown();
+        }
+    }
+
+    fn post_session_raw(&self, body: &str) -> ureq::http::Response<ureq::Body> {
+        self.agent
+            .post(&self.url("/api/session"))
+            .header("Content-Type", "application/json")
+            .send(body)
+            .expect("POST /api/session")
+    }
+
+    fn post_session(&self, body: &Value) -> ureq::http::Response<ureq::Body> {
+        self.post_session_raw(&body.to_string())
+    }
+
+    fn create_session(&self) -> String {
+        let mut response = self.post_session(&json!({ "token": self.token }));
+        assert_eq!(response.status(), 200, "session exchange succeeds");
+        assert_eq!(json_body(&mut response), json!({ "ok": true }));
+        let set_cookie = response
+            .headers()
+            .get("set-cookie")
+            .and_then(|value| value.to_str().ok())
+            .expect("Set-Cookie header")
+            .to_owned();
+        let cookie_pair = set_cookie
+            .split(';')
+            .next()
+            .expect("cookie pair")
+            .trim()
+            .to_owned();
+        assert!(cookie_pair.starts_with("pp_session="));
+        cookie_pair
+    }
+
+    fn state(&self, cookie: Option<&str>) -> ureq::http::Response<ureq::Body> {
+        let mut request = self.agent.get(&self.url("/api/state"));
+        if let Some(cookie) = cookie {
+            request = request.header("Cookie", cookie);
+        }
+        request.call().expect("GET /api/state")
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn json_body(response: &mut ureq::http::Response<ureq::Body>) -> Value {
+    let text = response.body_mut().read_to_string().expect("response body");
+    serde_json::from_str(&text).unwrap_or_else(|err| panic!("invalid JSON body ({err}): {text}"))
+}
+
+fn connect_request(
+    port: u16,
+    cookie: Option<&str>,
+) -> tokio_tungstenite::tungstenite::http::Request<()> {
+    let mut request = format!("ws://127.0.0.1:{port}/ws")
+        .into_client_request()
+        .expect("websocket request");
+    if let Some(cookie) = cookie {
+        request
+            .headers_mut()
+            .insert("Cookie", cookie.parse().expect("cookie header value"));
+    }
+    request
+}
+
+async fn connect_ws(port: u16, cookie: &str) -> WsStream {
+    let (stream, response) = connect_async(connect_request(port, Some(cookie)))
+        .await
+        .expect("websocket handshake");
+    assert_eq!(response.status(), 101);
+    stream
+}
+
+async fn send_json(stream: &mut WsStream, message: Value) {
+    stream
+        .send(WsMessage::Text(message.to_string().into()))
+        .await
+        .expect("send websocket message");
+}
+
+async fn next_json(stream: &mut WsStream) -> Value {
+    let message = timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("websocket message timeout")
+        .expect("websocket stream ended")
+        .expect("websocket message");
+    match message {
+        WsMessage::Text(text) => {
+            serde_json::from_str(text.as_str()).expect("websocket JSON payload")
+        }
+        other => panic!("unexpected websocket message: {other:?}"),
+    }
+}
+
+async fn expect_snapshot(stream: &mut WsStream) -> PartySnapshot {
+    let message = next_json(stream).await;
+    assert_eq!(
+        message["type"], "snapshot",
+        "expected snapshot message, got {message}"
+    );
+    serde_json::from_value(message["data"].clone()).expect("snapshot payload")
+}
+
+async fn expect_error(stream: &mut WsStream) -> String {
+    let message = next_json(stream).await;
+    assert_eq!(
+        message["type"], "error",
+        "expected error message, got {message}"
+    );
+    message["message"]
+        .as_str()
+        .expect("error message string")
+        .to_owned()
+}
+
+#[test]
+fn invite_info_contains_urls_qr_and_token_fragment() {
+    let server = TestServer::start();
+    let info = server.info();
+
+    assert_eq!(info.base_url, format!("http://127.0.0.1:{}", info.port));
+    assert_eq!(info.local_url, info.base_url);
+    assert_ne!(info.port, 0);
+    assert_eq!(
+        info.invite_url,
+        format!("{}/join#{}", info.base_url, server.token)
+    );
+    assert_eq!(server.token.len(), 32);
+    assert!(
+        server
+            .token
+            .chars()
+            .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+    );
+    assert_eq!(info.qr_svg, qr_svg(&info.invite_url).expect("qr svg"));
+    assert!(info.qr_svg.contains("<svg"));
+    assert_eq!(info.mdns_service_name, None);
+    assert_eq!(info.mdns_host, None);
+    assert_eq!(info.mdns_error, None);
+}
+
+#[test]
+fn guest_page_is_embedded_self_contained_and_hardened() {
+    let server = TestServer::start();
+
+    for path in ["/", "/join"] {
+        let mut response = server
+            .agent
+            .get(&server.url(path))
+            .call()
+            .expect("GET page");
+        assert_eq!(response.status(), 200);
+        let headers = response.headers().clone();
+        let content_type = headers
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        assert!(
+            content_type.starts_with("text/html"),
+            "content type: {content_type}"
+        );
+        let csp = headers
+            .get("content-security-policy")
+            .and_then(|value| value.to_str().ok())
+            .expect("CSP header");
+        assert!(csp.contains("default-src 'none'"));
+        assert!(csp.contains("connect-src 'self'"));
+        assert!(!csp.contains("http:") && !csp.contains("https:"));
+        assert_eq!(
+            headers
+                .get("x-content-type-options")
+                .and_then(|value| value.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            headers
+                .get("referrer-policy")
+                .and_then(|value| value.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert_eq!(
+            headers
+                .get("cache-control")
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+        assert!(headers.get("access-control-allow-origin").is_none());
+
+        let body = response.body_mut().read_to_string().expect("page body");
+        assert!(body.contains("<!doctype html>"));
+        assert!(
+            body.contains("location.hash"),
+            "reads the invite token from the fragment"
+        );
+        assert!(body.contains("t="));
+        assert!(body.contains("/api/session"));
+        assert!(body.contains("/api/state"));
+        assert!(body.contains("/ws"));
+        assert!(body.contains("id=\"join-form\""));
+        assert!(body.contains("id=\"propose-form\""));
+        assert!(body.contains("id=\"skip-card\""));
+        assert!(body.contains("1500"));
+        assert!(!body.contains("http://"), "no external assets or links");
+        assert!(!body.contains("https://"), "no external assets or links");
+        assert!(!body.contains("cdn."), "no CDN references");
+    }
+}
+
+#[test]
+fn session_exchange_sets_cookie_and_state_requires_it() {
+    let server = TestServer::start();
+
+    let response = server.post_session(&json!({ "token": server.token }));
+    let set_cookie = response
+        .headers()
+        .get("set-cookie")
+        .and_then(|value| value.to_str().ok())
+        .expect("Set-Cookie header")
+        .to_owned();
+    assert!(set_cookie.starts_with("pp_session="));
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    assert!(set_cookie.contains("Path=/"));
+    assert!(!set_cookie.contains("Secure"), "LAN listener is plain HTTP");
+    let session_id = set_cookie
+        .split(';')
+        .next()
+        .and_then(|pair| pair.strip_prefix("pp_session="))
+        .expect("session id");
+    assert_eq!(session_id.len(), 32);
+
+    // Without a cookie: 401 JSON.
+    let mut unauthorized = server.state(None);
+    assert_eq!(unauthorized.status(), 401);
+    assert_eq!(
+        unauthorized
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
+    let body = json_body(&mut unauthorized);
+    assert_eq!(body["ok"], false);
+    assert!(body["error"].is_string());
+    assert!(body.get("party_name").is_none());
+
+    // Unknown session id: 401 JSON.
+    let mut bogus = server.state(Some("pp_session=00000000000000000000000000000000"));
+    assert_eq!(bogus.status(), 401);
+    assert_eq!(json_body(&mut bogus)["ok"], false);
+
+    // Valid session cookie: snapshot JSON matching the party service.
+    let cookie = format!("pp_session={session_id}");
+    let mut authorized = server.state(Some(&cookie));
+    assert_eq!(authorized.status(), 200);
+    let snapshot: PartySnapshot =
+        serde_json::from_value(json_body(&mut authorized)).expect("snapshot JSON");
+    assert_eq!(snapshot, server.party.lock().expect("party").snapshot());
+    assert_eq!(snapshot.party_name, "Test Party");
+    assert!(snapshot.members.is_empty());
+    assert!(snapshot.pending_joins.is_empty());
+    assert!(snapshot.pending_proposals.is_empty());
+    assert_eq!(snapshot.current_playback, None);
+
+    // Multiple cookies in one header still find pp_session.
+    let mixed = format!("theme=dark; pp_session={session_id}; lang=en");
+    assert_eq!(server.state(Some(&mixed)).status(), 200);
+}
+
+#[test]
+fn invalid_or_malformed_tokens_are_rejected_with_json_errors() {
+    let server = TestServer::start();
+
+    let mut wrong = server.token.clone().into_bytes();
+    wrong[0] = if wrong[0] == b'0' { b'1' } else { b'0' };
+    let wrong = String::from_utf8(wrong).expect("utf8");
+    assert_ne!(wrong, server.token);
+
+    for candidate in [wrong.as_str(), "", "short", &format!("{}0", server.token)] {
+        let mut response = server.post_session(&json!({ "token": candidate }));
+        assert_eq!(
+            response.status(),
+            401,
+            "token candidate length {}",
+            candidate.len()
+        );
+        assert!(response.headers().get("set-cookie").is_none());
+        let body = json_body(&mut response);
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["error"], "invalid invite token");
+        let body_text = body.to_string();
+        assert!(
+            !body_text.contains(&server.token),
+            "server must not echo the real token"
+        );
+    }
+
+    // Malformed body: 4xx JSON error.
+    let mut malformed = server.post_session_raw("{not json");
+    let status = malformed.status();
+    assert!(status.is_client_error(), "status {status}");
+    let body = json_body(&mut malformed);
+    assert_eq!(body["ok"], false);
+    assert!(body["error"].is_string());
+
+    // Missing field: 4xx JSON error.
+    let mut missing = server.post_session(&json!({ "nope": "value" }));
+    assert!(missing.status().is_client_error());
+    assert_eq!(json_body(&mut missing)["ok"], false);
+}
+
+#[test]
+fn oversized_session_body_is_rejected_with_413_json() {
+    let server = TestServer::start();
+    let padding = "x".repeat(20 * 1024);
+    let body = json!({ "token": server.token, "padding": padding }).to_string();
+    assert!(body.len() > 16 * 1024);
+
+    let mut response = server.post_session_raw(&body);
+    assert_eq!(response.status(), 413);
+    let payload = json_body(&mut response);
+    assert_eq!(payload["ok"], false);
+    assert_eq!(payload["error"], "request body too large");
+    assert!(response.headers().get("set-cookie").is_none());
+
+    // The server remains healthy for normal requests.
+    let cookie = server.create_session();
+    assert_eq!(server.state(Some(&cookie)).status(), 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_requires_valid_session_cookie() {
+    let server = TestServer::start();
+
+    // Plain HTTP request to /ws without a session: 401 JSON.
+    let mut response = server
+        .agent
+        .get(&server.url("/ws"))
+        .call()
+        .expect("GET /ws");
+    assert_eq!(response.status(), 401);
+    assert_eq!(json_body(&mut response)["ok"], false);
+
+    // Websocket handshakes without or with an unknown cookie are rejected with 401.
+    for cookie in [None, Some("pp_session=ffffffffffffffffffffffffffffffff")] {
+        let error = connect_async(connect_request(server.port(), cookie))
+            .await
+            .expect_err("handshake must be rejected");
+        match error {
+            tokio_tungstenite::tungstenite::Error::Http(response) => {
+                assert_eq!(response.status(), 401);
+            }
+            other => panic!("unexpected handshake error: {other:?}"),
+        }
+    }
+
+    // A valid session is upgraded and receives the initial snapshot.
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    let snapshot = expect_snapshot(&mut stream).await;
+    assert_eq!(snapshot.party_name, "Test Party");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_join_approval_proposal_and_skip_votes() {
+    let server = TestServer::start();
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+
+    let initial = expect_snapshot(&mut stream).await;
+    assert_eq!(initial.party_name, "Test Party");
+    assert!(initial.pending_joins.is_empty());
+
+    // Join -> pending snapshot.
+    send_json(
+        &mut stream,
+        json!({ "type": "join", "display_name": "Alice" }),
+    )
+    .await;
+    let joined = expect_snapshot(&mut stream).await;
+    assert_eq!(joined.pending_joins.len(), 1);
+    assert_eq!(joined.pending_joins[0].display_name, "Alice");
+    assert!(joined.members.is_empty());
+    let alice = joined.pending_joins[0].participant.clone();
+
+    // Pending guests cannot propose yet.
+    send_json(
+        &mut stream,
+        json!({ "type": "submit_proposal", "title": "Too early" }),
+    )
+    .await;
+    let error = expect_error(&mut stream).await;
+    assert!(error.contains("not an approved member"), "error: {error}");
+
+    // Host approves outside the server; notify_state_changed pushes the new snapshot.
+    server
+        .party
+        .lock()
+        .expect("party")
+        .approve_join(&alice)
+        .expect("approve");
+    server.handle().notify_state_changed();
+    let approved = expect_snapshot(&mut stream).await;
+    assert!(approved.pending_joins.is_empty());
+    assert_eq!(approved.members.len(), 1);
+    assert_eq!(approved.members[0].display_name, "Alice");
+    assert_eq!(approved.members[0].participant, alice);
+
+    // HTTP state also reflects the host mutation.
+    let mut state_response = server.state(Some(&cookie));
+    assert_eq!(state_response.status(), 200);
+    let state_snapshot: PartySnapshot =
+        serde_json::from_value(json_body(&mut state_response)).expect("snapshot");
+    assert_eq!(state_snapshot.members.len(), 1);
+
+    // Submit a manual proposal -> snapshot with the pending proposal.
+    send_json(
+        &mut stream,
+        json!({ "type": "submit_proposal", "title": "Daft Punk - One More Time" }),
+    )
+    .await;
+    let proposed = expect_snapshot(&mut stream).await;
+    assert_eq!(proposed.pending_proposals.len(), 1);
+    assert_eq!(
+        proposed.pending_proposals[0].title,
+        "Daft Punk - One More Time"
+    );
+    assert_eq!(proposed.pending_proposals[0].display_name, "Alice");
+
+    // Host starts playback and opens a skip motion; guests receive the snapshot.
+    {
+        let mut party = server.party.lock().expect("party");
+        party.start_next_round().expect("round");
+        party.next_turn().expect("turn").expect("turn exists");
+        party.open_skip_motion(60.0).expect("open skip motion");
+    }
+    server.handle().notify_state_changed();
+    let playing = expect_snapshot(&mut stream).await;
+    assert_eq!(
+        playing.current_playback.as_ref().expect("playback").title,
+        "Daft Punk - One More Time"
+    );
+    let skip = playing.skip.as_ref().expect("skip view");
+    assert!(skip.open);
+    assert_eq!(skip.eligible_voters, 1);
+
+    // Vote yes -> motion passes.
+    send_json(&mut stream, json!({ "type": "vote", "choice": "yes" })).await;
+    let passed = expect_snapshot(&mut stream).await;
+    let skip = passed.skip.as_ref().expect("skip view");
+    assert_eq!(skip.outcome, VoteOutcome::Passed);
+    assert_eq!(skip.yes_votes, 1);
+    assert_eq!(skip.no_votes, 0);
+    assert!(!skip.open);
+
+    // A second motion for the same playback: vote no -> rejected.
+    server
+        .party
+        .lock()
+        .expect("party")
+        .open_skip_motion(60.0)
+        .expect("reopen skip motion");
+    server.handle().notify_state_changed();
+    let reopened = expect_snapshot(&mut stream).await;
+    let skip = reopened.skip.as_ref().expect("skip view");
+    assert!(skip.open);
+    assert_eq!(skip.yes_votes, 0);
+
+    send_json(&mut stream, json!({ "type": "vote", "choice": "no" })).await;
+    let rejected = expect_snapshot(&mut stream).await;
+    let skip = rejected.skip.as_ref().expect("skip view");
+    assert_eq!(skip.outcome, VoteOutcome::Rejected);
+    assert_eq!(skip.yes_votes, 0);
+    assert_eq!(skip.no_votes, 1);
+    assert!(!skip.open);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_broadcasts_to_concurrent_clients() {
+    let server = TestServer::start();
+
+    // Alice joins and is approved.
+    let alice_cookie = server.create_session();
+    let mut alice = connect_ws(server.port(), &alice_cookie).await;
+    expect_snapshot(&mut alice).await;
+    send_json(
+        &mut alice,
+        json!({ "type": "join", "display_name": "Alice" }),
+    )
+    .await;
+    let snapshot = expect_snapshot(&mut alice).await;
+    let alice_id = snapshot.pending_joins[0].participant.clone();
+    server
+        .party
+        .lock()
+        .expect("party")
+        .approve_join(&alice_id)
+        .expect("approve alice");
+    server.handle().notify_state_changed();
+    let snapshot = expect_snapshot(&mut alice).await;
+    assert_eq!(snapshot.members.len(), 1);
+
+    // Bob connects and joins; both clients receive the broadcast.
+    let bob_cookie = server.create_session();
+    let mut bob = connect_ws(server.port(), &bob_cookie).await;
+    let bob_initial = expect_snapshot(&mut bob).await;
+    assert_eq!(bob_initial.members.len(), 1);
+
+    send_json(&mut bob, json!({ "type": "join", "display_name": "Bob" })).await;
+    let bob_view = expect_snapshot(&mut bob).await;
+    assert_eq!(bob_view.pending_joins.len(), 1);
+    assert_eq!(bob_view.pending_joins[0].display_name, "Bob");
+    let bob_id = bob_view.pending_joins[0].participant.clone();
+    let alice_view = expect_snapshot(&mut alice).await;
+    assert_eq!(alice_view.pending_joins.len(), 1);
+    assert_eq!(alice_view.pending_joins[0].display_name, "Bob");
+
+    // Host approves Bob: both receive the update.
+    server
+        .party
+        .lock()
+        .expect("party")
+        .approve_join(&bob_id)
+        .expect("approve bob");
+    server.handle().notify_state_changed();
+    assert_eq!(expect_snapshot(&mut alice).await.members.len(), 2);
+    assert_eq!(expect_snapshot(&mut bob).await.members.len(), 2);
+
+    // Alice proposes; Bob receives the broadcast even though he did not act.
+    send_json(
+        &mut alice,
+        json!({ "type": "submit_proposal", "title": "Alice's track" }),
+    )
+    .await;
+    let alice_view = expect_snapshot(&mut alice).await;
+    let bob_view = expect_snapshot(&mut bob).await;
+    assert_eq!(alice_view.pending_proposals.len(), 1);
+    assert_eq!(bob_view.pending_proposals.len(), 1);
+    assert_eq!(bob_view.pending_proposals[0].title, "Alice's track");
+
+    // Bob refreshes: he gets a direct snapshot.
+    send_json(&mut bob, json!({ "type": "refresh" })).await;
+    let refreshed = expect_snapshot(&mut bob).await;
+    assert_eq!(refreshed.pending_proposals.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_guest_errors_and_no_admin_operations() {
+    let server = TestServer::start();
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut stream).await;
+
+    // Host/admin-like message types are unknown to the guest protocol.
+    for forbidden in [
+        json!({ "type": "approve_join", "participant": "p-0" }),
+        json!({ "type": "reject_join", "participant": "p-0" }),
+        json!({ "type": "host_skip" }),
+        json!({ "type": "set_join_policy", "policy": "open" }),
+        json!({ "type": "toolchain_update" }),
+        json!({ "type": "bogus" }),
+    ] {
+        send_json(&mut stream, forbidden).await;
+        assert_eq!(expect_error(&mut stream).await, "unknown message type");
+    }
+
+    // Malformed JSON and unknown variants.
+    stream
+        .send(WsMessage::Text("{not json".into()))
+        .await
+        .expect("send malformed");
+    assert_eq!(expect_error(&mut stream).await, "invalid message");
+
+    send_json(&mut stream, json!({ "payload": 1 })).await;
+    assert_eq!(expect_error(&mut stream).await, "invalid message");
+
+    send_json(&mut stream, json!({ "type": "join" })).await;
+    assert_eq!(expect_error(&mut stream).await, "invalid message");
+
+    // Binary frames are refused with a JSON error.
+    stream
+        .send(WsMessage::Binary(vec![1, 2, 3].into()))
+        .await
+        .expect("send binary");
+    assert_eq!(
+        expect_error(&mut stream).await,
+        "binary messages are not supported"
+    );
+
+    // Actions that require a participant.
+    send_json(
+        &mut stream,
+        json!({ "type": "submit_proposal", "title": "Track" }),
+    )
+    .await;
+    assert_eq!(expect_error(&mut stream).await, "not joined");
+    send_json(&mut stream, json!({ "type": "vote", "choice": "yes" })).await;
+    assert_eq!(expect_error(&mut stream).await, "not joined");
+
+    // Invalid display names surface service/lobby errors.
+    send_json(
+        &mut stream,
+        json!({ "type": "join", "display_name": "   " }),
+    )
+    .await;
+    let error = expect_error(&mut stream).await;
+    assert!(error.contains("display name"), "error: {error}");
+
+    // Joining twice in one session is rejected.
+    send_json(
+        &mut stream,
+        json!({ "type": "join", "display_name": "Alice" }),
+    )
+    .await;
+    let snapshot = expect_snapshot(&mut stream).await;
+    let alice = snapshot.pending_joins[0].participant.clone();
+    send_json(
+        &mut stream,
+        json!({ "type": "join", "display_name": "Alice2" }),
+    )
+    .await;
+    assert_eq!(expect_error(&mut stream).await, "already joined");
+
+    // Invalid vote choice.
+    server
+        .party
+        .lock()
+        .expect("party")
+        .approve_join(&alice)
+        .expect("approve");
+    server.handle().notify_state_changed();
+    expect_snapshot(&mut stream).await;
+
+    send_json(&mut stream, json!({ "type": "vote", "choice": "maybe" })).await;
+    assert_eq!(expect_error(&mut stream).await, "invalid vote choice");
+
+    // Valid choice but no playback / motion yet.
+    send_json(&mut stream, json!({ "type": "vote", "choice": "yes" })).await;
+    let error = expect_error(&mut stream).await;
+    assert!(
+        error.contains("no track is currently playing"),
+        "error: {error}"
+    );
+
+    // Refresh still works and returns the current snapshot.
+    send_json(&mut stream, json!({ "type": "refresh" })).await;
+    let refreshed = expect_snapshot(&mut stream).await;
+    assert_eq!(refreshed.members.len(), 1);
+    assert_eq!(refreshed.members[0].display_name, "Alice");
+
+    // Host side was never mutated by any forbidden message.
+    let party = server.party.lock().expect("party");
+    let snapshot = party.snapshot();
+    assert_eq!(
+        snapshot.join_policy,
+        party_core::JoinPolicy::ApprovalRequired
+    );
+    assert_eq!(snapshot.members.len(), 1);
+    assert!(snapshot.pending_proposals.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_oversized_message_is_rejected_without_killing_server() {
+    let server = TestServer::start();
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut stream).await;
+
+    let oversized = json!({
+        "type": "join",
+        "display_name": "Alice",
+        "padding": "x".repeat(9 * 1024),
+    })
+    .to_string();
+    assert!(oversized.len() > 8 * 1024);
+    // The client may observe the close while sending or afterwards, depending on timing.
+    let _ = stream.send(WsMessage::Text(oversized.into())).await;
+
+    let outcome = timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("server closes oversized connection");
+    match outcome {
+        Some(Ok(WsMessage::Text(text))) => {
+            panic!("oversized message must not be processed: {text}");
+        }
+        Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => {}
+        Some(Ok(other)) => panic!("unexpected message after oversized frame: {other:?}"),
+    }
+
+    // The party was not mutated and the server still accepts new sessions.
+    assert!(
+        server
+            .party
+            .lock()
+            .expect("party")
+            .snapshot()
+            .pending_joins
+            .is_empty()
+    );
+    let fresh_cookie = server.create_session();
+    let mut fresh = connect_ws(server.port(), &fresh_cookie).await;
+    let snapshot = expect_snapshot(&mut fresh).await;
+    assert!(snapshot.pending_joins.is_empty());
+}
+
+#[test]
+fn shutdown_releases_port_and_closes_listener() {
+    // Plain thread without a Tokio runtime: start and shutdown work without runtime context.
+    let mut server = TestServer::start();
+    let port = server.port();
+
+    // The listener accepts connections before shutdown.
+    TcpStream::connect_timeout(
+        &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        Duration::from_secs(2),
+    )
+    .expect("server accepts connections before shutdown");
+
+    server.shutdown();
+
+    let refused = TcpStream::connect_timeout(
+        &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        Duration::from_secs(1),
+    );
+    assert!(
+        refused.is_err(),
+        "server must stop accepting after shutdown"
+    );
+    let rebound = TcpListener::bind((Ipv4Addr::LOCALHOST, port));
+    assert!(
+        rebound.is_ok(),
+        "port must be free immediately after shutdown: {rebound:?}"
+    );
+    drop(rebound);
+    assert!(server.handle.is_none());
+
+    // Dropping a handle without calling shutdown also releases the port.
+    let server = TestServer::start();
+    let port = server.port();
+    drop(server);
+    let rebound = TcpListener::bind((Ipv4Addr::LOCALHOST, port));
+    assert!(
+        rebound.is_ok(),
+        "port must be released when the handle is dropped: {rebound:?}"
+    );
+}
+
+#[test]
+fn loopback_bind_with_mdns_enabled_skips_advertisement_without_failing() {
+    let mut server = TestServer::start_with(true, None, IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let info = server.info().clone();
+    assert_eq!(info.base_url, format!("http://127.0.0.1:{}", info.port));
+    assert_eq!(info.local_url, info.base_url);
+    assert_eq!(info.mdns_service_name, None);
+    assert_eq!(info.mdns_host, None);
+    let mdns_error = info.mdns_error.as_deref().expect("skip reason recorded");
+    assert!(mdns_error.contains("skipped"), "mdns error: {mdns_error}");
+    // The HTTP server still works.
+    assert_eq!(server.state(None).status(), 401);
+    server.shutdown();
+}
+
+#[test]
+fn invalid_advertised_host_is_rejected_before_binding() {
+    let party = Arc::new(Mutex::new(PartyService::new("Test Party")));
+    let config = GuestServerConfig {
+        bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port: 0,
+        enable_mdns: false,
+        advertised_host: Some("http://example.test/path".to_owned()),
+    };
+    let error = GuestServer::start(party, config)
+        .err()
+        .expect("invalid host rejected");
+    assert!(matches!(error, party_server::ServerError::Config(_)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_closes_open_websocket_and_stops_listener() {
+    let mut server = TestServer::start();
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut stream).await;
+
+    let port = server.port();
+    server.shutdown();
+
+    // The server closes the WebSocket when shutting down.
+    let outcome = timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("websocket close within timeout");
+    match outcome {
+        Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => {}
+        Some(Ok(other)) => panic!("unexpected message after shutdown: {other:?}"),
+    }
+
+    // The listener stops accepting before shutdown returns.
+    let refused = TcpStream::connect_timeout(
+        &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        Duration::from_millis(200),
+    );
+    assert!(
+        refused.is_err(),
+        "listener must stop accepting immediately after shutdown"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_releases_port_inside_current_thread_runtime() {
+    // Calling shutdown from inside a current-thread Tokio runtime must still free the port
+    // synchronously: the server runs on its own dedicated runtime thread.
+    let mut server = TestServer::start();
+    let port = server.port();
+    assert!(
+        TcpStream::connect_timeout(
+            &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            Duration::from_secs(2),
+        )
+        .is_ok(),
+        "server accepts connections before shutdown"
+    );
+    server.shutdown();
+
+    let refused = TcpStream::connect_timeout(
+        &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        Duration::from_millis(200),
+    );
+    assert!(refused.is_err(), "listener must be gone after shutdown");
+    let rebound = TcpListener::bind((Ipv4Addr::LOCALHOST, port));
+    assert!(
+        rebound.is_ok(),
+        "port must be reusable right after shutdown: {rebound:?}"
+    );
+}
