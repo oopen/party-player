@@ -4,6 +4,7 @@
 		Clock,
 		Disc3,
 		ListMusic,
+		QrCode,
 		Radio,
 		Sparkles,
 		Users,
@@ -11,14 +12,17 @@
 	} from '@lucide/svelte';
 	import {
 		formatDuration,
+		getGuestServerStatus,
 		getPlaybackStatus,
 		getSnapshot,
+		type GuestServerStatus,
 		type PartySnapshot,
 		type PlaybackStatus
 	} from '../../lib/api';
 
 	let snapshot = $state<PartySnapshot | null>(null);
 	let playback = $state<PlaybackStatus | null>(null);
+	let guest = $state<GuestServerStatus | null>(null);
 	let now = $state(new Date());
 	let offline = $state(false);
 
@@ -35,10 +39,15 @@
 		let active = true;
 		const refresh = async () => {
 			try {
-				const [snap, audio] = await Promise.all([getSnapshot(), getPlaybackStatus()]);
+				const [snap, audio, guestStatus] = await Promise.all([
+					getSnapshot(),
+					getPlaybackStatus(),
+					getGuestServerStatus()
+				]);
 				if (!active) return;
 				snapshot = snap;
 				playback = audio;
+				guest = guestStatus;
 				offline = false;
 			} catch {
 				if (active) offline = true;
@@ -245,6 +254,49 @@
 								+ {pendingProposals.length - 6} more in the queue
 							</p>
 						{/if}
+					{/if}
+				</section>
+
+				<section
+					class="rounded-[2rem] border border-white/10 bg-slate-900/60 p-6 shadow-2xl shadow-black/30 backdrop-blur-xl sm:p-7"
+				>
+					<div class="flex items-center justify-between gap-3">
+						<div class="flex items-center gap-2.5">
+							<QrCode class="h-5 w-5 text-emerald-300" />
+							<h3 class="text-lg font-bold text-white">Join the party</h3>
+						</div>
+						{#if guest?.running && guest.info}
+							<span
+								class="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/25 bg-emerald-500/10 px-2.5 py-1 text-[10px] font-bold tracking-wider text-emerald-200 uppercase"
+							>
+								<span class="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+								Invite open
+							</span>
+						{/if}
+					</div>
+					{#if guest?.running && guest.info}
+						<div class="mt-4 flex flex-col items-center gap-3 sm:flex-row sm:items-start">
+							<div class="w-44 shrink-0 rounded-2xl bg-white p-2.5 shadow-xl [&>svg]:h-auto [&>svg]:w-full">
+								{@html guest.info.qr_svg}
+							</div>
+							<div class="min-w-0 flex-1 space-y-2 text-sm text-slate-400">
+								<p class="font-semibold text-slate-100">Scan to propose a track</p>
+								<p>No app install. Your phone opens the guest page on this Wi-Fi.</p>
+								{#if guest.info.mdns_host}
+									<p class="font-mono text-[11px] text-slate-400">{guest.info.mdns_host}</p>
+								{/if}
+								{#if guest.tunnel.active && guest.tunnel.public_url}
+									<p class="text-[11px] text-amber-200">
+										Remote access is active through OpenTunnel. Ask the host for the public invite link.
+									</p>
+								{/if}
+							</div>
+						</div>
+					{:else}
+						<p class="mt-4 rounded-2xl border border-dashed border-white/10 px-4 py-5 text-sm text-slate-500">
+							The host has not opened the guest invite yet. Ask the host to start the guest server in
+							the Master console.
+						</p>
 					{/if}
 				</section>
 

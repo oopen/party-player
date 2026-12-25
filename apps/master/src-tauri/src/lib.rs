@@ -13,7 +13,10 @@ use party_media::{
     normalize_video_id,
 };
 use party_node::{PartyService, PartySnapshot, ServiceError};
-use party_server::{GuestServer, GuestServerConfig, GuestServerHandle, GuestServerInfo};
+use party_server::{
+    GuestSearchItem, GuestSearchProvider, GuestServer, GuestServerConfig, GuestServerHandle,
+    GuestServerInfo,
+};
 use party_toolchain::{ToolchainState, current_target};
 use party_tunnel::{OpenTunnelProvider, TunnelManager, TunnelStatus};
 use serde::Serialize;
@@ -55,6 +58,39 @@ impl AppState {
         {
             handle.notify_state_changed();
         }
+    }
+}
+
+/// Bridges the guest server's search endpoint to the Master's lazy `innertube-rs` client.
+/// The guest server already calls this from a blocking worker thread.
+struct InnertubeGuestSearch {
+    slot: Arc<Mutex<Option<InnertubeProvider>>>,
+}
+
+impl GuestSearchProvider for InnertubeGuestSearch {
+    fn search(&self, query: &str, limit: usize) -> Result<Vec<GuestSearchItem>, String> {
+        let mut guard = self
+            .slot
+            .lock()
+            .map_err(|_| "innertube provider lock is poisoned".to_owned())?;
+        if guard.is_none() {
+            *guard = Some(InnertubeProvider::new().map_err(|error| error.to_string())?);
+        }
+        let provider = guard
+            .as_ref()
+            .ok_or_else(|| "innertube provider is unavailable".to_owned())?;
+        let results = provider
+            .search_videos(SearchRequest::new(query, limit))
+            .map_err(|error| error.to_string())?;
+        Ok(results
+            .into_iter()
+            .map(|result| GuestSearchItem {
+                source_id: result.source_id,
+                title: result.title,
+                author: result.author,
+                duration_secs: result.duration_secs,
+            })
+            .collect())
     }
 }
 
@@ -468,8 +504,15 @@ fn start_guest_server(state: State<'_, AppState>) -> Result<GuestServerStatusDto
     }
     // Remote exposure from a previous server run must not survive a restart.
     let _ = state.tunnel.stop();
-    let handle = GuestServer::start(Arc::clone(&state.party), GuestServerConfig::default())
-        .map_err(|error| format!("failed to start guest server: {error}"))?;
+    let search: Arc<dyn GuestSearchProvider> = Arc::new(InnertubeGuestSearch {
+        slot: Arc::clone(&state.innertube),
+    });
+    let handle = GuestServer::start_with_search(
+        Arc::clone(&state.party),
+        GuestServerConfig::default(),
+        Some(search),
+    )
+    .map_err(|error| format!("failed to start guest server: {error}"))?;
     let mut guard = state
         .guest_server
         .lock()

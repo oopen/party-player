@@ -8,8 +8,11 @@
 //!   travels in the URL fragment (`/join#<token>`) so it never reaches server access logs or a
 //!   `Referer` header, is compared in constant time and is never logged by this crate.
 //! - `GET /api/state` returns the current [`party_node::PartySnapshot`] for a valid session.
+//! - `POST /api/search` runs a guest query through an optional host-provided
+//!   [`GuestSearchProvider`] (or returns 503 when none is configured).
 //! - `GET /ws` upgrades to a WebSocket that pushes snapshots and accepts guest actions: `join`,
-//!   `submit_proposal`, `vote` and `refresh`. Host/admin operations are not exposed.
+//!   `submit_proposal` (manual or external with `source_id`), `vote` and `refresh`. Host/admin
+//!   operations are not exposed.
 //! - When enabled, `_partyplayer._tcp.local.` is advertised via mDNS with only safe metadata.
 //!
 //! # Runtime model
@@ -56,6 +59,7 @@ mod http;
 mod mdns;
 mod net;
 mod qr;
+mod search;
 mod session;
 mod state;
 
@@ -72,6 +76,7 @@ use tokio::sync::{broadcast, watch};
 
 pub use error::ServerError;
 pub use qr::qr_svg;
+pub use search::{GuestSearchItem, GuestSearchProvider};
 pub use state::SharedParty;
 
 use http::build_router;
@@ -215,6 +220,22 @@ impl GuestServer {
         party: Arc<Mutex<PartyService>>,
         config: GuestServerConfig,
     ) -> Result<GuestServerHandle, ServerError> {
+        Self::start_with_search(party, config, None)
+    }
+
+    /// Starts the server with an optional host-provided search backend for `POST /api/search`.
+    ///
+    /// When `search` is `None`, search requests are answered with HTTP 503 and the guest page
+    /// shows the backend error; manual proposals continue to work.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`GuestServer::start`].
+    pub fn start_with_search(
+        party: Arc<Mutex<PartyService>>,
+        config: GuestServerConfig,
+        search: Option<Arc<dyn GuestSearchProvider>>,
+    ) -> Result<GuestServerHandle, ServerError> {
         let advertised_host = config
             .advertised_host
             .as_deref()
@@ -258,6 +279,8 @@ impl GuestServer {
             invite_token,
             updates: updates.clone(),
             shutdown: shutdown.clone(),
+            search,
+            search_gate: search::SearchGate::new(),
         };
         let app = build_router(state.clone());
         let server_thread = spawn_server(listener, app, state.shutdown.subscribe())?;
