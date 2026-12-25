@@ -16,12 +16,14 @@ before any dependent spec proceeds.
 ## Current status
 
 Environment: headless Linux aarch64, no audio output device, no real phones, no LAN peer
-devices, no tunnel deployment. Only workspace-level checks (W1) are executable here. As of
-2026-12-25 **W1 is `passed`** with recorded local evidence; **G1–G7 remain `pending`**.
+devices, no tunnel deployment. As of 2026-12-25 **W1 is `passed`** with recorded local
+evidence; **G1 and G5 have partial evidence** (managed yt-dlp nightly + Deno install/verify/
+smoke, live yt-dlp search + bestaudio download probe) but remain `pending` until their full
+thresholds are measured; **G2, G3, G4, G6, G7 remain `pending`**.
 
 | Status | Count | Gates |
 |---|---|---|
-| `pending` | 7 | G1–G7 |
+| `pending` | 7 | G1–G7 (G1, G5 have partial evidence) |
 | `passed` | 1 | W1 |
 | `failed` | 0 | — |
 
@@ -56,8 +58,10 @@ path, raw output/metrics, verdict (`passed`/`failed`), and fallback activation i
 
 | Date | Gate | Environment | Command / script | Raw result summary | Verdict | Follow-up |
 |---|---|---|---|---|---|---|
-| 2026-12-25 | W1 | Linux aarch64 (Fedora kernel 7.3.10), Rust/Cargo 1.100.1, Node 26.15.1, pnpm 12.30.1 | `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace`; `pnpm install --frozen-lockfile`; `pnpm test`; `pnpm -r --if-present test` | fmt clean; clippy finished with no warnings; `party-core` 20 unit tests passed + 2 scheduler property tests + 3 vote property tests (25 total, 0 failed); pnpm install up to date and root placeholder test exit 0; 0 JS workspace projects; constitution/spec/plan/tasks have no unresolved placeholders; versions recorded in README/architecture | `passed` | CI workflow added; rerun in CI on push/PR |
-| — | G1–G7 | — | — | Not executed: require audio output hardware, real phones/LAN, network corpus, tunnel deployment, or later specs (002–006) | `pending` | See Next action per gate above |
+| 2026-12-25 | W1 | Linux aarch64 (Fedora kernel 7.3.10), Rust/Cargo 1.100.1, Node 26.15.1, pnpm 12.30.1 | `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace`; `pnpm install --frozen-lockfile`; `pnpm test`; `pnpm -r --if-present test` | fmt clean; clippy finished with no warnings; `party-core` 20 unit + 2 scheduler property + 3 vote property tests passed (25 total); `party-toolchain` later added 25 more tests, 73 total green; pnpm install up to date and root placeholder test exit 0; versions recorded in README/architecture | `passed` | CI workflow added; rerun in CI on push/PR |
+| 2026-12-25 | G1 (probe, partial) | Linux aarch64 headless, outbound HTTPS | Managed toolchain in `/tmp/opencode/party-player-toolchain` (`party-toolchain install yt-dlp` from `manifests/dev-linux-aarch64.json`); `yt-dlp --js-runtimes deno:<managed> --flat-playlist --print ... "ytsearch3:daft punk one more time"`; `yt-dlp -f bestaudio --no-playlist -o /tmp/opencode/g1/%(id)s.%(ext)s https://www.youtube.com/watch?v=A2VpR8HahKc` | Install: sha256 `f1d318d9…` verified, smoke `--version` -> `2026.12.22.232701`. Search: 3 results in 2.43 s (first result `FGBhQbmPwH8`, 322 s). Download: format 251 (Opus, 4.97 MiB `.webm`) in 11.48 s wall including server-mandated 4 s sleep, no cookies/accounts, no ffmpeg needed for single-stream audio. | `pending` (partial evidence; corpus ≥30 tracks + p95 latency still required) | Run the ≥30-track corpus harness built in `003-media-resolver`; classify failures; re-test failed items on yt-dlp stable |
+| 2026-12-25 | G5 (partial) | Linux aarch64 headless; unit/integration tests + live downloads | `cargo test -p party-toolchain` (25 tests: manifest validation, target selection, raw/zip/tar.xz installs, SHA-256 mismatch, smoke failure, traversal rejection, update freeze, rollback, atomic state); live `party-toolchain install yt-dlp` (~40.6 MB) and `install deno` (`2.9.10`, zip, 40.8 MB) with pinned official SHA-256; `set-frozen true` refused install before download | Both live installs verified pinned hashes, passed `--version` smoke tests and activated versioned dirs; frozen install exited 1 with `updates are frozen for the current party`; tampered artifact rejected before smoke/activation; failed smoke leaves state unchanged; rollback swaps active/previous in tests; total toolchain root 123 MB. FFmpeg artifact, app-manifest signing keys, real rollback timing in app and macOS/Windows remain untested. | `pending` (partial evidence) | Add pinned FFmpeg artifact (incl. macOS source) and manifest signing; run fault-injection/rollback timing harness on Linux/macOS/Windows |
+| — | G2, G3, G4, G6, G7 | — | — | Not executed: require audio output hardware, labelled corpus/beat-this models, tunnel deployment, multi-device LAN and real phones | `pending` | See Next action per gate above |
 
 ## Related documents
 
