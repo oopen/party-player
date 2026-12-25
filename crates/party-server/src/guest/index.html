@@ -147,6 +147,15 @@
   .you { color: var(--accent); font-weight: 700; }
   .empty { color: var(--muted); font-size: 0.92rem; }
   .pending-dot { color: var(--warn); }
+  .search-status { margin-top: 10px; min-height: 1.2em; font-size: 0.9rem; overflow-wrap: anywhere; }
+  .search-status.error { color: var(--no); }
+  .search-results { margin-top: 10px; }
+  .search-results:empty { display: none; }
+  ul.list li.search-item { align-items: center; }
+  .search-item-main { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .search-item-title { font-weight: 600; overflow-wrap: anywhere; }
+  .search-item-meta { color: var(--muted); font-size: 0.82rem; overflow-wrap: anywhere; }
+  .queue-btn { min-height: 40px; padding: 8px 14px; font-size: 0.9rem; flex-shrink: 0; }
 </style>
 </head>
 <body>
@@ -198,9 +207,24 @@
     <p id="skip-hint" class="hint" hidden></p>
   </section>
 
+  <section id="search-card" class="card accent" hidden>
+    <h2>Search YouTube</h2>
+    <p class="muted">Find a track and add it straight to the party queue.</p>
+    <form id="search-form" class="stack" autocomplete="off" style="margin-top: 12px;">
+      <div>
+        <label for="search-query">Song, artist or video</label>
+        <input id="search-query" name="query" type="text" maxlength="200" placeholder="e.g. Daft Punk - One More Time" enterkeyhint="search" required>
+      </div>
+      <button id="search-button" type="submit">Search</button>
+    </form>
+    <p id="search-status" class="search-status muted" role="status" aria-live="polite"></p>
+    <ul id="search-results" class="list search-results"></ul>
+    <p id="search-hint" class="hint" hidden></p>
+  </section>
+
   <section id="propose-card" class="card" hidden>
-    <h2>Propose a track</h2>
-    <p class="muted">Media search is coming soon. For now, enter the title of the track you want to hear.</p>
+    <h2>Or add manually</h2>
+    <p class="muted">No match in search? Enter the title of the track you want to hear and the host can still queue it.</p>
     <form id="propose-form" class="stack" autocomplete="off" style="margin-top: 12px;">
       <div>
         <label for="proposal-title">Track title</label>
@@ -250,6 +274,13 @@
     voteYes: document.getElementById('vote-yes'),
     voteNo: document.getElementById('vote-no'),
     skipHint: document.getElementById('skip-hint'),
+    searchCard: document.getElementById('search-card'),
+    searchForm: document.getElementById('search-form'),
+    searchQuery: document.getElementById('search-query'),
+    searchButton: document.getElementById('search-button'),
+    searchStatus: document.getElementById('search-status'),
+    searchResults: document.getElementById('search-results'),
+    searchHint: document.getElementById('search-hint'),
     proposeCard: document.getElementById('propose-card'),
     proposeForm: document.getElementById('propose-form'),
     proposalTitle: document.getElementById('proposal-title'),
@@ -271,6 +302,7 @@
     reconnectTimer: null,
     pollTimer: null,
     sessionReady: false,
+    searchBusy: false,
     errorTimer: null
   };
 
@@ -471,6 +503,143 @@
     });
   }
 
+  function formatDuration(totalSecs) {
+    if (typeof totalSecs !== 'number' || !isFinite(totalSecs) || totalSecs < 0) {
+      return '';
+    }
+    var total = Math.floor(totalSecs);
+    var minutes = Math.floor(total / 60);
+    var seconds = total % 60;
+    return minutes + ':' + (seconds < 10 ? '0' : '') + seconds;
+  }
+
+  function setSearchStatus(message, isError) {
+    el.searchStatus.textContent = message ? String(message) : '';
+    el.searchStatus.classList.toggle('error', Boolean(isError));
+  }
+
+  function clearSearchResults() {
+    clearChildren(el.searchResults);
+  }
+
+  function renderSearchResults(results) {
+    clearSearchResults();
+    var shown = 0;
+    results.slice(0, 8).forEach(function (result) {
+      if (!result || typeof result !== 'object') {
+        return;
+      }
+      var title = typeof result.title === 'string' ? result.title : '';
+      var sourceId = typeof result.source_id === 'string' ? result.source_id : '';
+      if (!title || !sourceId) {
+        return;
+      }
+      var item = document.createElement('li');
+      item.className = 'search-item';
+
+      var main = document.createElement('div');
+      main.className = 'search-item-main';
+      var titleNode = document.createElement('div');
+      titleNode.className = 'search-item-title';
+      titleNode.textContent = title;
+      main.appendChild(titleNode);
+
+      var metaParts = [];
+      if (typeof result.author === 'string' && result.author) {
+        metaParts.push(result.author);
+      }
+      var duration = formatDuration(result.duration_secs);
+      if (duration) {
+        metaParts.push(duration);
+      }
+      if (metaParts.length > 0) {
+        var metaNode = document.createElement('div');
+        metaNode.className = 'search-item-meta';
+        metaNode.textContent = metaParts.join(' - ');
+        main.appendChild(metaNode);
+      }
+
+      var queueButton = document.createElement('button');
+      queueButton.type = 'button';
+      queueButton.className = 'queue-btn';
+      queueButton.textContent = 'Queue';
+      queueButton.addEventListener('click', function () {
+        sendMessage({ type: 'submit_proposal', title: title, source_id: sourceId });
+      });
+
+      item.appendChild(main);
+      item.appendChild(queueButton);
+      el.searchResults.appendChild(item);
+      shown += 1;
+    });
+    if (shown === 0) {
+      setSearchStatus('No results found.', false);
+    }
+    return shown;
+  }
+
+  async function runSearch(event) {
+    event.preventDefault();
+    if (state.searchBusy) {
+      return;
+    }
+    var query = el.searchQuery.value.trim();
+    if (!query) {
+      showError('Enter a search term first.');
+      return;
+    }
+    if (query.length > 200) {
+      showError('Search terms must be 200 characters or fewer.');
+      return;
+    }
+    state.searchBusy = true;
+    el.searchButton.disabled = true;
+    el.searchButton.textContent = 'Searching...';
+    setSearchStatus('Searching...', false);
+    clearSearchResults();
+    try {
+      var response = await fetch('/api/search', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({ query: query })
+      });
+      if (!state.sessionReady) {
+        return;
+      }
+      if (response.status === 401) {
+        stopSession('Your session has ended. Scan the QR code again to rejoin.');
+        return;
+      }
+      var data = null;
+      try {
+        data = await response.json();
+      } catch (err) {
+        data = null;
+      }
+      if (!response.ok) {
+        var message = data && typeof data.error === 'string' && data.error
+          ? data.error
+          : 'Search failed. Try again or add the track manually.';
+        setSearchStatus(message, true);
+        return;
+      }
+      var results = data && Array.isArray(data.results) ? data.results : [];
+      var shown = renderSearchResults(results);
+      if (shown > 0) {
+        setSearchStatus(shown + (shown === 1 ? ' result' : ' results'), false);
+      }
+    } catch (err) {
+      if (state.sessionReady) {
+        setSearchStatus('Network error while searching. Check your connection and try again.', true);
+      }
+    } finally {
+      state.searchBusy = false;
+      el.searchButton.disabled = false;
+      el.searchButton.textContent = 'Search';
+    }
+  }
+
   function applySnapshot(data) {
     if (!data || typeof data !== 'object') {
       return;
@@ -531,6 +700,14 @@
     setHidden(el.joinCard, Boolean(state.myParticipantId));
     setHidden(el.pendingCard, !isPending);
     setHidden(el.proposeCard, !isMember);
+    setHidden(el.searchHint, isMember);
+    if (!isMember) {
+      el.searchHint.textContent = isPending
+        ? 'You can search now; the host must admit you before tracks can be queued.'
+        : 'Join the party and wait for approval before tracks can be queued.';
+    } else {
+      el.searchHint.textContent = '';
+    }
     if (isPending) {
       var pendingName = displayNameFor(pending, state.myParticipantId);
       el.pendingText.textContent = (pendingName ? 'You asked to join as ' + pendingName + '. ' : '') +
@@ -591,8 +768,12 @@
     el.setupCard.hidden = false;
     el.joinCard.hidden = true;
     el.pendingCard.hidden = true;
+    el.searchCard.hidden = true;
+    el.searchHint.hidden = true;
     el.proposeCard.hidden = true;
     el.skipCard.hidden = true;
+    clearSearchResults();
+    setSearchStatus('', false);
   }
 
   function pollState() {
@@ -714,6 +895,7 @@
     state.sessionReady = true;
     state.wsRetryMs = 1000;
     el.setupCard.hidden = true;
+    el.searchCard.hidden = false;
     if (state.reconnectTimer) {
       clearTimeout(state.reconnectTimer);
       state.reconnectTimer = null;
@@ -786,6 +968,8 @@
       state.pendingJoinName = null;
     }
   });
+
+  el.searchForm.addEventListener('submit', runSearch);
 
   el.proposeForm.addEventListener('submit', function (event) {
     event.preventDefault();

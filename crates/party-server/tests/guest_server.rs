@@ -11,7 +11,8 @@ use futures_util::{SinkExt, StreamExt};
 use party_core::VoteOutcome;
 use party_node::{PartyService, PartySnapshot};
 use party_server::{
-    GuestServer, GuestServerConfig, GuestServerHandle, GuestServerInfo, SharedParty, qr_svg,
+    GuestSearchItem, GuestSearchProvider, GuestServer, GuestServerConfig, GuestServerHandle,
+    GuestServerInfo, SharedParty, qr_svg,
 };
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -30,6 +31,15 @@ struct TestServer {
 
 impl TestServer {
     fn start_with(enable_mdns: bool, advertised_host: Option<&str>, bind_addr: IpAddr) -> Self {
+        Self::start_with_search(enable_mdns, advertised_host, bind_addr, None)
+    }
+
+    fn start_with_search(
+        enable_mdns: bool,
+        advertised_host: Option<&str>,
+        bind_addr: IpAddr,
+        search: Option<Arc<dyn GuestSearchProvider>>,
+    ) -> Self {
         let party = Arc::new(Mutex::new(PartyService::new("Test Party")));
         let config = GuestServerConfig {
             bind_addr,
@@ -37,7 +47,8 @@ impl TestServer {
             enable_mdns,
             advertised_host: advertised_host.map(str::to_owned),
         };
-        let handle = GuestServer::start(Arc::clone(&party), config).expect("start guest server");
+        let handle = GuestServer::start_with_search(Arc::clone(&party), config, search)
+            .expect("start guest server");
         let token = handle
             .info()
             .invite_url
@@ -60,6 +71,15 @@ impl TestServer {
 
     fn start() -> Self {
         Self::start_with(false, Some("127.0.0.1"), IpAddr::V4(Ipv4Addr::LOCALHOST))
+    }
+
+    fn start_search(search: Arc<dyn GuestSearchProvider>) -> Self {
+        Self::start_with_search(
+            false,
+            Some("127.0.0.1"),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Some(search),
+        )
     }
 
     fn handle(&self) -> &GuestServerHandle {
@@ -122,6 +142,72 @@ impl TestServer {
             request = request.header("Cookie", cookie);
         }
         request.call().expect("GET /api/state")
+    }
+
+    fn post_search_raw(
+        &self,
+        cookie: Option<&str>,
+        body: &str,
+    ) -> ureq::http::Response<ureq::Body> {
+        let mut request = self
+            .agent
+            .post(&self.url("/api/search"))
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json");
+        if let Some(cookie) = cookie {
+            request = request.header("Cookie", cookie);
+        }
+        request.send(body).expect("POST /api/search")
+    }
+
+    fn post_search(&self, cookie: Option<&str>, body: &Value) -> ureq::http::Response<ureq::Body> {
+        self.post_search_raw(cookie, &body.to_string())
+    }
+}
+
+type FakeSearchBehavior = dyn Fn(&str, usize) -> Result<Vec<GuestSearchItem>, String> + Send + Sync;
+
+struct FakeSearchProvider {
+    calls: Mutex<Vec<(String, usize)>>,
+    behavior: Box<FakeSearchBehavior>,
+}
+
+impl FakeSearchProvider {
+    fn new(
+        behavior: impl Fn(&str, usize) -> Result<Vec<GuestSearchItem>, String> + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+            behavior: Box::new(behavior),
+        })
+    }
+
+    fn calls(&self) -> Vec<(String, usize)> {
+        self.calls.lock().expect("search calls").clone()
+    }
+}
+
+impl GuestSearchProvider for FakeSearchProvider {
+    fn search(&self, query: &str, limit: usize) -> Result<Vec<GuestSearchItem>, String> {
+        self.calls
+            .lock()
+            .expect("search calls")
+            .push((query.to_owned(), limit));
+        (self.behavior)(query, limit)
+    }
+}
+
+fn sample_item(
+    source_id: &str,
+    title: &str,
+    author: Option<&str>,
+    duration_secs: Option<u64>,
+) -> GuestSearchItem {
+    GuestSearchItem {
+        source_id: source_id.to_owned(),
+        title: title.to_owned(),
+        author: author.map(str::to_owned),
+        duration_secs,
     }
 }
 
@@ -283,11 +369,19 @@ fn guest_page_is_embedded_self_contained_and_hardened() {
         assert!(body.contains("t="));
         assert!(body.contains("/api/session"));
         assert!(body.contains("/api/state"));
+        assert!(body.contains("/api/search"));
         assert!(body.contains("/ws"));
         assert!(body.contains("id=\"join-form\""));
+        assert!(body.contains("id=\"search-form\""));
+        assert!(body.contains("id=\"search-results\""));
         assert!(body.contains("id=\"propose-form\""));
+        assert!(body.contains("Or add manually"));
         assert!(body.contains("id=\"skip-card\""));
         assert!(body.contains("1500"));
+        assert!(
+            !body.contains("innerHTML"),
+            "upstream data must be rendered with textContent only"
+        );
         assert!(!body.contains("http://"), "no external assets or links");
         assert!(!body.contains("https://"), "no external assets or links");
         assert!(!body.contains("cdn."), "no CDN references");
@@ -918,5 +1012,454 @@ async fn shutdown_releases_port_inside_current_thread_runtime() {
     assert!(
         rebound.is_ok(),
         "port must be reusable right after shutdown: {rebound:?}"
+    );
+}
+
+async fn join_and_approve(
+    server: &TestServer,
+    stream: &mut WsStream,
+    display_name: &str,
+) -> party_core::ParticipantId {
+    send_json(
+        stream,
+        json!({ "type": "join", "display_name": display_name }),
+    )
+    .await;
+    let joined = expect_snapshot(stream).await;
+    let participant = joined.pending_joins[0].participant.clone();
+    server
+        .party
+        .lock()
+        .expect("party")
+        .approve_join(&participant)
+        .expect("approve");
+    server.handle().notify_state_changed();
+    let approved = expect_snapshot(stream).await;
+    assert_eq!(approved.members.len(), 1);
+    assert_eq!(approved.members[0].participant, participant);
+    assert_eq!(approved.members[0].display_name, display_name);
+    participant
+}
+
+#[test]
+fn search_requires_valid_session_cookie() {
+    let provider = FakeSearchProvider::new(|_, _| Ok(vec![]));
+    let server = TestServer::start_search(provider.clone());
+
+    let mut response = server.post_search(None, &json!({ "query": "daft punk" }));
+    assert_eq!(response.status(), 401);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
+    let body = json_body(&mut response);
+    assert_eq!(body["ok"], false);
+    assert!(body["error"].is_string());
+    assert!(body.get("results").is_none());
+
+    let mut bogus = server.post_search(
+        Some("pp_session=ffffffffffffffffffffffffffffffff"),
+        &json!({ "query": "daft punk" }),
+    );
+    assert_eq!(bogus.status(), 401);
+    assert_eq!(json_body(&mut bogus)["ok"], false);
+    assert!(provider.calls().is_empty());
+}
+
+#[test]
+fn search_returns_provider_results_with_limit_and_trimmed_query() {
+    let provider = FakeSearchProvider::new(|query, limit| {
+        if query == "many" {
+            Ok((0..limit + 2)
+                .map(|index| {
+                    sample_item(
+                        &format!("vid-{index}"),
+                        &format!("Track {index}"),
+                        None,
+                        Some(60 + index as u64),
+                    )
+                })
+                .collect())
+        } else {
+            Ok(vec![
+                sample_item(
+                    "A2VpR8HahKc",
+                    "Daft Punk - One More Time",
+                    Some("Daft Punk"),
+                    Some(321),
+                ),
+                sample_item(
+                    "dQw4w9WgXcQ",
+                    "Rick Astley - Never Gonna Give You Up",
+                    Some("Rick Astley"),
+                    None,
+                ),
+            ])
+        }
+    });
+    let server = TestServer::start_search(provider.clone());
+    let cookie = server.create_session();
+
+    let mut response = server.post_search(Some(&cookie), &json!({ "query": "  daft punk  " }));
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
+    let body = json_body(&mut response);
+    let results: Vec<GuestSearchItem> =
+        serde_json::from_value(body["results"].clone()).expect("results");
+    assert_eq!(
+        results,
+        vec![
+            sample_item(
+                "A2VpR8HahKc",
+                "Daft Punk - One More Time",
+                Some("Daft Punk"),
+                Some(321)
+            ),
+            sample_item(
+                "dQw4w9WgXcQ",
+                "Rick Astley - Never Gonna Give You Up",
+                Some("Rick Astley"),
+                None
+            ),
+        ]
+    );
+    assert_eq!(body["results"][0]["source_id"], "A2VpR8HahKc");
+    assert_eq!(body["results"][0]["author"], "Daft Punk");
+    assert_eq!(body["results"][0]["duration_secs"], 321);
+    assert!(body["results"][1]["duration_secs"].is_null());
+
+    // Results beyond the limit of 8 are truncated even if the provider over-returns.
+    let mut many = server.post_search(Some(&cookie), &json!({ "query": "many" }));
+    assert_eq!(many.status(), 200);
+    let many_body = json_body(&mut many);
+    let many_results: Vec<GuestSearchItem> =
+        serde_json::from_value(many_body["results"].clone()).expect("results");
+    assert_eq!(many_results.len(), 8);
+    assert_eq!(many_results[0].source_id, "vid-0");
+    assert_eq!(many_results[7].source_id, "vid-7");
+
+    assert_eq!(
+        provider.calls(),
+        vec![("daft punk".to_owned(), 8), ("many".to_owned(), 8)]
+    );
+}
+
+#[test]
+fn search_rejects_invalid_queries_malformed_bodies_and_oversized_bodies() {
+    let provider = FakeSearchProvider::new(|_, _| Ok(vec![]));
+    let server = TestServer::start_search(provider.clone());
+    let cookie = server.create_session();
+
+    for query in [
+        String::new(),
+        "   ".to_owned(),
+        "line\nbreak".to_owned(),
+        "tab\there".to_owned(),
+        "x".repeat(201),
+        "é".repeat(201),
+    ] {
+        let mut response = server.post_search(Some(&cookie), &json!({ "query": query }));
+        assert_eq!(response.status(), 400, "query: {query:?}");
+        assert_eq!(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json")
+        );
+        let body = json_body(&mut response);
+        assert_eq!(body["ok"], false);
+        assert!(body["error"].is_string());
+        assert!(body.get("results").is_none());
+    }
+    assert!(provider.calls().is_empty());
+
+    // Malformed JSON and missing fields are 400 JSON errors.
+    let mut malformed = server.post_search_raw(Some(&cookie), "{not json");
+    assert_eq!(malformed.status(), 400);
+    assert_eq!(json_body(&mut malformed)["ok"], false);
+    let mut missing = server.post_search(Some(&cookie), &json!({ "q": "daft punk" }));
+    assert_eq!(missing.status(), 400);
+    assert_eq!(json_body(&mut missing)["ok"], false);
+
+    // Bodies over 16 KiB are rejected before parsing.
+    let oversized = json!({ "query": "daft punk", "padding": "x".repeat(17 * 1024) }).to_string();
+    assert!(oversized.len() > 16 * 1024);
+    let mut too_large = server.post_search_raw(Some(&cookie), &oversized);
+    assert_eq!(too_large.status(), 413);
+    let body = json_body(&mut too_large);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["error"], "request body too large");
+    assert!(provider.calls().is_empty());
+
+    // Exactly 200 characters is accepted.
+    let boundary = "a".repeat(200);
+    let mut ok = server.post_search(Some(&cookie), &json!({ "query": boundary }));
+    assert_eq!(ok.status(), 200);
+    assert_eq!(json_body(&mut ok), json!({ "results": [] }));
+    assert_eq!(provider.calls(), vec![(boundary, 8)]);
+}
+
+#[test]
+fn search_without_provider_returns_503_json() {
+    let server = TestServer::start();
+    let cookie = server.create_session();
+
+    let mut response = server.post_search(Some(&cookie), &json!({ "query": "daft punk" }));
+    assert_eq!(response.status(), 503);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
+    let body = json_body(&mut response);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["error"], "search is not configured");
+    assert!(body.get("results").is_none());
+}
+
+#[test]
+fn search_provider_error_returns_bounded_sanitized_502_json() {
+    let provider = FakeSearchProvider::new(|query, _| {
+        if query == "blank" {
+            Err(" \n\t ".to_owned())
+        } else {
+            Err(format!(
+                "upstream exploded for {query}\n\t{}",
+                "e".repeat(500)
+            ))
+        }
+    });
+    let server = TestServer::start_search(provider.clone());
+    let cookie = server.create_session();
+
+    let mut response = server.post_search(Some(&cookie), &json!({ "query": "secret song" }));
+    assert_eq!(response.status(), 502);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
+    let body = json_body(&mut response);
+    assert_eq!(body["ok"], false);
+    assert!(body.get("results").is_none());
+    let error = body["error"].as_str().expect("error string");
+    assert!(
+        error.chars().count() <= 200,
+        "error must be bounded: {error}"
+    );
+    assert!(
+        !error.chars().any(char::is_control),
+        "error must not contain control characters: {error:?}"
+    );
+    assert!(
+        !error.contains("secret song"),
+        "query must be redacted: {error}"
+    );
+    assert!(error.contains("[redacted]"), "error: {error}");
+
+    let mut blank = server.post_search(Some(&cookie), &json!({ "query": "blank" }));
+    assert_eq!(blank.status(), 502);
+    let body = json_body(&mut blank);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["error"], "search provider failed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_external_proposal_queues_youtube_source() {
+    let server = TestServer::start();
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut stream).await;
+    let alice = join_and_approve(&server, &mut stream, "Alice").await;
+
+    send_json(
+        &mut stream,
+        json!({
+            "type": "submit_proposal",
+            "title": "Daft Punk - One More Time",
+            "source_id": "A2VpR8HahKc"
+        }),
+    )
+    .await;
+    let proposed = expect_snapshot(&mut stream).await;
+    assert_eq!(proposed.pending_proposals.len(), 1);
+    assert_eq!(
+        proposed.pending_proposals[0].title,
+        "Daft Punk - One More Time"
+    );
+    assert_eq!(proposed.pending_proposals[0].display_name, "Alice");
+    assert_eq!(proposed.pending_proposals[0].participant, alice);
+
+    {
+        let mut party = server.party.lock().expect("party");
+        party.start_next_round().expect("round");
+        let turn = party.next_turn().expect("turn").expect("turn exists");
+        assert_eq!(turn.proposal.track.provider, "youtube");
+        assert_eq!(turn.proposal.track.source_id, "A2VpR8HahKc");
+    }
+    server.handle().notify_state_changed();
+    let playing = expect_snapshot(&mut stream).await;
+    let playback = playing.current_playback.expect("current playback");
+    assert_eq!(playback.title, "Daft Punk - One More Time");
+    assert_eq!(playback.provider, "youtube");
+    assert_eq!(playback.source_id, "A2VpR8HahKc");
+    assert_eq!(playback.display_name.as_deref(), Some("Alice"));
+    assert!(playing.pending_proposals.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_manual_proposal_fallback_still_works() {
+    let server = TestServer::start();
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut stream).await;
+    join_and_approve(&server, &mut stream, "Alice").await;
+
+    send_json(
+        &mut stream,
+        json!({ "type": "submit_proposal", "title": "Manual One" }),
+    )
+    .await;
+    let proposed = expect_snapshot(&mut stream).await;
+    assert_eq!(proposed.pending_proposals.len(), 1);
+    assert_eq!(proposed.pending_proposals[0].title, "Manual One");
+
+    // An empty/whitespace source_id falls back to a manual proposal too.
+    send_json(
+        &mut stream,
+        json!({ "type": "submit_proposal", "title": "Manual Two", "source_id": "   " }),
+    )
+    .await;
+    let proposed = expect_snapshot(&mut stream).await;
+    assert_eq!(proposed.pending_proposals.len(), 2);
+    assert_eq!(proposed.pending_proposals[1].title, "Manual Two");
+
+    {
+        let mut party = server.party.lock().expect("party");
+        party.start_next_round().expect("round");
+        party.next_turn().expect("turn").expect("turn exists");
+    }
+    server.handle().notify_state_changed();
+    let first = expect_snapshot(&mut stream).await;
+    let playback = first.current_playback.expect("playback");
+    assert_eq!(playback.title, "Manual One");
+    assert_eq!(playback.provider, "manual");
+    assert_eq!(playback.source_id, "Manual One");
+
+    {
+        let mut party = server.party.lock().expect("party");
+        // One participant gets one turn per round; exhausting the round closes it.
+        assert!(party.next_turn().expect("close round").is_none());
+        party.start_next_round().expect("second round");
+        party.next_turn().expect("turn").expect("second turn");
+    }
+    server.handle().notify_state_changed();
+    let second = expect_snapshot(&mut stream).await;
+    let playback = second.current_playback.expect("playback");
+    assert_eq!(playback.title, "Manual Two");
+    assert_eq!(playback.provider, "manual");
+    assert_eq!(playback.source_id, "Manual Two");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_external_proposal_validates_title_and_source_id() {
+    let server = TestServer::start();
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut stream).await;
+    join_and_approve(&server, &mut stream, "Alice").await;
+
+    let cases = [
+        (
+            json!({ "type": "submit_proposal", "source_id": "A2VpR8HahKc" }),
+            "title is required",
+        ),
+        (
+            json!({ "type": "submit_proposal", "title": "   ", "source_id": "A2VpR8HahKc" }),
+            "title is required",
+        ),
+        (
+            json!({
+                "type": "submit_proposal",
+                "title": "x".repeat(121),
+                "source_id": "A2VpR8HahKc"
+            }),
+            "proposal title must contain 1..=120 characters",
+        ),
+        (
+            json!({ "type": "submit_proposal", "title": "bad\ntitle", "source_id": "A2VpR8HahKc" }),
+            "invalid proposal title",
+        ),
+        (
+            json!({ "type": "submit_proposal", "title": "Valid", "source_id": "bad\nid" }),
+            "invalid source id",
+        ),
+        (
+            json!({ "type": "submit_proposal", "title": "Valid", "source_id": "x".repeat(257) }),
+            "invalid source id",
+        ),
+        (
+            json!({ "type": "submit_proposal", "title": "Valid", "source_id": 42 }),
+            "invalid message",
+        ),
+        (json!({ "type": "submit_proposal" }), "title is required"),
+    ];
+    for (message, expected) in cases {
+        send_json(&mut stream, message).await;
+        assert_eq!(expect_error(&mut stream).await, expected);
+    }
+    let snapshot = server.party.lock().expect("party").snapshot();
+    assert!(snapshot.pending_proposals.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_pending_guest_external_proposal_is_rejected() {
+    let server = TestServer::start();
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut stream).await;
+
+    send_json(
+        &mut stream,
+        json!({ "type": "join", "display_name": "Bob" }),
+    )
+    .await;
+    let joined = expect_snapshot(&mut stream).await;
+    assert_eq!(joined.pending_joins.len(), 1);
+    assert!(joined.members.is_empty());
+
+    send_json(
+        &mut stream,
+        json!({
+            "type": "submit_proposal",
+            "title": "Too early",
+            "source_id": "A2VpR8HahKc"
+        }),
+    )
+    .await;
+    let error = expect_error(&mut stream).await;
+    assert!(error.contains("not an approved member"), "error: {error}");
+    assert!(
+        server
+            .party
+            .lock()
+            .expect("party")
+            .snapshot()
+            .pending_proposals
+            .is_empty()
     );
 }

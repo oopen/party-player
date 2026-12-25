@@ -1,17 +1,21 @@
 //! Guest WebSocket message schema and guest-safe action handling.
 //!
-//! Only guest-safe operations are reachable from here: join the lobby, submit a manual proposal,
-//! cast a skip vote and request a refresh. Host and moderation operations (approve, reject, host
-//! skip, policy or toolchain changes, ...) are deliberately absent from both HTTP and WebSocket.
+//! Only guest-safe operations are reachable from here: join the lobby, submit a manual or
+//! YouTube proposal, cast a skip vote and request a refresh. Host and moderation operations
+//! (approve, reject, host skip, policy or toolchain changes, ...) are deliberately absent from
+//! both HTTP and WebSocket.
 
 use std::sync::MutexGuard;
 
 use party_core::SkipVoteChoice;
-use party_node::{PartyService, PartySnapshot};
+use party_node::{MAX_PROPOSAL_TITLE_CHARS, PartyService, PartySnapshot};
 use serde::{Deserialize, Serialize};
 
 use crate::session::SessionId;
 use crate::state::AppState;
+
+/// Maximum accepted external media source identifier length (Unicode scalar values).
+const MAX_SOURCE_ID_CHARS: usize = 256;
 
 /// Outcome of handling one guest message.
 #[derive(Debug)]
@@ -45,7 +49,10 @@ struct JoinRequest {
 
 #[derive(Debug, Deserialize)]
 struct ProposalRequest {
-    title: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    source_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -133,11 +140,44 @@ fn handle_submit_proposal(state: &AppState, session_id: &SessionId, text: &str) 
         Ok(request) => request,
         Err(outcome) => return outcome,
     };
+    let Some(title) = request
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+    else {
+        return ActionOutcome::Error("title is required".to_owned());
+    };
+    if title.chars().count() > MAX_PROPOSAL_TITLE_CHARS {
+        return ActionOutcome::Error(format!(
+            "proposal title must contain 1..={MAX_PROPOSAL_TITLE_CHARS} characters"
+        ));
+    }
+    if title.chars().any(char::is_control) {
+        return ActionOutcome::Error("invalid proposal title".to_owned());
+    }
+    let source_id = request.source_id.as_deref().map(str::trim).unwrap_or("");
+    let external_source = if source_id.is_empty() {
+        None
+    } else {
+        if source_id.chars().count() > MAX_SOURCE_ID_CHARS
+            || source_id.chars().any(char::is_control)
+        {
+            return ActionOutcome::Error("invalid source id".to_owned());
+        }
+        Some(source_id)
+    };
     let mut party = match lock_party(state) {
         Ok(party) => party,
         Err(outcome) => return outcome,
     };
-    match party.submit_proposal(&participant, &request.title) {
+    let result = match external_source {
+        Some(source_id) => {
+            party.submit_external_proposal(&participant, title, "youtube", source_id)
+        }
+        None => party.submit_proposal(&participant, title),
+    };
+    match result {
         Ok(_) => {
             let snapshot = party.snapshot();
             drop(party);
