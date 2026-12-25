@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::actions::{ActionOutcome, ServerMessage, handle_guest_message};
+use crate::search::{
+    GuestSearchItem, SEARCH_RESULT_LIMIT, sanitize_provider_error, validate_query,
+};
 use crate::session::{SessionId, session_cookie_value, session_id_from_headers};
 use crate::state::AppState;
 
@@ -41,7 +44,7 @@ struct OkResponse {
 #[derive(Debug, Serialize)]
 struct ErrorResponse {
     ok: bool,
-    error: &'static str,
+    error: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -49,12 +52,22 @@ struct SessionRequest {
     token: String,
 }
 
-fn error_response(status: StatusCode, message: &'static str) -> Response {
+#[derive(Debug, Deserialize)]
+struct SearchRequest {
+    query: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SearchResponse {
+    results: Vec<GuestSearchItem>,
+}
+
+fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
     (
         status,
         Json(ErrorResponse {
             ok: false,
-            error: message,
+            error: message.into(),
         }),
     )
         .into_response()
@@ -68,6 +81,7 @@ fn unauthorized() -> Response {
 pub(crate) fn build_router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/api/state", get(api_state))
+        .route("/api/search", post(api_search))
         .route("/ws", get(ws_handler))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -185,6 +199,51 @@ async fn api_state(State(state): State<AppState>) -> Response {
     match state.snapshot() {
         Ok(snapshot) => Json(snapshot).into_response(),
         Err(message) => error_response(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
+
+/// Runs a guest search query through the host-provided provider on a blocking worker thread.
+async fn api_search(
+    Extension(session_id): Extension<SessionId>,
+    State(state): State<AppState>,
+    payload: Result<Json<SearchRequest>, JsonRejection>,
+) -> Response {
+    let Json(request) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => {
+            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+            }
+            return error_response(StatusCode::BAD_REQUEST, "invalid request body");
+        }
+    };
+    let query = match validate_query(&request.query) {
+        Ok(query) => query,
+        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+    };
+    let Some(provider) = state.search.clone() else {
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, "search is not configured");
+    };
+    let Some(_permit) = state.search_gate.try_acquire(&session_id.0) else {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "a search is already in progress",
+        );
+    };
+    let provider_query = query.clone();
+    let outcome =
+        tokio::task::spawn_blocking(move || provider.search(&provider_query, SEARCH_RESULT_LIMIT))
+            .await;
+    match outcome {
+        Ok(Ok(mut results)) => {
+            results.truncate(SEARCH_RESULT_LIMIT);
+            Json(SearchResponse { results }).into_response()
+        }
+        Ok(Err(message)) => error_response(
+            StatusCode::BAD_GATEWAY,
+            sanitize_provider_error(&message, &query),
+        ),
+        Err(_) => error_response(StatusCode::BAD_GATEWAY, "search provider failed"),
     }
 }
 

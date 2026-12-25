@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use party_node::{PartyService, PartySnapshot};
 use tokio::sync::{broadcast, watch};
 
+use crate::search::{GuestSearchProvider, SearchGate};
 use crate::session::{InviteToken, SessionStore};
 
 /// Shared handle to the party service, owned by the Master app and read/written by the guest
@@ -26,6 +27,8 @@ pub(crate) struct AppState {
     pub(crate) invite_token: InviteToken,
     pub(crate) updates: broadcast::Sender<PartySnapshot>,
     pub(crate) shutdown: watch::Sender<bool>,
+    pub(crate) search: Option<Arc<dyn GuestSearchProvider>>,
+    pub(crate) search_gate: SearchGate,
 }
 
 impl AppState {
