@@ -27,15 +27,18 @@ starts. The scheduler and vote rules MUST be pure, property-tested logic in `par
 overrides (skip, pause, kick) MUST be traceable in an audit log and visibly attributed.
 
 ### IV. Reliable, Verified Media and Toolchain
-The app manages its own media toolchain (`yt-dlp`, Deno, FFmpeg, rhythm models) in a per-user
-directory. Every download MUST be verified (checksums and/or signatures from an app-owned signed
-manifest), installed into isolated versioned directories, smoke-tested, and atomically activated
-with the last-known-good version kept for rollback. Updates MUST download without admin rights,
-MUST NOT interrupt playback, and MUST be frozen for the duration of a party. Defaults: yt-dlp
-nightly (stable selectable), full toolchain managed, yt-dlp as primary media provider. Optional
-providers (e.g. a host-configured Invidious instance) MUST be off by default, validated, and fall
-back to yt-dlp; no automatic rotation over public instances. Guests MUST NOT submit arbitrary
-URLs.
+The default shared YouTube provider on desktop and Android is `innertube-rs`, pinned to an exact
+version and wrapped behind the `MediaProvider` contract (pure in-process client; no downloaded
+executable, no external subprocess). Other default providers MUST be identical across platforms
+so desktop and Android expose the same feature set; optional providers (e.g. a host-configured
+Invidious instance) MUST be off by default, validated, and use the same fallback chain; no
+automatic rotation over public instances. On desktop, the app additionally manages a verified
+media toolchain (`yt-dlp`, Deno, FFmpeg, rhythm models) in a per-user directory for optional
+fallback/SoundCloud use: every download MUST be verified (checksums and/or signatures from an
+app-owned signed manifest), installed into isolated versioned directories, smoke-tested, and
+atomically activated with the last-known-good version kept for rollback. Updates MUST download
+without admin rights, MUST NOT interrupt playback, and MUST be frozen for the duration of a
+party. Guests MUST NOT submit arbitrary URLs.
 
 ### V. Audio Integrity and Safe Transitions
 Always keep the best audio quality available: no lossy re-encoding. Loudness normalization is a
@@ -118,4 +121,4 @@ Any complexity that violates a principle MUST be justified in an ADR and approve
 The English default, offline guest journey, single-authority model, fairness rules and security
 invariants may not be weakened without an explicit amendment.
 
-**Version**: 1.0.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-25
+**Version**: 1.1.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-25
