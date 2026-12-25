@@ -4,6 +4,7 @@ members = [
     "crates/party-core",
     "crates/party-node",
     "crates/party-media",
+    "crates/party-audio",
     "crates/party-toolchain",
 ]
 
@@ -29,6 +30,7 @@ xz2 = "0.1.7"
 tempfile = "3.27.0"
 innertube-rs = "=0.15.0"
 tokio = { version = "1.55.0", features = ["rt-multi-thread"] }
+rodio = "0.23.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

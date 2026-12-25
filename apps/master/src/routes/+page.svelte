@@ -15,9 +15,11 @@
 		ShieldAlert,
 		SkipForward,
 		Sparkles,
+		Square,
 		Timer,
 		Users,
 		UserPlus,
+		Volume2,
 		Vote,
 		Wrench,
 		X
@@ -29,20 +31,25 @@
 		errorMessage,
 		formatDuration,
 		getAppInfo,
+		getPlaybackStatus,
 		getSnapshot,
 		getToolchainStatus,
 		hostSkipCurrent,
 		nextTurn,
 		openSkipMotion,
+		playCurrent,
+		queueYouTubeResult,
 		rejectJoin,
 		requestJoin,
 		searchYouTube,
+		stopPlayback,
 		setJoinPolicy,
 		startNextRound,
 		submitProposal,
 		type AppInfo,
 		type JoinPolicy,
 		type PartySnapshot,
+		type PlaybackStatus,
 		type SkipVoteChoice,
 		type ToolchainStatus,
 		type YouTubeSearchResult
@@ -71,6 +78,8 @@
 	let ytResults = $state<YouTubeSearchResult[]>([]);
 	let ytSearching = $state(false);
 	let ytSearchedQuery = $state('');
+	let playback = $state<PlaybackStatus | null>(null);
+	let audioBusy = $state(false);
 
 	const joinPolicies: { value: JoinPolicy; label: string; hint: string }[] = [
 		{ value: 'open', label: 'Open', hint: 'Guests join instantly' },
@@ -109,19 +118,61 @@
 
 	async function bootstrap() {
 		try {
-			const [snap, tc, info] = await Promise.all([
+			const [snap, tc, info, audio] = await Promise.all([
 				getSnapshot(),
 				getToolchainStatus(),
-				getAppInfo()
+				getAppInfo(),
+				getPlaybackStatus()
 			]);
 			snapshot = snap;
 			toolchain = tc;
 			appInfo = info;
+			playback = audio;
 		} catch (err) {
 			error = errorMessage(err);
 		} finally {
 			booted = true;
 		}
+	}
+
+	async function refreshPlayback() {
+		try {
+			playback = await getPlaybackStatus();
+		} catch (err) {
+			error = errorMessage(err);
+		}
+	}
+
+	async function playAudio() {
+		if (audioBusy) return;
+		audioBusy = true;
+		error = null;
+		try {
+			playback = await playCurrent();
+		} catch (err) {
+			error = errorMessage(err);
+		} finally {
+			audioBusy = false;
+		}
+	}
+
+	async function stopAudio() {
+		error = null;
+		try {
+			playback = await stopPlayback(1.5);
+		} catch (err) {
+			error = errorMessage(err);
+		}
+	}
+
+	async function advanceTurn() {
+		await perform(() => nextTurn());
+		await refreshPlayback();
+	}
+
+	async function forceSkipCurrent() {
+		await perform(() => hostSkipCurrent());
+		await refreshPlayback();
 	}
 
 	async function perform(action: () => Promise<PartySnapshot>, onSuccess?: () => void) {
@@ -187,9 +238,11 @@
 		}
 	}
 
-	function queueYouTubeResult(result: YouTubeSearchResult) {
+	function queueSearchResult(result: YouTubeSearchResult) {
 		if (busy || !proposalParticipant) return;
-		void perform(() => submitProposal(proposalParticipant, result.title));
+		void perform(() =>
+			queueYouTubeResult(proposalParticipant, result.source_id, result.title)
+		);
 	}
 
 	function openSkip() {
@@ -532,7 +585,7 @@
 											<button
 												class={buttonClass('primary', 'sm', 'shrink-0 px-2.5')}
 												disabled={busy || members.length === 0}
-												onclick={() => queueYouTubeResult(result)}
+												onclick={() => queueSearchResult(result)}
 												title={members.length === 0
 													? 'Approve a member first'
 													: 'Add this video to the fair queue'}
@@ -583,7 +636,7 @@
 								<button
 									class={buttonClass('secondary', 'sm')}
 									disabled={busy || !roundActive}
-									onclick={() => void perform(() => nextTurn())}
+									onclick={() => void advanceTurn()}
 									title="Grant the next turn in the active round"
 								>
 									<SkipForward class="h-3.5 w-3.5" />
@@ -593,7 +646,7 @@
 									<button
 										class={buttonClass('danger', 'sm')}
 										disabled={busy}
-										onclick={() => void perform(() => hostSkipCurrent())}
+										onclick={() => void forceSkipCurrent()}
 										title="Host override: end the current track immediately"
 									>
 										<ShieldAlert class="h-3.5 w-3.5" />
@@ -614,6 +667,43 @@
 									<span class="font-semibold text-slate-200">{current.display_name ?? current.participant}</span>
 								</p>
 								<p class="mt-1 font-mono text-[10px] text-slate-600">{current.playback_id}</p>
+								<div class="mt-4 flex flex-wrap items-center gap-2">
+									<button
+										class={buttonClass('primary', 'sm')}
+										disabled={audioBusy || current.provider !== 'youtube'}
+										onclick={() => void playAudio()}
+										title={current.provider === 'youtube'
+											? 'Resolve, download (cached) and play with a 1.5 s fade-in'
+											: 'Only YouTube proposals have a resolvable audio source'}
+									>
+										<Volume2 class="h-3.5 w-3.5" />
+										{audioBusy ? 'Preparing…' : playback?.playing ? 'Restart audio' : 'Play audio'}
+									</button>
+									<button
+										class={buttonClass('secondary', 'sm')}
+										disabled={!playback?.playing}
+										onclick={() => void stopAudio()}
+										title="Fade out over 1.5 s"
+									>
+										<Square class="h-3.5 w-3.5" />
+										Fade out
+									</button>
+									{#if playback?.playing}
+										<span class="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-200">
+											<span class="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+											{playback.paused ? 'Paused' : 'Audio playing'}
+											{#if playback.position_secs != null}
+												· {formatDuration(playback.position_secs)}
+											{/if}
+										</span>
+									{:else if current.provider !== 'youtube'}
+										<span class="text-[11px] text-slate-500">
+											Manual proposal — queue a YouTube result to play audio.
+										</span>
+									{:else}
+										<span class="text-[11px] text-slate-500">Audio idle · plays via rodio, cached locally</span>
+									{/if}
+								</div>
 							</div>
 						{:else}
 							<div class="relative mt-6 flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/10 bg-slate-950/30 px-4 py-8 text-center">

@@ -5,12 +5,12 @@ plays music through the speakers and serves a lightweight **guest web app** over
 local network or through an optional OpenTunnel route. Guests join by scanning a QR code,
 search music, propose tracks, and vote to skip only the currently playing track.
 
-> Status: **Linux arm64 Master app scaffolded (Tauri 2 + SvelteKit 3 console, party-node wired,
-> innertube-rs search integrated).** M0 foundation: W1 passed, G1/G5 partial evidence, G2–G4/G6–G7
-> pending. `001-core-fair-queue` (scheduler, skip voting, lobby, audit, Auto-DJ Director) and
-> `002-toolchain-manager` (verified yt-dlp + Deno installs, freeze, rollback) are implemented.
-> `party-media` includes the shared in-process `innertube-rs` YouTube provider, optional Invidious
-> and desktop yt-dlp. See [`docs/architecture.md`](docs/architecture.md),
+> Status: **Linux arm64 Master app builds and runs (Tauri 2 + SvelteKit 3 console).** Includes
+> fair queue, lobby, skip votes, audit, Auto-DJ planner, innertube-rs search, cached AAC/M4A
+> download and real rodio/cpal playback with fades. M0: W1 passed, G1/G5 partial evidence,
+> G2–G4/G6–G7 pending. `001-core-fair-queue` and `002-toolchain-manager` implemented;
+> `party-media`, `party-audio` and `party-node` are the first vertical slices. See
+> [`docs/architecture.md`](docs/architecture.md), [`docs/build-linux-arm64.md`](docs/build-linux-arm64.md),
 > [`docs/research/innertube-rs-spike.md`](docs/research/innertube-rs-spike.md) and `specs/`.
 
 ## Repository layout

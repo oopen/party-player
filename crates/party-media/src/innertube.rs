@@ -97,13 +97,25 @@ impl InnertubeProvider {
     /// Resolves the highest-quality audio-only stream URL for a YouTube video id.
     ///
     /// The returned URL is signed and expires; callers should download it promptly and must
-    /// validate that it is HTTPS before fetching.
+    /// validate that it is HTTPS before fetching. With no container preference YouTube usually
+    /// returns Opus/WebM; use [`Self::resolve_audio_stream_in_container`] with `Some("mp4")` to
+    /// request an AAC/M4A stream for decoders that do not support Opus yet.
     pub fn resolve_audio_stream(&self, video_id: &str) -> Result<InnertubeAudioStream, MediaError> {
+        self.resolve_audio_stream_in_container(video_id, None)
+    }
+
+    /// Resolves the highest-quality audio-only stream, optionally restricted to a container
+    /// (for example `Some("mp4")` for AAC/M4A or `Some("webm")` for Opus/WebM).
+    pub fn resolve_audio_stream_in_container(
+        &self,
+        video_id: &str,
+        container: Option<&str>,
+    ) -> Result<InnertubeAudioStream, MediaError> {
         let video_id = normalize_video_id(video_id)?;
         let filter = FormatFilter {
             format_type: FormatType::AudioOnly,
             quality: QualityPreference::Highest,
-            container: None,
+            container: container.map(str::to_owned),
         };
         let format = self
             .runtime

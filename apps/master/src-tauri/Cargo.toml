@@ -21,6 +21,7 @@ serde_json = "1.0"
 party-core = { path = "../../../crates/party-core" }
 party-node = { path = "../../../crates/party-node" }
 party-media = { path = "../../../crates/party-media" }
+party-audio = { path = "../../../crates/party-audio", features = ["rodio"] }
 party-toolchain = { path = "../../../crates/party-toolchain" }
 
 # Standalone Cargo workspace: Tauri builds into src-tauri/target and keeps its own lockfile.
