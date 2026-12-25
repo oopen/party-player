@@ -3,11 +3,14 @@
 	import {
 		AlertCircle,
 		Check,
+		Copy,
 		Disc3,
+		Globe,
 		ListMusic,
 		Monitor,
 		Music2,
 		Play,
+		QrCode,
 		Radio,
 		RefreshCw,
 		RotateCcw,
@@ -32,6 +35,7 @@
 		errorMessage,
 		formatDuration,
 		getAppInfo,
+		getGuestServerStatus,
 		getPlaybackStatus,
 		getSnapshot,
 		getToolchainStatus,
@@ -44,11 +48,16 @@
 		rejectJoin,
 		requestJoin,
 		searchYouTube,
-		stopPlayback,
-		setJoinPolicy,
+		startGuestServer,
 		startNextRound,
+		startTunnel,
+		stopGuestServer,
+		stopPlayback,
+		stopTunnel,
+		setJoinPolicy,
 		submitProposal,
 		type AppInfo,
+		type GuestServerStatus,
 		type JoinPolicy,
 		type PartySnapshot,
 		type PlaybackStatus,
@@ -82,6 +91,8 @@
 	let ytSearchedQuery = $state('');
 	let playback = $state<PlaybackStatus | null>(null);
 	let audioBusy = $state(false);
+	let guest = $state<GuestServerStatus | null>(null);
+	let guestBusy = $state(false);
 
 	const joinPolicies: { value: JoinPolicy; label: string; hint: string }[] = [
 		{ value: 'open', label: 'Open', hint: 'Guests join instantly' },
@@ -106,6 +117,13 @@
 	const roundOrderNames = $derived(
 		(snapshot?.current_round?.eligible_order ?? []).map((id) => nameById.get(id) ?? id)
 	);
+	const publicInviteUrl = $derived.by(() => {
+		const info = guest?.info;
+		const tunnelUrl = guest?.tunnel.public_url;
+		if (!info || !tunnelUrl) return null;
+		const token = info.invite_url.includes('#') ? info.invite_url.split('#')[1] : '';
+		return `${tunnelUrl}/join${token ? `#${token}` : ''}`;
+	});
 
 	$effect(() => {
 		const list = snapshot?.members ?? [];
@@ -120,20 +138,99 @@
 
 	async function bootstrap() {
 		try {
-			const [snap, tc, info, audio] = await Promise.all([
+			const [snap, tc, info, audio, guestStatus] = await Promise.all([
 				getSnapshot(),
 				getToolchainStatus(),
 				getAppInfo(),
-				getPlaybackStatus()
+				getPlaybackStatus(),
+				getGuestServerStatus()
 			]);
 			snapshot = snap;
 			toolchain = tc;
 			appInfo = info;
 			playback = audio;
+			guest = guestStatus;
 		} catch (err) {
 			error = errorMessage(err);
 		} finally {
 			booted = true;
+		}
+	}
+
+	async function copyText(value: string) {
+		error = null;
+		try {
+			await navigator.clipboard.writeText(value);
+		} catch {
+			error = 'Clipboard unavailable — select and copy the link manually.';
+		}
+	}
+
+	function copyInviteLink() {
+		const url = guest?.info?.invite_url;
+		if (url) void copyText(url);
+	}
+
+	async function startGuestAction() {
+		if (guestBusy) return;
+		guestBusy = true;
+		error = null;
+		try {
+			guest = await startGuestServer();
+		} catch (err) {
+			error = errorMessage(err);
+		} finally {
+			guestBusy = false;
+		}
+	}
+
+	async function stopGuestAction() {
+		if (guestBusy) return;
+		guestBusy = true;
+		error = null;
+		try {
+			guest = await stopGuestServer();
+		} catch (err) {
+			error = errorMessage(err);
+		} finally {
+			guestBusy = false;
+		}
+	}
+
+	async function startTunnelAction() {
+		if (guestBusy || !guest?.running) return;
+		const consent = window.confirm(
+			'Expose the guest web page to the Internet through OpenTunnel?\n\n' +
+				'Anyone with the invite link and token can reach the embedded server while the tunnel is active. ' +
+				'The route is closed when you stop it or close the party.'
+		);
+		if (!consent) return;
+		guestBusy = true;
+		error = null;
+		try {
+			guest = await startTunnel();
+		} catch (err) {
+			error = errorMessage(err);
+			try {
+				guest = await getGuestServerStatus();
+			} catch {
+				// Keep the original tunnel error visible.
+			}
+		} finally {
+			guestBusy = false;
+		}
+	}
+
+	async function stopTunnelAction() {
+		if (guestBusy) return;
+		guestBusy = true;
+		error = null;
+		try {
+			guest = await stopTunnel();
+		} catch (err) {
+			error = errorMessage(err);
+		} finally {
+			guestBusy = false;
 		}
 	}
 
@@ -378,8 +475,161 @@
 			</div>
 		{:else}
 			<div class="grid items-start gap-5 xl:grid-cols-[350px_minmax(0,1fr)_360px]">
-				<!-- LEFT: lobby, members, proposals -->
+				<!-- LEFT: guest server, lobby, members, proposals -->
 				<div class="space-y-5">
+					<section class={CARD}>
+						<div class={CARD_HEADER}>
+							<div class="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-300">
+								<QrCode class="h-4.5 w-4.5" />
+							</div>
+							<div class="flex-1">
+								<h2 class="text-sm font-bold text-white">Guest web &amp; invite</h2>
+								<p class="text-xs text-slate-400">Scan to join · no app install</p>
+							</div>
+							{#if guest?.running}
+								<span
+									class="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-bold tracking-wider text-emerald-200 uppercase"
+								>
+									<span class="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+									Live
+								</span>
+							{/if}
+						</div>
+						<div class="{CARD_BODY} space-y-4">
+							{#if guest?.running && guest.info}
+								<div class="flex flex-col items-center gap-3">
+									<div
+										class="w-full max-w-[236px] rounded-2xl bg-white p-3 shadow-xl shadow-black/30 [&>svg]:h-auto [&>svg]:w-full"
+									>
+										{@html guest.info.qr_svg}
+									</div>
+									<p class="text-center text-xs text-slate-400">
+										Scan with a phone camera to open the guest page on this Wi-Fi.
+									</p>
+									<div class="w-full space-y-2">
+										<div
+											class="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-slate-950/50 px-3 py-2"
+										>
+											<span class="truncate font-mono text-[11px] text-slate-300">
+												{guest.info.base_url}
+											</span>
+											<button
+												class="rounded-lg p-1.5 text-slate-400 transition hover:bg-white/10 hover:text-white"
+												onclick={copyInviteLink}
+												title="Copy invite link (includes the secret fragment token)"
+												aria-label="Copy invite link"
+											>
+												<Copy class="h-3.5 w-3.5" />
+											</button>
+										</div>
+										{#if guest.info.mdns_host}
+											<p class="text-[11px] text-slate-400">
+												mDNS: <span class="font-mono text-slate-300">{guest.info.mdns_host}</span>
+											</p>
+										{/if}
+										{#if guest.info.mdns_error}
+											<p class="text-[11px] text-amber-200/80">{guest.info.mdns_error}</p>
+										{/if}
+										<button
+											class={buttonClass('secondary', 'sm', 'w-full')}
+											onclick={copyInviteLink}
+										>
+											<Copy class="h-3.5 w-3.5" />
+											Copy invite link
+										</button>
+										<button
+											class={buttonClass('danger', 'sm', 'w-full')}
+											disabled={guestBusy}
+											onclick={() => void stopGuestAction()}
+										>
+											Stop guest server
+										</button>
+									</div>
+								</div>
+
+								<div class="rounded-xl border border-white/[0.07] bg-slate-950/40 p-3">
+									<div class="flex items-center justify-between gap-2">
+										<span class="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-200">
+											<Globe class="h-3.5 w-3.5 text-sky-300" />
+											Remote access
+										</span>
+										{#if guest.tunnel.active}
+											<span
+												class="rounded-full border border-amber-400/30 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold tracking-wider text-amber-200 uppercase"
+											>
+												Internet
+											</span>
+										{:else}
+											<span class="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+												Off
+											</span>
+										{/if}
+									</div>
+
+									{#if guest.tunnel.active && guest.tunnel.public_url}
+										<p class="mt-2 text-[11px] leading-relaxed text-amber-100">
+											This party is reachable from the Internet through OpenTunnel while active. Share the
+											public invite link only with trusted guests.
+										</p>
+										{#if publicInviteUrl}
+											<div class="mt-2 flex gap-2">
+												<input
+													class="{INPUT} font-mono text-[10px]"
+													readonly
+													value={publicInviteUrl}
+													aria-label="Public invite URL"
+												/>
+												<button
+													class={buttonClass('secondary', 'sm', 'shrink-0 px-2')}
+													onclick={() => void copyText(publicInviteUrl)}
+													title="Copy public invite link"
+												>
+													<Copy class="h-3.5 w-3.5" />
+												</button>
+											</div>
+										{/if}
+										<button
+											class={buttonClass('danger', 'sm', 'mt-2 w-full')}
+											disabled={guestBusy}
+											onclick={() => void stopTunnelAction()}
+										>
+											Stop remote access
+										</button>
+									{:else}
+										<button
+											class={buttonClass('secondary', 'sm', 'mt-2 w-full')}
+											disabled={guestBusy}
+											onclick={() => void startTunnelAction()}
+										>
+											<Globe class="h-3.5 w-3.5" />
+											Expose via OpenTunnel
+										</button>
+										<p class="mt-2 text-[11px] leading-relaxed text-slate-500">
+											Requires explicit consent. A public HTTPS/WSS URL is created and closed when you stop
+											it or stop the guest server.
+										</p>
+									{/if}
+									{#if guest.tunnel.error}
+										<p class="mt-2 text-[11px] text-rose-200">{guest.tunnel.error}</p>
+									{/if}
+								</div>
+							{:else}
+								<p class="text-xs leading-relaxed text-slate-400">
+									Start the embedded guest server so phones can join by scanning a QR code. LAN and mDNS
+									work by default; remote access through OpenTunnel is opt-in.
+								</p>
+								<button
+									class={buttonClass('primary', 'md', 'w-full')}
+									disabled={guestBusy}
+									onclick={() => void startGuestAction()}
+								>
+									<QrCode class="h-4 w-4" />
+									Start guest server
+								</button>
+							{/if}
+						</div>
+					</section>
+
 					<section class={CARD}>
 						<div class={CARD_HEADER}>
 							<div class="flex h-9 w-9 items-center justify-center rounded-xl bg-violet-500/15 text-violet-300">

@@ -13,14 +13,49 @@ use party_media::{
     normalize_video_id,
 };
 use party_node::{PartyService, PartySnapshot, ServiceError};
+use party_server::{GuestServer, GuestServerConfig, GuestServerHandle, GuestServerInfo};
 use party_toolchain::{ToolchainState, current_target};
+use party_tunnel::{OpenTunnelProvider, TunnelManager, TunnelStatus};
 use serde::Serialize;
 use tauri::{Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 struct AppState {
-    party: Mutex<PartyService>,
+    party: Arc<Mutex<PartyService>>,
     innertube: Arc<Mutex<Option<InnertubeProvider>>>,
     audio: AudioPlayer,
+    guest_server: Mutex<Option<GuestServerHandle>>,
+    tunnel: Arc<TunnelManager>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GuestServerStatusDto {
+    running: bool,
+    info: Option<GuestServerInfo>,
+    tunnel: TunnelStatus,
+}
+
+fn guest_server_status(state: &AppState) -> Result<GuestServerStatusDto, String> {
+    let guard = state
+        .guest_server
+        .lock()
+        .map_err(|_| "guest server lock is poisoned".to_owned())?;
+    let info = guard.as_ref().map(|handle| handle.info().clone());
+    Ok(GuestServerStatusDto {
+        running: info.is_some(),
+        info,
+        tunnel: state.tunnel.status(),
+    })
+}
+
+impl AppState {
+    fn notify_guests(&self) {
+        if let Ok(guard) = self.guest_server.lock()
+            && let Some(handle) = guard.as_ref()
+        {
+            handle.notify_state_changed();
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -86,12 +121,16 @@ fn with_party(
     state: &State<'_, AppState>,
     action: impl FnOnce(&mut PartyService) -> Result<(), ServiceError>,
 ) -> Result<PartySnapshot, String> {
-    let mut party = state
-        .party
-        .lock()
-        .map_err(|_| "party state lock is poisoned".to_owned())?;
-    action(&mut party).map_err(|error| error.to_string())?;
-    Ok(party.snapshot())
+    let snapshot = {
+        let mut party = state
+            .party
+            .lock()
+            .map_err(|_| "party state lock is poisoned".to_owned())?;
+        action(&mut party).map_err(|error| error.to_string())?;
+        party.snapshot()
+    };
+    state.notify_guests();
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -405,13 +444,93 @@ async fn search_youtube(
     .map_err(|error| error.to_string())?
 }
 
+/// Starts the embedded guest web server (LAN HTTP + WebSocket + QR invite + mDNS).
+#[tauri::command]
+fn start_guest_server(state: State<'_, AppState>) -> Result<GuestServerStatusDto, String> {
+    {
+        let guard = state
+            .guest_server
+            .lock()
+            .map_err(|_| "guest server lock is poisoned".to_owned())?;
+        if guard.is_some() {
+            drop(guard);
+            return guest_server_status(&state);
+        }
+    }
+    // Remote exposure from a previous server run must not survive a restart.
+    let _ = state.tunnel.stop();
+    let handle = GuestServer::start(Arc::clone(&state.party), GuestServerConfig::default())
+        .map_err(|error| format!("failed to start guest server: {error}"))?;
+    let mut guard = state
+        .guest_server
+        .lock()
+        .map_err(|_| "guest server lock is poisoned".to_owned())?;
+    *guard = Some(handle);
+    drop(guard);
+    guest_server_status(&state)
+}
+
+/// Stops the guest web server and any active OpenTunnel lease.
+#[tauri::command]
+fn stop_guest_server(state: State<'_, AppState>) -> Result<GuestServerStatusDto, String> {
+    let _ = state.tunnel.stop();
+    let handle = {
+        let mut guard = state
+            .guest_server
+            .lock()
+            .map_err(|_| "guest server lock is poisoned".to_owned())?;
+        guard.take()
+    };
+    if let Some(handle) = handle {
+        handle.shutdown();
+    }
+    guest_server_status(&state)
+}
+
+#[tauri::command]
+fn get_guest_server_status(state: State<'_, AppState>) -> Result<GuestServerStatusDto, String> {
+    guest_server_status(&state)
+}
+
+/// Starts an OpenTunnel route to the local guest server port (requires host consent in the UI).
+#[tauri::command]
+async fn start_tunnel(state: State<'_, AppState>) -> Result<GuestServerStatusDto, String> {
+    let port = {
+        let guard = state
+            .guest_server
+            .lock()
+            .map_err(|_| "guest server lock is poisoned".to_owned())?;
+        guard
+            .as_ref()
+            .map(|handle| handle.info().port)
+            .ok_or_else(|| "start the guest server before exposing it remotely".to_owned())?
+    };
+    let tunnel = Arc::clone(&state.tunnel);
+    tauri::async_runtime::spawn_blocking(move || tunnel.start(port, None))
+        .await
+        .map_err(|error| format!("tunnel task failed: {error}"))?
+        .map_err(|error| format!("OpenTunnel failed: {error}"))?;
+    guest_server_status(&state)
+}
+
+#[tauri::command]
+fn stop_tunnel(state: State<'_, AppState>) -> Result<GuestServerStatusDto, String> {
+    state
+        .tunnel
+        .stop()
+        .map_err(|error| format!("OpenTunnel stop failed: {error}"))?;
+    guest_server_status(&state)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
         .manage(AppState {
-            party: Mutex::new(PartyService::new("Friday Night Party")),
+            party: Arc::new(Mutex::new(PartyService::new("Friday Night Party"))),
             innertube: Arc::new(Mutex::new(None)),
             audio: AudioPlayer::new(),
+            guest_server: Mutex::new(None),
+            tunnel: Arc::new(TunnelManager::new(OpenTunnelProvider::new())),
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
@@ -430,6 +549,11 @@ pub fn run() {
             stop_playback,
             get_playback_status,
             open_kiosk_window,
+            start_guest_server,
+            stop_guest_server,
+            get_guest_server_status,
+            start_tunnel,
+            stop_tunnel,
             get_toolchain_status,
             get_app_info,
             search_youtube,
