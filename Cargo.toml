@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/party-core", "crates/party-toolchain"]
+members = ["crates/party-core", "crates/party-media", "crates/party-toolchain"]
 
 [workspace.package]
 version = "0.1.0"

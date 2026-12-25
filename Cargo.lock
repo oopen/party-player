@@ -458,6 +458,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "party-media"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "thiserror",
+ "ureq",
+]
+
+[[package]]
 name = "party-toolchain"
 version = "0.1.0"
 dependencies = [
