@@ -291,10 +291,19 @@ async fn play_current(
         let provider = guard
             .as_ref()
             .ok_or_else(|| "innertube provider is unavailable".to_owned())?;
-        let stream = provider
-            .resolve_audio_stream_in_container(&source_id, Some("mp4"))
-            .map_err(|error| format!("audio stream resolution failed: {error}"))?;
-        let extension = audio_file_extension(&stream.mime_type, Some("mp4"));
+        // Prefer the best audio stream (Opus/WebM, itag 251); fall back to AAC/M4A only if
+        // Opus resolution fails.
+        let stream = match provider.resolve_audio_stream(&source_id) {
+            Ok(stream) => stream,
+            Err(opus_error) => provider
+                .resolve_audio_stream_in_container(&source_id, Some("mp4"))
+                .map_err(|aac_error| {
+                    format!(
+                        "audio stream resolution failed (opus: {opus_error}; aac fallback: {aac_error})"
+                    )
+                })?,
+        };
+        let extension = audio_file_extension(&stream.mime_type, None);
         let path = cache_dir.join(format!("{source_id}.{extension}"));
         let needs_download = match std::fs::metadata(&path) {
             Ok(metadata) => metadata.len() == 0,
