@@ -15,7 +15,7 @@ use party_media::{
 use party_node::{PartyService, PartySnapshot, ServiceError};
 use party_toolchain::{ToolchainState, current_target};
 use serde::Serialize;
-use tauri::{Manager, State};
+use tauri::{Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 struct AppState {
     party: Mutex<PartyService>,
@@ -290,6 +290,25 @@ fn get_playback_status(state: State<'_, AppState>) -> Result<PlaybackStatusDto, 
     Ok(playback_status_dto(state.audio.status()))
 }
 
+/// Opens (or focuses) the read-only kiosk / party screen window.
+#[tauri::command]
+fn open_kiosk_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window("kiosk") {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+    WebviewWindowBuilder::new(&app, "kiosk", WebviewUrl::App("kiosk".into()))
+        .title("Party Player — Party screen")
+        .inner_size(1280.0, 800.0)
+        .min_inner_size(960.0, 600.0)
+        .resizable(true)
+        .build()
+        .map(|_| ())
+        .map_err(|error| format!("failed to open kiosk window: {error}"))
+}
+
 fn toolchain_root(app: &tauri::AppHandle) -> PathBuf {
     if let Some(dir) = std::env::var_os("PARTY_PLAYER_TOOLCHAIN_DIR") {
         return PathBuf::from(dir);
@@ -410,6 +429,7 @@ pub fn run() {
             play_current,
             stop_playback,
             get_playback_status,
+            open_kiosk_window,
             get_toolchain_status,
             get_app_info,
             search_youtube,

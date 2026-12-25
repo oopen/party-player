@@ -133,6 +133,7 @@ export const playCurrent = () => invoke<PlaybackStatus>('play_current');
 export const stopPlayback = (fadeOutSecs = 2) =>
 	invoke<PlaybackStatus>('stop_playback', { fadeOutSecs });
 export const getPlaybackStatus = () => invoke<PlaybackStatus>('get_playback_status');
+export const openKioskWindow = () => invoke<void>('open_kiosk_window');
 
 export function formatDuration(seconds: number | null): string {
 	if (seconds == null) return '—';

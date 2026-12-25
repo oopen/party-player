@@ -5,6 +5,7 @@
 		Check,
 		Disc3,
 		ListMusic,
+		Monitor,
 		Music2,
 		Play,
 		Radio,
@@ -36,6 +37,7 @@
 		getToolchainStatus,
 		hostSkipCurrent,
 		nextTurn,
+		openKioskWindow,
 		openSkipMotion,
 		playCurrent,
 		queueYouTubeResult,
@@ -153,6 +155,15 @@
 			error = errorMessage(err);
 		} finally {
 			audioBusy = false;
+		}
+	}
+
+	async function openKiosk() {
+		error = null;
+		try {
+			await openKioskWindow();
+		} catch (err) {
+			error = errorMessage(err);
 		}
 	}
 
@@ -319,6 +330,14 @@
 					<span class={BADGE}>{appInfo.target}</span>
 					<span class={BADGE}>v{appInfo.version}</span>
 				{/if}
+				<button
+					class={buttonClass('secondary', 'sm')}
+					onclick={() => void openKiosk()}
+					title="Open the read-only party screen in a second window"
+				>
+					<Monitor class="h-3.5 w-3.5" />
+					Party screen
+				</button>
 				<button
 					class={buttonClass('secondary', 'sm')}
 					disabled={busy}
