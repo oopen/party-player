@@ -1,0 +1,20 @@
+[package]
+name = "party-node"
+description = "In-memory party orchestration service used by the Master app and future guest server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+party-core = { path = "../party-core" }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

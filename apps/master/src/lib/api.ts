@@ -1,0 +1,146 @@
+import { invoke } from '@tauri-apps/api/core';
+
+export type JoinPolicy = 'open' | 'approval_required' | 'closed';
+export type VoteOutcome = 'open' | 'passed' | 'rejected' | 'expired';
+export type SkipVoteChoice = 'yes' | 'no';
+
+export interface PendingJoinView {
+	participant: string;
+	display_name: string;
+	sequence: number;
+}
+
+export interface MemberView {
+	participant: string;
+	display_name: string;
+	pending_count: number;
+}
+
+export interface PendingProposalView {
+	participant: string;
+	display_name: string;
+	proposal_id: string;
+	title: string;
+	submitted_seq: number;
+}
+
+export interface RoundView {
+	number: number;
+	eligible_order: string[];
+}
+
+export interface PlaybackView {
+	playback_id: string;
+	round: number;
+	participant: string;
+	display_name: string | null;
+	title: string;
+	provider: string;
+}
+
+export interface SkipView {
+	playback_id: string;
+	outcome: VoteOutcome;
+	eligible_voters: number;
+	yes_votes: number;
+	no_votes: number;
+	votes_cast: number;
+	open: boolean;
+}
+
+export interface AuditEntry {
+	sequence: number;
+	event: Record<string, unknown> & { type: string };
+}
+
+export interface PartySnapshot {
+	party_name: string;
+	join_policy: JoinPolicy;
+	pending_joins: PendingJoinView[];
+	members: MemberView[];
+	pending_proposals: PendingProposalView[];
+	current_round: RoundView | null;
+	current_playback: PlaybackView | null;
+	skip: SkipView | null;
+	audit: AuditEntry[];
+}
+
+export interface ToolchainComponentStatus {
+	id: string;
+	active_version: string;
+	target: string;
+	dir: string;
+	previous_version: string | null;
+	binaries: string[];
+}
+
+export interface ToolchainStatus {
+	root: string;
+	updates_frozen: boolean;
+	components: ToolchainComponentStatus[];
+	error: string | null;
+}
+
+export interface AppInfo {
+	name: string;
+	version: string;
+	target: string;
+}
+
+export const getSnapshot = () => invoke<PartySnapshot>('get_snapshot');
+export const requestJoin = (displayName: string) =>
+	invoke<PartySnapshot>('request_join', { displayName });
+export const approveJoin = (participant: string) =>
+	invoke<PartySnapshot>('approve_join', { participant });
+export const rejectJoin = (participant: string) =>
+	invoke<PartySnapshot>('reject_join', { participant });
+export const setJoinPolicy = (policy: JoinPolicy) =>
+	invoke<PartySnapshot>('set_join_policy', { policy });
+export const submitProposal = (participant: string, title: string) =>
+	invoke<PartySnapshot>('submit_proposal', { participant, title });
+export const startNextRound = () => invoke<PartySnapshot>('start_next_round');
+export const nextTurn = () => invoke<PartySnapshot>('next_turn');
+export const openSkipMotion = (elapsedSecs: number) =>
+	invoke<PartySnapshot>('open_skip_motion', { elapsedSecs });
+export const castVote = (voter: string, choice: SkipVoteChoice) =>
+	invoke<PartySnapshot>('cast_vote', { voter, choice });
+export const hostSkipCurrent = () => invoke<PartySnapshot>('host_skip_current');
+export const getToolchainStatus = () => invoke<ToolchainStatus>('get_toolchain_status');
+export const getAppInfo = () => invoke<AppInfo>('get_app_info');
+
+export function errorMessage(error: unknown): string {
+	if (typeof error === 'string') return error;
+	if (error instanceof Error) return error.message;
+	try {
+		return JSON.stringify(error);
+	} catch {
+		return String(error);
+	}
+}
+
+export function auditSummary(event: AuditEntry['event']): string {
+	switch (event.type) {
+		case 'join_requested':
+			return `Join requested by ${String(event.participant)}`;
+		case 'join_admitted':
+			return `Join admitted: ${String(event.participant)}`;
+		case 'join_rejected':
+			return `Join rejected: ${String(event.participant)}`;
+		case 'proposal_submitted':
+			return `Proposal ${String(event.proposal)} submitted by ${String(event.participant)}`;
+		case 'vote_opened':
+			return `Skip vote opened (${String(event.eligible_voters)} eligible)`;
+		case 'vote_cast':
+			return `Vote ${String(event.choice)} by ${String(event.voter)}`;
+		case 'vote_resolved':
+			return `Skip vote ${String(event.outcome)}`;
+		case 'motion_expired':
+			return 'Skip motion expired';
+		case 'host_override': {
+			const action = event.action as { type?: string } | undefined;
+			return `Host override: ${action?.type ?? 'action'}`;
+		}
+		default:
+			return event.type.replaceAll('_', ' ');
+	}
+}

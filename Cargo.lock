@@ -458,6 +458,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "party-node"
+version = "0.1.0"
+dependencies = [
+ "party-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "party-toolchain"
 version = "0.1.0"
 dependencies = [
