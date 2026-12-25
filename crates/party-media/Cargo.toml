@@ -14,6 +14,11 @@ thiserror.workspace = true
 ureq.workspace = true
 innertube-rs.workspace = true
 tokio.workspace = true
+sha2.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

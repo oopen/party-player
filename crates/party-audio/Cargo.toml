@@ -1,0 +1,22 @@
+[package]
+name = "party-audio"
+description = "Playback engine primitives: fades, envelopes and optional rodio output"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Enables the real audio output backend (requires a working audio backend at build/run time).
+rodio = ["dep:rodio", "dep:thiserror"]
+
+[dependencies]
+serde.workspace = true
+thiserror = { workspace = true, optional = true }
+rodio = { workspace = true, optional = true }
+
+[lints]
+workspace = true

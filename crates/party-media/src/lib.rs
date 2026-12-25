@@ -14,11 +14,15 @@
 //! The test suite is fully offline: provider network paths are isolated behind injectable
 //! transports or exercised through pure parsing helpers.
 
+pub mod download;
 pub mod innertube;
 pub mod invidious;
 pub mod provider;
 pub mod yt_dlp;
 
+pub use download::{
+    DownloadSummary, MAX_AUDIO_BYTES, audio_file_extension, download_to_file, validate_download_url,
+};
 pub use innertube::{
     InnertubeAudioStream, InnertubeProvider, normalize_video_id, parse_duration_label,
 };

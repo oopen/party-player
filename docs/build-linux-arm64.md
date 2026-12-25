@@ -39,14 +39,22 @@ Copied to `dist/linux-arm64/` (git-ignored):
 
 | Artifact | Size | Notes |
 |---|---|---|
-| `party-player-master` | 24 MiB | ELF 64-bit ARM aarch64 PIE, dynamically linked |
-| `party-player-master_0.1.0_arm64.deb` | 8.5 MiB | Debian/Ubuntu arm64 package |
-| `party-player-master-0.1.0-1.aarch64.rpm` | 8.5 MiB | Fedora/RHEL aarch64 package |
+| `party-player-master` | 30 MiB | ELF 64-bit ARM aarch64 PIE, dynamically linked |
+| `party-player-master_0.1.0_arm64.deb` | 11 MiB | Debian/Ubuntu arm64 package |
+| `party-player-master-0.1.0-1.aarch64.rpm` | 11 MiB | Fedora/RHEL aarch64 package |
 | `SHA256SUMS` | — | Checksums for all three files |
 
 At build time the Tauri release compiled `tauri 2.13.1`, `wry 0.58.2`, `tao 0.38.0`,
-`webkit2gtk 3.1.0`, `innertube-rs 0.15.0`, `party-core`, `party-node`, `party-media` and
-`party-toolchain` for aarch64.
+`webkit2gtk 3.1.0`, `innertube-rs 0.15.0`, `rodio 0.23.0`, `cpal 0.18.2`, `party-core`,
+`party-node`, `party-media`, `party-audio` and `party-toolchain` for aarch64.
+
+Current `SHA256SUMS` (2026-12-25, audio playback slice):
+
+```text
+5e011ae7cc5eff24d3de4bad6ae8860feeb916e3c5df645d3efba7d450d4443e  party-player-master
+284a03728a56a1c2011e1fa52b8267b27d461d7aa07e4f43eaec756330d9ad52  party-player-master_0.1.0_arm64.deb
+6e2f51d18939077c4a3f50e659297108429f733e1eb117627b3dd727e5aafbc1  party-player-master-0.1.0-1.aarch64.rpm
+```
 
 ## Smoke check
 
@@ -59,6 +67,14 @@ At build time the Tauri release compiled `tauri 2.13.1`, `wry 0.58.2`, `tao 0.38
 ## Scope of this build
 
 The Master console includes the fair-turn queue, lobby/moderation, skip voting, audit trail,
-Auto-DJ planning library, managed toolchain status and in-process YouTube search via
-`innertube-rs` (search results can be queued). Playback, the embedded guest web server, QR
-joining, OpenTunnel, mDNS, kiosk and media download/cache are not part of this build yet.
+Auto-DJ planning library, managed toolchain status, in-process YouTube search via
+`innertube-rs` (results queued with provider `youtube` + video id), local audio cache download
+and real playback through `party-audio` / `rodio` 0.23 (cpal): the "Play audio" action resolves
+an AAC/M4A stream (`itag 140`), downloads it atomically into the app cache, and plays it with a
+1.5 s fade-in; "Fade out" stops over 1.5 s; "Next turn" and host skip fade out the active track.
+Live probe: search returned 5 videos; `A2VpR8HahKc` resolved to `audio/mp4` itag 140 and
+downloaded 5,186,748 bytes (SHA-256 `56ade8bf…a12478`).
+
+Not part of this build yet: embedded guest web server + QR, OpenTunnel, mDNS, kiosk, full
+Auto-DJ transition execution, Opus/WebM decoding (AAC/M4A is used for playback until libmpv or
+a native Opus decoder is added), loudness/beat analysis, Android target.

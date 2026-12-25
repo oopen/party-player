@@ -6,8 +6,12 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use party_audio::{AudioPlayer, PlaybackStatus};
 use party_core::{JoinPolicy, ParticipantId, SkipVoteChoice};
-use party_media::{InnertubeProvider, SearchRequest};
+use party_media::{
+    InnertubeProvider, MAX_AUDIO_BYTES, SearchRequest, audio_file_extension, download_to_file,
+    normalize_video_id,
+};
 use party_node::{PartyService, PartySnapshot, ServiceError};
 use party_toolchain::{ToolchainState, current_target};
 use serde::Serialize;
@@ -16,6 +20,27 @@ use tauri::{Manager, State};
 struct AppState {
     party: Mutex<PartyService>,
     innertube: Arc<Mutex<Option<InnertubeProvider>>>,
+    audio: AudioPlayer,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlaybackStatusDto {
+    playing: bool,
+    paused: bool,
+    path: Option<String>,
+    position_secs: Option<f64>,
+    volume: f32,
+}
+
+fn playback_status_dto(status: PlaybackStatus) -> PlaybackStatusDto {
+    PlaybackStatusDto {
+        playing: status.playing,
+        paused: status.paused,
+        path: status.path,
+        position_secs: status.position_secs,
+        volume: status.volume,
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -123,6 +148,24 @@ fn submit_proposal(
 }
 
 #[tauri::command]
+fn queue_youtube_result(
+    state: State<'_, AppState>,
+    participant: String,
+    source_id: String,
+    title: String,
+) -> Result<PartySnapshot, String> {
+    with_party(&state, |party| {
+        party.submit_external_proposal(
+            &ParticipantId::new(participant),
+            title,
+            "youtube",
+            source_id,
+        )?;
+        Ok(())
+    })
+}
+
+#[tauri::command]
 fn start_next_round(state: State<'_, AppState>) -> Result<PartySnapshot, String> {
     with_party(&state, |party| {
         party.start_next_round()?;
@@ -132,10 +175,12 @@ fn start_next_round(state: State<'_, AppState>) -> Result<PartySnapshot, String>
 
 #[tauri::command]
 fn next_turn(state: State<'_, AppState>) -> Result<PartySnapshot, String> {
-    with_party(&state, |party| {
+    let snapshot = with_party(&state, |party| {
         party.next_turn()?;
         Ok(())
-    })
+    })?;
+    state.audio.stop_with_fade(0.6);
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -160,10 +205,89 @@ fn cast_vote(
 
 #[tauri::command]
 fn host_skip_current(state: State<'_, AppState>) -> Result<PartySnapshot, String> {
+    state.audio.stop_with_fade(0.6);
     with_party(&state, |party| {
         party.host_skip_current()?;
         Ok(())
     })
+}
+
+/// Resolves and downloads the current YouTube proposal (AAC/M4A when available) into the app
+/// cache, then plays it with a 1.5 s fade-in through `party-audio` (rodio/cpal).
+#[tauri::command]
+async fn play_current(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PlaybackStatusDto, String> {
+    let playback = {
+        let party = state
+            .party
+            .lock()
+            .map_err(|_| "party state lock is poisoned".to_owned())?;
+        party.snapshot().current_playback
+    };
+    let playback = playback.ok_or_else(|| "no track is currently playing".to_owned())?;
+    if playback.provider != "youtube" {
+        return Err(format!(
+            "provider '{}' has no resolvable audio source yet; queue a YouTube result",
+            playback.provider
+        ));
+    }
+    let source_id = normalize_video_id(&playback.source_id).map_err(|error| error.to_string())?;
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|error| format!("cannot resolve app cache dir: {error}"))?
+        .join("audio");
+    let innertube = Arc::clone(&state.innertube);
+    let audio = state.audio.clone();
+
+    tauri::async_runtime::spawn_blocking(move || -> Result<PlaybackStatusDto, String> {
+        let mut guard = innertube
+            .lock()
+            .map_err(|_| "innertube provider lock is poisoned".to_owned())?;
+        if guard.is_none() {
+            *guard = Some(InnertubeProvider::new().map_err(|error| error.to_string())?);
+        }
+        let provider = guard
+            .as_ref()
+            .ok_or_else(|| "innertube provider is unavailable".to_owned())?;
+        let stream = provider
+            .resolve_audio_stream_in_container(&source_id, Some("mp4"))
+            .map_err(|error| format!("audio stream resolution failed: {error}"))?;
+        let extension = audio_file_extension(&stream.mime_type, Some("mp4"));
+        let path = cache_dir.join(format!("{source_id}.{extension}"));
+        let needs_download = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata.len() == 0,
+            Err(_) => true,
+        };
+        if needs_download {
+            download_to_file(&stream.url, &path, MAX_AUDIO_BYTES)
+                .map_err(|error| format!("audio download failed: {error}"))?;
+        }
+        audio
+            .play_file(&path, 1.5)
+            .map_err(|error| format!("playback failed: {error}"))?;
+        Ok(playback_status_dto(audio.status()))
+    })
+    .await
+    .map_err(|error| format!("playback task failed: {error}"))?
+}
+
+#[tauri::command]
+fn stop_playback(
+    state: State<'_, AppState>,
+    fade_out_secs: Option<f64>,
+) -> Result<PlaybackStatusDto, String> {
+    state
+        .audio
+        .stop_with_fade(fade_out_secs.unwrap_or(2.0));
+    Ok(playback_status_dto(state.audio.status()))
+}
+
+#[tauri::command]
+fn get_playback_status(state: State<'_, AppState>) -> Result<PlaybackStatusDto, String> {
+    Ok(playback_status_dto(state.audio.status()))
 }
 
 fn toolchain_root(app: &tauri::AppHandle) -> PathBuf {
@@ -268,6 +392,7 @@ pub fn run() {
         .manage(AppState {
             party: Mutex::new(PartyService::new("Friday Night Party")),
             innertube: Arc::new(Mutex::new(None)),
+            audio: AudioPlayer::new(),
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
@@ -276,11 +401,15 @@ pub fn run() {
             reject_join,
             set_join_policy,
             submit_proposal,
+            queue_youtube_result,
             start_next_round,
             next_turn,
             open_skip_motion,
             cast_vote,
             host_skip_current,
+            play_current,
+            stop_playback,
+            get_playback_status,
             get_toolchain_status,
             get_app_info,
             search_youtube,

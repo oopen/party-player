@@ -36,6 +36,15 @@ export interface PlaybackView {
 	display_name: string | null;
 	title: string;
 	provider: string;
+	source_id: string;
+}
+
+export interface PlaybackStatus {
+	playing: boolean;
+	paused: boolean;
+	path: string | null;
+	position_secs: number | null;
+	volume: number;
 }
 
 export interface SkipView {
@@ -107,6 +116,8 @@ export const setJoinPolicy = (policy: JoinPolicy) =>
 	invoke<PartySnapshot>('set_join_policy', { policy });
 export const submitProposal = (participant: string, title: string) =>
 	invoke<PartySnapshot>('submit_proposal', { participant, title });
+export const queueYouTubeResult = (participant: string, sourceId: string, title: string) =>
+	invoke<PartySnapshot>('queue_youtube_result', { participant, sourceId, title });
 export const startNextRound = () => invoke<PartySnapshot>('start_next_round');
 export const nextTurn = () => invoke<PartySnapshot>('next_turn');
 export const openSkipMotion = (elapsedSecs: number) =>
@@ -118,6 +129,10 @@ export const getToolchainStatus = () => invoke<ToolchainStatus>('get_toolchain_s
 export const getAppInfo = () => invoke<AppInfo>('get_app_info');
 export const searchYouTube = (query: string, limit = 8) =>
 	invoke<YouTubeSearchResult[]>('search_youtube', { query, limit });
+export const playCurrent = () => invoke<PlaybackStatus>('play_current');
+export const stopPlayback = (fadeOutSecs = 2) =>
+	invoke<PlaybackStatus>('stop_playback', { fadeOutSecs });
+export const getPlaybackStatus = () => invoke<PlaybackStatus>('get_playback_status');
 
 export function formatDuration(seconds: number | null): string {
 	if (seconds == null) return '—';

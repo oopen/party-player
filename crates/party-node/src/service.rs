@@ -33,6 +33,10 @@ pub enum ServiceError {
     #[error("display name is already in use: {0}")]
     DisplayNameTaken(String),
 
+    /// Provider key or source identifier is invalid.
+    #[error("invalid media source: {0}")]
+    InvalidSource(String),
+
     /// Participant is not an approved member of the party.
     #[error("participant is not an approved member: {0}")]
     NotApproved(ParticipantId),
@@ -113,10 +117,12 @@ pub struct PlaybackView {
     pub participant: ParticipantId,
     /// Display name of the participant.
     pub display_name: Option<String>,
-    /// Track title (manual provider source id for now).
+    /// Human-readable track title.
     pub title: String,
-    /// Media provider key.
+    /// Media provider key (`youtube`, `manual`, ...).
     pub provider: String,
+    /// Provider-specific source identifier (video id, manual title, ...).
+    pub source_id: String,
 }
 
 /// Skip motion view.
@@ -175,6 +181,7 @@ pub struct PartyService {
     lobby: Lobby,
     scheduler: FairTurnScheduler,
     display_names: BTreeMap<ParticipantId, String>,
+    proposal_titles: BTreeMap<ProposalId, String>,
     audit: AuditLog,
     next_participant_seq: u64,
     next_proposal_seq: u64,
@@ -204,6 +211,7 @@ impl PartyService {
             lobby: Lobby::default(),
             scheduler,
             display_names: BTreeMap::new(),
+            proposal_titles: BTreeMap::new(),
             audit: AuditLog::new(),
             next_participant_seq: 0,
             next_proposal_seq: 0,
@@ -328,26 +336,57 @@ impl PartyService {
         Ok(request)
     }
 
-    /// Submits a manual proposal (title) for an approved member.
+    /// Submits a manual proposal (title only) for an approved member.
     pub fn submit_proposal(
         &mut self,
         participant: &ParticipantId,
         title: impl AsRef<str>,
     ) -> Result<Proposal, ServiceError> {
+        let trimmed = title.as_ref().trim();
+        self.submit_external_proposal(participant, trimmed, "manual", trimmed)
+    }
+
+    /// Submits a proposal referencing an external media source for an approved member.
+    ///
+    /// `title` is the human-readable label shown in the UI; `provider` and `source_id` describe
+    /// how the playback layer can resolve the media (for example `youtube` + a video id).
+    pub fn submit_external_proposal(
+        &mut self,
+        participant: &ParticipantId,
+        title: impl AsRef<str>,
+        provider: impl AsRef<str>,
+        source_id: impl AsRef<str>,
+    ) -> Result<Proposal, ServiceError> {
         if !self.lobby.is_approved(participant) {
             return Err(ServiceError::NotApproved(participant.clone()));
         }
-        let trimmed = title.as_ref().trim();
-        let length = trimmed.chars().count();
-        if length == 0 || length > MAX_PROPOSAL_TITLE_CHARS {
+        let trimmed_title = title.as_ref().trim();
+        let title_len = trimmed_title.chars().count();
+        if title_len == 0 || title_len > MAX_PROPOSAL_TITLE_CHARS {
             return Err(ServiceError::InvalidTitle);
         }
+        let provider = provider.as_ref().trim();
+        let source_id = source_id.as_ref().trim();
+        if provider.is_empty()
+            || provider.chars().count() > 32
+            || source_id.is_empty()
+            || source_id.chars().count() > 256
+            || source_id.chars().any(char::is_control)
+        {
+            return Err(ServiceError::InvalidSource(
+                "provider/source id must be non-empty, bounded and free of control characters"
+                    .to_owned(),
+            ));
+        }
+
         let proposal_id = ProposalId::new(format!("proposal-{}", self.next_proposal_seq));
         self.next_proposal_seq += 1;
-        let track = TrackRef::new("manual", trimmed.to_owned());
+        let track = TrackRef::new(provider, source_id);
         let proposal = self
             .scheduler
             .submit_proposal(participant, proposal_id, track)?;
+        self.proposal_titles
+            .insert(proposal.id.clone(), trimmed_title.to_owned());
         self.audit.record(AuditEvent::ProposalSubmitted {
             participant: participant.clone(),
             proposal: proposal.id.clone(),
@@ -501,7 +540,11 @@ impl PartyService {
                         participant: proposal.participant.clone(),
                         display_name: request.display_name.clone(),
                         proposal_id: proposal.id.clone(),
-                        title: proposal.track.source_id.clone(),
+                        title: self
+                            .proposal_titles
+                            .get(&proposal.id)
+                            .cloned()
+                            .unwrap_or_else(|| proposal.track.source_id.clone()),
                         submitted_seq: proposal.submitted_seq,
                     });
                 }
@@ -518,8 +561,13 @@ impl PartyService {
                 .display_names
                 .get(&playback.proposal.participant)
                 .cloned(),
-            title: playback.proposal.track.source_id.clone(),
+            title: self
+                .proposal_titles
+                .get(&playback.proposal.id)
+                .cloned()
+                .unwrap_or_else(|| playback.proposal.track.source_id.clone()),
             provider: playback.proposal.track.provider.clone(),
+            source_id: playback.proposal.track.source_id.clone(),
         });
         let skip = self.skip.as_ref().map(|motion| SkipView {
             playback_id: motion.playback_id().clone(),
@@ -646,6 +694,47 @@ mod tests {
         assert_eq!(second.proposal.track.source_id, "Track B1");
         assert!(service.next_turn().expect("turn").is_none());
         assert!(service.snapshot().current_round.is_none());
+    }
+
+    #[test]
+    fn external_proposals_keep_title_and_media_source() {
+        let mut service = approved_service(&["alice"]);
+        let alice = service.snapshot().members[0].participant.clone();
+        let proposal = service
+            .submit_external_proposal(
+                &alice,
+                "Daft Punk - One More Time",
+                "youtube",
+                "A2VpR8HahKc",
+            )
+            .expect("external proposal");
+        assert_eq!(proposal.track.provider, "youtube");
+        assert_eq!(proposal.track.source_id, "A2VpR8HahKc");
+        let snapshot = service.snapshot();
+        assert_eq!(
+            snapshot.pending_proposals[0].title,
+            "Daft Punk - One More Time"
+        );
+
+        service.start_next_round().expect("round");
+        service.next_turn().expect("turn").expect("turn exists");
+        let playback = service.snapshot().current_playback.expect("playback");
+        assert_eq!(playback.title, "Daft Punk - One More Time");
+        assert_eq!(playback.provider, "youtube");
+        assert_eq!(playback.source_id, "A2VpR8HahKc");
+
+        assert!(matches!(
+            service
+                .submit_external_proposal(&alice, "Title", "", "id")
+                .unwrap_err(),
+            ServiceError::InvalidSource(_)
+        ));
+        assert!(matches!(
+            service
+                .submit_external_proposal(&alice, "Title", "youtube", "bad\nid")
+                .unwrap_err(),
+            ServiceError::InvalidSource(_)
+        ));
     }
 
     #[test]
