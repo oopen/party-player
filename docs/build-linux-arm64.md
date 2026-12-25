@@ -50,12 +50,12 @@ At build time the Tauri release compiled `tauri 2.13.1`, `wry 0.58.2`, `tao 0.38
 `party-core`, `party-node`, `party-media`, `party-audio`, `party-server`, `party-tunnel` and
 `party-toolchain` for aarch64.
 
-Current `SHA256SUMS` (2026-12-25, Opus + guest server + tunnel + kiosk slice):
+Current `SHA256SUMS` (2026-12-25, guest search + auto-play + kiosk QR slice):
 
 ```text
-3204be8f5f05d87dfb332c9d817922ac4d076ca579b31f74c1056253f1dc90ef  party-player-master
-27c0a25dd4ea3457e790c4a96649f3f9450710b7f67c8c1bf8d78704eac2b730  party-player-master_0.1.0_arm64.deb
-f0b8a468797e83c335ec730e079acca515ecf6e2a4026f541a5ad14d6979ea72  party-player-master-0.1.0-1.aarch64.rpm
+830f2d2d1cb7f95a31464fe409cedcb042863870833a2d373b2c4db1b6f7cd80  party-player-master
+bdc14ecef72ad12b60f4a71185b89e8c1a98d9d8bf48452658664039669d7950  party-player-master_0.1.0_arm64.deb
+06734f8e63d1af1598bc2c22ef07b8771feaa485074948af5ae2c1065b7d5494  party-player-master-0.1.0-1.aarch64.rpm
 ```
 
 ## Smoke check
@@ -83,13 +83,18 @@ download and real playback through `party-audio` / `rodio` 0.23 (cpal):
 - **Embedded guest web server** (`party-server`, axum): self-contained mobile guest page,
   invite token in URL fragment → `HttpOnly` session cookie, WebSocket snapshots and guest-safe
   actions (`join`, `submit_proposal`, `vote`), QR SVG, `_partyplayer._tcp.local.` mDNS.
+- **Guest YouTube search** via the Master (`POST /api/search` bridged to `innertube-rs`):
+  guests search and queue a result with its `source_id`; manual title fallback remains.
 - **OpenTunnel remote access** (`party-tunnel`, embedded `opentunnel 0.7.0`): explicit host
   consent dialog, public HTTPS/WSS URL, stop button, teardown when the server stops.
-- **Read-only kiosk window** (`/kiosk` route + "Party screen" button).
-- **Offline checks**: `party-audio` 25 default tests + Opus fixtures; live Opus decode of
-  YouTube itag 251 (19.0 s, 48 kHz stereo, 912,648 frames, no panic) and rodio two-deck smoke.
+- **Read-only kiosk window** (`/kiosk` route + "Party screen" button) now shows the invite QR
+  when the guest server is running.
+- **Auto-play**: the Master polls playback status and, when a YouTube track ends, starts the
+  next turn/round automatically, resolves/downloads and plays it; a toggle disables it.
+- **Tests**: `party-server` 43 tests, `party-audio` 25 default (+ Opus fixtures), plus live Opus
+  decode of YouTube itag 251 (19.0 s, 48 kHz stereo, 912,648 frames, no panic) and rodio
+  two-deck smoke.
 
 Not part of this build yet: loudness/beat analysis feeding `BeatGrid` into Auto-DJ transitions
-(planner currently falls back to timed fades without analysis), Auto-DJ transition trigger from
-the UI queue, Android target, iOS, full guest search UI (guest proposes manual titles/search
-via host for now).
+(planner currently falls back to timed fades without analysis), automatic overlap crossfade
+between two queued tracks from the UI (engine exists), Android target, iOS.

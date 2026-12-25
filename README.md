@@ -6,10 +6,11 @@ local network or through an optional OpenTunnel route. Guests join by scanning a
 search music, propose tracks, and vote to skip only the currently playing track.
 
 > Status: **Linux arm64 Master app builds and runs (Tauri 2 + SvelteKit 3 console).** Includes
-> fair queue, lobby, skip votes, audit, innertube-rs search, cached Opus/WebM (pure-Rust decode)
-> and AAC/M4A playback via rodio/cpal with fades, Auto-DJ transition automation, embedded guest
-> web server with QR invite/sessions/mDNS, opt-in OpenTunnel remote access and a read-only kiosk
-> window. M0: W1 passed, G1/G5 partial evidence, G2–G4/G6–G7 pending. Vertical slices exist for
+> fair queue, lobby, skip votes, audit, innertube-rs search (Master + guest web), cached
+> Opus/WebM (pure-Rust decode) and AAC/M4A playback via rodio/cpal with fades, Auto-DJ
+> transition automation, auto-play of the next YouTube turn, embedded guest web server with QR
+> invite/sessions/mDNS, opt-in OpenTunnel remote access and a read-only kiosk window with QR.
+> M0: W1 passed, G1/G5 partial evidence, G2–G4/G6–G7 pending. Vertical slices exist for
 > `party-core`, `party-node`, `party-media`, `party-audio`, `party-server`, `party-tunnel` and
 > `party-toolchain`. See [`docs/architecture.md`](docs/architecture.md),
 > [`docs/build-linux-arm64.md`](docs/build-linux-arm64.md),
