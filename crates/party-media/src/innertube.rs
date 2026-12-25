@@ -1,0 +1,299 @@
+//! YouTube provider backed by `innertube-rs` (pure-Rust InnerTube client).
+//!
+//! This provider runs fully in-process on desktop and Android (no yt-dlp binary, no Python or
+//! Node.js subprocess). Search and audio stream resolution are exposed through the synchronous
+//! [`MediaProvider`] contract; a small Tokio runtime owned by the provider drives the async
+//! `innertube-rs` client.
+//!
+//! Scope of this slice: search results and metadata plus highest-quality audio-only stream
+//! resolution. Downloading/caching the resolved URL and post-processing belong to the media
+//! cache layer.
+
+use innertube_rs::models::search::SearchVideoItem;
+use innertube_rs::{FormatFilter, FormatType, Innertube, QualityPreference, SearchResultItem};
+use tokio::runtime::{Builder, Runtime};
+
+use crate::provider::{
+    MediaError, MediaProvider, SearchRequest, SearchResult, clamp_limit, normalize_query,
+    trimmed_non_empty,
+};
+
+const PROVIDER_NAME: &str = "innertube";
+
+/// A resolved audio-only stream for a YouTube video.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InnertubeAudioStream {
+    /// Direct HTTPS media URL (signed, expiring, IP-bound) resolved by `innertube-rs`.
+    pub url: String,
+    /// YouTube format identifier (itag).
+    pub itag: u32,
+    /// MIME type reported by YouTube (for example `audio/webm; codecs="opus"`).
+    pub mime_type: String,
+    /// Average bitrate in bits per second.
+    pub bitrate: u64,
+    /// Content length in bytes when reported by YouTube.
+    pub content_length: Option<u64>,
+    /// Audio quality label when reported (`AUDIO_QUALITY_MEDIUM`, `HIGH`, ...).
+    pub audio_quality: Option<String>,
+}
+
+/// Pure-Rust YouTube search and audio-stream provider backed by `innertube-rs`.
+pub struct InnertubeProvider {
+    runtime: Runtime,
+    client: Innertube,
+}
+
+impl std::fmt::Debug for InnertubeProvider {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InnertubeProvider")
+            .field("provider", &PROVIDER_NAME)
+            .finish_non_exhaustive()
+    }
+}
+
+impl InnertubeProvider {
+    /// Initializes the InnerTube session (fetches session data and the player decipher script).
+    ///
+    /// Network access is required: failures are reported as [`MediaError::ProviderUnavailable`].
+    pub fn new() -> Result<Self, MediaError> {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|error| {
+                MediaError::ProviderUnavailable(format!("innertube runtime: {error}"))
+            })?;
+        let client = runtime
+            .block_on(Innertube::new())
+            .map_err(|error| MediaError::ProviderUnavailable(format!("innertube init: {error}")))?;
+        Ok(Self { runtime, client })
+    }
+
+    /// Searches YouTube and maps video results into the provider-agnostic [`SearchResult`] shape.
+    pub fn search_videos(&self, request: SearchRequest) -> Result<Vec<SearchResult>, MediaError> {
+        let query = normalize_query(&request.query)?;
+        let limit = clamp_limit(request.limit);
+
+        let results = self
+            .runtime
+            .block_on(self.client.search(&query, None))
+            .map_err(|error| MediaError::Upstream(format!("innertube search failed: {error}")))?;
+
+        let mut mapped = Vec::with_capacity(limit.min(20));
+        for item in results.items {
+            if mapped.len() >= limit {
+                break;
+            }
+            if let SearchResultItem::Video(video) = item
+                && let Some(result) = video_item_to_result(&video)
+            {
+                mapped.push(result);
+            }
+        }
+        Ok(mapped)
+    }
+
+    /// Resolves the highest-quality audio-only stream URL for a YouTube video id.
+    ///
+    /// The returned URL is signed and expires; callers should download it promptly and must
+    /// validate that it is HTTPS before fetching.
+    pub fn resolve_audio_stream(&self, video_id: &str) -> Result<InnertubeAudioStream, MediaError> {
+        let video_id = normalize_video_id(video_id)?;
+        let filter = FormatFilter {
+            format_type: FormatType::AudioOnly,
+            quality: QualityPreference::Highest,
+            container: None,
+        };
+        let format = self
+            .runtime
+            .block_on(self.client.get_streaming_data(&video_id, &filter))
+            .map_err(|error| {
+                MediaError::Upstream(format!("innertube stream resolution failed: {error}"))
+            })?;
+        let url = format.url.ok_or_else(|| {
+            MediaError::Upstream("innertube returned no playable stream URL".to_owned())
+        })?;
+        if !url.starts_with("https://") {
+            return Err(MediaError::Parse(
+                "innertube returned a non-HTTPS stream URL".to_owned(),
+            ));
+        }
+        Ok(InnertubeAudioStream {
+            url,
+            itag: format.itag,
+            mime_type: format.mime_type,
+            bitrate: format.bitrate,
+            content_length: format
+                .content_length
+                .as_deref()
+                .and_then(|value| value.parse::<u64>().ok()),
+            audio_quality: format.audio_quality,
+        })
+    }
+}
+
+impl MediaProvider for InnertubeProvider {
+    fn name(&self) -> &'static str {
+        PROVIDER_NAME
+    }
+
+    fn search(&self, request: SearchRequest) -> Result<Vec<SearchResult>, MediaError> {
+        self.search_videos(request)
+    }
+}
+
+fn video_item_to_result(video: &SearchVideoItem) -> Option<SearchResult> {
+    let source_id = video.video_id.trim();
+    let title = video.title.trim();
+    if source_id.is_empty() || title.is_empty() {
+        return None;
+    }
+    Some(SearchResult {
+        provider: PROVIDER_NAME.to_owned(),
+        source_id: source_id.to_owned(),
+        title: title.to_owned(),
+        author: trimmed_non_empty(&video.author).map(str::to_owned),
+        duration_secs: video.duration.as_deref().and_then(parse_duration_label),
+        url: Some(format!("https://www.youtube.com/watch?v={source_id}")),
+    })
+}
+
+/// Validates a YouTube video id for direct lookup: non-empty, bounded and URL-safe.
+pub fn normalize_video_id(raw: &str) -> Result<String, MediaError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(MediaError::InvalidSourceId(raw.to_owned()));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Parses a YouTube duration label (`3:22`, `1:02:03`) into whole seconds.
+#[must_use]
+pub fn parse_duration_label(label: &str) -> Option<u64> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut total: u64 = 0;
+    let mut parts = 0_u32;
+    for part in trimmed.split(':') {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let value: u64 = part.parse().ok()?;
+        total = total.checked_mul(60)?.checked_add(value)?;
+        parts += 1;
+        if parts > 3 {
+            return None;
+        }
+    }
+    Some(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn video(video_id: &str, title: &str, author: &str, duration: Option<&str>) -> SearchVideoItem {
+        SearchVideoItem {
+            video_id: video_id.to_owned(),
+            title: title.to_owned(),
+            author: author.to_owned(),
+            channel_id: "UC-test".to_owned(),
+            duration: duration.map(str::to_owned),
+            view_count: None,
+            published_time: None,
+            thumbnails: Vec::new(),
+            progress_percent: None,
+        }
+    }
+
+    #[test]
+    fn maps_video_item_to_search_result() {
+        let item = video(
+            "A2VpR8HahKc",
+            "  Daft Punk - One More Time (Official Audio) ",
+            " Daft Punk ",
+            Some("5:21"),
+        );
+        let result = video_item_to_result(&item).expect("mapped");
+        assert_eq!(result.provider, "innertube");
+        assert_eq!(result.source_id, "A2VpR8HahKc");
+        assert_eq!(result.title, "Daft Punk - One More Time (Official Audio)");
+        assert_eq!(result.author.as_deref(), Some("Daft Punk"));
+        assert_eq!(result.duration_secs, Some(321));
+        assert_eq!(
+            result.url.as_deref(),
+            Some("https://www.youtube.com/watch?v=A2VpR8HahKc")
+        );
+    }
+
+    #[test]
+    fn skips_empty_ids_or_titles() {
+        assert!(video_item_to_result(&video("", "Title", "Author", None)).is_none());
+        assert!(video_item_to_result(&video("id", "   ", "Author", None)).is_none());
+    }
+
+    #[test]
+    fn trims_and_drops_empty_author() {
+        let result = video_item_to_result(&video("id", "Title", "   ", None)).unwrap();
+        assert!(result.author.is_none());
+        assert!(result.duration_secs.is_none());
+    }
+
+    #[test]
+    fn parses_youtube_duration_labels() {
+        assert_eq!(parse_duration_label("3:22"), Some(202));
+        assert_eq!(parse_duration_label("1:02:03"), Some(3723));
+        assert_eq!(parse_duration_label("59"), Some(59));
+        assert_eq!(parse_duration_label(" 4:00 "), Some(240));
+        assert_eq!(parse_duration_label(""), None);
+        assert_eq!(parse_duration_label("1:2:3:4"), None);
+        assert_eq!(parse_duration_label("12:aa"), None);
+        assert_eq!(parse_duration_label("-1:00"), None);
+        assert_eq!(parse_duration_label("1::00"), None);
+    }
+
+    #[test]
+    fn validates_video_ids() {
+        assert_eq!(normalize_video_id(" A2VpR8HahKc ").unwrap(), "A2VpR8HahKc");
+        for bad in [
+            "",
+            "   ",
+            "../etc",
+            "abc/def",
+            "id with space",
+            &"a".repeat(65),
+        ] {
+            assert!(matches!(
+                normalize_video_id(bad),
+                Err(MediaError::InvalidSourceId(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn provider_name_is_stable() {
+        assert_eq!(PROVIDER_NAME, "innertube");
+    }
+
+    #[test]
+    fn audio_stream_struct_keeps_metadata() {
+        let stream = InnertubeAudioStream {
+            url: "https://example.invalid/audio".to_owned(),
+            itag: 251,
+            mime_type: "audio/webm; codecs=\"opus\"".to_owned(),
+            bitrate: 160_000,
+            content_length: Some(5_212_000),
+            audio_quality: Some("AUDIO_QUALITY_HIGH".to_owned()),
+        };
+        assert_eq!(stream.itag, 251);
+        assert_eq!(stream.content_length, Some(5_212_000));
+    }
+}

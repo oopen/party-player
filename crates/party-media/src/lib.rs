@@ -1,21 +1,27 @@
 //! `party-media` — media search and metadata providers for party-player.
 //!
-//! This first vertical slice covers search and metadata only:
+//! This crate covers provider-agnostic search and metadata, with three provider backends:
 //!
+//! - [`InnertubeProvider`] runs the pure-Rust `innertube-rs` InnerTube client in-process
+//!   (shared desktop + Android path; search and audio-only stream resolution).
 //! - [`YtDlpProvider`] runs a managed `yt-dlp` binary without a shell and parses
-//!   `ytsearch<limit>:<query>` JSON-lines output into [`SearchResult`] values.
+//!   `ytsearch<limit>:<query>` JSON-lines output into [`SearchResult`] values (desktop/legacy).
 //! - [`InvidiousProvider`] is an optional provider, disabled by default and constructed only when
 //!   the Host explicitly configures an instance URL. It never rotates instances or consumes
 //!   public instance lists.
 //!
 //! Audio download, caching, loudness analysis and rhythm analysis are not part of this crate yet.
-//! The test suite is fully offline: yt-dlp execution is replaced by a fake [`CommandRunner`] and
-//! Invidious requests by a fake [`HttpGet`].
+//! The test suite is fully offline: provider network paths are isolated behind injectable
+//! transports or exercised through pure parsing helpers.
 
+pub mod innertube;
 pub mod invidious;
 pub mod provider;
 pub mod yt_dlp;
 
+pub use innertube::{
+    InnertubeAudioStream, InnertubeProvider, normalize_video_id, parse_duration_label,
+};
 pub use invidious::{
     DEFAULT_TIMEOUT_SECS, HttpGet, HttpResponse, InvidiousConfig, InvidiousHealth,
     InvidiousProvider, UreqHttpGet,

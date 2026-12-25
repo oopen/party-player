@@ -87,6 +87,15 @@ export interface AppInfo {
 	target: string;
 }
 
+export interface YouTubeSearchResult {
+	provider: string;
+	source_id: string;
+	title: string;
+	author: string | null;
+	duration_secs: number | null;
+	url: string | null;
+}
+
 export const getSnapshot = () => invoke<PartySnapshot>('get_snapshot');
 export const requestJoin = (displayName: string) =>
 	invoke<PartySnapshot>('request_join', { displayName });
@@ -107,6 +116,19 @@ export const castVote = (voter: string, choice: SkipVoteChoice) =>
 export const hostSkipCurrent = () => invoke<PartySnapshot>('host_skip_current');
 export const getToolchainStatus = () => invoke<ToolchainStatus>('get_toolchain_status');
 export const getAppInfo = () => invoke<AppInfo>('get_app_info');
+export const searchYouTube = (query: string, limit = 8) =>
+	invoke<YouTubeSearchResult[]>('search_youtube', { query, limit });
+
+export function formatDuration(seconds: number | null): string {
+	if (seconds == null) return '—';
+	const total = Math.max(0, Math.round(seconds));
+	const hours = Math.floor(total / 3600);
+	const minutes = Math.floor((total % 3600) / 60);
+	const secs = total % 60;
+	return hours > 0
+		? `${hours}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+		: `${minutes}:${String(secs).padStart(2, '0')}`;
+}
 
 export function errorMessage(error: unknown): string {
 	if (typeof error === 'string') return error;

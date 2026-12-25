@@ -11,6 +11,7 @@
 		RefreshCw,
 		RotateCcw,
 		ScrollText,
+		Search,
 		ShieldAlert,
 		SkipForward,
 		Sparkles,
@@ -26,6 +27,7 @@
 		auditSummary,
 		castVote,
 		errorMessage,
+		formatDuration,
 		getAppInfo,
 		getSnapshot,
 		getToolchainStatus,
@@ -34,6 +36,7 @@
 		openSkipMotion,
 		rejectJoin,
 		requestJoin,
+		searchYouTube,
 		setJoinPolicy,
 		startNextRound,
 		submitProposal,
@@ -41,7 +44,8 @@
 		type JoinPolicy,
 		type PartySnapshot,
 		type SkipVoteChoice,
-		type ToolchainStatus
+		type ToolchainStatus,
+		type YouTubeSearchResult
 	} from '../lib/api';
 	import {
 		BADGE,
@@ -63,6 +67,10 @@
 	let proposalParticipant = $state('');
 	let proposalTitle = $state('');
 	let elapsedSecs = $state(60);
+	let ytQuery = $state('');
+	let ytResults = $state<YouTubeSearchResult[]>([]);
+	let ytSearching = $state(false);
+	let ytSearchedQuery = $state('');
 
 	const joinPolicies: { value: JoinPolicy; label: string; hint: string }[] = [
 		{ value: 'open', label: 'Open', hint: 'Guests join instantly' },
@@ -161,6 +169,27 @@
 				proposalTitle = '';
 			}
 		);
+	}
+
+	async function handleYouTubeSearch(event: SubmitEvent) {
+		event.preventDefault();
+		const query = ytQuery.trim();
+		if (!query || ytSearching) return;
+		ytSearching = true;
+		error = null;
+		try {
+			ytResults = await searchYouTube(query, 8);
+			ytSearchedQuery = query;
+		} catch (err) {
+			error = errorMessage(err);
+		} finally {
+			ytSearching = false;
+		}
+	}
+
+	function queueYouTubeResult(result: YouTubeSearchResult) {
+		if (busy || !proposalParticipant) return;
+		void perform(() => submitProposal(proposalParticipant, result.title));
 	}
 
 	function openSkip() {
@@ -442,9 +471,85 @@
 									Add to queue
 								</button>
 								<p class="text-[11px] leading-relaxed text-slate-500">
-									Media providers (yt-dlp, Invidious, SoundCloud) replace manual titles in the media spec.
+									Use YouTube search below (innertube-rs) or enter a manual title.
 								</p>
 							</form>
+						</div>
+					</section>
+
+					<section class={CARD}>
+						<div class={CARD_HEADER}>
+							<div class="flex h-9 w-9 items-center justify-center rounded-xl bg-rose-500/15 text-rose-300">
+								<Search class="h-4.5 w-4.5" />
+							</div>
+							<div class="flex-1">
+								<h2 class="text-sm font-bold text-white">YouTube search</h2>
+								<p class="text-xs text-slate-400">In-process via innertube-rs · no external binary</p>
+							</div>
+						</div>
+						<div class="{CARD_BODY} space-y-3">
+							<form onsubmit={handleYouTubeSearch} class="flex gap-2">
+								<label class="sr-only" for="yt-query">Search YouTube</label>
+								<input
+									id="yt-query"
+									class={INPUT}
+									placeholder="Search YouTube…"
+									maxlength="200"
+									autocomplete="off"
+									bind:value={ytQuery}
+								/>
+								<button
+									type="submit"
+									class={buttonClass('secondary', 'md', 'shrink-0')}
+									disabled={ytSearching || !ytQuery.trim()}
+								>
+									{#if ytSearching}
+										<RefreshCw class="h-4 w-4 animate-spin" />
+										Searching
+									{:else}
+										<Search class="h-4 w-4" />
+										Search
+									{/if}
+								</button>
+							</form>
+
+							{#if ytSearchedQuery && ytResults.length === 0 && !ytSearching}
+								<p class="rounded-xl border border-dashed border-white/10 px-3 py-3 text-center text-xs text-slate-500">
+									No video results for “{ytSearchedQuery}”.
+								</p>
+							{:else if ytResults.length > 0}
+								<ul class="max-h-80 space-y-2 overflow-y-auto pr-1">
+									{#each ytResults as result (result.source_id)}
+										<li class="flex items-start gap-2.5 rounded-xl border border-white/[0.06] bg-slate-950/40 px-3 py-2.5">
+											<div class="min-w-0 flex-1">
+												<p class="line-clamp-2 text-xs leading-snug font-semibold text-slate-100">
+													{result.title}
+												</p>
+												<p class="mt-1 truncate text-[11px] text-slate-500">
+													{result.author ?? 'Unknown author'} · {formatDuration(result.duration_secs)}
+												</p>
+											</div>
+											<button
+												class={buttonClass('primary', 'sm', 'shrink-0 px-2.5')}
+												disabled={busy || members.length === 0}
+												onclick={() => queueYouTubeResult(result)}
+												title={members.length === 0
+													? 'Approve a member first'
+													: 'Add this video to the fair queue'}
+											>
+												Queue
+											</button>
+										</li>
+									{/each}
+								</ul>
+								<p class="text-[11px] text-slate-500">
+									Results are queued by title in this console; source id resolution and playback arrive with the media layer.
+								</p>
+							{:else}
+								<p class="text-[11px] leading-relaxed text-slate-500">
+									Uses the embedded InnerTube client (search + audio stream resolution). First search boots the session and may take a few seconds.
+								</p>
+							{/if}
 						</div>
 					</section>
 				</div>

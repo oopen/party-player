@@ -34,6 +34,10 @@ pub enum MediaError {
     #[error("invalid provider configuration: {0}")]
     InvalidConfig(String),
 
+    /// A provider-specific track or video identifier is malformed.
+    #[error("invalid source id: {0}")]
+    InvalidSourceId(String),
+
     /// The provider backend cannot be started or is not usable.
     #[error("provider unavailable: {0}")]
     ProviderUnavailable(String),
