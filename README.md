@@ -54,6 +54,9 @@ pnpm install
 pnpm test
 pnpm -r --if-present test   # runs tests in apps/* and packages/* once they exist
 
+# Master app (Linux arm64): Tauri bundles via rootless Podman (see docs/build-linux-arm64.md)
+scripts/build-linux-arm64.sh
+
 # Managed media toolchain (dev spike on Linux aarch64)
 cargo run -p party-toolchain --bin party-toolchain -- \
   --root .party-player/toolchain --manifest manifests/dev-linux-aarch64.json install yt-dlp
