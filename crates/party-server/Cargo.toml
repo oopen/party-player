@@ -1,0 +1,30 @@
+[package]
+name = "party-server"
+description = "Embedded guest web server for party-player: HTTP/WS, invite QR sessions and mDNS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+party-core = { path = "../party-core" }
+party-node = { path = "../party-node" }
+axum.workspace = true
+mdns-sd.workspace = true
+qrcode.workspace = true
+getrandom.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite.workspace = true
+ureq.workspace = true
+
+[lints]
+workspace = true
