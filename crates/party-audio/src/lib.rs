@@ -1,17 +1,30 @@
 //! `party-audio` — playback primitives for party-player.
 //!
 //! - [`fade`] contains pure, backend-independent fade envelopes (tested offline).
+//! - [`opus`] contains pure-Rust WebM/Ogg Opus decoding (Symphonia demux + `opus-decoder`).
+//! - [`automation`] contains pure Auto-DJ transition scheduling and biquad DSP (offline-testable).
 //! - [`playback`] (feature `rodio`) contains the cpal/rodio output backend used by the Master.
 //!
-//! Keeping fade math here rather than inside the backend lets the future Android (AAudio) and
-//! desktop engines share identical envelopes.
+//! Keeping fade, decode and automation logic here rather than inside the backend lets the future
+//! Android (AAudio) and desktop engines share identical envelopes, decoders and filters.
 
+pub mod automation;
 pub mod fade;
+pub mod opus;
 
 #[cfg(feature = "rodio")]
 pub mod playback;
 
+pub use automation::{
+    BassSwapSchedule, Deck, DeckProcessor, FilterSweepSchedule, TransitionAutomation,
+    render_transition_pcm,
+};
 pub use fade::{FadeCurve, FadeEnvelope};
+pub use opus::{
+    DecodedOpusPcm, EBML_MAGIC, OGG_MAGIC, OPUS_SAMPLE_RATE_HZ, OpusDecodeError, OpusFileDecoder,
+    decode_opus_file, has_opus_container_magic,
+};
+pub use party_core::{TransitionDecision, TransitionEffect, TransitionStyle};
 
 #[cfg(feature = "rodio")]
-pub use playback::{AudioError, AudioPlayer, PlaybackStatus};
+pub use playback::{AudioError, AudioPlayer, PlaybackStatus, TransitionPhase, TransitionStatus};

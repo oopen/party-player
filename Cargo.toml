@@ -41,6 +41,9 @@ qrcode = { version = "0.15.0", default-features = false, features = ["std", "svg
 getrandom = "0.4.4"
 futures-util = "0.3.34"
 tokio-tungstenite = "0.30.0"
+symphonia = { version = "=0.6.1", default-features = false, features = ["mkv", "ogg"] }
+opus-decoder = "=0.1.1"
+biquad = "=0.6.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
