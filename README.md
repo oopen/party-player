@@ -5,12 +5,15 @@ plays music through the speakers and serves a lightweight **guest web app** over
 local network or through an optional OpenTunnel route. Guests join by scanning a QR code,
 search music, propose tracks, and vote to skip only the currently playing track.
 
-> Status: **M0 — Foundation complete (W1 passed; hardware/network gates G1–G7 pending) and
-> `001-core-fair-queue` implemented.** Spec Kit governance, architecture docs, M0 gate register
-> and the pure `party-core` domain are in place: fair-turn scheduler, current-track-only skip
-> voting, admission lobby, audit trail and the deterministic Auto-DJ transition director.
-> Media, audio, server and UI crates arrive with their own specs. See
-> [`docs/architecture.md`](docs/architecture.md), [`docs/m0-gates.md`](docs/m0-gates.md) and
+> Status: **M0 foundation (W1 passed; G1/G5 partial evidence; G2–G4, G6–G7 pending),
+> `001-core-fair-queue` implemented and `002-toolchain-manager` implemented (yt-dlp + Deno
+> verified installs; FFmpeg manifest/signing pending).** Spec Kit governance, architecture docs,
+> M0 gate register and the pure `party-core` domain are in place: fair-turn scheduler,
+> current-track-only skip voting, admission lobby, audit trail and the deterministic Auto-DJ
+> transition director. `party-toolchain` downloads pinned artifacts, verifies SHA-256, smoke
+> tests, activates versioned installs, freezes updates during parties and rolls back. Media,
+> audio, server and UI crates arrive with their own specs. See
+> [`docs/architecture.md`](docs/architecture.md), [`docs/m0-gates.md`](docs/m0-gates.md), and
 > `specs/`.
 
 ## Repository layout
@@ -21,7 +24,7 @@ apps/master/          Target: Tauri desktop master app (Host UI + embedded guest
 packages/ui/          Target: shared Svelte components (shadcn-svelte / Bits UI / Tailwind v4)
 packages/protocol/    Target: generated TypeScript contracts + guest client
 crates/party-node/    Target: composition root (headless-capable), recovery, preflight
-crates/party-toolchain/ Target: managed yt-dlp, Deno, FFmpeg toolchain
+crates/party-toolchain/ Managed yt-dlp, Deno, FFmpeg toolchain (pinned manifest, SHA-256, rollback)
 crates/party-media/   Target: search providers, cache, loudness, BeatGrid, prefetch
 crates/party-audio/   Target: dual-deck playback engine, fades, DSP effects, output devices
 crates/party-protocol/ Target: versioned wire schema + generated bindings
@@ -31,8 +34,8 @@ specs/                Spec Kit specifications (English)
 docs/                 Architecture, ADRs, M0 gates
 ```
 
-Only `crates/party-core` exists in M0; the other paths are created by their own Spec Kit
-specifications on separate feature branches.
+Only `crates/party-core` and `crates/party-toolchain` exist so far; the other paths are created
+by their own Spec Kit specifications on separate feature branches.
 
 ## Working agreements
 
@@ -53,6 +56,12 @@ cargo test --workspace
 pnpm install
 pnpm test
 pnpm -r --if-present test   # runs tests in apps/* and packages/* once they exist
+
+# Managed media toolchain (dev spike on Linux aarch64)
+cargo run -p party-toolchain --bin party-toolchain -- \
+  --root .party-player/toolchain --manifest manifests/dev-linux-aarch64.json install yt-dlp
+cargo run -p party-toolchain --bin party-toolchain -- \
+  --root .party-player/toolchain run yt-dlp yt-dlp --version
 ```
 
 M0 verified versions (2026-12-25): Rust 1.100.1, Cargo 1.100.1, Node 26.15.1, pnpm 12.30.1.

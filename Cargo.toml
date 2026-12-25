@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/party-core"]
+members = ["crates/party-core", "crates/party-toolchain"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,6 +15,13 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0.24"
 proptest = "1.12.0"
+sha2 = "0.11.3"
+hex = "0.4.3"
+ureq = "3.6.0"
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+tar = "0.4.47"
+xz2 = "0.1.7"
+tempfile = "3.27.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
