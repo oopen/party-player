@@ -42,6 +42,21 @@ pub enum AuditEvent {
         /// Action performed.
         action: HostOverride,
     },
+    /// A guest requested to join the party.
+    JoinRequested {
+        /// Requesting participant.
+        participant: ParticipantId,
+    },
+    /// A join request was admitted (immediately under an open lobby or by host approval).
+    JoinAdmitted {
+        /// Admitted participant.
+        participant: ParticipantId,
+    },
+    /// A pending join request was rejected by the host.
+    JoinRejected {
+        /// Rejected participant.
+        participant: ParticipantId,
+    },
     /// A proposal entered a participant's pending queue.
     ProposalSubmitted {
         /// Participant who proposed.
@@ -160,5 +175,34 @@ mod tests {
         assert_eq!(log.len(), 3);
         assert_eq!(log.entries()[0], first);
         assert_eq!(log.entries()[2], third);
+    }
+
+    #[test]
+    fn lobby_events_are_recorded_and_serializable() {
+        let mut log = AuditLog::new();
+        let events = [
+            AuditEvent::JoinRequested {
+                participant: ParticipantId::new("alice"),
+            },
+            AuditEvent::JoinAdmitted {
+                participant: ParticipantId::new("alice"),
+            },
+            AuditEvent::JoinRejected {
+                participant: ParticipantId::new("bob"),
+            },
+        ];
+        for event in events {
+            let json = serde_json::to_string(&event).expect("serialize");
+            let back: AuditEvent = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(back, event);
+            log.record(event);
+        }
+        assert_eq!(log.len(), 3);
+        assert!(
+            log.entries()
+                .iter()
+                .enumerate()
+                .all(|(index, entry)| { entry.sequence == index as u64 })
+        );
     }
 }

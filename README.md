@@ -5,16 +5,18 @@ plays music through the speakers and serves a lightweight **guest web app** over
 local network or through an optional OpenTunnel route. Guests join by scanning a QR code,
 search music, propose tracks, and vote to skip only the currently playing track.
 
-> Status: **M0 — Foundation**. The repository foundation, Spec Kit governance, architecture
-> docs, M0 gate register and the `party-core` walking skeleton (fair-turn scheduler, skip
-> voting, audit trail) are in place. Media, audio, server and UI crates arrive with their own
-> specs. See [`docs/architecture.md`](docs/architecture.md), [`docs/m0-gates.md`](docs/m0-gates.md)
-> and `specs/`.
+> Status: **M0 — Foundation complete (W1 passed; hardware/network gates G1–G7 pending) and
+> `001-core-fair-queue` implemented.** Spec Kit governance, architecture docs, M0 gate register
+> and the pure `party-core` domain are in place: fair-turn scheduler, current-track-only skip
+> voting, admission lobby, audit trail and the deterministic Auto-DJ transition director.
+> Media, audio, server and UI crates arrive with their own specs. See
+> [`docs/architecture.md`](docs/architecture.md), [`docs/m0-gates.md`](docs/m0-gates.md) and
+> `specs/`.
 
 ## Repository layout
 
 ```text
-crates/party-core/    M0: domain, fair-turn scheduler, skip motions, audit (I/O-free)
+crates/party-core/    Domain: fair-turn scheduler, skip voting, lobby, audit, Auto-DJ Director (I/O-free)
 apps/master/          Target: Tauri desktop master app (Host UI + embedded guest SPA + kiosk)
 packages/ui/          Target: shared Svelte components (shadcn-svelte / Bits UI / Tailwind v4)
 packages/protocol/    Target: generated TypeScript contracts + guest client

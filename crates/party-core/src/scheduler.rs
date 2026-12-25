@@ -148,10 +148,9 @@ impl FairTurnScheduler {
         };
         self.next_submission_seq += 1;
         self.pending_ids.insert(proposal_id);
-        self.pending
-            .get_mut(participant)
-            .expect("participant checked above")
-            .push_back(proposal.clone());
+        if let Some(queue) = self.pending.get_mut(participant) {
+            queue.push_back(proposal.clone());
+        }
 
         Ok(proposal)
     }
