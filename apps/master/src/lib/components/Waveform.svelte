@@ -48,7 +48,9 @@
 		const ratio = dragRatio ?? progress / 100;
 		return Math.min(100, Math.max(0, Number.isFinite(ratio) ? ratio * 100 : 0));
 	});
-	const heightClass = $derived(size === 'lg' ? 'h-16' : size === 'sm' ? 'h-7' : 'h-10');
+	const heightClass = $derived(
+		size === 'lg' ? 'h-12 sm:h-16' : size === 'sm' ? 'h-7' : 'h-9 sm:h-10'
+	);
 	const showPlaceholder = $derived(loading && !hasPeaks);
 	const showLinearFallback = $derived(!showPlaceholder && !hasPeaks);
 

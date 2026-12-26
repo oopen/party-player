@@ -8,6 +8,7 @@
 		qrSvg: string;
 		usingPublic: boolean;
 		publicAvailable: boolean;
+		embedded?: boolean;
 		onshare: () => void;
 		ontoggle: () => void;
 	}
@@ -18,6 +19,7 @@
 		qrSvg,
 		usingPublic,
 		publicAvailable,
+		embedded = false,
 		onshare,
 		ontoggle
 	}: Props = $props();
@@ -25,7 +27,9 @@
 
 <section
 	aria-label="Invite"
-	class="sticky bottom-0 z-10 mt-auto shrink-0 border-t border-white/[0.07] bg-[#0a0812] p-3"
+	class={embedded
+		? 'rounded-2xl border border-white/[0.07] bg-white/[0.03] p-3'
+		: 'sticky bottom-0 z-10 mt-auto shrink-0 border-t border-white/[0.07] bg-[#0a0812] p-3'}
 >
 	<div class="flex items-center justify-between gap-2">
 		<p class="text-[10px] font-bold tracking-[0.18em] text-white/45 uppercase">Invite</p>

@@ -62,17 +62,22 @@ and presence across desktop, kiosk, TV and guest clients.
 >   and auto-hidden cursor. Accessible from the guest join first screen via **Show TV screen**.
 >   No native Chromecast/DLNA (explicitly out of scope).
 > - **Host console / kiosk:** four theme-grouped workspaces (**Search, Share, Room,
->   Settings**) with Search as home. Search results are visible at the top while a sticky-bottom
->   **Now Playing** dock stays pinned at the bottom of the center column: current artwork as
->   dark-overlaid background (no blur), full-height artwork (~112 px), expanded-size waveform,
+>   Settings**) with Search as home, responsive from desktop (3-column layout) down to phones
+>   (**320 px+**, no horizontal overflow). Search results are visible at the top while a
+>   sticky-bottom **Now Playing** dock stays pinned at the bottom of the center column: current
+>   artwork as dark-overlaid background (no blur), full-height artwork, expanded-size waveform,
 >   times, Play/Pause, **Skip** (the Master voting buttons were removed), volume and expand.
 >   Expanding opens a full Now Playing modal (large artwork, large waveform, transport, Skip and
->   volume). The right column has full-height **Up next / History** tabs: Up next shows queue
->   duration/fairness and a host-only remove button per track; History keeps the current session
->   playback log newest-first with a Replay button that re-adds a track to the queue using the
->   cached audio when available. The left sidebar holds navigation plus a sticky-bottom **Invite**
->   card with a large borderless QR code (no displayed URL), Share/Copy link and Public/LAN
->   toggle. Share keeps runtime Start/Restart/Stop (with confirmations), network status, LAN +
+>   volume). On desktop the right column has full-height **Up next / History** tabs: Up next shows
+>   queue duration/fairness and a host-only remove button per track; History keeps the current
+>   session playback log newest-first with a Replay button that re-adds a track to the queue using
+>   the cached audio when available. On mobile (<1024 px) the layout becomes single-column: the
+>   header wraps the search full-width, a bottom workspace navigation bar replaces the sidebar,
+>   Up next / History open as a keyboard/Escape-dismissible slide-over from the header badge,
+>   and the Invite card appears embedded in **Share** (the desktop sidebar version remains
+>   sticky-bottom with a large borderless QR, no displayed URL, Share/Copy link and Public/LAN
+>   toggle). Tauri's minimum window is 360×480 with safe-area padding and `viewport-fit=cover`.
+>   Share keeps runtime Start/Restart/Stop (with confirmations), network status, LAN +
 >   OpenTunnel TV screen links with QR/copy and the kiosk window; Room consolidates pending
 >   joins, join policy and moderation. UX quick wins: keyboard shortcuts (`Space`, `S`,
 >   `Ctrl/Cmd+K`, `/`, `Esc`, `M`), aria-live announcements, local search history, add/dedupe

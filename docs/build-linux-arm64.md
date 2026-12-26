@@ -41,13 +41,13 @@ Notes:
 
 ## Produced artifacts
 
-003 UX/stability final build (2026-12-26 14:46), copied to `dist/linux-arm64/` (git-ignored):
+003 + 004 responsive build (2026-12-26 15:01), copied to `dist/linux-arm64/` (git-ignored):
 
 | Artifact | Size | Notes |
 |---|---|---|
-| `party-player-master` | 43.8 MiB (45,894,720 B) | ELF 64-bit ARM aarch64 PIE, dynamically linked |
-| `party-player-master_0.1.0_arm64.deb` | 15.9 MiB (16,627,988 B) | Debian/Ubuntu arm64 package |
-| `party-player-master-0.1.0-1.aarch64.rpm` | 15.9 MiB (16,632,754 B) | Fedora/RHEL aarch64 package |
+| `party-player-master` | 43.8 MiB (45,894,520 B) | ELF 64-bit ARM aarch64 PIE, dynamically linked |
+| `party-player-master_0.1.0_arm64.deb` | 15.9 MiB (16,630,752 B) | Debian/Ubuntu arm64 package |
+| `party-player-master-0.1.0-1.aarch64.rpm` | 15.9 MiB (16,635,474 B) | Fedora/RHEL aarch64 package |
 | `SHA256SUMS` | — | Checksums for all three files |
 
 At build time the Tauri release compiled `tauri 2.13.1`, `innertube-rs 0.15.0`,
@@ -56,22 +56,22 @@ At build time the Tauri release compiled `tauri 2.13.1`, `innertube-rs 0.15.0`,
 `opentunnel 0.7.0`, `party-core`, `party-node`, `party-media`, `party-audio`, `party-server` and
 `party-tunnel` for aarch64. `party-toolchain` is no longer linked into the Master app.
 
-Current `SHA256SUMS` — 003 UX/stability final build (2026-12-26: waveform, thumbnails everywhere,
+Current `SHA256SUMS` — 003 + 004 responsive build (2026-12-26: waveform, thumbnails everywhere,
 guest 3-tab app + presence + skip requests, TV links, session reuse, MPRIS, sticky-bottom Now
 Playing dock, Up next/History tabs, unlimited dynamic queue, host queue moderation, borderless
-Invite QR):
+Invite QR, responsive desktop + mobile Master layout):
 
 ```text
-9c9bd36524d7821169988c821935906ddf6ae7bc7855e7f70a469e304396f0dc  party-player-master
-86fb14308f5d67fc29f87d2c8be98572b35c2f792bbdc075c295cc1ad80d0c5f  party-player-master_0.1.0_arm64.deb
-a85e2747dd15763ba4b6e9689267ba7dfd803bca5ec4a99492af941d0e032809  party-player-master-0.1.0-1.aarch64.rpm
+8504ffd0fb1533f072537dce32d07613f2b95e76e8303db40b7e20b591a57811  party-player-master
+c58449d1c86052ee69998de70febc519176e7f90f7c473357e54d19c4f4805cc  party-player-master_0.1.0_arm64.deb
+5118ee675d8333be52e7344ae7a17440707c850c4e98ea54b42ab8f8bca5c358  party-player-master-0.1.0-1.aarch64.rpm
 ```
 
 ## Smoke check
 
 - `./dist/linux-arm64/party-player-master` launched on the host stayed alive with no crash:
-  it auto-started the guest server on an ephemeral `0.0.0.0:<port>` (observed `36213` in the final
-  smoke run).
+  it auto-started the guest server on an ephemeral `0.0.0.0:<port>` (observed `41151` in the
+  responsive-build smoke run).
   - `GET /` -> HTTP 200, `content-type: text/html; charset=utf-8`,
     `cross-origin-resource-policy: same-origin`, 127,957 B; body contains the embedded guest page
     (`join-form`, `/ws`, **Show TV screen**, full-page search, `truncateProposalTitle`,
@@ -264,22 +264,27 @@ On launch the Master app starts the party automatically without any activation s
   progress and duration with waveform/linear fallback, audio state, public/LAN join QR and URL,
   fair up-next queue with played counts, compact room presence, fullscreen toggle and
   auto-hidden cursor.
-- **Host console / kiosk**: desktop console with four theme-grouped workspaces (**Search,
-  Share, Room, Settings**) where Search is home. Center column: scrollable search results with a
-  sticky-bottom Now Playing dock — current artwork backdrop (dark overlay, no blur), full-height
-  larger artwork, expanded-size waveform, times, Play/Pause, **Skip** only, volume popover and
-  expand button; expand opens an accessible modal with large artwork, large waveform,
-  Play/Pause, Skip and volume. Right column: full-height **Up next / History** tabs with queue
-  duration/fairness tooltip, per-track host remove button and replayable history entries. Left
-  sidebar: navigation plus a sticky-bottom Invite card with a large borderless QR (no displayed
-  URL), Share/Copy link and Public/LAN toggle. Share keeps runtime Start/Restart/Stop (with
-  confirmations), network status, LAN/OpenTunnel TV screen links with QR/copy and the kiosk
-  window; Room consolidates pending joins, join policy, presence/Ping and moderation; Settings
-  holds volume, Auto-DJ info, audio diagnostics, activity log and app/version details. Keyboard
-  shortcuts (Space, S, Ctrl/Cmd+K, /, Esc, M), aria-live announcements, local search history,
-  add/dedupe feedback and unified loading/empty/error states are included. Kiosk has artwork
-  backdrop, waveform states, fullscreen and cursor auto-hide; read-only TV/kiosk and toasts
-  remain available.
+- **Host console / kiosk**: responsive desktop + mobile console with four theme-grouped
+  workspaces (**Search, Share, Room, Settings**) where Search is home. Desktop (≥1024 px) keeps
+  the 3-column layout; below 1024 px the top bar wraps search full-width, a bottom workspace nav
+  replaces the sidebar, Up next / History open as a slide-over from the header badge, Invite is
+  embedded in Share, and the sticky-bottom Now Playing dock keeps full-height artwork with
+  wrapping controls and responsive waveform height. Desktop center column: scrollable search
+  results with a sticky-bottom Now Playing dock — current artwork backdrop (dark overlay, no
+  blur), full-height larger artwork, expanded-size waveform, times, Play/Pause, **Skip** only,
+  volume popover and expand button; expand opens an accessible modal with large artwork, large
+  waveform, Play/Pause, Skip and volume. Right column: full-height **Up next / History** tabs
+  with queue duration/fairness tooltip, per-track host remove button and replayable history
+  entries. Left sidebar: navigation plus a sticky-bottom Invite card with a large borderless QR
+  (no displayed URL), Share/Copy link and Public/LAN toggle. Share keeps runtime
+  Start/Restart/Stop (with confirmations), network status, LAN/OpenTunnel TV screen links with
+  QR/copy and the kiosk window; Room consolidates pending joins, join policy, presence/Ping and
+  moderation; Settings holds volume, Auto-DJ info, audio diagnostics, activity log and
+  app/version details. Keyboard shortcuts (Space, S, Ctrl/Cmd+K, /, Esc, M), aria-live
+  announcements, local search history, add/dedupe feedback and unified loading/empty/error
+  states are included. Tauri window minimum is 360×480 with `viewport-fit=cover` and safe-area
+  padding; no horizontal overflow at 320 px. Kiosk has artwork backdrop, waveform states,
+  fullscreen and cursor auto-hide; read-only TV/kiosk and toasts remain available.
 - **System integration**: Linux MPRIS2 via `souvlaki 0.9.3` (pure-Rust `zbus` backend, MIT)
   publishes metadata/artwork, playback status/position/volume and routes play/pause/toggle/
   next/previous/seek/volume to host actions; unavailable D-Bus is non-fatal. The abstraction is
