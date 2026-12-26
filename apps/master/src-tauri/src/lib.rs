@@ -6,13 +6,15 @@
 //! ends or is skipped the next turn starts automatically without blocking on a failed track.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use party_audio::{AudioPlayer, PlaybackStatus};
 use party_core::{JoinPolicy, ParticipantId, VoteOutcome};
 use party_media::{
-    InnertubeProvider, MAX_AUDIO_BYTES, SearchRequest, SoundCloudAnonProvider, normalize_video_id,
+    DownloadProgress, InnertubeProvider, MAX_AUDIO_BYTES, MediaError, SearchRequest,
+    SoundCloudAnonDownload, SoundCloudAnonProvider, cleanup_partial_downloads, normalize_video_id,
 };
 use party_node::{PartyService, PartySnapshot, PlaybackView};
 use party_server::{
@@ -37,6 +39,11 @@ struct AppState {
     runtime: Arc<Mutex<RuntimeState>>,
     controller: Arc<tokio::sync::Mutex<ControllerState>>,
     monitor: Arc<Mutex<MonitorState>>,
+    loading: Arc<Mutex<LoadingState>>,
+    download_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    prefetch_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    prefetch: Arc<Mutex<PrefetchState>>,
+    prefetch_notify: Arc<tokio::sync::Notify>,
     cache_dir: Arc<OnceLock<PathBuf>>,
     app: Arc<OnceLock<tauri::AppHandle>>,
 }
@@ -46,6 +53,21 @@ struct RuntimeState {
     active: bool,
     error: Option<String>,
     generation: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct LoadingState {
+    playback_id: Option<String>,
+    progress: Option<f64>,
+    bytes: u64,
+}
+
+#[derive(Debug, Default)]
+struct PrefetchState {
+    in_flight: Option<(String, String)>,
+    failed: Vec<(String, String)>,
+    bytes: u64,
+    progress: Option<f64>,
 }
 
 #[derive(Debug, Default)]
@@ -69,15 +91,27 @@ struct PlaybackStatusDto {
     path: Option<String>,
     position_secs: Option<f64>,
     volume: f32,
+    preparing: bool,
+    prepare_progress: Option<f64>,
+    prepare_bytes: u64,
 }
 
-fn playback_status_dto(status: PlaybackStatus) -> PlaybackStatusDto {
+fn playback_status(state: &AppState) -> PlaybackStatusDto {
+    let status: PlaybackStatus = state.audio.status();
+    let loading = state
+        .loading
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
     PlaybackStatusDto {
         playing: status.playing,
         paused: status.paused,
         path: status.path,
         position_secs: status.position_secs,
         volume: status.volume,
+        preparing: loading.playback_id.is_some(),
+        prepare_progress: loading.progress,
+        prepare_bytes: loading.bytes,
     }
 }
 
@@ -120,6 +154,11 @@ impl AppState {
             runtime: Arc::new(Mutex::new(RuntimeState::default())),
             controller: Arc::new(tokio::sync::Mutex::new(ControllerState::default())),
             monitor: Arc::new(Mutex::new(MonitorState::default())),
+            loading: Arc::new(Mutex::new(LoadingState::default())),
+            download_cancel: Arc::new(Mutex::new(None)),
+            prefetch_cancel: Arc::new(Mutex::new(None)),
+            prefetch: Arc::new(Mutex::new(PrefetchState::default())),
+            prefetch_notify: Arc::new(tokio::sync::Notify::new()),
             cache_dir: Arc::new(OnceLock::new()),
             app: Arc::new(OnceLock::new()),
         }
@@ -441,6 +480,12 @@ fn start_party_sync(state: &AppState) -> Result<RuntimeStatusDto, String> {
             return Err(error);
         }
     };
+    if let Ok(mut guard) = state.prefetch_cancel.lock() {
+        *guard = None;
+    }
+    if let Ok(mut prefetch) = state.prefetch.lock() {
+        prefetch.failed.clear();
+    }
     {
         let mut runtime = state
             .runtime
@@ -464,6 +509,9 @@ async fn stop_party_inner(state: &AppState) -> Result<RuntimeStatusDto, String> 
         runtime.active = false;
         runtime.error = None;
     }
+    cancel_prefetch(state);
+    cancel_active_download(state);
+    clear_loading(state);
     state.audio.stop_with_fade(0.5);
     {
         let mut controller = state.controller.lock().await;
@@ -491,6 +539,8 @@ fn cleanup_on_exit(state: &AppState) {
         runtime.generation = runtime.generation.wrapping_add(1);
         runtime.active = false;
     }
+    cancel_prefetch(state);
+    cancel_active_download(state);
     state.audio.stop_immediate();
     let _ = state.tunnel.stop();
     let handle = state
@@ -507,13 +557,111 @@ fn cleanup_on_exit(state: &AppState) {
 // Automatic playback controller
 // ---------------------------------------------------------------------------------------------
 
-fn download_youtube_audio(state: &AppState, source_id: &str) -> Result<PathBuf, String> {
-    let video_id = normalize_video_id(source_id).map_err(|error| error.to_string())?;
-    let cache_dir = state
+fn audio_cache_dir(state: &AppState) -> PathBuf {
+    state
         .cache_dir
         .get()
         .cloned()
-        .unwrap_or_else(|| std::env::temp_dir().join("party-player-audio"));
+        .unwrap_or_else(|| std::env::temp_dir().join("party-player-audio"))
+}
+
+fn set_loading_start(state: &AppState, playback_id: &str) {
+    if let Ok(mut loading) = state.loading.lock() {
+        *loading = LoadingState {
+            playback_id: Some(playback_id.to_owned()),
+            progress: None,
+            bytes: 0,
+        };
+    }
+}
+
+fn update_loading_progress(state: &AppState, playback_id: &str, progress: DownloadProgress) {
+    if let Ok(mut loading) = state.loading.lock()
+        && loading.playback_id.as_deref() == Some(playback_id)
+    {
+        loading.bytes = progress.bytes;
+        loading.progress = if progress.segments_total > 0 {
+            Some(
+                (progress.segments_completed as f64 / progress.segments_total as f64)
+                    .clamp(0.0, 1.0),
+            )
+        } else {
+            None
+        };
+    }
+}
+
+fn clear_loading_for(state: &AppState, playback_id: &str) {
+    if let Ok(mut loading) = state.loading.lock()
+        && loading.playback_id.as_deref() == Some(playback_id)
+    {
+        *loading = LoadingState::default();
+    }
+}
+
+fn clear_loading(state: &AppState) {
+    if let Ok(mut loading) = state.loading.lock() {
+        *loading = LoadingState::default();
+    }
+}
+
+fn update_prefetch_progress(state: &AppState, progress: DownloadProgress) {
+    if let Ok(mut prefetch) = state.prefetch.lock()
+        && prefetch.in_flight.is_some()
+    {
+        prefetch.bytes = progress.bytes;
+        prefetch.progress = if progress.segments_total > 0 {
+            Some(
+                (progress.segments_completed as f64 / progress.segments_total as f64)
+                    .clamp(0.0, 1.0),
+            )
+        } else {
+            None
+        };
+    }
+}
+
+fn cancel_active_download(state: &AppState) {
+    if let Ok(mut guard) = state.download_cancel.lock()
+        && let Some(token) = guard.take()
+    {
+        token.store(true, Ordering::SeqCst);
+    }
+}
+
+fn begin_download_token(state: &AppState) -> Arc<AtomicBool> {
+    let token = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = state.download_cancel.lock() {
+        if let Some(previous) = guard.take() {
+            previous.store(true, Ordering::SeqCst);
+        }
+        *guard = Some(Arc::clone(&token));
+    }
+    token
+}
+
+fn cancel_prefetch(state: &AppState) {
+    if let Ok(mut guard) = state.prefetch_cancel.lock()
+        && let Some(token) = guard.take()
+    {
+        token.store(true, Ordering::SeqCst);
+    }
+}
+
+fn begin_prefetch_token(state: &AppState) -> Arc<AtomicBool> {
+    let token = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = state.prefetch_cancel.lock() {
+        if let Some(previous) = guard.take() {
+            previous.store(true, Ordering::SeqCst);
+        }
+        *guard = Some(Arc::clone(&token));
+    }
+    token
+}
+
+fn download_youtube_audio(state: &AppState, source_id: &str) -> Result<PathBuf, String> {
+    let video_id = normalize_video_id(source_id).map_err(|error| error.to_string())?;
+    let cache_dir = audio_cache_dir(state);
     std::fs::create_dir_all(&cache_dir)
         .map_err(|error| format!("cannot create audio cache dir: {error}"))?;
     let provider = innertube_from_slot(&state.innertube)?;
@@ -545,51 +693,159 @@ fn cached_file_usable(path: &std::path::Path) -> bool {
     std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0)
 }
 
+fn cached_audio_usable(state: &AppState, provider: &str, source_id: &str) -> bool {
+    let cache_dir = audio_cache_dir(state);
+    match provider {
+        "youtube" => normalize_video_id(source_id).is_ok_and(|video_id| {
+            cached_file_usable(&cache_dir.join(format!("{video_id}.webm")))
+                || cached_file_usable(&cache_dir.join(format!("{video_id}.m4a")))
+        }),
+        "soundcloud" => party_media::soundcloud_anon::parse_source_id(source_id).is_ok_and(|id| {
+            cached_file_usable(&cache_dir.join(format!("soundcloud-{id}.m4a")))
+                || cached_file_usable(&cache_dir.join(format!("soundcloud-{id}.mp3")))
+        }),
+        _ => false,
+    }
+}
+
+enum ResolveFailure {
+    Cancelled,
+    Failed(String),
+}
+
+fn download_soundcloud_audio(
+    state: &AppState,
+    source_id: &str,
+    cancel: Arc<AtomicBool>,
+    loading_id: Option<&str>,
+    prefetch_progress: bool,
+) -> Result<SoundCloudAnonDownload, ResolveFailure> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(ResolveFailure::Cancelled);
+    }
+    let cache_dir = audio_cache_dir(state);
+    let provider = soundcloud_from_slot(&state.soundcloud).map_err(ResolveFailure::Failed)?;
+    let loading_state = state.clone();
+    let loading_id = loading_id.map(str::to_owned);
+    provider
+        .download_audio_with_progress(source_id, &cache_dir, MAX_AUDIO_BYTES, move |progress| {
+            if cancel.load(Ordering::SeqCst) {
+                return false;
+            }
+            if prefetch_progress {
+                update_prefetch_progress(&loading_state, progress);
+            } else if let Some(target_id) = loading_id.as_deref() {
+                update_loading_progress(&loading_state, target_id, progress);
+            }
+            true
+        })
+        .map_err(|error| match error {
+            MediaError::Cancelled => ResolveFailure::Cancelled,
+            other => ResolveFailure::Failed(format!("audio download failed: {other}")),
+        })
+}
+
 fn resolve_audio_path(
     state: &AppState,
     provider: &str,
     source_id: &str,
-) -> Result<(PathBuf, Option<f64>), String> {
+    cancel: &Arc<AtomicBool>,
+    loading_id: Option<&str>,
+    prefetch_progress: bool,
+) -> Result<(PathBuf, Option<f64>), ResolveFailure> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(ResolveFailure::Cancelled);
+    }
     match provider {
-        "youtube" => download_youtube_audio(state, source_id).map(|path| (path, None)),
+        "youtube" => download_youtube_audio(state, source_id)
+            .map(|path| (path, None))
+            .map_err(ResolveFailure::Failed),
         "soundcloud" => {
-            let cache_dir = state
-                .cache_dir
-                .get()
-                .cloned()
-                .unwrap_or_else(|| std::env::temp_dir().join("party-player-audio"));
-            let provider = soundcloud_from_slot(&state.soundcloud)?;
-            let download = provider
-                .download_audio(source_id, &cache_dir, MAX_AUDIO_BYTES)
-                .map_err(|error| format!("audio download failed: {error}"))?;
+            let download = download_soundcloud_audio(
+                state,
+                source_id,
+                Arc::clone(cancel),
+                loading_id,
+                prefetch_progress,
+            )?;
             Ok((download.path, download.duration_secs))
         }
-        other => Err(format!(
+        other => Err(ResolveFailure::Failed(format!(
             "provider '{other}' has no playable audio source yet"
-        )),
+        ))),
     }
 }
 
-async fn fetch_and_play(state: &AppState, playback: &PlaybackView) -> Result<PlayOutcome, String> {
+async fn fetch_and_play(
+    state: &AppState,
+    playback: &PlaybackView,
+    cancel: Arc<AtomicBool>,
+) -> Result<PlayOutcome, String> {
     if playback.provider != "youtube" && playback.provider != "soundcloud" {
         return Err(format!(
             "provider '{}' has no playable audio source yet",
             playback.provider
         ));
     }
-    if !runtime_active(state) {
+    if !runtime_active(state) || cancel.load(Ordering::SeqCst) {
         return Ok(PlayOutcome::Aborted);
     }
     let provider_name = playback.provider.clone();
     let source_id = playback.source_id.clone();
+    let playback_id = playback.playback_id.as_str().to_owned();
+    let prefetch_key = (provider_name.clone(), source_id.clone());
+    loop {
+        if cancel.load(Ordering::SeqCst)
+            || !runtime_active(state)
+            || !playback_is_current(state, playback.playback_id.as_str())
+        {
+            return Ok(PlayOutcome::Aborted);
+        }
+        let waiting_for_prefetch = state
+            .prefetch
+            .lock()
+            .map(|prefetch| prefetch.in_flight.as_ref() == Some(&prefetch_key))
+            .unwrap_or(false);
+        if !waiting_for_prefetch {
+            break;
+        }
+        if let Ok(prefetch) = state.prefetch.lock()
+            && let Ok(mut loading) = state.loading.lock()
+            && loading.playback_id.as_deref() == Some(playback.playback_id.as_str())
+        {
+            loading.bytes = prefetch.bytes;
+            loading.progress = prefetch.progress;
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(150), state.prefetch_notify.notified())
+            .await;
+    }
+    let provider_name = prefetch_key.0;
+    let source_id = prefetch_key.1;
     let download_state = state.clone();
-    let (path, duration_hint) = tauri::async_runtime::spawn_blocking(move || {
-        resolve_audio_path(&download_state, &provider_name, &source_id)
+    let download_cancel = Arc::clone(&cancel);
+    let download_id = playback_id.clone();
+    let resolved = tauri::async_runtime::spawn_blocking(move || {
+        resolve_audio_path(
+            &download_state,
+            &provider_name,
+            &source_id,
+            &download_cancel,
+            Some(&download_id),
+            false,
+        )
     })
     .await
-    .map_err(|error| format!("playback task failed: {error}"))??;
+    .map_err(|error| format!("playback task failed: {error}"))?;
+    let (path, duration_hint) = match resolved {
+        Ok(resolved) => resolved,
+        Err(ResolveFailure::Cancelled) => return Ok(PlayOutcome::Aborted),
+        Err(ResolveFailure::Failed(error)) => return Err(error),
+    };
 
-    if !runtime_active(state) || !playback_is_current(state, playback.playback_id.as_str()) {
+    if cancel.load(Ordering::SeqCst)
+        || !runtime_active(state)
+        || !playback_is_current(state, playback.playback_id.as_str())
+    {
         return Ok(PlayOutcome::Aborted);
     }
 
@@ -602,7 +858,10 @@ async fn fetch_and_play(state: &AppState, playback: &PlaybackView) -> Result<Pla
     .map_err(|error| format!("playback task failed: {error}"))?;
     play_result.map_err(|error| format!("playback failed: {error}"))?;
 
-    if !runtime_active(state) || !playback_is_current(state, playback.playback_id.as_str()) {
+    if cancel.load(Ordering::SeqCst)
+        || !runtime_active(state)
+        || !playback_is_current(state, playback.playback_id.as_str())
+    {
         state.audio.stop_with_fade(0.3);
         return Ok(PlayOutcome::Aborted);
     }
@@ -645,12 +904,16 @@ fn skip_and_advance(state: &AppState, from_host: bool) -> Result<PartySnapshot, 
     Ok(snapshot)
 }
 
-async fn play_and_record(state: AppState, playback: PlaybackView) {
+async fn play_and_record(state: AppState, playback: PlaybackView, cancel: Arc<AtomicBool>) {
     let id = playback.playback_id.as_str().to_owned();
     let title = playback.title.clone();
-    let outcome = fetch_and_play(&state, &playback).await;
+    let provider = playback.provider.clone();
+    let source_id = playback.source_id.clone();
+    set_loading_start(&state, &id);
+    let outcome = fetch_and_play(&state, &playback, cancel).await;
     match outcome {
         Ok(PlayOutcome::Started) => {
+            clear_loading_for(&state, &id);
             let mut controller = state.controller.lock().await;
             controller.busy = false;
             if controller.handled_playback_id.as_deref() == Some(id.as_str()) {
@@ -658,6 +921,7 @@ async fn play_and_record(state: AppState, playback: PlaybackView) {
             }
         }
         Ok(PlayOutcome::Aborted) => {
+            clear_loading_for(&state, &id);
             let mut controller = state.controller.lock().await;
             controller.busy = false;
             if controller.handled_playback_id.as_deref() == Some(id.as_str()) {
@@ -665,7 +929,10 @@ async fn play_and_record(state: AppState, playback: PlaybackView) {
             }
         }
         Err(error) => {
-            eprintln!("auto-play failed for playback {id}: {error}");
+            clear_loading_for(&state, &id);
+            eprintln!(
+                "auto-play failed for playback {id} (provider={provider}, source_id={source_id}, title={title:?}): {error}"
+            );
             {
                 let mut controller = state.controller.lock().await;
                 controller.busy = false;
@@ -689,13 +956,98 @@ async fn play_and_record(state: AppState, playback: PlaybackView) {
     }
 }
 
+async fn prefetch_loop(state: AppState) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        if !runtime_active(&state) {
+            continue;
+        }
+        let audio = state.audio.status();
+        if !audio.playing || audio.paused {
+            continue;
+        }
+        let next = state
+            .party
+            .lock()
+            .ok()
+            .and_then(|party| party.next_pending_track());
+        let Some((provider, source_id)) = next else {
+            continue;
+        };
+        if provider != "youtube" && provider != "soundcloud" {
+            continue;
+        }
+        let current_source = current_party_snapshot(&state)
+            .ok()
+            .and_then(|snapshot| snapshot.current_playback)
+            .map(|playback| (playback.provider, playback.source_id));
+        if current_source == Some((provider.clone(), source_id.clone())) {
+            continue;
+        }
+        if cached_audio_usable(&state, &provider, &source_id) {
+            continue;
+        }
+        let key = (provider.clone(), source_id.clone());
+        {
+            let Ok(mut prefetch) = state.prefetch.lock() else {
+                continue;
+            };
+            if prefetch.in_flight.is_some() || prefetch.failed.contains(&key) {
+                continue;
+            }
+            prefetch.in_flight = Some(key.clone());
+            prefetch.bytes = 0;
+            prefetch.progress = None;
+        }
+        let token = begin_prefetch_token(&state);
+        let task_state = state.clone();
+        let task_provider = provider.clone();
+        let task_source = source_id.clone();
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            resolve_audio_path(
+                &task_state,
+                &task_provider,
+                &task_source,
+                &token,
+                None,
+                true,
+            )
+        })
+        .await;
+        let failed = match result {
+            Ok(Err(ResolveFailure::Failed(error))) => {
+                eprintln!(
+                    "prefetch failed (provider={}, source_id={}): {error}",
+                    key.0, key.1
+                );
+                true
+            }
+            _ => false,
+        };
+        if let Ok(mut prefetch) = state.prefetch.lock() {
+            if prefetch.in_flight.as_ref() == Some(&key) {
+                prefetch.in_flight = None;
+                prefetch.bytes = 0;
+                prefetch.progress = None;
+            }
+            if failed && !prefetch.failed.contains(&key) {
+                if prefetch.failed.len() >= 32 {
+                    prefetch.failed.remove(0);
+                }
+                prefetch.failed.push(key);
+            }
+        }
+        state.prefetch_notify.notify_waiters();
+    }
+}
+
 async fn controller_tick(state: AppState) {
     if !runtime_active(&state) {
         return;
     }
     enum Step {
         Idle,
-        Play(PlaybackView),
+        Play(PlaybackView, Arc<AtomicBool>),
     }
 
     let step = {
@@ -753,7 +1105,8 @@ async fn controller_tick(state: AppState) {
                     Some(next) => {
                         controller.busy = true;
                         controller.handled_playback_id = Some(next.playback_id.to_string());
-                        Step::Play(next)
+                        let cancel = begin_download_token(&state);
+                        Step::Play(next, cancel)
                     }
                     None => Step::Idle,
                 },
@@ -770,16 +1123,18 @@ async fn controller_tick(state: AppState) {
             }
             controller.busy = true;
             controller.handled_playback_id = Some(playback.playback_id.to_string());
-            Step::Play(playback)
+            let cancel = begin_download_token(&state);
+            Step::Play(playback, cancel)
         } else {
             controller.busy = true;
             controller.handled_playback_id = Some(playback.playback_id.to_string());
-            Step::Play(playback)
+            let cancel = begin_download_token(&state);
+            Step::Play(playback, cancel)
         }
     };
 
     match step {
-        Step::Play(playback) => play_and_record(state, playback).await,
+        Step::Play(playback, cancel) => play_and_record(state, playback, cancel).await,
         Step::Idle => {}
     }
 }
@@ -804,7 +1159,7 @@ async fn monitor_loop(state: AppState) {
             }
         }
 
-        let playback = playback_status_dto(state.audio.status());
+        let playback = playback_status(&state);
         let should_emit_playback = match state.monitor.lock() {
             Ok(mut monitor) => {
                 if monitor.last_playback.as_ref() != Some(&playback) {
@@ -857,7 +1212,7 @@ fn get_snapshot(state: State<'_, AppState>) -> Result<PartySnapshot, String> {
 
 #[tauri::command]
 fn get_playback_status(state: State<'_, AppState>) -> PlaybackStatusDto {
-    playback_status_dto(state.audio.status())
+    playback_status(&state)
 }
 
 #[tauri::command]
@@ -879,18 +1234,20 @@ async fn stop_party(state: State<'_, AppState>) -> Result<RuntimeStatusDto, Stri
 #[tauri::command]
 fn pause_playback(state: State<'_, AppState>) -> PlaybackStatusDto {
     state.audio.pause();
-    playback_status_dto(state.audio.status())
+    playback_status(&state)
 }
 
 #[tauri::command]
 fn resume_playback(state: State<'_, AppState>) -> PlaybackStatusDto {
     state.audio.resume();
-    playback_status_dto(state.audio.status())
+    playback_status(&state)
 }
 
 #[tauri::command]
 async fn skip_current(state: State<'_, AppState>) -> Result<PartySnapshot, String> {
     let state = state.inner().clone();
+    cancel_active_download(&state);
+    clear_loading(&state);
     {
         let mut controller = state.controller.lock().await;
         controller.active_playback_id = None;
@@ -908,7 +1265,7 @@ fn set_playback_volume(
         .audio
         .set_volume(volume)
         .map_err(|error| error.to_string())?;
-    Ok(playback_status_dto(state.audio.status()))
+    Ok(playback_status(&state))
 }
 
 #[tauri::command]
@@ -966,6 +1323,8 @@ async fn kick_participant(
         .as_ref()
         .map(|playback| playback.playback_id.to_string());
     if previous_id != after_id || after_id.is_none() {
+        cancel_active_download(&state);
+        clear_loading(&state);
         state.audio.stop_with_fade(0.8);
         let mut controller = state.controller.lock().await;
         controller.active_playback_id = None;
@@ -1027,6 +1386,10 @@ pub fn run() {
                 .app_cache_dir()
                 .map(|dir| dir.join("audio"))
                 .unwrap_or_else(|_| std::env::temp_dir().join("party-player-audio"));
+            let cleaned = cleanup_partial_downloads(&cache_dir);
+            if cleaned > 0 {
+                eprintln!("removed {cleaned} orphaned partial download(s) from cache");
+            }
             let _ = state.cache_dir.set(cache_dir);
 
             if let Err(error) = start_party_sync(&state) {
@@ -1037,7 +1400,8 @@ pub fn run() {
                 );
             }
             tauri::async_runtime::spawn(monitor_loop(state.clone()));
-            tauri::async_runtime::spawn(controller_loop(state));
+            tauri::async_runtime::spawn(controller_loop(state.clone()));
+            tauri::async_runtime::spawn(prefetch_loop(state));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

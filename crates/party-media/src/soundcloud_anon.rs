@@ -76,6 +76,17 @@ pub struct SoundCloudAnonDownload {
     pub duration_secs: Option<f64>,
 }
 
+/// Progress reported while downloading SoundCloud audio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DownloadProgress {
+    /// Total bytes written so far (including the HLS init segment when present).
+    pub bytes: u64,
+    /// Completed media segments (0 for progressive downloads).
+    pub segments_completed: usize,
+    /// Total media segments when known (0 for progressive downloads).
+    pub segments_total: usize,
+}
+
 /// Parsed HLS media playlist with absolute HTTPS URLs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HlsPlaylist {
@@ -177,6 +188,23 @@ impl SoundCloudAnonProvider {
         cache_dir: &Path,
         max_bytes: u64,
     ) -> Result<SoundCloudAnonDownload, MediaError> {
+        self.download_audio_with_progress(source_id, cache_dir, max_bytes, |_| true)
+    }
+
+    /// Downloads a track with progress reporting and cooperative cancellation.
+    ///
+    /// `on_progress` is called with the bytes written and segment counters. Returning `false`
+    /// cancels the download, removes the temporary file and returns [`MediaError::Cancelled`].
+    pub fn download_audio_with_progress<F>(
+        &self,
+        source_id: &str,
+        cache_dir: &Path,
+        max_bytes: u64,
+        mut on_progress: F,
+    ) -> Result<SoundCloudAnonDownload, MediaError>
+    where
+        F: FnMut(DownloadProgress) -> bool,
+    {
         if cache_dir.as_os_str().is_empty() {
             return Err(MediaError::InvalidConfig(
                 "SoundCloud cache directory is empty".to_owned(),
@@ -211,9 +239,9 @@ impl SoundCloudAnonProvider {
             let playlist = playlist.ok_or_else(|| {
                 MediaError::Upstream("SoundCloud HLS playlist is missing".to_owned())
             })?;
-            download_hls_to_temp(&playlist, &temp_path, max_bytes)
+            download_hls_to_temp(&playlist, &temp_path, max_bytes, &mut on_progress)
         } else {
-            download_progressive_to_temp(&stream.url, &temp_path, max_bytes)
+            download_progressive_to_temp(&stream.url, &temp_path, max_bytes, &mut on_progress)
         };
         let summary = match result {
             Ok(summary) => summary,
@@ -686,19 +714,53 @@ fn fetch_manifest_and_parse(url: &str) -> Result<HlsPlaylist, MediaError> {
     parse_hls_playlist(&text, url)
 }
 
-fn download_hls_to_temp(
+fn download_hls_to_temp<F>(
     playlist: &HlsPlaylist,
     temp_path: &Path,
     max_bytes: u64,
-) -> Result<DownloadSummary, MediaError> {
+    on_progress: &mut F,
+) -> Result<DownloadSummary, MediaError>
+where
+    F: FnMut(DownloadProgress) -> bool,
+{
     let agent = build_http_agent();
     let mut file = File::create(temp_path).map_err(io_error)?;
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
-    if let Some(init) = playlist.init.as_deref() {
-        stream_https_to_file(&agent, init, &mut file, &mut hasher, &mut total, max_bytes)?;
+    let segments_total = playlist.segments.len();
+    if !on_progress(DownloadProgress {
+        bytes: 0,
+        segments_completed: 0,
+        segments_total,
+    }) {
+        return Err(MediaError::Cancelled);
     }
-    for segment in &playlist.segments {
+    if let Some(init) = playlist.init.as_deref() {
+        let mut progress = |bytes: u64| {
+            on_progress(DownloadProgress {
+                bytes,
+                segments_completed: 0,
+                segments_total,
+            })
+        };
+        stream_https_to_file(
+            &agent,
+            init,
+            &mut file,
+            &mut hasher,
+            &mut total,
+            max_bytes,
+            &mut progress,
+        )?;
+    }
+    for (index, segment) in playlist.segments.iter().enumerate() {
+        let mut progress = |bytes: u64| {
+            on_progress(DownloadProgress {
+                bytes,
+                segments_completed: index,
+                segments_total,
+            })
+        };
         stream_https_to_file(
             &agent,
             segment,
@@ -706,7 +768,15 @@ fn download_hls_to_temp(
             &mut hasher,
             &mut total,
             max_bytes,
+            &mut progress,
         )?;
+        if !on_progress(DownloadProgress {
+            bytes: total,
+            segments_completed: index + 1,
+            segments_total,
+        }) {
+            return Err(MediaError::Cancelled);
+        }
     }
     if total == 0 {
         return Err(MediaError::Upstream(
@@ -720,17 +790,36 @@ fn download_hls_to_temp(
     })
 }
 
-fn download_progressive_to_temp(
+fn download_progressive_to_temp<F>(
     url: &str,
     temp_path: &Path,
     max_bytes: u64,
-) -> Result<DownloadSummary, MediaError> {
+    on_progress: &mut F,
+) -> Result<DownloadSummary, MediaError>
+where
+    F: FnMut(DownloadProgress) -> bool,
+{
     validate_https_url(url)?;
     let agent = build_http_agent();
     let mut file = File::create(temp_path).map_err(io_error)?;
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
-    stream_https_to_file(&agent, url, &mut file, &mut hasher, &mut total, max_bytes)?;
+    let mut progress = |bytes: u64| {
+        on_progress(DownloadProgress {
+            bytes,
+            segments_completed: 0,
+            segments_total: 0,
+        })
+    };
+    stream_https_to_file(
+        &agent,
+        url,
+        &mut file,
+        &mut hasher,
+        &mut total,
+        max_bytes,
+        &mut progress,
+    )?;
     if total == 0 {
         return Err(MediaError::Upstream(
             "SoundCloud download returned empty audio".to_owned(),
@@ -750,6 +839,7 @@ fn stream_https_to_file(
     hasher: &mut Sha256,
     total: &mut u64,
     max_bytes: u64,
+    on_progress: &mut dyn FnMut(u64) -> bool,
 ) -> Result<(), MediaError> {
     validate_https_url(url)?;
     let mut response = agent
@@ -763,7 +853,7 @@ fn stream_https_to_file(
             ))
         })?;
     let mut reader = response.body_mut().as_reader();
-    copy_bounded(&mut reader, file, hasher, total, max_bytes)
+    copy_bounded(&mut reader, file, hasher, total, max_bytes, on_progress)
 }
 
 fn copy_bounded<R: Read>(
@@ -772,9 +862,13 @@ fn copy_bounded<R: Read>(
     hasher: &mut Sha256,
     total: &mut u64,
     max_bytes: u64,
+    on_progress: &mut dyn FnMut(u64) -> bool,
 ) -> Result<(), MediaError> {
     let mut buffer = [0_u8; COPY_BUFFER_BYTES];
     loop {
+        if !on_progress(*total) {
+            return Err(MediaError::Cancelled);
+        }
         let read = reader.read(&mut buffer).map_err(|error| {
             MediaError::Transport(format!("SoundCloud media read failed: {error}"))
         })?;
@@ -1125,7 +1219,15 @@ mod tests {
         let mut hasher = Sha256::new();
         let mut total = 0;
         let mut body = std::io::Cursor::new(b"0123456789".to_vec());
-        copy_bounded(&mut body, &mut file, &mut hasher, &mut total, 100).expect("copy");
+        copy_bounded(
+            &mut body,
+            &mut file,
+            &mut hasher,
+            &mut total,
+            100,
+            &mut |_| true,
+        )
+        .expect("copy");
         assert_eq!(total, 10);
         assert_eq!(
             hex::encode(hasher.finalize()),
@@ -1136,9 +1238,34 @@ mod tests {
         let mut hasher = Sha256::new();
         let mut total = 0;
         let mut body = std::io::Cursor::new(b"0123456789".to_vec());
-        let error = copy_bounded(&mut body, &mut file, &mut hasher, &mut total, 4).unwrap_err();
+        let error = copy_bounded(
+            &mut body,
+            &mut file,
+            &mut hasher,
+            &mut total,
+            4,
+            &mut |_| true,
+        )
+        .unwrap_err();
         assert!(matches!(error, MediaError::Upstream(_)));
         assert!(total > 4);
+
+        // Returning false from the progress callback cancels the copy.
+        let mut file = File::create(&path).expect("create");
+        let mut hasher = Sha256::new();
+        let mut total = 0;
+        let mut body = std::io::Cursor::new(b"0123456789".to_vec());
+        let error = copy_bounded(
+            &mut body,
+            &mut file,
+            &mut hasher,
+            &mut total,
+            100,
+            &mut |_| false,
+        )
+        .unwrap_err();
+        assert!(matches!(error, MediaError::Cancelled));
+        assert_eq!(total, 0);
     }
 
     #[test]

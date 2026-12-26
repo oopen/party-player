@@ -39,9 +39,9 @@ Copied to `dist/linux-arm64/` (git-ignored):
 
 | Artifact | Size | Notes |
 |---|---|---|
-| `party-player-master` | 39.0 MiB (40,918,736 B) | ELF 64-bit ARM aarch64 PIE, dynamically linked |
-| `party-player-master_0.1.0_arm64.deb` | 14.2 MiB (14,919,936 B) | Debian/Ubuntu arm64 package |
-| `party-player-master-0.1.0-1.aarch64.rpm` | 14.2 MiB (14,925,038 B) | Fedora/RHEL aarch64 package |
+| `party-player-master` | 39.2 MiB (41,098,440 B) | ELF 64-bit ARM aarch64 PIE, dynamically linked |
+| `party-player-master_0.1.0_arm64.deb` | 14.3 MiB (14,983,458 B) | Debian/Ubuntu arm64 package |
+| `party-player-master-0.1.0-1.aarch64.rpm` | 14.3 MiB (14,988,395 B) | Fedora/RHEL aarch64 package |
 | `SHA256SUMS` | — | Checksums for all three files |
 
 At build time the Tauri release compiled `tauri 2.13.1`, `innertube-rs 0.15.0`,
@@ -53,27 +53,32 @@ is no longer linked into the Master app.
 Current `SHA256SUMS` (2026-12-26, zero-option runtime + auto-play + redesign + SoundCloud):
 
 ```text
-f39bc11cb4612e8d148b01183994eb05268b7c37a9d0306aadaaf946cc493a12  party-player-master
-afe4e119eb52103e11bd3a3b826c0ccbb76486193db9ba87e962185a96607047  party-player-master_0.1.0_arm64.deb
-70819424c7da5626b38f66c374042967c0fabe08617542de0483cf1ea9ba7f09  party-player-master-0.1.0-1.aarch64.rpm
+a54fbf31e8553c42ef9e7861472b3b7bce9c74b4e0a7011ac52e60b73b0c1caf  party-player-master
+7ccd62524c3a6589c7e8bb62161deb5f8451e1de50b55e44d1ec3d1da5441c18  party-player-master_0.1.0_arm64.deb
+6ff9ee88d106858d99eba3e6057dc598ee2dc2eb147d6be361a1b3f1171fd2e6  party-player-master-0.1.0-1.aarch64.rpm
 ```
 
 ## Smoke check
 
-- `./dist/linux-arm64/party-player-master` launched on the host stayed alive for 11 s with no
-  stderr output. It auto-started the guest server on `0.0.0.0:39645`: `GET /` returned HTTP 200
-  with the embedded guest page (`<title>Party Player</title>`), and unauthenticated
+- `./dist/linux-arm64/party-player-master` launched on the host stayed alive for 8 s with no
+  stderr output. It auto-started the guest server on `0.0.0.0:37495`: `GET /` returned HTTP 200
+  with the embedded guest page (`<title>Party Player</title>`), the page contains
+  `Search music` and no longer contains `Or add manually`, and unauthenticated
   `POST /api/search` returned HTTP 401 as expected.
+- Startup cache cleanup verified with a dummy `.smoke-test.part` in the audio cache: stderr
+  logged `removed 1 orphaned partial download(s) from cache` and the file was gone.
 - Real OpenTunnel roundtrip on the host: `TunnelManager::new(OpenTunnelProvider::new())` opened
-  `https://6b7a8e536e09db32.e4po6jub4vpj.opentunnel.xyz` to a loopback HTTP server; `curl` of
-  the public URL reached the local server on the first attempt (`hello-tunnel`) and
-  `TunnelManager::stop()` cleaned up the route.
-- Live provider probes: `innertube_live` downloaded Opus/WebM itag 251 (5,216,064 bytes,
-  SHA-256 `f8093d5e...c0518c3b8`) and AAC/M4A itag 140 (5,186,748 bytes); `soundcloud_anon_live`
-  searched, resolved, downloaded and cached a SoundCloud HLS fMP4/AAC track
-  (3,005,996 bytes, SHA-256 `cec29597...a4da42c3b`).
-- `cargo test --workspace`: **286 passed, 0 failed, 3 ignored** (offline workspace tests).
-  `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+  a public `https://…opentunnel.xyz` route to a loopback HTTP server; `curl` reached the local
+  server on the first attempt (`hello-tunnel`) and `TunnelManager::stop()` cleaned up the route.
+- Live provider probes (run sequentially): `innertube_live` downloaded Opus/WebM itag 251
+  (5,216,064 bytes, SHA-256 `f8093d5e...c0518c3b8`) and AAC/M4A itag 140 (5,186,748 bytes);
+  `innertube_matrix_live` downloaded 8/8 diverse official music videos; the ignored
+  `live_alternate_clients` probe downloaded via the VISIONOS fallback client; `soundcloud_anon_live`
+  searched, resolved, downloaded with segment progress, reused cache, and cancelled a download
+  with `MediaError::Cancelled` leaving no partial file.
+- `cargo test --workspace`: **288 passed, 0 failed, 5 ignored** (offline workspace tests;
+  ignored tests are the live provider probes). `cargo clippy --workspace --all-targets -- -D warnings`:
+  clean; Tauri crate `cargo clippy --all-targets -- -D warnings`: clean.
 - Frontend: `pnpm --dir apps/master check` (0 errors, 0 warnings) and
   `pnpm --dir apps/master build` (adapter-static SPA written to `apps/master/build`).
 
@@ -93,10 +98,23 @@ On launch the Master app starts the party automatically without any activation s
   downloads are discarded if the track changed.
 - **YouTube with session downloads**: search, stream resolution, and audio download/playback
   use the in-process `innertube-rs 0.15.0` session HTTP client (the cause of the old HTTP 403
-  was downloading with a separate HTTP client). Downloads are streamed with `Range`, size-capped,
-  SHA-256 hashed, atomic, retried once with a refreshed URL on 403, trying Opus/WebM (itag 251)
-  first then AAC/M4A. Live probe downloaded both (itag 251: 5,216,064 bytes; itag 140:
-  5,186,748 bytes).
+  was downloading with a separate HTTP client). Downloads are streamed size-capped, SHA-256
+  hashed and atomic, trying Opus/WebM (itag 251) first then AAC/M4A. On HTTP 403 the downloader
+  retries the default client (3 attempts with a short backoff and fresh URL), tries the legacy
+  YouTube.js range-query/stream-header request style, then falls back across `VISIONOS`,
+  `ANDROID_VR` and `iOS` clients with their matching media User-Agent and top audio formats.
+  Failures log a bounded diagnostic with provider, source id, title, client/itag and status.
+- **Manual entries removed from guest queue**: the guest page no longer exposes an "add
+  manually" form and the server rejects any proposal without a `source_id`, so unplayable
+  `manual` items can no longer enter the party queue.
+- **SoundCloud cancellation, progress and prefetch**: HLS downloads report segment progress via
+  `download_audio_with_progress`, support cooperative cancellation (skip, stop, kick, track
+  change) with temporary `.part` cleanup, and orphaned `.part` files are removed from the cache
+  at startup. While a track plays, the oldest pending proposal is prefetched; if it becomes
+  current while prefetch is still running, playback waits for that prefetch instead of
+  downloading twice. The UI shows `Preparing… N%` (or downloaded MB) while preparing.
+- **Audio output**: rodio sinks disable the `Dropping DeviceSink` log message via
+  `.log_on_drop(false)`.
 - **Default SoundCloud without authentication**: the `SoundCloudAnonProvider` is backed by
   [`rsoundcloud`](https://github.com/barthofu/rsoundcloud) 0.2.6 (MIT, internal v2 API, public
   web client id discovered automatically). It searches tracks and downloads unencrypted HLS

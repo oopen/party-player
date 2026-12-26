@@ -263,6 +263,27 @@ impl PartyService {
             .map(|playback| &playback.proposal)
     }
 
+    /// Returns the `(provider, source_id)` of the oldest pending proposal, used to prefetch the
+    /// next track while the current one is playing.
+    ///
+    /// This is a best-effort hint: fairness order may pick another participant first, and the
+    /// cached file is simply reused when that track eventually reaches playback.
+    #[must_use]
+    pub fn next_pending_track(&self) -> Option<(String, String)> {
+        self.lobby
+            .approved_members()
+            .into_iter()
+            .filter_map(|request| self.scheduler.pending_for(&request.participant))
+            .flatten()
+            .min_by_key(|proposal| proposal.submitted_seq)
+            .map(|proposal| {
+                (
+                    proposal.track.provider.clone(),
+                    proposal.track.source_id.clone(),
+                )
+            })
+    }
+
     fn display_name_taken(&self, candidate: &str) -> bool {
         let lowered = candidate.to_lowercase();
         self.lobby
@@ -1019,6 +1040,29 @@ mod tests {
             service.host_skip_current().unwrap_err(),
             ServiceError::NoCurrentPlayback
         ));
+    }
+
+    #[test]
+    fn next_pending_track_returns_oldest_pending_source() {
+        let mut service = PartyService::new("Prefetch Party");
+        assert_eq!(service.next_pending_track(), None);
+        let alice = service.request_join("Alice").expect("join").participant;
+        let bob = service.request_join("Bob").expect("join").participant;
+        service
+            .submit_external_proposal(&alice, "First", "youtube", "video-a")
+            .expect("proposal");
+        service
+            .submit_external_proposal(&bob, "Second", "soundcloud", "12345")
+            .expect("proposal");
+        assert_eq!(
+            service.next_pending_track(),
+            Some(("youtube".to_owned(), "video-a".to_owned()))
+        );
+        service.auto_advance().expect("advance");
+        assert_eq!(
+            service.next_pending_track(),
+            Some(("soundcloud".to_owned(), "12345".to_owned()))
+        );
     }
 
     #[test]

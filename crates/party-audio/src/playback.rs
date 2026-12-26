@@ -652,8 +652,9 @@ impl AudioPlayer {
         }
 
         let source = open_raw_source(path)?;
-        let sink = DeviceSinkBuilder::open_default_sink()
+        let mut sink = DeviceSinkBuilder::open_default_sink()
             .map_err(|error| AudioError::OutputUnavailable(error.to_string()))?;
+        sink.log_on_drop(false);
         let player = Player::connect_new(sink.mixer());
 
         player.set_volume(volume);
@@ -726,8 +727,9 @@ impl AudioPlayer {
         let outgoing_source = TransitionDeckSource::new(outgoing_raw, Deck::Outgoing, &automation);
         let incoming_source = TransitionDeckSource::new(incoming_raw, Deck::Incoming, &automation);
 
-        let sink = DeviceSinkBuilder::open_default_sink()
+        let mut sink = DeviceSinkBuilder::open_default_sink()
             .map_err(|error| AudioError::OutputUnavailable(error.to_string()))?;
+        sink.log_on_drop(false);
         let outgoing_player = Arc::new(Player::connect_new(sink.mixer()));
         let incoming_player = Arc::new(Player::connect_new(sink.mixer()));
         outgoing_player.set_volume(volume);

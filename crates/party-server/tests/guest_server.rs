@@ -380,8 +380,8 @@ fn guest_page_is_embedded_self_contained_and_hardened() {
         assert!(body.contains("id=\"join-form\""));
         assert!(body.contains("id=\"search-form\""));
         assert!(body.contains("id=\"search-results\""));
-        assert!(body.contains("id=\"propose-form\""));
-        assert!(body.contains("Or add manually"));
+        assert!(!body.contains("id=\"propose-form\""));
+        assert!(!body.contains("Or add manually"));
         assert!(body.contains("id=\"skip-card\""));
         assert!(body.contains("1500"));
         assert!(
@@ -574,7 +574,11 @@ async fn websocket_join_approval_proposal_and_skip_votes() {
     // Pending guests cannot propose yet.
     send_json(
         &mut stream,
-        json!({ "type": "submit_proposal", "title": "Too early" }),
+        json!({
+            "type": "submit_proposal",
+            "title": "Too early",
+            "source_id": "A2VpR8HahKc"
+        }),
     )
     .await;
     let error = expect_error(&mut stream).await;
@@ -601,10 +605,14 @@ async fn websocket_join_approval_proposal_and_skip_votes() {
         serde_json::from_value(json_body(&mut state_response)).expect("snapshot");
     assert_eq!(state_snapshot.members.len(), 1);
 
-    // Submit a manual proposal -> snapshot with the pending proposal.
+    // Submit a YouTube proposal -> snapshot with the pending proposal.
     send_json(
         &mut stream,
-        json!({ "type": "submit_proposal", "title": "Daft Punk - One More Time" }),
+        json!({
+            "type": "submit_proposal",
+            "title": "Daft Punk - One More Time",
+            "source_id": "A2VpR8HahKc"
+        }),
     )
     .await;
     let proposed = expect_snapshot(&mut stream).await;
@@ -717,7 +725,11 @@ async fn websocket_broadcasts_to_concurrent_clients() {
     // Alice proposes; Bob receives the broadcast even though he did not act.
     send_json(
         &mut alice,
-        json!({ "type": "submit_proposal", "title": "Alice's track" }),
+        json!({
+            "type": "submit_proposal",
+            "title": "Alice's track",
+            "source_id": "A2VpR8HahKc"
+        }),
     )
     .await;
     let alice_view = expect_snapshot(&mut alice).await;
@@ -1382,57 +1394,24 @@ async fn websocket_external_proposal_queues_soundcloud_source() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn websocket_manual_proposal_fallback_still_works() {
+async fn websocket_manual_proposal_without_source_is_rejected() {
     let server = TestServer::start();
     let cookie = server.create_session();
     let mut stream = connect_ws(server.port(), &cookie).await;
     expect_snapshot(&mut stream).await;
     join_and_approve(&server, &mut stream, "Alice").await;
 
-    send_json(
-        &mut stream,
+    for message in [
         json!({ "type": "submit_proposal", "title": "Manual One" }),
-    )
-    .await;
-    let proposed = expect_snapshot(&mut stream).await;
-    assert_eq!(proposed.pending_proposals.len(), 1);
-    assert_eq!(proposed.pending_proposals[0].title, "Manual One");
-
-    // An empty/whitespace source_id falls back to a manual proposal too.
-    send_json(
-        &mut stream,
         json!({ "type": "submit_proposal", "title": "Manual Two", "source_id": "   " }),
-    )
-    .await;
-    let proposed = expect_snapshot(&mut stream).await;
-    assert_eq!(proposed.pending_proposals.len(), 2);
-    assert_eq!(proposed.pending_proposals[1].title, "Manual Two");
-
-    {
-        let mut party = server.party.lock().expect("party");
-        party.start_next_round().expect("round");
-        party.next_turn().expect("turn").expect("turn exists");
+        json!({ "type": "submit_proposal", "title": "Manual Three", "provider": "youtube" }),
+    ] {
+        send_json(&mut stream, message).await;
+        assert_eq!(expect_error(&mut stream).await, "source_id is required");
     }
-    server.handle().notify_state_changed();
-    let first = expect_snapshot(&mut stream).await;
-    let playback = first.current_playback.expect("playback");
-    assert_eq!(playback.title, "Manual One");
-    assert_eq!(playback.provider, "manual");
-    assert_eq!(playback.source_id, "Manual One");
-
-    {
-        let mut party = server.party.lock().expect("party");
-        // One participant gets one turn per round; exhausting the round closes it.
-        assert!(party.next_turn().expect("close round").is_none());
-        party.start_next_round().expect("second round");
-        party.next_turn().expect("turn").expect("second turn");
-    }
-    server.handle().notify_state_changed();
-    let second = expect_snapshot(&mut stream).await;
-    let playback = second.current_playback.expect("playback");
-    assert_eq!(playback.title, "Manual Two");
-    assert_eq!(playback.provider, "manual");
-    assert_eq!(playback.source_id, "Manual Two");
+    let snapshot = server.party.lock().expect("party").snapshot();
+    assert!(snapshot.pending_proposals.is_empty());
+    assert!(snapshot.current_playback.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1484,6 +1463,10 @@ async fn websocket_external_proposal_validates_title_and_source_id() {
                 "source_id": "A2VpR8HahKc"
             }),
             "unsupported media provider",
+        ),
+        (
+            json!({ "type": "submit_proposal", "title": "No source" }),
+            "source_id is required",
         ),
         (json!({ "type": "submit_proposal" }), "title is required"),
     ];

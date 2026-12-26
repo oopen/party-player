@@ -53,6 +53,10 @@ pub enum MediaError {
     /// An upstream command or service reported a failure.
     #[error("upstream error: {0}")]
     Upstream(String),
+
+    /// The operation was cancelled by the caller (for example a skipped track download).
+    #[error("operation cancelled")]
+    Cancelled,
 }
 
 /// A provider-agnostic search request.

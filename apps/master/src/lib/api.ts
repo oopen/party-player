@@ -77,6 +77,12 @@ export interface PlaybackStatus {
 	position_secs: number | null;
 	/** Output volume, normalized `0.0..=1.0`. */
 	volume: number;
+	/** True while the current track is being resolved/downloaded before playback starts. */
+	preparing?: boolean;
+	/** Download progress fraction `0.0..=1.0` when known (HLS segments). */
+	prepare_progress?: number | null;
+	/** Bytes downloaded so far while preparing. */
+	prepare_bytes?: number;
 }
 
 export interface GuestServerInfo {

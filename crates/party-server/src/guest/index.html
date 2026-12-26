@@ -500,7 +500,6 @@
     pointer-events: none;
   }
   .search-field input { height: 52px; padding: 0 14px 0 42px; border-radius: 16px; }
-  .manual-form .search-field input { padding-left: 16px; }
   .btn-search { min-height: 52px; padding: 0 20px; border-radius: 16px; font-size: 0.92rem; flex-shrink: 0; }
   .btn-search.is-busy { opacity: 0.7; }
   .search-status { margin-top: 10px; font-size: 0.84rem; line-height: 1.4; color: var(--muted); overflow-wrap: anywhere; }
@@ -647,27 +646,6 @@
     font-size: 0.69rem;
     font-weight: 800;
   }
-
-  .manual-card { padding: 0; overflow: hidden; }
-  .manual-card summary {
-    list-style: none;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 15px 18px;
-    font-size: 0.86rem;
-    font-weight: 650;
-    color: var(--muted);
-    cursor: pointer;
-    user-select: none;
-    touch-action: manipulation;
-  }
-  .manual-card summary::-webkit-details-marker { display: none; }
-  .manual-card summary::after { content: "+"; font-size: 1.15rem; font-weight: 500; line-height: 1; color: var(--faint); }
-  .manual-card[open] summary::after { content: "\2013"; }
-  .manual-body { padding: 0 18px 18px; }
-  .manual-body .muted { margin-top: 0; }
 
   .foot {
     display: flex;
@@ -863,19 +841,6 @@
       <p id="members-empty" class="empty">No approved members yet.</p>
     </section>
 
-    <details id="manual-card" class="card manual-card">
-      <summary>Or add manually</summary>
-      <div class="manual-body">
-        <p class="muted">No match in search? Enter a track title and the host can still queue it.</p>
-        <form id="propose-form" class="search-form manual-form" autocomplete="off" novalidate>
-          <label for="proposal-title" class="brand-label" hidden>Track title</label>
-          <div class="search-field">
-            <input id="proposal-title" name="title" type="text" maxlength="120" placeholder="Artist - Track" enterkeyhint="send" autocomplete="off" required>
-          </div>
-          <button type="submit" class="btn btn-secondary btn-search">Add</button>
-        </form>
-      </div>
-    </details>
   </div>
 
   <footer class="foot">
@@ -953,9 +918,7 @@
     queueList: document.getElementById('queue-list'),
     membersCount: document.getElementById('members-count'),
     membersEmpty: document.getElementById('members-empty'),
-    membersList: document.getElementById('members-list'),
-    proposeForm: document.getElementById('propose-form'),
-    proposalTitle: document.getElementById('proposal-title')
+    membersList: document.getElementById('members-list')
   };
 
   var state = {
@@ -1923,7 +1886,7 @@
       if (!response.ok) {
         var message = data && typeof data.error === 'string' && data.error
           ? data.error
-          : 'Search failed. Try again or add the track manually.';
+          : 'Search failed. Try again in a moment.';
         setSearchStatus(message, true);
         return;
       }
@@ -1983,18 +1946,6 @@
   });
 
   el.searchForm.addEventListener('submit', runSearch);
-
-  el.proposeForm.addEventListener('submit', function (event) {
-    event.preventDefault();
-    var title = el.proposalTitle.value.trim();
-    if (!title) {
-      showError('Enter a track title first.');
-      return;
-    }
-    if (sendMessage({ type: 'submit_proposal', title: title })) {
-      el.proposalTitle.value = '';
-    }
-  });
 
   function castVote(choice) {
     if (!state.snapshot || !state.snapshot.skip || !state.snapshot.skip.open) {

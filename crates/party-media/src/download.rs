@@ -18,6 +18,31 @@ pub const MAX_AUDIO_BYTES: u64 = 256 * 1024 * 1024;
 
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
 
+/// Removes orphaned partial download files (`*.part`) left in `dir` by an interrupted process.
+///
+/// Only regular files directly inside `dir` whose name ends with `.part` are removed. Errors are
+/// ignored so startup cleanup never blocks the app. Returns the number of files removed.
+pub fn cleanup_partial_downloads(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_partial = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".part"));
+        if !is_partial {
+            continue;
+        }
+        if path.is_file() && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Result of a completed audio download.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DownloadSummary {
@@ -268,6 +293,25 @@ mod tests {
     fn rejects_empty_destination() {
         let error = download_to_file("https://example.com/a", Path::new(""), 10).unwrap_err();
         assert!(matches!(error, MediaError::InvalidConfig(_)));
+    }
+
+    #[test]
+    fn cleanup_partial_downloads_removes_only_part_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let part_a = dir.path().join(".audio-1.part");
+        let part_b = dir.path().join(".soundcloud-2.part");
+        let keep = dir.path().join("track.m4a");
+        let keep_part_name = dir.path().join("part.txt");
+        std::fs::write(&part_a, b"partial").unwrap();
+        std::fs::write(&part_b, b"partial").unwrap();
+        std::fs::write(&keep, b"complete").unwrap();
+        std::fs::write(&keep_part_name, b"keep").unwrap();
+        assert_eq!(cleanup_partial_downloads(dir.path()), 2);
+        assert!(!part_a.exists());
+        assert!(!part_b.exists());
+        assert!(keep.exists());
+        assert!(keep_part_name.exists());
+        assert_eq!(cleanup_partial_downloads(&dir.path().join("missing")), 0);
     }
 
     #[test]
