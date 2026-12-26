@@ -40,7 +40,12 @@ impl TestServer {
         bind_addr: IpAddr,
         search: Option<Arc<dyn GuestSearchProvider>>,
     ) -> Self {
-        let party = Arc::new(Mutex::new(PartyService::new("Test Party")));
+        // These guest-server tests exercise the host-approval lobby flow explicitly; the service
+        // default is an open lobby.
+        let party = Arc::new(Mutex::new(PartyService::new_with_policy(
+            "Test Party",
+            party_core::JoinPolicy::ApprovalRequired,
+        )));
         let config = GuestServerConfig {
             bind_addr,
             port: 0,

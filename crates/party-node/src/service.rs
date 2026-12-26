@@ -3,10 +3,10 @@
 use std::collections::BTreeMap;
 
 use party_core::{
-    AuditEntry, AuditEvent, AuditLog, CoreError, DEFAULT_MAX_PENDING_PER_PARTICIPANT,
-    FairTurnScheduler, GraceWindow, HostOverride, JoinOutcome, JoinPolicy, JoinRequest, Lobby,
-    LobbyError, MAX_DISPLAY_NAME_CHARS, ParticipantId, PlaybackId, Proposal, ProposalId, Round,
-    SkipMotion, SkipVoteChoice, TrackRef, Turn, VoteError, VoteOutcome,
+    AuditEntry, AuditEvent, AuditLog, CoreError, FairTurnScheduler, GraceWindow, HostOverride,
+    JoinOutcome, JoinPolicy, JoinRequest, Lobby, LobbyError, MAX_DISPLAY_NAME_CHARS, ParticipantId,
+    PlaybackId, Proposal, ProposalId, Round, SkipMotion, SkipVoteChoice, TrackRef, Turn, VoteError,
+    VoteOutcome,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -191,9 +191,19 @@ pub struct PartyService {
 }
 
 impl PartyService {
-    /// Creates a new party with an empty queue and an approval-required lobby.
+    /// Creates a new party with an empty queue and an open lobby.
+    ///
+    /// Under the default [`JoinPolicy::Open`] lobby, guests are admitted immediately and can
+    /// submit proposals without waiting for host approval. Use
+    /// [`PartyService::new_with_policy`] to start in approval-required or closed mode.
     #[must_use]
     pub fn new(party_name: impl Into<String>) -> Self {
+        Self::new_with_policy(party_name, JoinPolicy::Open)
+    }
+
+    /// Creates a new party with an empty queue and the given lobby admission policy.
+    #[must_use]
+    pub fn new_with_policy(party_name: impl Into<String>, policy: JoinPolicy) -> Self {
         let name = party_name.into();
         let trimmed = name.trim();
         let party_name = if trimmed.is_empty() {
@@ -201,15 +211,10 @@ impl PartyService {
         } else {
             trimmed.to_owned()
         };
-        let scheduler = FairTurnScheduler::new(
-            std::iter::empty::<ParticipantId>(),
-            DEFAULT_MAX_PENDING_PER_PARTICIPANT,
-        )
-        .expect("default pending cap is valid");
         Self {
             party_name,
-            lobby: Lobby::default(),
-            scheduler,
+            lobby: Lobby::new(policy),
+            scheduler: FairTurnScheduler::default(),
             display_names: BTreeMap::new(),
             proposal_titles: BTreeMap::new(),
             audit: AuditLog::new(),
@@ -399,28 +404,81 @@ impl PartyService {
         Ok(self.scheduler.start_next_round()?)
     }
 
+    /// Expires any skip motion still attached to the current playback.
+    ///
+    /// An open motion is expired and audited; an already resolved motion is simply dropped.
+    fn expire_skip_motion(&mut self) {
+        if let Some(mut motion) = self.skip.take() {
+            let playback = motion.playback_id().clone();
+            let was_open = motion.is_open();
+            let _ = motion.expire();
+            if was_open {
+                self.audit.record(AuditEvent::MotionExpired { playback });
+            }
+        }
+    }
+
+    /// Makes a granted turn the current playback with a fresh playback identifier.
+    ///
+    /// Starting a new playback expires any still-open skip motion from the previous track.
+    fn begin_playback(&mut self, turn: &Turn) {
+        self.expire_skip_motion();
+        self.next_playback_seq += 1;
+        self.current_playback = Some(PlaybackState {
+            playback_id: PlaybackId::new(format!("playback-{}", self.next_playback_seq)),
+            round: turn.round,
+            proposal: turn.proposal.clone(),
+        });
+    }
+
     /// Grants the next turn of the active round, if any, and makes it the current playback.
     ///
     /// Starting a new playback expires any still-open skip motion from the previous track.
     pub fn next_turn(&mut self) -> Result<Option<Turn>, ServiceError> {
         let next = self.scheduler.next_turn()?;
         if let Some(turn) = &next {
-            if let Some(mut motion) = self.skip.take() {
-                let playback = motion.playback_id().clone();
-                let was_open = motion.is_open();
-                let _ = motion.expire();
-                if was_open {
-                    self.audit.record(AuditEvent::MotionExpired { playback });
-                }
-            }
-            self.next_playback_seq += 1;
-            self.current_playback = Some(PlaybackState {
-                playback_id: PlaybackId::new(format!("playback-{}", self.next_playback_seq)),
-                round: turn.round,
-                proposal: turn.proposal.clone(),
-            });
+            self.begin_playback(turn);
         }
         Ok(next)
+    }
+
+    /// Drives the queue automatically without external `start_next_round` / `next_turn` calls.
+    ///
+    /// - If no round is active and pending proposals exist, starts the next round and grants its
+    ///   first turn.
+    /// - If a round is active, grants its next turn. When that completes the round and pending
+    ///   proposals remain, starts a new round and grants its first turn.
+    /// - When nothing is pending and no turns remain, expires any open skip motion, clears the
+    ///   current playback and returns `Ok(None)` so the controller knows the party is idle.
+    ///
+    /// Granting a turn behaves like [`PartyService::next_turn`]: any open skip motion from the
+    /// previous track expires (and is audited), and the new playback gets a fresh identifier.
+    pub fn auto_advance(&mut self) -> Result<Option<Turn>, ServiceError> {
+        if !self.scheduler.is_round_active() && self.scheduler.total_pending() > 0 {
+            self.scheduler.start_next_round()?;
+        }
+
+        let turn = if self.scheduler.is_round_active() {
+            match self.scheduler.next_turn()? {
+                Some(turn) => Some(turn),
+                None if self.scheduler.total_pending() > 0 => {
+                    self.scheduler.start_next_round()?;
+                    self.scheduler.next_turn()?
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some(turn) = turn {
+            self.begin_playback(&turn);
+            return Ok(Some(turn));
+        }
+
+        self.expire_skip_motion();
+        self.current_playback = None;
+        Ok(None)
     }
 
     /// Opens a skip motion for the current playback.
@@ -457,11 +515,17 @@ impl PartyService {
     }
 
     /// Casts a final skip-vote ballot for an approved participant.
+    ///
+    /// Kicked participants are no longer approved members and are rejected here even if they
+    /// were part of the voter snapshot of an already-open motion.
     pub fn cast_vote(
         &mut self,
         voter: &ParticipantId,
         choice: SkipVoteChoice,
     ) -> Result<VoteOutcome, ServiceError> {
+        if !self.lobby.is_approved(voter) {
+            return Err(ServiceError::NotApproved(voter.clone()));
+        }
         let playback = self
             .current_playback
             .as_ref()
@@ -490,18 +554,44 @@ impl PartyService {
         if self.current_playback.is_none() {
             return Err(ServiceError::NoCurrentPlayback);
         }
-        if let Some(mut motion) = self.skip.take() {
-            let playback = motion.playback_id().clone();
-            let was_open = motion.is_open();
-            let _ = motion.expire();
-            if was_open {
-                self.audit.record(AuditEvent::MotionExpired { playback });
-            }
-        }
+        self.expire_skip_motion();
         self.audit.record(AuditEvent::HostOverride {
             action: HostOverride::SkipCurrent,
         });
         self.current_playback = None;
+        Ok(())
+    }
+
+    /// Host moderation: removes an approved participant from the party.
+    ///
+    /// The participant is removed from the lobby, the scheduler rotation and pending queues, and
+    /// the display-name table; the action is recorded as [`HostOverride::Kick`] in the audit log.
+    /// If the participant owns the current playback, any open skip motion expires (and is audited)
+    /// and the current playback is cleared.
+    ///
+    /// An already-open skip motion keeps its voter eligibility snapshot unchanged; however the
+    /// kicked participant is no longer approved, so [`PartyService::cast_vote`] rejects their
+    /// ballot. Returns [`ServiceError::NotApproved`] if the participant is not an approved member.
+    pub fn kick_participant(&mut self, participant: &ParticipantId) -> Result<(), ServiceError> {
+        if !self.lobby.is_approved(participant) {
+            return Err(ServiceError::NotApproved(participant.clone()));
+        }
+        self.lobby.remove_approved(participant)?;
+        self.scheduler.remove_participant(participant);
+        self.display_names.remove(participant);
+        self.audit.record(AuditEvent::HostOverride {
+            action: HostOverride::Kick {
+                participant: participant.clone(),
+            },
+        });
+        if self
+            .current_playback
+            .as_ref()
+            .is_some_and(|playback| &playback.proposal.participant == participant)
+        {
+            self.expire_skip_motion();
+            self.current_playback = None;
+        }
         Ok(())
     }
 
@@ -598,7 +688,7 @@ mod tests {
     use super::*;
 
     fn approved_service(names: &[&str]) -> PartyService {
-        let mut service = PartyService::new("Test Party");
+        let mut service = PartyService::new_with_policy("Test Party", JoinPolicy::ApprovalRequired);
         for name in names {
             let join = service.request_join(*name).expect("request");
             service.approve_join(&join.participant).expect("approve");
@@ -608,7 +698,7 @@ mod tests {
 
     #[test]
     fn join_requests_require_approval_and_names_are_unique() {
-        let mut service = PartyService::new("Friday");
+        let mut service = PartyService::new_with_policy("Friday", JoinPolicy::ApprovalRequired);
         let alice = service.request_join("  Alice  ").expect("request");
         assert_eq!(alice.outcome, JoinOutcome::Pending);
         assert_eq!(alice.display_name, "Alice");
@@ -634,15 +724,48 @@ mod tests {
     }
 
     #[test]
-    fn open_lobby_admits_immediately() {
+    fn open_lobby_is_default_and_admits_immediately() {
         let mut service = PartyService::new("Open Party");
-        service.set_join_policy(JoinPolicy::Open);
+        assert_eq!(service.join_policy(), JoinPolicy::Open);
         let join = service.request_join("Alice").expect("join");
         assert_eq!(join.outcome, JoinOutcome::Admitted);
         let snapshot = service.snapshot();
         assert_eq!(snapshot.join_policy, JoinPolicy::Open);
         assert_eq!(snapshot.members.len(), 1);
         assert_eq!(snapshot.current_playback, None);
+
+        // An admitted guest can propose immediately without host approval.
+        let proposal = service
+            .submit_proposal(&join.participant, "First track")
+            .expect("proposal");
+        assert_eq!(proposal.participant, join.participant);
+        assert_eq!(service.snapshot().pending_proposals.len(), 1);
+    }
+
+    #[test]
+    fn new_with_policy_supports_approval_and_closed_lobbies() {
+        let mut approval =
+            PartyService::new_with_policy("Approval Party", JoinPolicy::ApprovalRequired);
+        assert_eq!(approval.join_policy(), JoinPolicy::ApprovalRequired);
+        let join = approval.request_join("Alice").expect("request");
+        assert_eq!(join.outcome, JoinOutcome::Pending);
+        assert!(matches!(
+            approval
+                .submit_proposal(&join.participant, "Too early")
+                .unwrap_err(),
+            ServiceError::NotApproved(_)
+        ));
+        approval.approve_join(&join.participant).expect("approve");
+        approval
+            .submit_proposal(&join.participant, "Now allowed")
+            .expect("proposal");
+
+        let mut closed = PartyService::new_with_policy("Closed Party", JoinPolicy::Closed);
+        assert_eq!(closed.join_policy(), JoinPolicy::Closed);
+        assert!(matches!(
+            closed.request_join("Bob").unwrap_err(),
+            ServiceError::Lobby(LobbyError::LobbyClosed)
+        ));
     }
 
     #[test]
@@ -872,5 +995,374 @@ mod tests {
             service.host_skip_current().unwrap_err(),
             ServiceError::NoCurrentPlayback
         ));
+    }
+
+    #[test]
+    fn auto_advance_auto_starts_first_turn() {
+        let mut service = PartyService::new("Auto Party");
+        let alice = service.request_join("Alice").expect("join");
+        assert_eq!(alice.outcome, JoinOutcome::Admitted);
+        service
+            .submit_proposal(&alice.participant, "Track A")
+            .expect("proposal");
+
+        let turn = service
+            .auto_advance()
+            .expect("advance")
+            .expect("first turn");
+        assert_eq!(turn.round, 1);
+        assert_eq!(turn.participant, alice.participant);
+        assert_eq!(turn.proposal.track.source_id, "Track A");
+
+        let snapshot = service.snapshot();
+        let playback = snapshot.current_playback.expect("current playback");
+        assert_eq!(playback.title, "Track A");
+        assert_eq!(playback.display_name.as_deref(), Some("Alice"));
+        assert_eq!(playback.round, 1);
+        assert!(snapshot.pending_proposals.is_empty());
+        assert_eq!(snapshot.current_round.expect("active round").number, 1);
+    }
+
+    #[test]
+    fn auto_advance_advances_turns_across_rounds_and_clears_when_idle() {
+        let mut service = PartyService::new("Auto Party");
+        let alice = service.request_join("Alice").expect("join").participant;
+        let bob = service.request_join("Bob").expect("join").participant;
+        service.submit_proposal(&alice, "A1").expect("proposal");
+        service.submit_proposal(&alice, "A2").expect("proposal");
+        service.submit_proposal(&bob, "B1").expect("proposal");
+        service.submit_proposal(&bob, "B2").expect("proposal");
+
+        let first = service
+            .auto_advance()
+            .expect("advance")
+            .expect("first turn");
+        assert_eq!((first.round, first.participant.clone()), (1, alice.clone()));
+        assert_eq!(first.proposal.track.source_id, "A1");
+        let first_playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+
+        let second = service
+            .auto_advance()
+            .expect("advance")
+            .expect("second turn");
+        assert_eq!((second.round, second.participant.clone()), (1, bob.clone()));
+        assert_eq!(second.proposal.track.source_id, "B1");
+        let second_playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        assert_ne!(first_playback, second_playback);
+
+        // Round 1 is complete: round 2 rotates to Bob first and plays the oldest pending tracks.
+        let third = service
+            .auto_advance()
+            .expect("advance")
+            .expect("third turn");
+        assert_eq!((third.round, third.participant.clone()), (2, bob.clone()));
+        assert_eq!(third.proposal.track.source_id, "B2");
+        let third_playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        assert_ne!(second_playback, third_playback);
+
+        let fourth = service
+            .auto_advance()
+            .expect("advance")
+            .expect("fourth turn");
+        assert_eq!(
+            (fourth.round, fourth.participant.clone()),
+            (2, alice.clone())
+        );
+        assert_eq!(fourth.proposal.track.source_id, "A2");
+
+        assert!(service.auto_advance().expect("advance").is_none());
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.current_playback, None);
+        assert_eq!(snapshot.current_round, None);
+        assert!(snapshot.pending_proposals.is_empty());
+        assert!(service.auto_advance().expect("advance").is_none());
+    }
+
+    #[test]
+    fn auto_advance_returns_none_when_empty() {
+        let mut service = PartyService::new("Empty Party");
+        assert!(service.auto_advance().expect("advance").is_none());
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.current_playback, None);
+        assert_eq!(snapshot.current_round, None);
+        assert_eq!(snapshot.skip, None);
+
+        let alice = service.request_join("Alice").expect("join").participant;
+        assert!(service.auto_advance().expect("advance").is_none());
+        assert_eq!(service.snapshot().current_playback, None);
+        assert_eq!(
+            service
+                .submit_proposal(&alice, "Track")
+                .expect("proposal")
+                .participant,
+            alice
+        );
+    }
+
+    #[test]
+    fn auto_advance_expires_open_skip_motion_on_next_turn() {
+        let mut service = PartyService::new("Auto Skip Party");
+        let alice = service.request_join("Alice").expect("join").participant;
+        let bob = service.request_join("Bob").expect("join").participant;
+        service.submit_proposal(&alice, "A").expect("proposal");
+        service.submit_proposal(&bob, "B").expect("proposal");
+
+        service
+            .auto_advance()
+            .expect("advance")
+            .expect("first turn");
+        let first_playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        service.open_skip_motion(60.0).expect("motion opens");
+        service
+            .cast_vote(&alice, SkipVoteChoice::Yes)
+            .expect("vote");
+
+        let next = service
+            .auto_advance()
+            .expect("advance")
+            .expect("second turn");
+        assert_eq!(next.participant, bob);
+        let snapshot = service.snapshot();
+        assert!(snapshot.skip.is_none());
+        assert_ne!(
+            snapshot.current_playback.expect("playback").playback_id,
+            first_playback
+        );
+        assert!(snapshot.audit.iter().any(|entry| matches!(
+            &entry.event,
+            AuditEvent::MotionExpired { playback } if playback == &first_playback
+        )));
+    }
+
+    #[test]
+    fn auto_advance_idle_expires_open_skip_and_clears_playback() {
+        let mut service = PartyService::new("Auto Idle Party");
+        let alice = service.request_join("Alice").expect("join").participant;
+        service
+            .submit_proposal(&alice, "Only track")
+            .expect("proposal");
+        service
+            .auto_advance()
+            .expect("advance")
+            .expect("first turn");
+        let playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        service.open_skip_motion(60.0).expect("motion opens");
+        assert!(service.snapshot().skip.expect("skip view").open);
+
+        assert!(service.auto_advance().expect("advance").is_none());
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.current_playback, None);
+        assert!(snapshot.skip.is_none());
+        assert_eq!(snapshot.current_round, None);
+        assert!(snapshot.audit.iter().any(|entry| matches!(
+            &entry.event,
+            AuditEvent::MotionExpired { playback: expired } if expired == &playback
+        )));
+    }
+
+    #[test]
+    fn kick_requires_approved_member() {
+        let mut service = PartyService::new_with_policy("Kick Party", JoinPolicy::ApprovalRequired);
+        let pending = service.request_join("Pending").expect("request");
+        assert!(matches!(
+            service.kick_participant(&pending.participant).unwrap_err(),
+            ServiceError::NotApproved(participant) if participant == pending.participant
+        ));
+        let stranger = ParticipantId::new("stranger");
+        assert!(matches!(
+            service.kick_participant(&stranger).unwrap_err(),
+            ServiceError::NotApproved(participant) if participant == stranger
+        ));
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.pending_joins.len(), 1);
+        assert!(!snapshot.audit.iter().any(|entry| matches!(
+            &entry.event,
+            AuditEvent::HostOverride {
+                action: HostOverride::Kick { .. }
+            }
+        )));
+    }
+
+    #[test]
+    fn kick_removes_pending_proposals_and_rotation() {
+        let mut service = PartyService::new("Kick Party");
+        let alice = service.request_join("Alice").expect("join").participant;
+        let bob = service.request_join("Bob").expect("join").participant;
+        let carol = service.request_join("Carol").expect("join").participant;
+        service.submit_proposal(&alice, "A1").expect("proposal");
+        service.submit_proposal(&alice, "A2").expect("proposal");
+        service.submit_proposal(&bob, "B1").expect("proposal");
+        service.submit_proposal(&carol, "C1").expect("proposal");
+
+        service.kick_participant(&bob).expect("kick");
+        let snapshot = service.snapshot();
+        let member_ids: Vec<&ParticipantId> = snapshot
+            .members
+            .iter()
+            .map(|member| &member.participant)
+            .collect();
+        assert_eq!(member_ids, vec![&alice, &carol]);
+        let titles: Vec<&str> = snapshot
+            .pending_proposals
+            .iter()
+            .map(|proposal| proposal.title.as_str())
+            .collect();
+        assert_eq!(titles, vec!["A1", "A2", "C1"]);
+        assert!(snapshot.audit.iter().any(|entry| matches!(
+            &entry.event,
+            AuditEvent::HostOverride {
+                action: HostOverride::Kick { participant }
+            } if participant == &bob
+        )));
+        assert!(matches!(
+            service.submit_proposal(&bob, "Late").unwrap_err(),
+            ServiceError::NotApproved(participant) if participant == bob
+        ));
+
+        let first = service
+            .auto_advance()
+            .expect("advance")
+            .expect("first turn");
+        assert_eq!(first.participant, alice);
+        assert_eq!(
+            service
+                .snapshot()
+                .current_round
+                .expect("round")
+                .eligible_order,
+            vec![alice.clone(), carol.clone()]
+        );
+
+        let mut turns = vec![(
+            first.round,
+            first.participant,
+            first.proposal.track.source_id,
+        )];
+        while let Some(turn) = service.auto_advance().expect("advance") {
+            turns.push((turn.round, turn.participant, turn.proposal.track.source_id));
+        }
+        assert_eq!(
+            turns,
+            vec![
+                (1, alice.clone(), "A1".to_owned()),
+                (1, carol.clone(), "C1".to_owned()),
+                (2, alice.clone(), "A2".to_owned()),
+            ]
+        );
+        assert!(turns.iter().all(|(_, participant, _)| participant != &bob));
+
+        // The kicked display name is freed.
+        let rejoined = service.request_join("Bob").expect("name is free again");
+        assert_eq!(rejoined.outcome, JoinOutcome::Admitted);
+    }
+
+    #[test]
+    fn kick_current_owner_clears_playback_and_expires_skip() {
+        let mut service = PartyService::new("Kick Current Party");
+        let alice = service.request_join("Alice").expect("join").participant;
+        let bob = service.request_join("Bob").expect("join").participant;
+        service.submit_proposal(&alice, "A").expect("proposal");
+        service.submit_proposal(&bob, "B").expect("proposal");
+
+        let turn = service
+            .auto_advance()
+            .expect("advance")
+            .expect("first turn");
+        assert_eq!(turn.participant, alice);
+        let playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        service.open_skip_motion(60.0).expect("motion opens");
+
+        service.kick_participant(&alice).expect("kick");
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.current_playback, None);
+        assert!(snapshot.skip.is_none());
+        assert_eq!(snapshot.members.len(), 1);
+        assert_eq!(snapshot.members[0].participant, bob);
+        assert!(snapshot.audit.iter().any(|entry| matches!(
+            &entry.event,
+            AuditEvent::HostOverride {
+                action: HostOverride::Kick { participant }
+            } if participant == &alice
+        )));
+        assert!(snapshot.audit.iter().any(|entry| matches!(
+            &entry.event,
+            AuditEvent::MotionExpired { playback: expired } if expired == &playback
+        )));
+        assert!(matches!(
+            service.cast_vote(&alice, SkipVoteChoice::Yes).unwrap_err(),
+            ServiceError::NotApproved(participant) if participant == alice
+        ));
+
+        // The remaining eligible participant still gets their turn in the same round.
+        let next = service.auto_advance().expect("advance").expect("next turn");
+        assert_eq!(next.round, 1);
+        assert_eq!(next.participant, bob);
+        assert_eq!(next.proposal.track.source_id, "B");
+    }
+
+    #[test]
+    fn kick_non_owner_preserves_playback_and_open_skip() {
+        let mut service = PartyService::new("Kick Other Party");
+        let alice = service.request_join("Alice").expect("join").participant;
+        let bob = service.request_join("Bob").expect("join").participant;
+        service.submit_proposal(&alice, "A").expect("proposal");
+        service.submit_proposal(&bob, "B").expect("proposal");
+
+        service
+            .auto_advance()
+            .expect("advance")
+            .expect("first turn");
+        let playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        service.open_skip_motion(60.0).expect("motion opens");
+
+        service.kick_participant(&bob).expect("kick");
+        let snapshot = service.snapshot();
+        assert_eq!(
+            snapshot.current_playback.expect("playback").playback_id,
+            playback
+        );
+        assert!(snapshot.skip.expect("skip view").open);
+        assert!(
+            snapshot
+                .audit
+                .iter()
+                .all(|entry| !matches!(&entry.event, AuditEvent::MotionExpired { .. }))
+        );
+        assert!(matches!(
+            service.cast_vote(&bob, SkipVoteChoice::Yes).unwrap_err(),
+            ServiceError::NotApproved(participant) if participant == bob
+        ));
+
+        // Bob's pending proposal was removed, so the queue empties after the active round ends.
+        assert!(service.auto_advance().expect("advance").is_none());
+        assert_eq!(service.snapshot().current_playback, None);
     }
 }
