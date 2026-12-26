@@ -145,6 +145,7 @@ fn search_parses_video_entries_and_filters_other_types() {
                 author: Some("Artist One".to_owned()),
                 duration_secs: Some(180),
                 url: None,
+                thumbnail_url: None,
             },
             SearchResult {
                 provider: "invidious".to_owned(),
@@ -153,6 +154,7 @@ fn search_parses_video_entries_and_filters_other_types() {
                 author: Some("Artist Two".to_owned()),
                 duration_secs: Some(62),
                 url: None,
+                thumbnail_url: None,
             },
             SearchResult {
                 provider: "invidious".to_owned(),
@@ -161,6 +163,7 @@ fn search_parses_video_entries_and_filters_other_types() {
                 author: None,
                 duration_secs: None,
                 url: None,
+                thumbnail_url: None,
             },
             SearchResult {
                 provider: "invidious".to_owned(),
@@ -169,6 +172,7 @@ fn search_parses_video_entries_and_filters_other_types() {
                 author: None,
                 duration_secs: None,
                 url: None,
+                thumbnail_url: None,
             },
         ]
     );

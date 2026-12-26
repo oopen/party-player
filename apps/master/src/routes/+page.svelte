@@ -15,6 +15,7 @@
 		QrCode,
 		Radio,
 		RefreshCw,
+		Search,
 		Settings,
 		SkipForward,
 		Sparkles,
@@ -30,15 +31,18 @@
 		errorMessage,
 		formatDuration,
 		getAppInfo,
+		getCurrentWaveform,
 		getPlaybackStatus,
 		getRuntimeStatus,
 		getSnapshot,
 		kickParticipant,
 		openKioskWindow,
+		openSkipVote,
 		pausePlayback,
 		publicInviteUrl,
 		rejectJoin,
 		resumePlayback,
+		seekPlayback,
 		setJoinPolicy,
 		setPlaybackVolume,
 		skipCurrent,
@@ -49,11 +53,13 @@
 		type JoinPolicy,
 		type PartySnapshot,
 		type PlaybackStatus,
-		type RuntimeStatus
+		type RuntimeStatus,
+		type Waveform
 	} from '../lib/api';
 	import { EYEBROW, ICON_TILE, artworkGradient, buttonClass, clamp01, initials } from '../lib/ui';
 	import { toasts } from '../lib/toast.svelte';
 	import Avatar from '../lib/components/Avatar.svelte';
+	import MusicSearchSheet from '../lib/components/MusicSearchSheet.svelte';
 	import SettingsSheet from '../lib/components/SettingsSheet.svelte';
 	import Toasts from '../lib/components/Toasts.svelte';
 	import VolumeControl from '../lib/components/VolumeControl.svelte';
@@ -83,7 +89,14 @@
 	let actionBusy = $state(false);
 	let runtimeBusy = $state(false);
 	let settingsOpen = $state(false);
+	let searchOpen = $state(false);
 	let settingsBtnEl = $state<HTMLButtonElement | null>(null);
+	let showLanInvite = $state(false);
+	let skipVoteBusy = $state(false);
+	let seekBusy = $state(false);
+	let scrubValue = $state<number | null>(null);
+	let waveform = $state<Waveform | null>(null);
+	let waveformTimer: ReturnType<typeof setInterval> | undefined;
 
 	let volume = $state(1);
 	let volumeDirty = $state(false);
@@ -115,8 +128,50 @@
 	const pendingProposals = $derived(snapshot?.pending_proposals ?? []);
 	const joinPolicy = $derived<JoinPolicy>(snapshot?.join_policy ?? 'open');
 	const guestInfo = $derived(runtime?.guest_running ? runtime.info : null);
-	const publicUrl = $derived(publicInviteUrl(runtime?.info, runtime?.tunnel));
+	const publicUrl = $derived(
+		runtime?.public_invite_url ?? publicInviteUrl(runtime?.info, runtime?.tunnel)
+	);
 	const partyActive = $derived(Boolean(runtime?.active));
+	const usingPublicInvite = $derived(Boolean(publicUrl) && !showLanInvite);
+	const displayedInviteUrl = $derived(
+		usingPublicInvite ? (publicUrl ?? '') : (guestInfo?.invite_url ?? '')
+	);
+	const displayedQrSvg = $derived(
+		usingPublicInvite
+			? (runtime?.public_qr_svg ?? guestInfo?.qr_svg ?? '')
+			: (guestInfo?.qr_svg ?? '')
+	);
+	const localBaseUrl = $derived(
+		guestInfo?.local_url ?? runtime?.info?.local_url ?? ''
+	);
+	const durationSecs = $derived(
+		typeof playback?.duration_secs === 'number' && playback.duration_secs > 0
+			? playback.duration_secs
+			: null
+	);
+	const displayPosition = $derived.by<number | null>(() => {
+		if (scrubValue != null) return scrubValue;
+		return elapsed;
+	});
+	const progressPct = $derived(
+		displayPosition != null && durationSecs
+			? Math.min(100, Math.max(0, (displayPosition / durationSecs) * 100))
+			: 0
+	);
+	const waveformPeaks = $derived(
+		waveform?.ready && waveform.playback_id === current?.playback_id ? waveform.peaks : []
+	);
+	const currentThumb = $derived(
+		current && localBaseUrl
+			? `${localBaseUrl.replace(/\/+$/, '')}/api/thumbnail/${encodeURIComponent(current.provider)}/${encodeURIComponent(current.source_id)}`
+			: null
+	);
+	const canStartSkipVote = $derived(Boolean(current) && !skip?.open);
+
+	function thumbUrl(base: string, provider?: string, sourceId?: string): string | null {
+		if (!base || !provider || !sourceId) return null;
+		return `${base.replace(/\/+$/, '')}/api/thumbnail/${encodeURIComponent(provider)}/${encodeURIComponent(sourceId)}`;
+	}
 
 	const liveState = $derived.by<'live' | 'starting' | 'offline' | 'unknown'>(() => {
 		if (!runtime) return 'unknown';
@@ -222,9 +277,9 @@
 	onMount(() => {
 		disposed = false;
 		void connect();
-		const pollTimer = setInterval(() => void pollPlayback(), 1000);
+		const pollTimer = setInterval(() => void pollPlayback(), 3000);
 		const tickTimer = setInterval(() => {
-			clockNow = Date.now();
+			if (anchorRunning) clockNow = Date.now();
 		}, 250);
 		return () => {
 			disposed = true;
@@ -232,10 +287,47 @@
 			clearInterval(tickTimer);
 			if (awaitTimer) clearTimeout(awaitTimer);
 			if (volumeTimer) clearTimeout(volumeTimer);
+			if (waveformTimer) clearInterval(waveformTimer);
 			unlistenEvents?.();
 			unlistenEvents = null;
 		};
 	});
+
+	$effect(() => {
+		const id = current?.playback_id ?? null;
+		if (waveformTimer) {
+			clearInterval(waveformTimer);
+			waveformTimer = undefined;
+		}
+		waveform = null;
+		if (!id) return;
+		void refreshWaveform(id);
+		waveformTimer = setInterval(() => {
+			if (waveform?.ready && waveform.playback_id === id) {
+				if (waveformTimer) clearInterval(waveformTimer);
+				waveformTimer = undefined;
+				return;
+			}
+			void refreshWaveform(id);
+		}, 1000);
+		return () => {
+			if (waveformTimer) {
+				clearInterval(waveformTimer);
+				waveformTimer = undefined;
+			}
+		};
+	});
+
+	async function refreshWaveform(playbackId: string) {
+		try {
+			const next = await getCurrentWaveform();
+			if (!disposed && next.playback_id === playbackId) {
+				waveform = next;
+			}
+		} catch {
+			// Waveform is optional.
+		}
+	}
 
 	async function connect() {
 		if (!unlistenEvents) {
@@ -317,6 +409,7 @@
 				? status.position_secs
 				: null;
 		anchorAt = Date.now();
+		clockNow = anchorAt;
 		anchorRunning = Boolean(status.playing && !status.paused);
 		if (status.playing) awaitingAudio = false;
 	}
@@ -351,6 +444,43 @@
 		} finally {
 			skipBusy = false;
 		}
+	}
+
+	async function openSkipVoteAction() {
+		if (skipVoteBusy || !current) return;
+		skipVoteBusy = true;
+		try {
+			snapshot = await openSkipVote();
+			toasts.info('Skip vote opened', 'Guests can now vote to skip this track.');
+		} catch (err) {
+			toasts.error("Couldn't open the skip vote", err);
+		} finally {
+			skipVoteBusy = false;
+		}
+	}
+
+	async function seekTo(position: number) {
+		if (!current || seekBusy || audioState === 'loading') return;
+		const target = Math.max(0, durationSecs ? Math.min(position, durationSecs) : position);
+		seekBusy = true;
+		scrubValue = target;
+		try {
+			const status = await seekPlayback(target);
+			applyPlayback(status);
+		} catch (err) {
+			toasts.error("Couldn't move in the track", err);
+		} finally {
+			scrubValue = null;
+			seekBusy = false;
+		}
+	}
+
+	function seekFromPointer(event: MouseEvent, container: HTMLElement) {
+		if (!durationSecs) return;
+		const rect = container.getBoundingClientRect();
+		if (rect.width <= 0) return;
+		const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+		void seekTo(ratio * durationSecs);
 	}
 
 	function onVolumeInput(next: number) {
@@ -613,6 +743,16 @@
 
 				<button
 					type="button"
+					class={buttonClass('primary', 'sm')}
+					onclick={() => (searchOpen = true)}
+					title="Search YouTube and SoundCloud and add a track to the queue"
+				>
+					<Search class="h-4 w-4" />
+					<span class="hidden sm:inline">Add music</span>
+				</button>
+
+				<button
+					type="button"
 					class={buttonClass('secondary', 'sm')}
 					onclick={() => void openKiosk()}
 					title="Open the read-only party screen in a second window"
@@ -721,10 +861,12 @@
 					class="panel isolate flex h-full min-h-[440px] flex-col overflow-hidden rounded-[32px] p-5 sm:p-7 lg:col-start-1 lg:row-start-1 lg:p-8"
 				>
 					<div
-						class="pointer-events-none absolute -top-44 -right-28 -z-10 h-[460px] w-[460px] rounded-full bg-fuchsia-500/[0.14] blur-[110px]"
+						class="pointer-events-none absolute -top-44 -right-28 -z-10 h-[460px] w-[460px] rounded-full"
+						style="background: radial-gradient(circle, rgba(217,70,239,0.16), transparent 68%)"
 					></div>
 					<div
-						class="pointer-events-none absolute -bottom-52 -left-24 -z-10 h-[420px] w-[420px] rounded-full bg-violet-600/[0.16] blur-[110px]"
+						class="pointer-events-none absolute -bottom-52 -left-24 -z-10 h-[420px] w-[420px] rounded-full"
+						style="background: radial-gradient(circle, rgba(124,58,237,0.18), transparent 68%)"
 					></div>
 
 					<div class="flex flex-wrap items-center justify-between gap-2.5">
@@ -791,10 +933,6 @@
 								aria-hidden="true"
 							>
 								<div
-									class="glow-breathe pointer-events-none absolute -inset-4 -z-10 rounded-[40px] opacity-70 blur-2xl"
-									style="background-image: {artworkGradient(current.participant || current.title)}"
-								></div>
-								<div
 									class="relative aspect-square overflow-hidden rounded-[30px] shadow-[0_30px_60px_-25px_rgba(0,0,0,0.85)] ring-1 ring-white/15"
 									style="background-image: {artworkGradient(current.participant || current.title)}"
 								>
@@ -809,6 +947,16 @@
 									>
 										{initials(current.display_name ?? current.participant)}
 									</span>
+									{#if currentThumb}
+										<img
+											src={currentThumb}
+											alt=""
+											class="absolute inset-0 h-full w-full object-cover"
+											onerror={(event) => {
+												(event.currentTarget as HTMLImageElement).style.display = 'none';
+											}}
+										/>
+									{/if}
 									{#if audioState === 'playing'}
 										<div
 											class="absolute right-4 bottom-4 flex h-7 items-end gap-1"
@@ -823,7 +971,7 @@
 										</div>
 									{:else}
 										<div
-											class="absolute right-4 bottom-4 flex h-7 w-7 items-center justify-center rounded-full bg-black/25 text-white/80 backdrop-blur-sm"
+											class="absolute right-4 bottom-4 flex h-7 w-7 items-center justify-center rounded-full bg-black/25 text-white/80"
 										>
 											<Disc3 class="h-4 w-4 {audioState === 'loading' ? 'spin-slow' : ''}" />
 										</div>
@@ -851,36 +999,91 @@
 									</span>
 								</div>
 
-								<!-- Progress -->
+								<!-- Progress + waveform -->
 								<div class="mt-6">
-									<div
-										class="relative h-1.5 overflow-hidden rounded-full bg-white/[0.09]"
-										role="progressbar"
-										aria-label="Track progress"
-										aria-valuetext={elapsed != null
-											? `${formatDuration(elapsed)} elapsed`
-											: 'Elapsed time unavailable'}
-									>
-										{#if audioState === 'playing'}
-											<div class="progress-indeterminate"></div>
-										{:else if audioState === 'loading'}
-											{#if playback?.preparing && playback.prepare_progress != null}
+									{#if waveformPeaks.length > 0 && durationSecs}
+										<button
+											type="button"
+											class="relative block h-14 w-full cursor-pointer select-none overflow-hidden rounded-xl"
+											aria-label="Seek in track"
+											title="Click the waveform to jump in the track"
+											onclick={(event) => seekFromPointer(event, event.currentTarget)}
+										>
+											<svg
+												viewBox="0 0 {waveformPeaks.length} 1"
+												preserveAspectRatio="none"
+												class="h-full w-full"
+												aria-hidden="true"
+											>
+												{#each waveformPeaks as peak, index (index)}
+													<rect
+														x={index + 0.14}
+														y={1 - Math.max(0.06, Math.min(1, peak))}
+														width="0.72"
+														height={Math.max(0.06, Math.min(1, peak))}
+														fill={index / waveformPeaks.length <= progressPct / 100
+															? 'rgba(232,121,249,0.95)'
+															: 'rgba(255,255,255,0.18)'}
+													/>
+												{/each}
+											</svg>
+											<span
+												class="pointer-events-none absolute inset-y-0 w-px bg-white/80"
+												style="left: {progressPct}%"
+											></span>
+										</button>
+									{:else}
+										<button
+											type="button"
+											class="relative block h-2 w-full overflow-hidden rounded-full bg-white/[0.09] {durationSecs
+												? 'cursor-pointer'
+												: 'cursor-default'}"
+											aria-label="Track progress"
+											title={durationSecs ? 'Click to jump in the track' : 'Track progress'}
+											disabled={!durationSecs}
+											onclick={(event) => {
+												if (durationSecs) seekFromPointer(event, event.currentTarget);
+											}}
+										>
+											{#if audioState === 'loading'}
+												{#if playback?.preparing && playback.prepare_progress != null}
+													<div
+														class="bg-accent-gradient absolute inset-y-0 left-0 rounded-full transition-[width] duration-300"
+														style="width: {Math.min(100, Math.max(0, playback.prepare_progress * 100))}%"
+													></div>
+												{:else}
+													<div class="progress-indeterminate"></div>
+												{/if}
+											{:else if durationSecs}
 												<div
-													class="bg-accent-gradient absolute inset-y-0 left-0 rounded-full transition-[width] duration-300"
-													style="width: {Math.min(100, Math.max(0, playback.prepare_progress * 100))}%"
+													class="bg-accent-gradient absolute inset-y-0 left-0 rounded-full transition-[width] duration-200"
+													style="width: {progressPct}%"
 												></div>
-											{:else}
-												<div class="progress-indeterminate"></div>
 											{/if}
-										{:else if audioState === 'paused'}
-											<div
-												class="bg-accent-gradient absolute inset-y-0 left-0 w-1/3 rounded-full opacity-45"
-											></div>
-										{/if}
-									</div>
-									<div class="mt-2.5 flex items-center justify-between gap-3 text-xs">
+										</button>
+									{/if}
+									<input
+										type="range"
+										class="range mt-2 h-5 w-full cursor-pointer"
+										min="0"
+										max={durationSecs ?? 1}
+										step="0.5"
+										value={Math.min(displayPosition ?? 0, durationSecs ?? 1)}
+										disabled={!durationSecs || seekBusy || audioState === 'loading'}
+										aria-label="Track position"
+										oninput={(event) => {
+											scrubValue = Number((event.currentTarget as HTMLInputElement).value);
+										}}
+										onchange={(event) => {
+											const target = Number((event.currentTarget as HTMLInputElement).value);
+											void seekTo(target);
+										}}
+									/>
+									<div class="mt-1 flex items-center justify-between gap-3 text-xs">
 										<span class="font-mono text-[12px] text-white/70 tabular-nums">
-											{elapsed != null ? formatDuration(elapsed) : '0:00'}
+											{displayPosition != null ? formatDuration(displayPosition) : '0:00'} / {durationSecs
+												? formatDuration(durationSecs)
+												: '—'}
 										</span>
 										<span
 											class="inline-flex items-center gap-1.5 font-semibold {audioState ===
@@ -946,9 +1149,9 @@
 
 									<button
 										type="button"
-										class={buttonClass('secondary', 'lg')}
+										class={buttonClass('primary', 'lg')}
 										onclick={() => void skipAction()}
-										disabled={skipBusy || audioBusy}
+										disabled={skipBusy}
 										title="Fade out and move on to the next track"
 									>
 										{#if skipBusy}
@@ -956,8 +1159,25 @@
 										{:else}
 											<SkipForward class="h-4 w-4" />
 										{/if}
-										Skip
+										Skip track
 									</button>
+
+									{#if canStartSkipVote}
+										<button
+											type="button"
+											class={buttonClass('secondary', 'lg')}
+											onclick={() => void openSkipVoteAction()}
+											disabled={skipVoteBusy}
+											title="Ask guests to vote whether to skip this track"
+										>
+											{#if skipVoteBusy}
+												<LoaderCircle class="h-4 w-4 animate-spin" />
+											{:else}
+												<Vote class="h-4 w-4" />
+											{/if}
+											Open skip vote
+										</button>
+									{/if}
 
 									<div class="ml-auto flex min-w-[190px] flex-1 items-center sm:max-w-[260px]">
 										<VolumeControl
@@ -978,7 +1198,7 @@
 							{#if runtime && !runtime.active}
 								<div class="relative flex h-24 w-24 items-center justify-center">
 									<div
-										class="bg-accent-gradient absolute inset-0 rounded-[32px] opacity-25 blur-2xl"
+										class="bg-accent-gradient absolute inset-0 rounded-[32px] opacity-25 hidden"
 									></div>
 									<div
 										class="relative flex h-20 w-20 items-center justify-center rounded-[26px] border border-white/10 bg-white/[0.05] text-white/70"
@@ -1011,7 +1231,7 @@
 								</button>
 							{:else if pendingProposals.length > 0}
 								<div class="relative flex h-24 w-24 items-center justify-center">
-									<div class="absolute inset-0 rounded-full bg-fuchsia-500/25 blur-2xl"></div>
+									<div class="absolute inset-0 rounded-full bg-fuchsia-500/25 hidden"></div>
 									<div
 										class="relative flex h-20 w-20 items-center justify-center rounded-full border border-white/10 bg-white/[0.05]"
 									>
@@ -1031,10 +1251,10 @@
 							{:else}
 								<div class="relative">
 									<div
-										class="bg-accent-gradient glow-breathe absolute -inset-6 -z-10 rounded-full opacity-30 blur-3xl"
+										class="bg-accent-gradient absolute -inset-6 -z-10 rounded-full opacity-30 hidden"
 									></div>
 									<div
-										class="float-soft relative flex h-24 w-24 items-center justify-center rounded-[30px] border border-white/10 bg-white/[0.05] text-white/85 shadow-2xl"
+										class="relative flex h-24 w-24 items-center justify-center rounded-[30px] border border-white/10 bg-white/[0.05] text-white/85 shadow-2xl"
 									>
 										<QrCode class="h-10 w-10" />
 									</div>
@@ -1090,40 +1310,88 @@
 					{#if guestInfo}
 						<div class="relative mx-auto mt-4 w-full max-w-[244px]">
 							<div
-								class="pointer-events-none absolute -inset-5 -z-10 rounded-[40px] bg-gradient-to-br from-violet-500/30 via-fuchsia-500/15 to-orange-400/25 blur-2xl"
+								class="pointer-events-none absolute -inset-5 -z-10 rounded-[40px]"
+								style="background: radial-gradient(circle at 30% 20%, rgba(139,92,246,0.28), rgba(251,146,60,0.16) 55%, transparent 75%)"
 							></div>
 							<div
 								class="qr-frame rounded-[24px] bg-white p-3 shadow-[0_24px_50px_-20px_rgba(0,0,0,0.8)] ring-1 ring-white/25"
 							>
-								{@html guestInfo.qr_svg}
+								{@html displayedQrSvg}
 							</div>
 						</div>
 						<p class="mt-3 text-center text-[13px] text-white/50">
-							Point a phone camera at the code — it opens right in the browser.
+							{#if usingPublicInvite}
+								Scan to join from anywhere — public OpenTunnel invite.
+							{:else}
+								Scan to join on this Wi-Fi — local invite.
+							{/if}
 						</p>
 
 						<div class="mt-4 space-y-2">
 							<div
-								class="flex items-center gap-2 rounded-2xl border border-white/[0.07] bg-black/25 py-1.5 pr-1.5 pl-4"
+								class="flex items-center gap-2 rounded-2xl border py-1.5 pr-1.5 pl-4 {usingPublicInvite
+									? 'border-sky-400/25 bg-sky-500/[0.08]'
+									: 'border-white/[0.07] bg-black/25'}"
 							>
 								<div class="min-w-0 flex-1">
-									<p class="text-[10px] font-semibold tracking-[0.16em] text-white/35 uppercase">
-										On this Wi-Fi
+									<p class="flex items-center gap-1.5 text-[10px] font-semibold tracking-[0.16em] uppercase {usingPublicInvite
+										? 'text-sky-200/80'
+										: 'text-white/35'}">
+										{#if usingPublicInvite}
+											<Globe class="h-3 w-3" />
+											OpenTunnel link
+										{:else}
+											<Wifi class="h-3 w-3" />
+											On this Wi-Fi
+										{/if}
 									</p>
-									<p class="truncate font-mono text-[12.5px] text-white/80">
-										{guestInfo.base_url}
+									<p class="truncate font-mono text-[12.5px] text-white/85">
+										{displayedInviteUrl}
 									</p>
 								</div>
 								<button
 									type="button"
-									class={buttonClass('secondary', 'iconSm')}
-									onclick={() => void copyText(guestInfo.invite_url, 'Invite link')}
+									class={buttonClass(usingPublicInvite ? 'sky' : 'secondary', 'iconSm')}
+									onclick={() =>
+										void copyText(
+											displayedInviteUrl,
+											usingPublicInvite ? 'Public invite link' : 'Invite link'
+										)}
 									aria-label="Copy invite link"
 									title="Copy invite link"
 								>
 									<Copy class="h-3.5 w-3.5" />
 								</button>
 							</div>
+
+							{#if publicUrl}
+								<button
+									type="button"
+									class={buttonClass('secondary', 'md', 'w-full')}
+									onclick={() => (showLanInvite = !showLanInvite)}
+								>
+									{#if usingPublicInvite}
+										<QrCode class="h-4 w-4" />
+										Show LAN QR &amp; link
+									{:else}
+										<Globe class="h-4 w-4" />
+										Show public QR &amp; link
+									{/if}
+								</button>
+							{/if}
+
+							<button
+								type="button"
+								class={buttonClass('primary', 'md', 'w-full')}
+								onclick={() =>
+									void copyText(
+										displayedInviteUrl,
+										usingPublicInvite ? 'Public invite link' : 'Invite link'
+									)}
+							>
+								<Copy class="h-4 w-4" />
+								Copy {usingPublicInvite ? 'public invite link' : 'LAN invite link'}
+							</button>
 
 							{#if guestInfo.mdns_host}
 								<p class="flex items-center gap-2 px-1 text-xs text-white/45">
@@ -1138,37 +1406,15 @@
 									{guestInfo.mdns_error}
 								</p>
 							{/if}
-
-							<button
-								type="button"
-								class={buttonClass('primary', 'md', 'w-full')}
-								onclick={() => void copyText(guestInfo.invite_url, 'Invite link')}
-							>
-								<Copy class="h-4 w-4" />
-								Copy invite link
-							</button>
-
-							{#if publicUrl}
-								<div class="rounded-2xl border border-sky-400/20 bg-sky-500/[0.07] p-2.5">
-									<div class="flex items-center gap-2 px-1 text-xs font-semibold text-sky-100">
-										<Globe class="h-3.5 w-3.5" />
-										Reachable from the Internet
-									</div>
-									<div class="mt-2 flex items-center gap-2 rounded-xl bg-black/20 py-1 pr-1 pl-3">
-										<p class="min-w-0 flex-1 truncate font-mono text-[11.5px] text-sky-50/80">
-											{publicUrl}
-										</p>
-										<button
-											type="button"
-											class={buttonClass('sky', 'iconSm')}
-											onclick={() => void copyText(publicUrl, 'Public invite link')}
-											aria-label="Copy public invite link"
-											title="Copy public invite link"
-										>
-											<Copy class="h-3.5 w-3.5" />
-										</button>
-									</div>
-								</div>
+							{#if guestInfo.screen_url}
+								<button
+									type="button"
+									class="flex w-full items-center justify-center gap-1.5 rounded-xl border border-white/[0.07] bg-white/[0.03] px-3 py-2 text-[11.5px] font-semibold text-white/55 transition hover:bg-white/[0.06] hover:text-white"
+									onclick={() => void copyText(guestInfo.screen_url!, 'TV screen link')}
+								>
+									<Monitor class="h-3.5 w-3.5" />
+									Copy TV screen link
+								</button>
 							{/if}
 						</div>
 					{:else if runtime?.active}
@@ -1236,11 +1482,22 @@
 								<p class="mt-0.5 truncate text-[13px] text-white/50">{queueContext}</p>
 							</div>
 						</div>
-						<span
-							class="inline-flex h-8 shrink-0 items-center rounded-full border border-white/[0.08] bg-white/[0.04] px-3 text-xs font-semibold text-white/60"
-						>
-							{pendingProposals.length} in queue
-						</span>
+						<div class="flex shrink-0 items-center gap-2">
+							<span
+								class="inline-flex h-8 items-center rounded-full border border-white/[0.08] bg-white/[0.04] px-3 text-xs font-semibold text-white/60"
+							>
+								{pendingProposals.length} in queue
+							</span>
+							<button
+								type="button"
+								class={buttonClass('secondary', 'sm')}
+								onclick={() => (searchOpen = true)}
+								title="Search and add a track to the queue"
+							>
+								<Search class="h-3.5 w-3.5" />
+								Add
+							</button>
+						</div>
 					</div>
 
 					{#if pendingProposals.length === 0}
@@ -1261,16 +1518,25 @@
 						<ol class="mt-5 -mr-1 max-h-[356px] space-y-2 overflow-y-auto pr-1">
 							{#each pendingProposals as proposal, index (proposal.proposal_id)}
 								<li
-									class="rise-in flex items-center gap-3.5 rounded-2xl border border-transparent bg-white/[0.035] px-3 py-2.5 transition duration-150 hover:border-white/[0.07] hover:bg-white/[0.055]"
+									class="rise-in flex items-center gap-3 rounded-2xl border border-transparent bg-white/[0.035] px-2.5 py-2 transition duration-150 hover:border-white/[0.07] hover:bg-white/[0.055]"
 								>
-									<span
-										class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl font-mono text-[13px] font-bold {index ===
-										0
-											? 'bg-accent-gradient text-white shadow-[0_8px_20px_-8px_rgba(217,70,239,0.7)]'
-											: 'bg-white/[0.05] text-white/45'}"
-									>
+									<div class="relative flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-gradient-to-br from-violet-600/45 to-fuchsia-600/35 font-mono text-[12px] font-bold {index ===
+									0
+										? 'text-white ring-1 ring-fuchsia-300/50'
+										: 'text-white/55'}">
 										{String(index + 1).padStart(2, '0')}
-									</span>
+										{#if thumbUrl(localBaseUrl, proposal.provider, proposal.source_id)}
+											<img
+												src={thumbUrl(localBaseUrl, proposal.provider, proposal.source_id)}
+												alt=""
+												loading="lazy"
+												class="absolute inset-0 h-full w-full object-cover"
+												onerror={(event) => {
+													(event.currentTarget as HTMLImageElement).style.display = 'none';
+												}}
+											/>
+										{/if}
+									</div>
 									<div class="min-w-0 flex-1">
 										<p
 											class="truncate text-[15px] font-semibold text-white/95"
@@ -1281,6 +1547,11 @@
 										<div class="mt-1 flex items-center gap-2 text-xs text-white/45">
 											<Avatar name={proposal.display_name} size="xs" />
 											<span class="truncate">{proposal.display_name}</span>
+											{#if proposal.played_count != null}
+												<span class="shrink-0 text-white/30">
+													· {proposal.played_count} played
+												</span>
+											{/if}
 											{#if index === 0}
 												<span class="inline-flex shrink-0 items-center gap-1 text-fuchsia-200/90">
 													<span class="h-1 w-1 rounded-full bg-fuchsia-300"></span>
@@ -1401,6 +1672,14 @@
 											{member.display_name}
 										</span>
 										<span
+											class="shrink-0 text-[10px] font-semibold text-white/35 tabular-nums"
+											title="{member.played_count ?? 0} completed {member.played_count === 1
+												? 'track'
+												: 'tracks'}"
+										>
+											{member.played_count ?? 0} played
+										</span>
+										<span
 											class="inline-flex h-6 min-w-6 items-center justify-center rounded-full px-1.5 text-[11px] font-bold tabular-nums {member.pending_count >
 											0
 												? 'bg-fuchsia-500/20 text-fuchsia-100'
@@ -1419,7 +1698,7 @@
 
 					<div class="mt-5 border-t border-white/[0.06] pt-4">
 						{#if roundOrder.length > 0}
-							<p class={EYEBROW}>Round {snapshot?.current_round?.number} order</p>
+							<p class={EYEBROW}>Fair next-up order</p>
 							<div class="mt-2.5 flex flex-wrap gap-2">
 								{#each roundOrder.slice(0, 6) as entry, index (entry.id)}
 									<span
@@ -1438,8 +1717,8 @@
 							</div>
 						{:else}
 							<p class="text-xs leading-relaxed text-white/40">
-								Turns rotate fairly — one track per guest each round, and the queue always starts on
-								its own.
+								The queue re-ranks by tracks played: guests with fewer played tracks go first, and
+								newcomers jump ahead. Only completed tracks count.
 							</p>
 						{/if}
 					</div>
@@ -1450,6 +1729,15 @@
 </div>
 
 <Toasts />
+
+<MusicSearchSheet
+	open={searchOpen}
+	localUrl={localBaseUrl || null}
+	onclose={() => (searchOpen = false)}
+	onadded={(next) => {
+		snapshot = next;
+	}}
+/>
 
 <SettingsSheet
 	open={settingsOpen}

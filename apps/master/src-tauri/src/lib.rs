@@ -5,24 +5,27 @@
 //! downloaded through the in-process `innertube-rs` session and played with fades; when a track
 //! ends or is skipped the next turn starts automatically without blocking on a failed track.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use party_audio::{AudioPlayer, PlaybackStatus};
-use party_core::{JoinPolicy, ParticipantId, VoteOutcome};
+use party_audio::{AudioPlayer, PlaybackStatus, StreamingInput};
+use party_core::{JoinPolicy, ParticipantId, PlaybackId, VoteOutcome};
 use party_media::{
-    DownloadProgress, InnertubeProvider, MAX_AUDIO_BYTES, MediaError, SearchRequest,
-    SoundCloudAnonDownload, SoundCloudAnonProvider, cleanup_partial_downloads, normalize_video_id,
+    DownloadProgress, GrowingFile, InnertubeDownloadJob, InnertubeProvider, MAX_AUDIO_BYTES,
+    MAX_THUMBNAIL_BYTES, MediaError, SearchRequest, SoundCloudAnonDownload, SoundCloudAnonProvider,
+    SoundCloudDownloadJob, SoundCloudDownloadStart, WaitOutcome, cleanup_partial_downloads,
+    download_thumbnail_to_file, normalize_video_id, thumbnail_content_type, youtube_thumbnail_url,
 };
 use party_node::{PartyService, PartySnapshot, PlaybackView};
 use party_server::{
-    GuestSearchItem, GuestSearchProvider, GuestServer, GuestServerConfig, GuestServerHandle,
-    GuestServerInfo,
+    GuestPlaybackView, GuestSearchItem, GuestSearchPage, GuestSearchProvider, GuestServer,
+    GuestServerConfig, GuestServerHandle, GuestServerInfo, GuestThumbnail, GuestThumbnailProvider,
 };
 use party_tunnel::{OpenTunnelProvider, TunnelError, TunnelManager, TunnelStatus};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::fs;
 use tauri::{Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 
 type InnertubeSlot = Arc<Mutex<Option<Arc<InnertubeProvider>>>>;
@@ -45,7 +48,17 @@ struct AppState {
     prefetch: Arc<Mutex<PrefetchState>>,
     prefetch_notify: Arc<tokio::sync::Notify>,
     cache_dir: Arc<OnceLock<PathBuf>>,
+    thumbnail_dir: Arc<OnceLock<PathBuf>>,
+    host_participant: ParticipantId,
+    waveform: Arc<Mutex<WaveformState>>,
     app: Arc<OnceLock<tauri::AppHandle>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+struct WaveformState {
+    playback_id: Option<String>,
+    peaks: Vec<f32>,
+    ready: bool,
 }
 
 #[derive(Debug, Default)]
@@ -53,6 +66,8 @@ struct RuntimeState {
     active: bool,
     error: Option<String>,
     generation: u64,
+    qr_url: Option<String>,
+    qr_svg: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -82,6 +97,7 @@ struct MonitorState {
     last_snapshot: Option<PartySnapshot>,
     last_playback: Option<PlaybackStatusDto>,
     last_runtime: Option<RuntimeStatusDto>,
+    last_playback_emit: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -90,10 +106,12 @@ struct PlaybackStatusDto {
     paused: bool,
     path: Option<String>,
     position_secs: Option<f64>,
+    duration_secs: Option<f64>,
     volume: f32,
     preparing: bool,
     prepare_progress: Option<f64>,
     prepare_bytes: u64,
+    xruns: u64,
 }
 
 fn playback_status(state: &AppState) -> PlaybackStatusDto {
@@ -108,10 +126,12 @@ fn playback_status(state: &AppState) -> PlaybackStatusDto {
         paused: status.paused,
         path: status.path,
         position_secs: status.position_secs,
+        duration_secs: status.duration_secs,
         volume: status.volume,
         preparing: loading.playback_id.is_some(),
         prepare_progress: loading.progress,
         prepare_bytes: loading.bytes,
+        xruns: status.xruns,
     }
 }
 
@@ -121,6 +141,8 @@ struct RuntimeStatusDto {
     guest_running: bool,
     info: Option<GuestServerInfo>,
     tunnel: TunnelStatus,
+    public_invite_url: Option<String>,
+    public_qr_svg: Option<String>,
     error: Option<String>,
 }
 
@@ -129,6 +151,29 @@ struct AppInfoDto {
     name: String,
     version: String,
     target: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct MusicSearchItemDto {
+    provider: String,
+    source_id: String,
+    title: String,
+    author: Option<String>,
+    duration_secs: Option<u64>,
+    thumbnail_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct MusicSearchPageDto {
+    results: Vec<MusicSearchItemDto>,
+    next_cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct WaveformDto {
+    playback_id: Option<String>,
+    peaks: Vec<f32>,
+    ready: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -144,8 +189,12 @@ enum PlayOutcome {
 
 impl AppState {
     fn new() -> Self {
+        let mut service = PartyService::new("Friday Night Party");
+        let host_participant = service
+            .ensure_host_member("Host")
+            .unwrap_or_else(|_| ParticipantId::new("host"));
         Self {
-            party: Arc::new(Mutex::new(PartyService::new("Friday Night Party"))),
+            party: Arc::new(Mutex::new(service)),
             innertube: Arc::new(Mutex::new(None)),
             soundcloud: Arc::new(Mutex::new(None)),
             audio: AudioPlayer::new(),
@@ -160,6 +209,9 @@ impl AppState {
             prefetch: Arc::new(Mutex::new(PrefetchState::default())),
             prefetch_notify: Arc::new(tokio::sync::Notify::new()),
             cache_dir: Arc::new(OnceLock::new()),
+            thumbnail_dir: Arc::new(OnceLock::new()),
+            host_participant,
+            waveform: Arc::new(Mutex::new(WaveformState::default())),
             app: Arc::new(OnceLock::new()),
         }
     }
@@ -198,10 +250,25 @@ impl AppState {
             self.emit_event("party://runtime", &status);
         }
     }
+
+    fn publish_guest_playback(&self, status: &PlaybackStatusDto) {
+        if let Ok(guard) = self.guest_server.lock()
+            && let Some(handle) = guard.as_ref()
+        {
+            handle.set_playback(GuestPlaybackView {
+                playing: status.playing,
+                paused: status.paused,
+                preparing: status.preparing,
+                position_secs: status.position_secs,
+                duration_secs: status.duration_secs,
+                prepare_progress: status.prepare_progress,
+            });
+        }
+    }
 }
 
 fn runtime_status(state: &AppState) -> Result<RuntimeStatusDto, String> {
-    let runtime = state
+    let mut runtime = state
         .runtime
         .lock()
         .map_err(|_| "runtime state lock is poisoned".to_owned())?;
@@ -211,11 +278,36 @@ fn runtime_status(state: &AppState) -> Result<RuntimeStatusDto, String> {
         .map_err(|_| "guest server lock is poisoned".to_owned())?;
     let info = guard.as_ref().map(|handle| handle.info().clone());
     let guest_running = info.is_some();
+    let tunnel = state.tunnel.status();
+    let public_invite_url = info.as_ref().and_then(|info| {
+        let public_url = tunnel.public_url.as_deref()?.trim_end_matches('/');
+        let fragment = info
+            .invite_url
+            .split_once('#')
+            .map(|(_, fragment)| fragment);
+        fragment.map(|fragment| format!("{public_url}/join#{fragment}"))
+    });
+    let public_qr_svg = match public_invite_url.as_deref() {
+        Some(url) => {
+            if runtime.qr_url.as_deref() != Some(url) {
+                runtime.qr_svg = party_server::qr_svg(url).ok();
+                runtime.qr_url = Some(url.to_owned());
+            }
+            runtime.qr_svg.clone()
+        }
+        None => {
+            runtime.qr_url = None;
+            runtime.qr_svg = None;
+            None
+        }
+    };
     Ok(RuntimeStatusDto {
         active: runtime.active && guest_running,
         guest_running,
         info,
-        tunnel: state.tunnel.status(),
+        tunnel,
+        public_invite_url,
+        public_qr_svg,
         error: runtime.error.clone(),
     })
 }
@@ -228,56 +320,115 @@ fn runtime_active(state: &AppState) -> bool {
         .unwrap_or(false)
 }
 
-/// Bridges the guest server's search endpoint to the shared lazy `innertube-rs` and
-/// `rsoundcloud` clients, interleaving results from both providers. The guest server calls this
-/// from a blocking worker thread.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CompositeCursor {
+    #[serde(default)]
+    yt: Option<String>,
+    #[serde(default)]
+    sc: Option<String>,
+}
+
+/// Bridges the guest server and Master search commands to the shared lazy `innertube-rs` and
+/// `rsoundcloud` clients, interleaving results from both providers with pagination and
+/// suggestions. Callers invoke it from blocking worker threads.
 struct CompositeGuestSearch {
     innertube: InnertubeSlot,
     soundcloud: SoundCloudSlot,
 }
 
+impl CompositeGuestSearch {
+    fn decode_cursor(cursor: Option<&str>) -> Result<CompositeCursor, String> {
+        let Some(cursor) = cursor.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(CompositeCursor::default());
+        };
+        serde_json::from_str(cursor).map_err(|_| "invalid search cursor".to_owned())
+    }
+
+    fn encode_cursor(cursor: CompositeCursor) -> Option<String> {
+        if cursor.yt.is_none() && cursor.sc.is_none() {
+            None
+        } else {
+            serde_json::to_string(&cursor).ok()
+        }
+    }
+
+    fn youtube_page(
+        &self,
+        query: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<GuestSearchPage, String> {
+        let provider = innertube_from_slot(&self.innertube)?;
+        let page = provider
+            .search_page(SearchRequest::new(query, limit), cursor)
+            .map_err(|error| error.to_string())?;
+        Ok(GuestSearchPage {
+            results: page
+                .results
+                .into_iter()
+                .map(|result| GuestSearchItem {
+                    thumbnail_url: Some(format!("/api/thumbnail/youtube/{}", result.source_id)),
+                    provider: "youtube".to_owned(),
+                    source_id: result.source_id,
+                    title: result.title,
+                    author: result.author,
+                    duration_secs: result.duration_secs,
+                })
+                .collect(),
+            next_cursor: page.next_cursor,
+        })
+    }
+
+    fn soundcloud_page(
+        &self,
+        query: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<GuestSearchPage, String> {
+        let provider = soundcloud_from_slot(&self.soundcloud)?;
+        let page = provider
+            .search_page(SearchRequest::new(query, limit), cursor)
+            .map_err(|error| error.to_string())?;
+        Ok(GuestSearchPage {
+            results: page
+                .results
+                .into_iter()
+                .map(|result| GuestSearchItem {
+                    thumbnail_url: Some(format!("/api/thumbnail/soundcloud/{}", result.source_id)),
+                    provider: "soundcloud".to_owned(),
+                    source_id: result.source_id,
+                    title: result.title,
+                    author: result.author,
+                    duration_secs: result.duration_secs,
+                })
+                .collect(),
+            next_cursor: page.next_cursor,
+        })
+    }
+}
+
 impl GuestSearchProvider for CompositeGuestSearch {
     fn search(&self, query: &str, limit: usize) -> Result<Vec<GuestSearchItem>, String> {
+        self.search_page(query, None, limit)
+            .map(|page| page.results)
+    }
+
+    fn search_page(
+        &self,
+        query: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<GuestSearchPage, String> {
         if limit == 0 {
-            return Ok(Vec::new());
+            return Ok(GuestSearchPage::default());
         }
+        let cursor = Self::decode_cursor(cursor)?;
+        let per_provider = (limit / 2).max(1);
         let (youtube, soundcloud) = std::thread::scope(|scope| {
-            let youtube = scope.spawn(|| {
-                let provider = innertube_from_slot(&self.innertube)?;
-                let results = provider
-                    .search_videos(SearchRequest::new(query, limit))
-                    .map_err(|error| error.to_string())?;
-                Ok::<Vec<GuestSearchItem>, String>(
-                    results
-                        .into_iter()
-                        .map(|result| GuestSearchItem {
-                            provider: "youtube".to_owned(),
-                            source_id: result.source_id,
-                            title: result.title,
-                            author: result.author,
-                            duration_secs: result.duration_secs,
-                        })
-                        .collect(),
-                )
-            });
-            let soundcloud = scope.spawn(|| {
-                let provider = soundcloud_from_slot(&self.soundcloud)?;
-                let results = provider
-                    .search(SearchRequest::new(query, limit))
-                    .map_err(|error| error.to_string())?;
-                Ok::<Vec<GuestSearchItem>, String>(
-                    results
-                        .into_iter()
-                        .map(|result| GuestSearchItem {
-                            provider: "soundcloud".to_owned(),
-                            source_id: result.source_id,
-                            title: result.title,
-                            author: result.author,
-                            duration_secs: result.duration_secs,
-                        })
-                        .collect(),
-                )
-            });
+            let youtube =
+                scope.spawn(|| self.youtube_page(query, cursor.yt.as_deref(), per_provider));
+            let soundcloud =
+                scope.spawn(|| self.soundcloud_page(query, cursor.sc.as_deref(), per_provider));
             (
                 youtube
                     .join()
@@ -288,18 +439,18 @@ impl GuestSearchProvider for CompositeGuestSearch {
             )
         });
         let mut errors = Vec::new();
-        let youtube = match youtube {
-            Ok(results) => results,
+        let (youtube, next_yt) = match youtube {
+            Ok(page) => (page.results, page.next_cursor),
             Err(error) => {
                 errors.push(format!("youtube: {error}"));
-                Vec::new()
+                (Vec::new(), None)
             }
         };
-        let soundcloud = match soundcloud {
-            Ok(results) => results,
+        let (soundcloud, next_sc) = match soundcloud {
+            Ok(page) => (page.results, page.next_cursor),
             Err(error) => {
                 errors.push(format!("soundcloud: {error}"));
-                Vec::new()
+                (Vec::new(), None)
             }
         };
         if youtube.is_empty() && soundcloud.is_empty() && !errors.is_empty() {
@@ -325,7 +476,85 @@ impl GuestSearchProvider for CompositeGuestSearch {
                 break;
             }
         }
-        Ok(combined)
+        Ok(GuestSearchPage {
+            results: combined,
+            next_cursor: Self::encode_cursor(CompositeCursor {
+                yt: next_yt,
+                sc: next_sc,
+            }),
+        })
+    }
+
+    fn suggestions(&self, query: &str, limit: usize) -> Result<Vec<String>, String> {
+        let provider = innertube_from_slot(&self.innertube)?;
+        let mut suggestions = provider
+            .search_suggestions(query)
+            .map_err(|error| error.to_string())?;
+        suggestions.truncate(limit);
+        Ok(suggestions)
+    }
+}
+
+/// Host-side thumbnail proxy: resolves provider artwork URLs, downloads over allowlisted hosts
+/// and caches the image bytes on disk for both the guest page and Master console.
+struct HostThumbnails {
+    soundcloud: SoundCloudSlot,
+    cache_dir: PathBuf,
+}
+
+impl GuestThumbnailProvider for HostThumbnails {
+    fn thumbnail(&self, provider: &str, source_id: &str) -> Result<Option<GuestThumbnail>, String> {
+        let provider = provider.trim().to_ascii_lowercase();
+        let safe_id = source_id.trim().replace(':', "_");
+        if safe_id.is_empty()
+            || !safe_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Ok(None);
+        }
+        let dest = self.cache_dir.join(format!("{provider}-{safe_id}.img"));
+        if let Ok(bytes) = fs::read(&dest)
+            && !bytes.is_empty()
+        {
+            if let Some(content_type) = thumbnail_content_type(&bytes) {
+                return Ok(Some(GuestThumbnail {
+                    content_type: content_type.to_owned(),
+                    bytes,
+                }));
+            }
+            let _ = fs::remove_file(&dest);
+        }
+        let upstream_url = match provider.as_str() {
+            "youtube" => match youtube_thumbnail_url(source_id) {
+                Ok(url) => url,
+                Err(_) => return Ok(None),
+            },
+            "soundcloud" => {
+                let provider = soundcloud_from_slot(&self.soundcloud)?;
+                match provider.artwork_url(source_id) {
+                    Ok(Some(url)) => url,
+                    Ok(None) | Err(_) => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+        if download_thumbnail_to_file(&upstream_url, &dest, MAX_THUMBNAIL_BYTES).is_err() {
+            let _ = fs::remove_file(&dest);
+            return Ok(None);
+        }
+        let bytes = match fs::read(&dest) {
+            Ok(bytes) => bytes,
+            Err(_) => return Ok(None),
+        };
+        let Some(content_type) = thumbnail_content_type(&bytes) else {
+            let _ = fs::remove_file(&dest);
+            return Ok(None);
+        };
+        Ok(Some(GuestThumbnail {
+            content_type: content_type.to_owned(),
+            bytes,
+        }))
     }
 }
 
@@ -405,10 +634,19 @@ fn ensure_guest_server(state: &AppState) -> Result<u16, String> {
         innertube: Arc::clone(&state.innertube),
         soundcloud: Arc::clone(&state.soundcloud),
     });
-    let handle = GuestServer::start_with_search(
+    let thumbnails: Arc<dyn GuestThumbnailProvider> = Arc::new(HostThumbnails {
+        soundcloud: Arc::clone(&state.soundcloud),
+        cache_dir: state
+            .thumbnail_dir
+            .get()
+            .cloned()
+            .unwrap_or_else(|| std::env::temp_dir().join("party-player-thumbnails")),
+    });
+    let handle = GuestServer::start_with_services(
         Arc::clone(&state.party),
         GuestServerConfig::default(),
         Some(search),
+        Some(thumbnails),
     )
     .map_err(|error| format!("failed to start guest server: {error}"))?;
     let port = handle.info().port;
@@ -556,6 +794,80 @@ fn cleanup_on_exit(state: &AppState) {
 // ---------------------------------------------------------------------------------------------
 // Automatic playback controller
 // ---------------------------------------------------------------------------------------------
+
+const MAX_AUDIO_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+fn waveform_sidecar_path(audio_path: &std::path::Path) -> PathBuf {
+    let mut name = audio_path.as_os_str().to_os_string();
+    name.push(".waveform");
+    PathBuf::from(name)
+}
+
+fn load_or_compute_waveform(audio_path: &std::path::Path) -> Result<Vec<f32>, String> {
+    let sidecar = waveform_sidecar_path(audio_path);
+    if let Ok(text) = fs::read_to_string(&sidecar)
+        && let Ok(peaks) = serde_json::from_str::<Vec<f32>>(&text)
+        && (16..=512).contains(&peaks.len())
+    {
+        return Ok(peaks);
+    }
+    let peaks =
+        party_audio::compute_waveform(audio_path, 120).map_err(|error| error.to_string())?;
+    if let Ok(text) = serde_json::to_string(&peaks) {
+        let _ = fs::write(&sidecar, text);
+    }
+    Ok(peaks)
+}
+
+fn reset_waveform(state: &AppState, playback_id: &str) {
+    if let Ok(mut waveform) = state.waveform.lock() {
+        *waveform = WaveformState {
+            playback_id: Some(playback_id.to_owned()),
+            peaks: Vec::new(),
+            ready: false,
+        };
+    }
+}
+
+fn prune_audio_cache(cache_dir: &std::path::Path, max_bytes: u64) {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .filter_map(|path| {
+            let metadata = fs::metadata(&path).ok()?;
+            let modified = metadata.modified().ok()?;
+            Some((modified, metadata.len(), path))
+        })
+        .filter(|(_, _, path)| {
+            !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".part"))
+        })
+        .collect();
+    let total: u64 = files.iter().map(|(_, len, _)| *len).sum();
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(modified, _, _)| *modified);
+    let mut remaining = total;
+    for (_, len, path) in files {
+        if remaining <= max_bytes {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            remaining = remaining.saturating_sub(len);
+            if let Some(stem) = path.file_stem().and_then(|name| name.to_str()) {
+                let _ = fs::remove_file(cache_dir.join(format!("{stem}.duration")));
+            }
+            let _ = fs::remove_file(waveform_sidecar_path(&path));
+        }
+    }
+}
 
 fn audio_cache_dir(state: &AppState) -> PathBuf {
     state
@@ -776,6 +1088,281 @@ fn resolve_audio_path(
     }
 }
 
+const STREAM_PREBUFFER_BYTES: u64 = 16 * 1024;
+const STREAM_PREBUFFER_TIMEOUT: Duration = Duration::from_secs(20);
+
+enum PreparedAudio {
+    Complete {
+        path: PathBuf,
+        duration_hint: Option<f64>,
+    },
+    Streaming(StreamingJob),
+}
+
+enum StreamingJob {
+    SoundCloud(Box<SoundCloudDownloadJob>),
+    YouTube {
+        job: Box<InnertubeDownloadJob>,
+        dest: PathBuf,
+    },
+}
+
+impl StreamingJob {
+    fn growing(&self) -> &GrowingFile {
+        match self {
+            Self::SoundCloud(job) => job.growing_file(),
+            Self::YouTube { job, .. } => job.growing_file(),
+        }
+    }
+
+    fn temp_path(&self) -> PathBuf {
+        match self {
+            Self::SoundCloud(job) => job.temp_path().to_path_buf(),
+            Self::YouTube { job, .. } => job.temp_path().to_path_buf(),
+        }
+    }
+
+    fn duration_hint(&self) -> Option<f64> {
+        match self {
+            Self::SoundCloud(job) => job.duration_secs(),
+            Self::YouTube { .. } => None,
+        }
+    }
+
+    fn decoder_extension(&self) -> Option<String> {
+        match self {
+            Self::SoundCloud(job) => Some(extension_for_mime(job.mime_type())),
+            Self::YouTube { job, .. } => Some(extension_for_mime(&job.stream().mime_type)),
+        }
+    }
+}
+
+fn extension_for_mime(mime_type: &str) -> String {
+    let mime = mime_type.to_ascii_lowercase();
+    if mime.contains("webm") {
+        "webm".to_owned()
+    } else if mime.contains("mp4") || mime.contains("m4a") {
+        "m4a".to_owned()
+    } else if mime.contains("mpeg") || mime.contains("mp3") {
+        "mp3".to_owned()
+    } else if mime.contains("ogg") {
+        "ogg".to_owned()
+    } else {
+        "bin".to_owned()
+    }
+}
+
+type DownloadCompletion = Result<(PathBuf, Option<f64>), String>;
+
+fn prepare_audio_download(
+    state: &AppState,
+    provider: &str,
+    source_id: &str,
+) -> Result<PreparedAudio, String> {
+    let cache_dir = audio_cache_dir(state);
+    fs::create_dir_all(&cache_dir)
+        .map_err(|error| format!("cannot create audio cache dir: {error}"))?;
+    match provider {
+        "youtube" => {
+            let video_id = normalize_video_id(source_id).map_err(|error| error.to_string())?;
+            let webm_path = cache_dir.join(format!("{video_id}.webm"));
+            if cached_file_usable(&webm_path) {
+                return Ok(PreparedAudio::Complete {
+                    path: webm_path,
+                    duration_hint: None,
+                });
+            }
+            let m4a_path = cache_dir.join(format!("{video_id}.m4a"));
+            if cached_file_usable(&m4a_path) {
+                return Ok(PreparedAudio::Complete {
+                    path: m4a_path,
+                    duration_hint: None,
+                });
+            }
+            let provider = innertube_from_slot(&state.innertube)?;
+            let dest = webm_path;
+            let job = provider
+                .start_streaming_download(&video_id, Some("webm"), &dest, MAX_AUDIO_BYTES)
+                .map_err(|error| format!("youtube streaming preparation failed: {error}"))?;
+            Ok(PreparedAudio::Streaming(StreamingJob::YouTube {
+                job: Box::new(job),
+                dest,
+            }))
+        }
+        "soundcloud" => {
+            let provider = soundcloud_from_slot(&state.soundcloud)?;
+            match provider
+                .start_download_audio(source_id, &cache_dir, MAX_AUDIO_BYTES)
+                .map_err(|error| format!("soundcloud streaming preparation failed: {error}"))?
+            {
+                SoundCloudDownloadStart::Cached(download) => Ok(PreparedAudio::Complete {
+                    path: download.path,
+                    duration_hint: download.duration_secs,
+                }),
+                SoundCloudDownloadStart::Streaming(job) => {
+                    Ok(PreparedAudio::Streaming(StreamingJob::SoundCloud(job)))
+                }
+            }
+        }
+        other => Err(format!(
+            "provider '{other}' has no playable audio source yet"
+        )),
+    }
+}
+
+fn spawn_stream_download(
+    state: &AppState,
+    job: StreamingJob,
+    playback_id: &str,
+    cancel: Arc<AtomicBool>,
+    job_cancel: Arc<AtomicBool>,
+) -> tauri::async_runtime::JoinHandle<DownloadCompletion> {
+    let progress_state = state.clone();
+    let progress_id = playback_id.to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut on_progress = |progress: DownloadProgress| {
+            if cancel.load(Ordering::SeqCst) || job_cancel.load(Ordering::SeqCst) {
+                return false;
+            }
+            update_loading_progress(&progress_state, &progress_id, progress);
+            true
+        };
+        match job {
+            StreamingJob::SoundCloud(job) => (*job)
+                .run(&mut on_progress)
+                .map(|download| (download.path, download.duration_secs))
+                .map_err(|error| error.to_string()),
+            StreamingJob::YouTube { job, dest } => (*job)
+                .run(&mut on_progress)
+                .map(|_| (dest, None))
+                .map_err(|error| error.to_string()),
+        }
+    })
+}
+
+async fn try_play_stream(
+    state: &AppState,
+    growing: GrowingFile,
+    temp_path: PathBuf,
+    extension: Option<String>,
+    duration_hint: Option<f64>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err("playback cancelled".to_owned());
+    }
+    let audio = state.audio.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        match growing.wait_for_bytes(STREAM_PREBUFFER_BYTES, STREAM_PREBUFFER_TIMEOUT) {
+            WaitOutcome::Ready => {}
+            WaitOutcome::Failed(message) => return Err(message),
+            WaitOutcome::TimedOut => {
+                return Err("timed out waiting for initial audio data".to_owned());
+            }
+        }
+        let byte_len = growing.total_bytes();
+        let reader_file = growing.clone();
+        let stream = StreamingInput::new(
+            temp_path,
+            extension,
+            byte_len,
+            move || -> party_audio::StreamReader { Box::new(reader_file.reader()) },
+        );
+        audio
+            .play_stream_with_fades_and_duration(stream, 1.5, 2.0, duration_hint)
+            .map_err(|error| format!("playback failed: {error}"))
+    })
+    .await
+    .map_err(|error| format!("playback task failed: {error}"))?
+}
+
+async fn play_complete_file(
+    state: &AppState,
+    path: PathBuf,
+    duration_hint: Option<f64>,
+    playback_id: &str,
+    cancel: &Arc<AtomicBool>,
+) -> Result<PlayOutcome, String> {
+    if cancel.load(Ordering::SeqCst)
+        || !runtime_active(state)
+        || !playback_is_current(state, playback_id)
+    {
+        return Ok(PlayOutcome::Aborted);
+    }
+    let audio = state.audio.clone();
+    let play_path = path.clone();
+    let play_result = tauri::async_runtime::spawn_blocking(move || {
+        audio.play_file_with_fades_and_duration(&play_path, 1.5, 2.0, duration_hint)
+    })
+    .await
+    .map_err(|error| format!("playback task failed: {error}"))?;
+    play_result.map_err(|error| format!("playback failed: {error}"))?;
+
+    if cancel.load(Ordering::SeqCst)
+        || !runtime_active(state)
+        || !playback_is_current(state, playback_id)
+    {
+        state.audio.stop_with_fade(0.3);
+        return Ok(PlayOutcome::Aborted);
+    }
+    spawn_waveform_task(state, &path, playback_id);
+    Ok(PlayOutcome::Started)
+}
+
+fn spawn_waveform_task(state: &AppState, path: &Path, playback_id: &str) {
+    if !playback_is_current(state, playback_id) {
+        return;
+    }
+    let waveform_state = state.clone();
+    let waveform_path = path.to_path_buf();
+    let waveform_playback_id = playback_id.to_owned();
+    tauri::async_runtime::spawn(async move {
+        let computed =
+            tauri::async_runtime::spawn_blocking(move || load_or_compute_waveform(&waveform_path))
+                .await;
+        if let Ok(Ok(peaks)) = computed
+            && let Ok(mut waveform) = waveform_state.waveform.lock()
+            && waveform.playback_id.as_deref() == Some(waveform_playback_id.as_str())
+        {
+            waveform.peaks = peaks;
+            waveform.ready = true;
+        }
+    });
+}
+
+async fn handle_stream_download_failure(
+    state: &AppState,
+    playback_id: &str,
+    title: &str,
+    error: &str,
+) {
+    eprintln!("audio stream download failed for playback {playback_id} ({title:?}): {error}");
+    if !playback_is_current(state, playback_id) {
+        return;
+    }
+    state.audio.stop_immediate();
+    clear_loading_for(state, playback_id);
+    {
+        let mut controller = state.controller.lock().await;
+        if controller.active_playback_id.as_deref() == Some(playback_id) {
+            controller.active_playback_id = None;
+        }
+        if controller.handled_playback_id.as_deref() == Some(playback_id) {
+            controller.handled_playback_id = None;
+        }
+        controller.busy = false;
+    }
+    if runtime_active(state) && playback_is_current(state, playback_id) {
+        state.emit_notice(
+            "error",
+            format!("Couldn't play \"{title}\" — skipped to the next track."),
+        );
+        if let Err(error) = advance_party_locked(state) {
+            eprintln!("auto-advance after stream failure failed: {error}");
+        }
+    }
+}
+
 async fn fetch_and_play(
     state: &AppState,
     playback: &PlaybackView,
@@ -821,6 +1408,105 @@ async fn fetch_and_play(
     }
     let provider_name = prefetch_key.0;
     let source_id = prefetch_key.1;
+
+    // 1. Try progressive playback while the download is still running.
+    let prep_state = state.clone();
+    let prep_provider = provider_name.clone();
+    let prep_source = source_id.clone();
+    let prepared = tauri::async_runtime::spawn_blocking(move || {
+        prepare_audio_download(&prep_state, &prep_provider, &prep_source)
+    })
+    .await
+    .unwrap_or_else(|error| Err(format!("download preparation task failed: {error}")));
+    match prepared {
+        Ok(PreparedAudio::Complete {
+            path,
+            duration_hint,
+        }) => {
+            return play_complete_file(state, path, duration_hint, &playback_id, &cancel).await;
+        }
+        Ok(PreparedAudio::Streaming(job)) => {
+            let growing = job.growing().clone();
+            let temp_path = job.temp_path();
+            let extension = job.decoder_extension();
+            let duration_hint = job.duration_hint();
+            let job_cancel = Arc::new(AtomicBool::new(false));
+            let job_handle = spawn_stream_download(
+                state,
+                job,
+                &playback_id,
+                Arc::clone(&cancel),
+                Arc::clone(&job_cancel),
+            );
+            let stream_result = try_play_stream(
+                state,
+                growing,
+                temp_path.clone(),
+                extension,
+                duration_hint,
+                &cancel,
+            )
+            .await;
+            if let Err(error) = stream_result {
+                job_cancel.store(true, Ordering::SeqCst);
+                eprintln!(
+                    "progressive playback unavailable for playback {playback_id} (provider={provider_name}, source_id={source_id}): {error}; falling back to complete download"
+                );
+                // Detach the job: it observes `job_cancel`, removes its temporary file and exits.
+                drop(job_handle);
+            } else {
+                if cancel.load(Ordering::SeqCst)
+                    || !runtime_active(state)
+                    || !playback_is_current(state, &playback_id)
+                {
+                    job_cancel.store(true, Ordering::SeqCst);
+                    state.audio.stop_with_fade(0.3);
+                    drop(job_handle);
+                    return Ok(PlayOutcome::Aborted);
+                }
+                let finish_state = state.clone();
+                let finish_id = playback_id.clone();
+                let finish_title = playback.title.clone();
+                let finish_temp = temp_path;
+                tauri::async_runtime::spawn(async move {
+                    match job_handle.await {
+                        Ok(Ok((final_path, _duration_hint))) => {
+                            finish_state
+                                .audio
+                                .relink_stream_path(&finish_temp, &final_path);
+                            spawn_waveform_task(&finish_state, &final_path, &finish_id);
+                        }
+                        Ok(Err(error)) => {
+                            handle_stream_download_failure(
+                                &finish_state,
+                                &finish_id,
+                                &finish_title,
+                                &error,
+                            )
+                            .await;
+                        }
+                        Err(error) => {
+                            handle_stream_download_failure(
+                                &finish_state,
+                                &finish_id,
+                                &finish_title,
+                                &format!("download task failed: {error}"),
+                            )
+                            .await;
+                        }
+                    }
+                });
+                return Ok(PlayOutcome::Started);
+            }
+        }
+        Err(error) => {
+            eprintln!(
+                "progressive preparation failed for playback {playback_id} (provider={provider_name}, source_id={source_id}): {error}; falling back to complete download"
+            );
+        }
+    }
+
+    // 2. Fallback: download the complete file, then play it.
     let download_state = state.clone();
     let download_cancel = Arc::clone(&cancel);
     let download_id = playback_id.clone();
@@ -841,31 +1527,7 @@ async fn fetch_and_play(
         Err(ResolveFailure::Cancelled) => return Ok(PlayOutcome::Aborted),
         Err(ResolveFailure::Failed(error)) => return Err(error),
     };
-
-    if cancel.load(Ordering::SeqCst)
-        || !runtime_active(state)
-        || !playback_is_current(state, playback.playback_id.as_str())
-    {
-        return Ok(PlayOutcome::Aborted);
-    }
-
-    let audio = state.audio.clone();
-    let play_path = path.clone();
-    let play_result = tauri::async_runtime::spawn_blocking(move || {
-        audio.play_file_with_fades_and_duration(&play_path, 1.5, 2.0, duration_hint)
-    })
-    .await
-    .map_err(|error| format!("playback task failed: {error}"))?;
-    play_result.map_err(|error| format!("playback failed: {error}"))?;
-
-    if cancel.load(Ordering::SeqCst)
-        || !runtime_active(state)
-        || !playback_is_current(state, playback.playback_id.as_str())
-    {
-        state.audio.stop_with_fade(0.3);
-        return Ok(PlayOutcome::Aborted);
-    }
-    Ok(PlayOutcome::Started)
+    play_complete_file(state, path, duration_hint, &playback_id, &cancel).await
 }
 
 fn advance_party_locked(state: &AppState) -> Result<PartySnapshot, String> {
@@ -874,6 +1536,24 @@ fn advance_party_locked(state: &AppState) -> Result<PartySnapshot, String> {
             .party
             .lock()
             .map_err(|_| "party state lock is poisoned".to_owned())?;
+        party.auto_advance().map_err(|error| error.to_string())?;
+        party.snapshot()
+    };
+    state.publish_snapshot(&snapshot);
+    Ok(snapshot)
+}
+
+fn complete_and_advance_party(
+    state: &AppState,
+    completed_playback_id: &str,
+) -> Result<PartySnapshot, String> {
+    let snapshot = {
+        let mut party = state
+            .party
+            .lock()
+            .map_err(|_| "party state lock is poisoned".to_owned())?;
+        let playback_id = PlaybackId::new(completed_playback_id);
+        let _ = party.mark_playback_completed(&playback_id);
         party.auto_advance().map_err(|error| error.to_string())?;
         party.snapshot()
     };
@@ -910,6 +1590,7 @@ async fn play_and_record(state: AppState, playback: PlaybackView, cancel: Arc<At
     let provider = playback.provider.clone();
     let source_id = playback.source_id.clone();
     set_loading_start(&state, &id);
+    reset_waveform(&state, &id);
     let outcome = fetch_and_play(&state, &playback, cancel).await;
     match outcome {
         Ok(PlayOutcome::Started) => {
@@ -1097,10 +1778,10 @@ async fn controller_tick(state: AppState) {
             if audio.playing || audio.paused {
                 return;
             }
-            // The active track finished on its own: advance to the next turn/round.
+            // The active track finished on its own: count it as played, then advance.
             controller.active_playback_id = None;
             controller.handled_playback_id = None;
-            match advance_party_locked(&state) {
+            match complete_and_advance_party(&state, playback.playback_id.as_str()) {
                 Ok(next_snapshot) => match next_snapshot.current_playback {
                     Some(next) => {
                         controller.busy = true;
@@ -1141,7 +1822,7 @@ async fn controller_tick(state: AppState) {
 
 async fn monitor_loop(state: AppState) {
     loop {
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
         if let Ok(snapshot) = current_party_snapshot(&state) {
             let should_emit = match state.monitor.lock() {
                 Ok(mut monitor) => {
@@ -1160,18 +1841,33 @@ async fn monitor_loop(state: AppState) {
         }
 
         let playback = playback_status(&state);
-        let should_emit_playback = match state.monitor.lock() {
-            Ok(mut monitor) => {
-                if monitor.last_playback.as_ref() != Some(&playback) {
-                    monitor.last_playback = Some(playback.clone());
-                    true
-                } else {
-                    false
-                }
+        let mut emit_playback = false;
+        if let Ok(mut monitor) = state.monitor.lock()
+            && monitor.last_playback.as_ref() != Some(&playback)
+        {
+            let position_only_running = playback.playing
+                && !playback.paused
+                && !playback.preparing
+                && monitor.last_playback.as_ref().is_some_and(|previous| {
+                    previous.playing == playback.playing
+                        && previous.paused == playback.paused
+                        && previous.preparing == playback.preparing
+                        && previous.path == playback.path
+                        && previous.volume == playback.volume
+                        && previous.duration_secs == playback.duration_secs
+                });
+            let throttle_due = monitor
+                .last_playback_emit
+                .map(|instant| instant.elapsed() >= Duration::from_millis(900))
+                .unwrap_or(true);
+            if !position_only_running || throttle_due {
+                monitor.last_playback = Some(playback.clone());
+                monitor.last_playback_emit = Some(std::time::Instant::now());
+                emit_playback = true;
             }
-            Err(_) => false,
-        };
-        if should_emit_playback {
+        }
+        if emit_playback {
+            state.publish_guest_playback(&playback);
             state.emit_event("party://playback", &playback);
         }
 
@@ -1266,6 +1962,109 @@ fn set_playback_volume(
         .set_volume(volume)
         .map_err(|error| error.to_string())?;
     Ok(playback_status(&state))
+}
+
+#[tauri::command]
+async fn seek_playback(
+    state: State<'_, AppState>,
+    position_secs: f64,
+) -> Result<PlaybackStatusDto, String> {
+    let state = state.inner().clone();
+    let audio = state.audio.clone();
+    tauri::async_runtime::spawn_blocking(move || audio.seek(position_secs))
+        .await
+        .map_err(|error| format!("seek task failed: {error}"))?
+        .map_err(|error| format!("seek failed: {error}"))?;
+    Ok(playback_status(&state))
+}
+
+#[tauri::command]
+fn get_current_waveform(state: State<'_, AppState>) -> WaveformDto {
+    let waveform = state
+        .waveform
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    WaveformDto {
+        playback_id: waveform.playback_id,
+        peaks: waveform.peaks,
+        ready: waveform.ready,
+    }
+}
+
+#[tauri::command]
+fn open_skip_vote(state: State<'_, AppState>) -> Result<PartySnapshot, String> {
+    let elapsed = state.audio.status().position_secs.unwrap_or(0.0);
+    with_party(&state, |party| {
+        party.open_skip_motion(elapsed)?;
+        Ok(())
+    })
+}
+
+#[tauri::command]
+fn host_add_track(
+    state: State<'_, AppState>,
+    provider: String,
+    source_id: String,
+    title: String,
+) -> Result<PartySnapshot, String> {
+    let host = state.host_participant.clone();
+    with_party(&state, |party| {
+        party.submit_external_proposal(&host, title, provider, source_id)?;
+        Ok(())
+    })
+}
+
+#[tauri::command]
+async fn search_music_page(
+    state: State<'_, AppState>,
+    query: String,
+    cursor: Option<String>,
+    limit: Option<usize>,
+) -> Result<MusicSearchPageDto, String> {
+    let state = state.inner().clone();
+    let limit = limit.unwrap_or(8).clamp(1, 20);
+    let page = tauri::async_runtime::spawn_blocking(move || {
+        let search = CompositeGuestSearch {
+            innertube: Arc::clone(&state.innertube),
+            soundcloud: Arc::clone(&state.soundcloud),
+        };
+        search.search_page(&query, cursor.as_deref(), limit)
+    })
+    .await
+    .map_err(|error| format!("search task failed: {error}"))??;
+    Ok(MusicSearchPageDto {
+        results: page
+            .results
+            .into_iter()
+            .map(|item| MusicSearchItemDto {
+                provider: item.provider,
+                source_id: item.source_id,
+                title: item.title,
+                author: item.author,
+                duration_secs: item.duration_secs,
+                thumbnail_url: item.thumbnail_url,
+            })
+            .collect(),
+        next_cursor: page.next_cursor,
+    })
+}
+
+#[tauri::command]
+async fn search_music_suggestions(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<Vec<String>, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let search = CompositeGuestSearch {
+            innertube: Arc::clone(&state.innertube),
+            soundcloud: Arc::clone(&state.soundcloud),
+        };
+        search.suggestions(&query, 8)
+    })
+    .await
+    .map_err(|error| format!("suggestion task failed: {error}"))?
 }
 
 #[tauri::command]
@@ -1381,16 +2180,20 @@ pub fn run() {
         .setup(|app| {
             let state = app.state::<AppState>().inner().clone();
             let _ = state.app.set(app.handle().clone());
-            let cache_dir = app
+            let cache_root = app
                 .path()
                 .app_cache_dir()
-                .map(|dir| dir.join("audio"))
-                .unwrap_or_else(|_| std::env::temp_dir().join("party-player-audio"));
-            let cleaned = cleanup_partial_downloads(&cache_dir);
+                .unwrap_or_else(|_| std::env::temp_dir().join("party-player-cache"));
+            let cache_dir = cache_root.join("audio");
+            let thumbnail_dir = cache_root.join("thumbnails");
+            let cleaned =
+                cleanup_partial_downloads(&cache_dir) + cleanup_partial_downloads(&thumbnail_dir);
             if cleaned > 0 {
                 eprintln!("removed {cleaned} orphaned partial download(s) from cache");
             }
+            prune_audio_cache(&cache_dir, MAX_AUDIO_CACHE_BYTES);
             let _ = state.cache_dir.set(cache_dir);
+            let _ = state.thumbnail_dir.set(thumbnail_dir);
 
             if let Err(error) = start_party_sync(&state) {
                 eprintln!("party auto-start failed: {error}");
@@ -1414,6 +2217,12 @@ pub fn run() {
             resume_playback,
             skip_current,
             set_playback_volume,
+            seek_playback,
+            get_current_waveform,
+            open_skip_vote,
+            host_add_track,
+            search_music_page,
+            search_music_suggestions,
             set_join_policy,
             kick_participant,
             approve_join,

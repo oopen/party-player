@@ -18,3 +18,11 @@ js-test:
     pnpm -r --if-present test
 
 check: lint test js-test
+
+# Fast Linux arm64 debug build (persistent Podman builder, no rpm/deb)
+dev-linux:
+    bash scripts/dev-linux-arm64.sh
+
+# Linux arm64 release build with rpm/deb bundles
+release-linux:
+    bash scripts/build-linux-arm64.sh

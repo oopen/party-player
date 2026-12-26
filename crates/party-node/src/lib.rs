@@ -9,6 +9,6 @@
 mod service;
 
 pub use service::{
-    JoinResult, MAX_PROPOSAL_TITLE_CHARS, MemberView, PartyService, PartySnapshot, PendingJoinView,
-    PendingProposalView, PlaybackView, ServiceError, SkipView,
+    HOST_PARTICIPANT_ID, JoinResult, MAX_PROPOSAL_TITLE_CHARS, MemberView, PartyService,
+    PartySnapshot, PendingJoinView, PendingProposalView, PlaybackView, ServiceError, SkipView,
 };

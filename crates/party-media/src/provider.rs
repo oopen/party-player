@@ -116,6 +116,17 @@ pub struct SearchResult {
     pub duration_secs: Option<u64>,
     /// Canonical webpage URL when the provider exposes one.
     pub url: Option<String>,
+    /// Upstream thumbnail/artwork URL when known (validated by the thumbnail proxy).
+    pub thumbnail_url: Option<String>,
+}
+
+/// One page of provider search results with an opaque continuation cursor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchPage {
+    /// Results for this page, in provider order.
+    pub results: Vec<SearchResult>,
+    /// Cursor to request the next page, `None` when exhausted.
+    pub next_cursor: Option<String>,
 }
 
 /// A search/metadata backend.

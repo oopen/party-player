@@ -2,7 +2,7 @@
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Extension, Request, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path as AxumPath, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -16,12 +16,15 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::actions::{ActionOutcome, ServerMessage, handle_guest_message};
 use crate::search::{
     GuestSearchItem, SEARCH_RESULT_LIMIT, sanitize_provider_error, validate_query,
+    validate_source_id,
 };
 use crate::session::{SessionId, session_cookie_value, session_id_from_headers};
 use crate::state::AppState;
 
 /// Embedded self-contained guest page (HTML + CSS + JavaScript, no external assets).
 const GUEST_PAGE: &str = include_str!("guest/index.html");
+/// Embedded self-contained read-only TV/party screen page.
+const SCREEN_PAGE: &str = include_str!("guest/screen.html");
 
 /// Maximum accepted HTTP request body size (16 KiB).
 pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -55,11 +58,24 @@ struct SessionRequest {
 #[derive(Debug, Deserialize)]
 struct SearchRequest {
     query: String,
+    #[serde(default)]
+    cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 struct SearchResponse {
     results: Vec<GuestSearchItem>,
+    next_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SuggestRequest {
+    query: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SuggestResponse {
+    suggestions: Vec<String>,
 }
 
 fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
@@ -81,7 +97,9 @@ fn unauthorized() -> Response {
 pub(crate) fn build_router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/api/state", get(api_state))
+        .route("/api/playback", get(api_playback))
         .route("/api/search", post(api_search))
+        .route("/api/suggest", post(api_suggest))
         .route("/ws", get(ws_handler))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -91,6 +109,8 @@ pub(crate) fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(guest_page))
         .route("/join", get(guest_page))
+        .route("/screen", get(screen_page))
+        .route("/api/thumbnail/{provider}/{source_id}", get(api_thumbnail))
         .route("/api/session", post(create_session))
         .merge(protected)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -142,6 +162,11 @@ async fn require_session(
 /// Serves the embedded guest page at `/` and `/join`.
 async fn guest_page() -> Html<&'static str> {
     Html(GUEST_PAGE)
+}
+
+/// Serves the embedded read-only TV/party screen page at `/screen`.
+async fn screen_page() -> Html<&'static str> {
+    Html(SCREEN_PAGE)
 }
 
 /// Exchanges a valid invite token for an `HttpOnly` session cookie.
@@ -202,11 +227,78 @@ async fn api_state(State(state): State<AppState>) -> Response {
     }
 }
 
+/// Returns the guest-safe playback view (progress, duration, preparing state).
+async fn api_playback(State(state): State<AppState>) -> Response {
+    match state.playback.lock() {
+        Ok(guard) => Json(guard.clone()).into_response(),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "playback is unavailable"),
+    }
+}
+
 /// Runs a guest search query through the host-provided provider on a blocking worker thread.
 async fn api_search(
     Extension(session_id): Extension<SessionId>,
     State(state): State<AppState>,
     payload: Result<Json<SearchRequest>, JsonRejection>,
+) -> Response {
+    let Json(request) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => {
+            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+            }
+            return error_response(StatusCode::BAD_REQUEST, "invalid request body");
+        }
+    };
+    let query = match validate_query(&request.query) {
+        Ok(query) => query,
+        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+    };
+    let cursor = match request.cursor.as_deref().map(str::trim) {
+        Some("") | None => None,
+        Some(cursor) => {
+            if cursor.len() > 1024 || cursor.chars().any(char::is_control) {
+                return error_response(StatusCode::BAD_REQUEST, "invalid search cursor");
+            }
+            Some(cursor.to_owned())
+        }
+    };
+    let Some(provider) = state.search.clone() else {
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, "search is not configured");
+    };
+    let Some(_permit) = state.search_gate.try_acquire(&session_id.0) else {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "a search is already in progress",
+        );
+    };
+    let provider_query = query.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        provider.search_page(&provider_query, cursor.as_deref(), SEARCH_RESULT_LIMIT)
+    })
+    .await;
+    match outcome {
+        Ok(Ok(mut page)) => {
+            page.results.truncate(SEARCH_RESULT_LIMIT);
+            Json(SearchResponse {
+                results: page.results,
+                next_cursor: page.next_cursor,
+            })
+            .into_response()
+        }
+        Ok(Err(message)) => error_response(
+            StatusCode::BAD_GATEWAY,
+            sanitize_provider_error(&message, &query),
+        ),
+        Err(_) => error_response(StatusCode::BAD_GATEWAY, "search provider failed"),
+    }
+}
+
+/// Returns autocomplete suggestions for a partially typed query.
+async fn api_suggest(
+    Extension(session_id): Extension<SessionId>,
+    State(state): State<AppState>,
+    payload: Result<Json<SuggestRequest>, JsonRejection>,
 ) -> Response {
     let Json(request) = match payload {
         Ok(payload) => payload,
@@ -227,23 +319,59 @@ async fn api_search(
     let Some(_permit) = state.search_gate.try_acquire(&session_id.0) else {
         return error_response(
             StatusCode::TOO_MANY_REQUESTS,
-            "a search is already in progress",
+            "a request is already in progress",
         );
     };
     let provider_query = query.clone();
     let outcome =
-        tokio::task::spawn_blocking(move || provider.search(&provider_query, SEARCH_RESULT_LIMIT))
-            .await;
+        tokio::task::spawn_blocking(move || provider.suggestions(&provider_query, 8)).await;
     match outcome {
-        Ok(Ok(mut results)) => {
-            results.truncate(SEARCH_RESULT_LIMIT);
-            Json(SearchResponse { results }).into_response()
+        Ok(Ok(mut suggestions)) => {
+            suggestions.truncate(8);
+            Json(SuggestResponse { suggestions }).into_response()
         }
         Ok(Err(message)) => error_response(
             StatusCode::BAD_GATEWAY,
             sanitize_provider_error(&message, &query),
         ),
-        Err(_) => error_response(StatusCode::BAD_GATEWAY, "search provider failed"),
+        Err(_) => error_response(StatusCode::BAD_GATEWAY, "suggestion provider failed"),
+    }
+}
+
+/// Proxies and caches a provider thumbnail against an allowlisted media host.
+async fn api_thumbnail(
+    AxumPath((provider, source_id)): AxumPath<(String, String)>,
+    State(state): State<AppState>,
+) -> Response {
+    let provider = provider.trim().to_ascii_lowercase();
+    if provider != "youtube" && provider != "soundcloud" {
+        return error_response(StatusCode::BAD_REQUEST, "unsupported thumbnail provider");
+    }
+    let source_id = match validate_source_id(&source_id) {
+        Ok(source_id) => source_id.to_owned(),
+        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+    };
+    let Some(thumbnails) = state.thumbnails.clone() else {
+        return error_response(StatusCode::NOT_FOUND, "thumbnail not found");
+    };
+    let lookup_provider = provider.clone();
+    let outcome =
+        tokio::task::spawn_blocking(move || thumbnails.thumbnail(&lookup_provider, &source_id))
+            .await;
+    match outcome {
+        Ok(Ok(Some(thumbnail))) => {
+            let Ok(content_type) = HeaderValue::from_str(&thumbnail.content_type) else {
+                return error_response(StatusCode::BAD_GATEWAY, "invalid thumbnail type");
+            };
+            let mut response = thumbnail.bytes.into_response();
+            response
+                .headers_mut()
+                .insert(header::CONTENT_TYPE, content_type);
+            response
+        }
+        Ok(Ok(None)) => error_response(StatusCode::NOT_FOUND, "thumbnail not found"),
+        Ok(Err(_)) => error_response(StatusCode::BAD_GATEWAY, "thumbnail unavailable"),
+        Err(_) => error_response(StatusCode::BAD_GATEWAY, "thumbnail provider failed"),
     }
 }
 

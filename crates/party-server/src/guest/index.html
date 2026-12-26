@@ -410,6 +410,10 @@
     text-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
     user-select: none;
   }
+  .np-art { overflow: hidden; }
+  .np-art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+  .np-art span { position: relative; z-index: 1; }
+  .np-art.has-art span { display: none; }
   .np-art.is-idle { font-size: 1.9rem; }
   .np-body { position: relative; min-width: 0; flex: 1; }
   .track-title {
@@ -507,34 +511,68 @@
   .search-status.error { color: #fda4af; }
   .search-results { margin-top: 12px; }
   .search-results:empty { display: none; }
+  .suggestions-list {
+    list-style: none;
+    margin: 8px 0 0;
+    padding: 6px;
+    border-radius: 16px;
+    border: 1px solid var(--line);
+    background: rgba(18, 14, 28, 0.96);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .suggestion-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 42px;
+    padding: 8px 10px;
+    border: 0;
+    border-radius: 11px;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: 0.88rem;
+    text-align: left;
+    cursor: pointer;
+  }
+  .suggestion-item:hover, .suggestion-item.is-active { background: rgba(255, 255, 255, 0.08); }
+  .suggestion-icon { color: var(--faint); flex-shrink: 0; }
+  .search-sentinel { margin-top: 12px; text-align: center; color: var(--muted); font-size: 0.82rem; padding: 10px; }
 
   .list { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
   .search-item {
     display: flex;
     align-items: center;
-    gap: 11px;
+    gap: 12px;
     padding: 10px 11px;
     border-radius: 18px;
     background: rgba(255, 255, 255, 0.035);
     border: 1px solid transparent;
   }
-  .search-rank {
-    width: 34px;
-    height: 34px;
+  .search-thumb {
+    width: 58px;
+    height: 58px;
     flex-shrink: 0;
-    border-radius: 12px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: rgba(255, 255, 255, 0.05);
-    color: var(--faint);
+    border-radius: 14px;
+    overflow: hidden;
+    position: relative;
+    display: grid;
+    place-items: center;
+    background: linear-gradient(135deg, rgba(139, 92, 246, 0.45), rgba(236, 72, 153, 0.4));
+  }
+  .search-thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+  .search-rank {
+    color: rgba(255, 255, 255, 0.8);
     font-family: var(--mono);
-    font-size: 0.72rem;
+    font-size: 0.78rem;
     font-weight: 700;
   }
-  .search-item-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .search-item-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
   .search-item-title {
-    font-size: 0.94rem;
+    font-size: 0.95rem;
     font-weight: 650;
     line-height: 1.3;
     overflow-wrap: anywhere;
@@ -752,7 +790,7 @@
   <!-- Home (admitted guests) -->
   <div id="home" class="home" hidden>
     <section id="now-playing-card" class="card now-playing" aria-label="Now playing">
-      <div id="np-art" class="np-art is-idle" aria-hidden="true"><span id="np-initial">♪</span></div>
+      <div id="np-art" class="np-art is-idle" aria-hidden="true"><img id="np-art-img" alt="" hidden><span id="np-initial">♪</span></div>
       <div class="np-body">
         <p class="eyebrow">Now playing</p>
         <div id="now-playing-title" class="track-title">Waiting for the first track</div>
@@ -812,8 +850,10 @@
         </div>
         <button id="search-button" class="btn btn-primary btn-search" type="submit">Search</button>
       </form>
+      <ul id="search-suggestions" class="suggestions-list" role="listbox" hidden></ul>
       <p id="search-status" class="search-status" role="status" aria-live="polite"></p>
       <ul id="search-results" class="list search-results"></ul>
+      <div id="search-sentinel" class="search-sentinel" hidden>Loading more…</div>
       <p id="search-hint" class="hint" hidden></p>
     </section>
 
@@ -887,6 +927,7 @@
     pendingText: document.getElementById('pending-text'),
     home: document.getElementById('home'),
     npArt: document.getElementById('np-art'),
+    npArtImg: document.getElementById('np-art-img'),
     npInitial: document.getElementById('np-initial'),
     nowPlayingTitle: document.getElementById('now-playing-title'),
     nowPlayingMeta: document.getElementById('now-playing-meta'),
@@ -910,8 +951,10 @@
     searchForm: document.getElementById('search-form'),
     searchQuery: document.getElementById('search-query'),
     searchButton: document.getElementById('search-button'),
+    searchSuggestions: document.getElementById('search-suggestions'),
     searchStatus: document.getElementById('search-status'),
     searchResults: document.getElementById('search-results'),
+    searchSentinel: document.getElementById('search-sentinel'),
     searchHint: document.getElementById('search-hint'),
     queueCount: document.getElementById('queue-count'),
     queueEmpty: document.getElementById('queue-empty'),
@@ -937,6 +980,16 @@
     pollTimer: null,
     sessionReady: false,
     searchBusy: false,
+    searchMoreBusy: false,
+    nextCursor: null,
+    currentQuery: '',
+    resultsCount: 0,
+    suggestTimer: null,
+    suggestSeq: 0,
+    suggestions: [],
+    suggestActive: -1,
+    searchObserver: null,
+    lastNowArt: null,
     errorTimer: null
   };
 
@@ -1122,6 +1175,26 @@
       el.npInitial.textContent = initialFor(owner);
       el.npArt.classList.remove('is-idle');
       el.npArt.style.backgroundImage = artGradient(owner + '|' + (playback.title || ''));
+      var provider = typeof playback.provider === 'string' ? playback.provider : '';
+      var sourceId = typeof playback.source_id === 'string' ? playback.source_id : '';
+      var artKey = provider + ':' + sourceId;
+      if (provider && sourceId && state.lastNowArt !== artKey) {
+        state.lastNowArt = artKey;
+        el.npArtImg.onload = function () {
+          el.npArtImg.hidden = false;
+          el.npArt.classList.add('has-art');
+        };
+        el.npArtImg.onerror = function () {
+          el.npArtImg.hidden = true;
+          el.npArt.classList.remove('has-art');
+        };
+        el.npArtImg.src = '/api/thumbnail/' + encodeURIComponent(provider) + '/' + encodeURIComponent(sourceId);
+      } else if (!provider || !sourceId) {
+        state.lastNowArt = null;
+        el.npArtImg.removeAttribute('src');
+        el.npArtImg.hidden = true;
+        el.npArt.classList.remove('has-art');
+      }
       el.npStatePill.className = 'pill pill-live';
       setHidden(el.npStateDot, false);
       el.npStateText.textContent = 'Playing now';
@@ -1130,6 +1203,10 @@
       el.nowPlayingMeta.textContent = 'Queue a song below and it starts all by itself.';
       el.npInitial.textContent = '♪';
       el.npArt.classList.add('is-idle');
+      el.npArt.classList.remove('has-art');
+      el.npArtImg.removeAttribute('src');
+      el.npArtImg.hidden = true;
+      state.lastNowArt = null;
       el.npArt.style.backgroundImage = 'linear-gradient(140deg, rgba(139,92,246,0.35), rgba(26,20,40,0.9))';
       el.npStatePill.className = 'pill pill-muted';
       setHidden(el.npStateDot, true);
@@ -1369,10 +1446,108 @@
 
   function clearSearchResults() {
     clearChildren(el.searchResults);
+    state.resultsCount = 0;
+    state.nextCursor = null;
+    el.searchSentinel.hidden = true;
   }
 
-  function renderSearchResults(results) {
-    clearSearchResults();
+  function clearSuggestions() {
+    state.suggestions = [];
+    state.suggestActive = -1;
+    clearChildren(el.searchSuggestions);
+    el.searchSuggestions.hidden = true;
+  }
+
+  function renderSuggestions(suggestions) {
+    state.suggestions = suggestions.slice(0, 8);
+    state.suggestActive = -1;
+    clearChildren(el.searchSuggestions);
+    if (state.suggestions.length === 0) {
+      el.searchSuggestions.hidden = true;
+      return;
+    }
+    state.suggestions.forEach(function (suggestion, index) {
+      var li = document.createElement('li');
+      var button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'suggestion-item';
+      button.setAttribute('role', 'option');
+      button.dataset.index = String(index);
+      var icon = document.createElement('span');
+      icon.className = 'suggestion-icon';
+      icon.textContent = '↗';
+      var label = document.createElement('span');
+      label.textContent = suggestion;
+      button.appendChild(icon);
+      button.appendChild(label);
+      button.addEventListener('pointerdown', function (event) {
+        event.preventDefault();
+        chooseSuggestion(index);
+      });
+      li.appendChild(button);
+      el.searchSuggestions.appendChild(li);
+    });
+    el.searchSuggestions.hidden = false;
+  }
+
+  function highlightSuggestion() {
+    var buttons = el.searchSuggestions.querySelectorAll('.suggestion-item');
+    for (var i = 0; i < buttons.length; i += 1) {
+      buttons[i].classList.toggle('is-active', i === state.suggestActive);
+    }
+  }
+
+  function chooseSuggestion(index) {
+    if (index < 0 || index >= state.suggestions.length) return;
+    el.searchQuery.value = state.suggestions[index];
+    clearSuggestions();
+    if (typeof el.searchForm.requestSubmit === 'function') {
+      el.searchForm.requestSubmit();
+    } else {
+      runSearch(new Event('submit'));
+    }
+  }
+
+  function scheduleSuggestions(query) {
+    if (state.suggestTimer) clearTimeout(state.suggestTimer);
+    state.suggestTimer = null;
+    if (!query || query.length < 2 || !state.sessionReady) {
+      clearSuggestions();
+      return;
+    }
+    state.suggestTimer = setTimeout(function () {
+      state.suggestTimer = null;
+      fetchSuggestions(query);
+    }, 180);
+  }
+
+  async function fetchSuggestions(query) {
+    var seq = ++state.suggestSeq;
+    try {
+      var response = await fetch('/api/suggest', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({ query: query })
+      });
+      if (seq !== state.suggestSeq || !state.sessionReady) return;
+      if (!response.ok) {
+        if (response.status !== 503) clearSuggestions();
+        return;
+      }
+      var data = await response.json().catch(function () { return null; });
+      if (seq !== state.suggestSeq) return;
+      var suggestions = data && Array.isArray(data.suggestions) ? data.suggestions.filter(function (item) {
+        return typeof item === 'string' && item.trim();
+      }) : [];
+      if (el.searchQuery.value.trim() !== query.trim()) return;
+      renderSuggestions(suggestions);
+    } catch (err) {
+      if (seq === state.suggestSeq) clearSuggestions();
+    }
+  }
+
+  function appendSearchResults(results) {
     var shown = 0;
     results.slice(0, 8).forEach(function (result) {
       if (!result || typeof result !== 'object') {
@@ -1391,9 +1566,21 @@
       var item = document.createElement('li');
       item.className = 'search-item';
 
-      var rank = document.createElement('span');
-      rank.className = 'search-rank';
-      rank.textContent = String(shown + 1);
+      var thumb = document.createElement('div');
+      thumb.className = 'search-thumb';
+      var fallback = document.createElement('span');
+      fallback.className = 'search-rank';
+      fallback.textContent = String(state.resultsCount + shown + 1);
+      var img = document.createElement('img');
+      img.alt = '';
+      img.loading = 'lazy';
+      img.decoding = 'async';
+      img.addEventListener('load', function () { img.hidden = false; fallback.hidden = true; });
+      img.addEventListener('error', function () { img.hidden = true; fallback.hidden = false; });
+      img.src = '/api/thumbnail/' + encodeURIComponent(provider) + '/' + encodeURIComponent(sourceId);
+      img.hidden = true;
+      thumb.appendChild(fallback);
+      thumb.appendChild(img);
 
       var main = document.createElement('div');
       main.className = 'search-item-main';
@@ -1426,13 +1613,85 @@
         queueResult(title, sourceId, provider, queueButton);
       });
 
-      item.appendChild(rank);
+      item.appendChild(thumb);
       item.appendChild(main);
       item.appendChild(queueButton);
       el.searchResults.appendChild(item);
       shown += 1;
     });
     return shown;
+  }
+
+  function updateSearchSentinel() {
+    el.searchSentinel.hidden = !state.nextCursor || state.resultsCount === 0;
+    el.searchSentinel.textContent = state.searchMoreBusy ? 'Loading more…' : 'Scroll for more';
+  }
+
+  async function loadSearchPage(query, cursor, append) {
+    var response = await fetch('/api/search', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      body: JSON.stringify(cursor ? { query: query, cursor: cursor } : { query: query })
+    });
+    if (!state.sessionReady) return false;
+    if (response.status === 401) {
+      stopSession('Your session has ended. Scan the QR code again to rejoin.');
+      return false;
+    }
+    var data = null;
+    try {
+      data = await response.json();
+    } catch (err) {
+      data = null;
+    }
+    if (!response.ok) {
+      if (!append) {
+        var message = data && typeof data.error === 'string' && data.error
+          ? data.error
+          : 'Search failed. Try again in a moment.';
+        setSearchStatus(message, true);
+      }
+      return false;
+    }
+    var results = data && Array.isArray(data.results) ? data.results : [];
+    state.nextCursor = data && typeof data.next_cursor === 'string' && data.next_cursor ? data.next_cursor : null;
+    var shown = appendSearchResults(results);
+    state.resultsCount += shown;
+    if (state.resultsCount > 0) {
+      setSearchStatus(state.resultsCount + (state.resultsCount === 1 ? ' result' : ' results') + (state.nextCursor ? ' · scroll for more' : ''), false);
+    } else if (!append) {
+      state.nextCursor = null;
+      setSearchStatus('No results for "' + query + '". Try another search.', false);
+    }
+    updateSearchSentinel();
+    return shown > 0;
+  }
+
+  async function loadMoreResults() {
+    if (state.searchBusy || state.searchMoreBusy || !state.nextCursor || !state.currentQuery || !state.sessionReady) {
+      return;
+    }
+    state.searchMoreBusy = true;
+    updateSearchSentinel();
+    try {
+      await loadSearchPage(state.currentQuery, state.nextCursor, true);
+    } catch (err) {
+      /* Keep the sentinel so a later scroll can retry. */
+    } finally {
+      state.searchMoreBusy = false;
+      updateSearchSentinel();
+    }
+  }
+
+  function initSearchObserver() {
+    if (state.searchObserver || typeof IntersectionObserver !== 'function') return;
+    state.searchObserver = new IntersectionObserver(function (entries) {
+      if (entries.some(function (entry) { return entry.isIntersecting; })) {
+        void loadMoreResults();
+      }
+    }, { rootMargin: '220px 0px' });
+    state.searchObserver.observe(el.searchSentinel);
   }
 
   function queueResult(title, sourceId, provider, button) {
@@ -1596,6 +1855,8 @@
     }
     setConnection(false, 'Offline');
     clearSearchResults();
+    clearSuggestions();
+    state.currentQuery = '';
     setSearchStatus('', false);
     setSetup('Session ended', message || 'Scan the QR code again to rejoin.', true);
     setView('setup');
@@ -1858,45 +2119,16 @@
       return;
     }
     state.searchBusy = true;
+    state.currentQuery = query;
+    state.searchMoreBusy = false;
+    clearSuggestions();
     el.searchButton.disabled = true;
     el.searchButton.classList.add('is-busy');
     el.searchButton.textContent = 'Searching…';
     setSearchStatus('Searching YouTube & SoundCloud…', false);
     clearSearchResults();
     try {
-      var response = await fetch('/api/search', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-        body: JSON.stringify({ query: query })
-      });
-      if (!state.sessionReady) {
-        return;
-      }
-      if (response.status === 401) {
-        stopSession('Your session has ended. Scan the QR code again to rejoin.');
-        return;
-      }
-      var data = null;
-      try {
-        data = await response.json();
-      } catch (err) {
-        data = null;
-      }
-      if (!response.ok) {
-        var message = data && typeof data.error === 'string' && data.error
-          ? data.error
-          : 'Search failed. Try again in a moment.';
-        setSearchStatus(message, true);
-        return;
-      }
-      var results = data && Array.isArray(data.results) ? data.results : [];
-      var shown = renderSearchResults(results);
-      if (shown > 0) {
-        setSearchStatus(shown + (shown === 1 ? ' result' : ' results'), false);
-      } else {
-        setSearchStatus('No results for "' + query + '". Try another search.', false);
-      }
+      await loadSearchPage(query, null, false);
     } catch (err) {
       if (state.sessionReady) {
         setSearchStatus('Network hiccup while searching. Check your connection and try again.', true);
@@ -1946,6 +2178,33 @@
   });
 
   el.searchForm.addEventListener('submit', runSearch);
+  el.searchQuery.addEventListener('input', function () {
+    scheduleSuggestions(el.searchQuery.value.trim());
+  });
+  el.searchQuery.addEventListener('keydown', function (event) {
+    if (el.searchSuggestions.hidden || state.suggestions.length === 0) return;
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      state.suggestActive = (state.suggestActive + 1) % state.suggestions.length;
+      highlightSuggestion();
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      state.suggestActive = state.suggestActive <= 0 ? state.suggestions.length - 1 : state.suggestActive - 1;
+      highlightSuggestion();
+    } else if (event.key === 'Enter' && state.suggestActive >= 0) {
+      event.preventDefault();
+      chooseSuggestion(state.suggestActive);
+    } else if (event.key === 'Escape') {
+      clearSuggestions();
+    }
+  });
+  el.searchQuery.addEventListener('blur', function () {
+    setTimeout(clearSuggestions, 120);
+  });
+  el.searchSentinel.addEventListener('click', function () {
+    void loadMoreResults();
+  });
+  initSearchObserver();
 
   function castVote(choice) {
     if (!state.snapshot || !state.snapshot.skip || !state.snapshot.skip.open) {

@@ -964,6 +964,7 @@ fn parse_search(body: &str, limit: usize) -> Result<Vec<SearchResult>, MediaErro
             author,
             duration_secs,
             url,
+            thumbnail_url: None,
         });
     }
     Ok(results)
@@ -1740,6 +1741,7 @@ mod tests {
                 author: Some("Artist One".to_owned()),
                 duration_secs: Some(40),
                 url: Some("https://soundcloud.com/artist-one/modern-track".to_owned()),
+                thumbnail_url: None,
             }
         );
         assert_eq!(results[1].source_id, "1002");

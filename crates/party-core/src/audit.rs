@@ -92,6 +92,13 @@ pub enum AuditEvent {
         /// Playback the motion was scoped to.
         playback: PlaybackId,
     },
+    /// A playback reached its natural end and counted as played for its proposer.
+    TrackCompleted {
+        /// Playback that completed normally.
+        playback: PlaybackId,
+        /// Participant whose proposal was playing.
+        participant: ParticipantId,
+    },
 }
 
 /// One numbered audit record.
@@ -178,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn lobby_events_are_recorded_and_serializable() {
+    fn lobby_and_track_events_are_recorded_and_serializable() {
         let mut log = AuditLog::new();
         let events = [
             AuditEvent::JoinRequested {
@@ -190,6 +197,10 @@ mod tests {
             AuditEvent::JoinRejected {
                 participant: ParticipantId::new("bob"),
             },
+            AuditEvent::TrackCompleted {
+                playback: PlaybackId::new("playback-1"),
+                participant: ParticipantId::new("alice"),
+            },
         ];
         for event in events {
             let json = serde_json::to_string(&event).expect("serialize");
@@ -197,12 +208,29 @@ mod tests {
             assert_eq!(back, event);
             log.record(event);
         }
-        assert_eq!(log.len(), 3);
+        assert_eq!(log.len(), 4);
         assert!(
             log.entries()
                 .iter()
                 .enumerate()
                 .all(|(index, entry)| { entry.sequence == index as u64 })
+        );
+    }
+
+    #[test]
+    fn track_completed_uses_snake_case_tag_and_fields() {
+        let event = AuditEvent::TrackCompleted {
+            playback: PlaybackId::new("playback-7"),
+            participant: ParticipantId::new("host"),
+        };
+        let value = serde_json::to_value(&event).expect("serialize");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "type": "track_completed",
+                "playback": "playback-7",
+                "participant": "host",
+            })
         );
     }
 }

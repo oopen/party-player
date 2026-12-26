@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Party Player · Party screen</title>
+<style>
+  :root { color-scheme: dark; --bg:#0b0912; --panel:rgba(255,255,255,.045); --line:rgba(255,255,255,.09); --text:#f7f4fb; --muted:rgba(247,244,251,.6); --faint:rgba(247,244,251,.38); --accent:linear-gradient(120deg,#8b5cf6,#e879f9 55%,#fb923c); }
+  * { box-sizing: border-box; }
+  html, body { margin:0; min-height:100%; background: var(--bg); color: var(--text); font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow-x:hidden; }
+  body { background-image: radial-gradient(900px 600px at 15% 0%, rgba(139,92,246,.18), transparent 60%), radial-gradient(800px 500px at 95% 100%, rgba(251,146,60,.10), transparent 60%); }
+  .shell { min-height:100vh; display:grid; grid-template-rows:auto 1fr auto; gap:20px; padding:clamp(18px,3vw,44px); max-width:1920px; margin:0 auto; }
+  header { display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; }
+  .brand { display:flex; align-items:center; gap:12px; font-weight:800; letter-spacing:-.02em; font-size:clamp(18px,2vw,24px); }
+  .mark { width:38px; height:38px; border-radius:14px; background:var(--accent); display:grid; place-items:center; font-size:18px; }
+  .pills { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .pill { border:1px solid var(--line); background:var(--panel); border-radius:999px; padding:8px 14px; font-size:clamp(12px,1.1vw,15px); font-weight:650; color:var(--muted); }
+  .pill.live { color:#a7f3d0; border-color:rgba(52,211,153,.3); background:rgba(52,211,153,.12); }
+  .pill.remote { color:#fde68a; border-color:rgba(251,191,36,.3); background:rgba(251,191,36,.12); }
+  main { display:grid; grid-template-columns:minmax(0,1.55fr) minmax(300px,.85fr); gap:clamp(16px,2.4vw,32px); align-items:stretch; }
+  .panel { border:1px solid var(--line); background:var(--panel); border-radius:32px; padding:clamp(20px,2.5vw,36px); backdrop-filter:none; }
+  .hero { display:flex; flex-direction:column; justify-content:space-between; gap:22px; min-height:0; }
+  .hero-top { display:flex; gap:clamp(18px,2.4vw,34px); align-items:center; }
+  .art { width:clamp(150px,17vw,260px); aspect-ratio:1; border-radius:28px; overflow:hidden; flex-shrink:0; background:linear-gradient(135deg,#7c3aed,#db2777 55%,#f97316); display:grid; place-items:center; box-shadow:0 24px 60px -28px rgba(0,0,0,.9); }
+  .art img { width:100%; height:100%; object-fit:cover; display:block; }
+  .art .initials { font-size:clamp(48px,6vw,88px); font-weight:900; color:rgba(255,255,255,.92); letter-spacing:-.05em; }
+  .track { min-width:0; flex:1; }
+  .eyebrow { font-size:clamp(11px,1vw,13px); font-weight:800; letter-spacing:.18em; text-transform:uppercase; color:#f0abfc; margin:0 0 8px; }
+  .title { margin:0; font-size:clamp(32px,4.6vw,74px); line-height:1.02; letter-spacing:-.04em; font-weight:850; overflow-wrap:anywhere; display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; }
+  .meta { margin-top:14px; color:var(--muted); font-size:clamp(14px,1.4vw,20px); }
+  .meta strong { color:var(--text); }
+  .bar { height:10px; border-radius:999px; background:rgba(255,255,255,.09); overflow:hidden; position:relative; }
+  .bar > i { display:block; height:100%; width:0%; background:var(--accent); border-radius:999px; transition:width .4s linear; }
+  .times { display:flex; justify-content:space-between; gap:12px; margin-top:10px; font-variant-numeric:tabular-nums; color:var(--muted); font-size:clamp(12px,1.1vw,16px); }
+  .status { color:#f5d0fe; font-weight:700; }
+  .side { display:flex; flex-direction:column; gap:18px; min-height:0; }
+  .qr-card { display:flex; gap:18px; align-items:center; }
+  .qr { width:clamp(130px,13vw,200px); aspect-ratio:1; background:#fff; border-radius:20px; padding:10px; flex-shrink:0; }
+  .qr svg { width:100%; height:100%; display:block; }
+  .qr-text h2 { margin:0 0 6px; font-size:clamp(18px,1.8vw,26px); letter-spacing:-.02em; }
+  .qr-text p { margin:0; color:var(--muted); font-size:clamp(12px,1.05vw,15px); line-height:1.45; overflow-wrap:anywhere; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .queue h2, .members h2 { margin:0 0 12px; font-size:clamp(16px,1.6vw,22px); letter-spacing:-.02em; }
+  .queue ol { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:10px; }
+  .queue li { display:flex; align-items:center; gap:12px; padding:10px 12px; border-radius:16px; background:rgba(255,255,255,.035); min-width:0; }
+  .queue .rank { width:28px; height:28px; border-radius:10px; background:rgba(255,255,255,.06); display:grid; place-items:center; font-size:12px; font-weight:800; color:var(--faint); flex-shrink:0; }
+  .queue .qmain { min-width:0; flex:1; }
+  .queue .qtitle { font-weight:700; font-size:clamp(14px,1.25vw,18px); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .queue .qmeta { color:var(--muted); font-size:clamp(11px,1vw,14px); margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .empty { color:var(--faint); font-size:clamp(14px,1.2vw,17px); padding:14px 0; }
+  .queue-card { flex:1; min-height:0; display:flex; flex-direction:column; }
+  .queue-list-wrap { flex:1; overflow:hidden; }
+  .members-list { display:flex; flex-wrap:wrap; gap:8px; }
+  .member { display:inline-flex; align-items:center; gap:6px; padding:6px 10px; border-radius:999px; background:rgba(255,255,255,.05); font-size:clamp(11px,1vw,14px); color:var(--muted); }
+  .error-screen { min-height:100vh; display:grid; place-items:center; padding:24px; text-align:center; }
+  .error-screen h1 { font-size:clamp(24px,4vw,44px); margin:0 0 10px; }
+  .error-screen p { color:var(--muted); max-width:520px; margin:0 auto; line-height:1.5; }
+  footer { color:var(--faint); font-size:13px; display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+  @media (max-width: 900px) { main { grid-template-columns:1fr; } .side { display:grid; grid-template-columns:1fr; } }
+  @media (prefers-reduced-motion: reduce) { * { transition:none !important; animation:none !important; } }
+</style>
+</head>
+<body>
+<div id="error-view" class="error-screen" hidden>
+  <div>
+    <h1>Party screen unavailable</h1>
+    <p id="error-message">This screen link is missing its invite token. Scan the host's QR code or open the link shown on the Master.</p>
+  </div>
+</div>
+<div id="app" class="shell" hidden>
+  <header>
+    <div class="brand"><div class="mark">♪</div><span id="party-name">Party Player</span></div>
+    <div class="pills">
+      <span id="live-pill" class="pill live">Live</span>
+      <span id="round-pill" class="pill">Waiting for first track</span>
+      <span id="audio-pill" class="pill">Idle</span>
+    </div>
+  </header>
+  <main>
+    <section id="now-card" class="panel hero" aria-label="Now playing">
+      <div id="now-content" class="hero-top" hidden>
+        <div id="art" class="art"><img id="art-img" alt="" hidden><span id="art-initials" class="initials"></span></div>
+        <div class="track">
+          <p class="eyebrow">Now playing</p>
+          <h1 id="title" class="title"></h1>
+          <p id="meta" class="meta"></p>
+        </div>
+      </div>
+      <div id="now-empty" class="empty" hidden>
+        <p class="eyebrow">Party screen</p>
+        <h1 class="title">Waiting for the first track</h1>
+        <p class="meta">Scan the QR code to search a song and join the party.</p>
+      </div>
+      <div id="progress-wrap" hidden>
+        <div class="bar"><i id="progress-fill"></i></div>
+        <div class="times"><span id="elapsed">0:00</span><span id="duration">—</span></div>
+      </div>
+      <div class="times" style="margin-top:-8px"><span id="state-text" class="status">Idle</span><span id="skip-text"></span></div>
+    </section>
+    <aside class="side">
+      <section class="panel">
+        <div class="qr-card">
+          <div id="qr" class="qr"></div>
+          <div class="qr-text">
+            <h2>Scan to join</h2>
+            <p id="join-url" class="mono"></p>
+            <p id="mdns" style="margin-top:6px"></p>
+          </div>
+        </div>
+      </section>
+      <section class="panel queue-card">
+        <div class="queue">
+          <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px">
+            <h2>Up next</h2><span id="queue-context" class="pill" style="font-size:11px;padding:4px 10px"></span>
+          </div>
+          <div class="queue-list-wrap"><ol id="queue-list"></ol><p id="queue-empty" class="empty" hidden>The queue is empty. Be the first to queue a song!</p></div>
+        </div>
+      </section>
+      <section class="panel members">
+        <h2>In the room <span id="members-count" class="pill" style="font-size:11px;padding:4px 10px"></span></h2>
+        <div id="members-list" class="members-list"></div>
+      </section>
+    </aside>
+  </main>
+  <footer><span>Party Player · good music, fair turns</span><span id="clock"></span></footer>
+</div>
+<script>
+(function () {
+  'use strict';
+  var el = {
+    app: document.getElementById('app'), errorView: document.getElementById('error-view'), errorMessage: document.getElementById('error-message'),
+    partyName: document.getElementById('party-name'), livePill: document.getElementById('live-pill'), roundPill: document.getElementById('round-pill'),
+    audioPill: document.getElementById('audio-pill'), nowContent: document.getElementById('now-content'), nowEmpty: document.getElementById('now-empty'),
+    art: document.getElementById('art'), artImg: document.getElementById('art-img'), artInitials: document.getElementById('art-initials'),
+    title: document.getElementById('title'), meta: document.getElementById('meta'), progressWrap: document.getElementById('progress-wrap'),
+    progressFill: document.getElementById('progress-fill'), elapsed: document.getElementById('elapsed'), duration: document.getElementById('duration'),
+    stateText: document.getElementById('state-text'), skipText: document.getElementById('skip-text'), qr: document.getElementById('qr'),
+    joinUrl: document.getElementById('join-url'), mdns: document.getElementById('mdns'), queueContext: document.getElementById('queue-context'),
+    queueList: document.getElementById('queue-list'), queueEmpty: document.getElementById('queue-empty'), membersCount: document.getElementById('members-count'),
+    membersList: document.getElementById('members-list'), clock: document.getElementById('clock')
+  };
+  var state = { snapshot: null, playback: null, info: null, token: null, tickTimer: null, pollTimer: null, clockTimer: null, anchorPos: null, anchorAt: 0, anchorRunning: false, lastArt: null };
+  function text(node, value) { node.textContent = value == null ? '' : String(value); }
+  function showError(message) { el.errorMessage.textContent = message; el.errorView.hidden = false; el.app.hidden = true; }
+  function formatDuration(value) {
+    if (typeof value !== 'number' || !isFinite(value) || value < 0) return '—';
+    var total = Math.round(value), m = Math.floor(total / 60), s = total % 60;
+    return m + ':' + String(s).padStart(2, '0');
+  }
+  function readToken() {
+    var hash = location.hash || '';
+    if (hash.charAt(0) === '#') hash = hash.slice(1);
+    try { return decodeURIComponent(hash).replace(/^t=/, '').trim(); } catch (e) { return hash.trim(); }
+  }
+  function initials(name) {
+    return String(name || 'Guest').trim().split(/\s+/).map(function (part) { return part.charAt(0); }).join('').slice(0, 2).toUpperCase() || 'G';
+  }
+  function setArt(provider, sourceId, label) {
+    var key = provider + ':' + sourceId;
+    if (state.lastArt === key) return;
+    state.lastArt = key;
+    el.art.style.background = 'linear-gradient(135deg,#7c3aed,#db2777 55%,#f97316)';
+    text(el.artInitials, initials(label));
+    el.artInitials.hidden = false;
+    el.artImg.hidden = true;
+    el.artImg.onload = function () { el.artImg.hidden = false; el.artInitials.hidden = true; };
+    el.artImg.onerror = function () { el.artImg.hidden = true; el.artInitials.hidden = false; };
+    if (provider && sourceId) {
+      el.artImg.src = '/api/thumbnail/' + encodeURIComponent(provider) + '/' + encodeURIComponent(sourceId);
+    } else {
+      el.artImg.removeAttribute('src');
+    }
+  }
+  var AUDIO = { playing: 'Playing', paused: 'Paused', loading: 'Preparing…', idle: 'Idle' };
+  function audioState() {
+    if (!state.snapshot || !state.snapshot.current_playback) return 'idle';
+    var p = state.playback;
+    if (p && p.playing) return p.paused ? 'paused' : 'playing';
+    if (p && p.preparing) return 'loading';
+    return 'idle';
+  }
+  function render(snapshot) {
+    state.snapshot = snapshot;
+    text(el.partyName, snapshot.party_name || 'Party Player');
+    var current = snapshot.current_playback || null;
+    var queue = snapshot.pending_proposals || [];
+    var members = snapshot.members || [];
+    var round = snapshot.current_round;
+    text(el.roundPill, round ? ('Queue · ' + ((round.eligible_order && round.eligible_order.length) || queue.length) + ' waiting') : 'Waiting for first track');
+    if (current) {
+      el.nowContent.hidden = false; el.nowEmpty.hidden = true;
+      text(el.title, current.title || 'Untitled');
+      var proposer = current.display_name || 'a guest';
+      el.meta.textContent = '';
+      var strong = document.createElement('strong'); strong.textContent = proposer;
+      el.meta.appendChild(document.createTextNode('Proposed by ')); el.meta.appendChild(strong);
+      el.meta.appendChild(document.createTextNode(' · ' + (current.provider === 'soundcloud' ? 'SoundCloud' : current.provider === 'youtube' ? 'YouTube' : current.provider)));
+      setArt(current.provider, current.source_id, proposer);
+      el.progressWrap.hidden = false;
+    } else {
+      el.nowContent.hidden = true; el.nowEmpty.hidden = false;
+      el.progressWrap.hidden = true;
+      el.artImg.hidden = true;
+    }
+    var nextName = queue.length && queue[0].display_name;
+    text(el.queueContext, nextName ? ('Next: ' + nextName) : 'Queue empty');
+    while (el.queueList.firstChild) el.queueList.removeChild(el.queueList.firstChild);
+    queue.slice(0, 6).forEach(function (proposal, index) {
+      var li = document.createElement('li');
+      var rank = document.createElement('span'); rank.className = 'rank'; rank.textContent = String(index + 1);
+      var main = document.createElement('div'); main.className = 'qmain';
+      var title = document.createElement('div'); title.className = 'qtitle'; title.textContent = proposal.title || '';
+      var meta = document.createElement('div'); meta.className = 'qmeta';
+      meta.textContent = (proposal.display_name || 'Guest') + (typeof proposal.played_count === 'number' ? (' · played ' + proposal.played_count) : '');
+      main.appendChild(title); main.appendChild(meta); li.appendChild(rank); li.appendChild(main);
+      el.queueList.appendChild(li);
+    });
+    el.queueEmpty.hidden = queue.length > 0;
+    text(el.membersCount, String(members.length));
+    while (el.membersList.firstChild) el.membersList.removeChild(el.membersList.firstChild);
+    members.forEach(function (member) {
+      var chip = document.createElement('span'); chip.className = 'member';
+      chip.textContent = (member.display_name || 'Guest') + (typeof member.played_count === 'number' ? (' · ' + member.played_count) : '');
+      el.membersList.appendChild(chip);
+    });
+    var skip = snapshot.skip;
+    if (skip && (skip.open || skip.outcome === 'passed' || skip.outcome === 'rejected')) {
+      text(el.skipText, skip.open ? ('Skip vote open · ' + skip.yes_votes + '/' + skip.eligible_voters + ' yes') : ('Skip vote ' + skip.outcome));
+    } else { text(el.skipText, ''); }
+    updatePlayback();
+  }
+  function applyPlayback(p) {
+    state.playback = p;
+    if (p && typeof p.position_secs === 'number' && isFinite(p.position_secs)) {
+      state.anchorPos = p.position_secs; state.anchorAt = Date.now(); state.anchorRunning = Boolean(p.playing && !p.paused);
+    } else {
+      state.anchorPos = null; state.anchorRunning = false;
+    }
+    updatePlayback();
+  }
+  function updatePlayback() {
+    var snapshot = state.snapshot;
+    var current = snapshot && snapshot.current_playback;
+    var st = audioState();
+    text(el.audioPill, AUDIO[st] || 'Idle');
+    text(el.stateText, st === 'loading' && state.playback && state.playback.preparing && state.playback.prepare_progress != null ? ('Preparing… ' + Math.round(state.playback.prepare_progress * 100) + '%') : (AUDIO[st] || 'Idle'));
+    if (!current) { el.progressFill.style.width = '0%'; text(el.elapsed, '0:00'); text(el.duration, '—'); return; }
+    var p = state.playback || {};
+    var duration = typeof p.duration_secs === 'number' && p.duration_secs > 0 ? p.duration_secs : null;
+    var pos = state.anchorPos;
+    if (pos != null && state.anchorRunning) pos += Math.max(0, (Date.now() - state.anchorAt) / 1000);
+    if (pos != null && duration) pos = Math.min(pos, duration);
+    text(el.elapsed, pos != null ? formatDuration(pos) : '0:00');
+    text(el.duration, duration ? formatDuration(duration) : '—');
+    var pct = pos != null && duration ? Math.max(0, Math.min(100, (pos / duration) * 100)) : (st === 'loading' ? 0 : 0);
+    el.progressFill.style.width = pct + '%';
+  }
+  async function refresh() {
+    if (!state.token) return;
+    try {
+      var responses = await Promise.all([
+        fetch('/api/state', { credentials: 'same-origin', headers: { Accept: 'application/json' } }),
+        fetch('/api/playback', { credentials: 'same-origin', headers: { Accept: 'application/json' } }).catch(function () { return null; })
+      ]);
+      if (responses[0].status === 401) { stop(); showError('This party screen session has expired. Reopen the link from the Master.'); return; }
+      if (!responses[0].ok) return;
+      render(await responses[0].json());
+      if (responses[1] && responses[1].ok) applyPlayback(await responses[1].json());
+    } catch (e) { /* transient */ }
+  }
+  async function connect() {
+    state.token = readToken();
+    if (!state.token) { showError('This screen link is missing its invite token. Scan the host QR code or copy the link from the Master.'); return; }
+    try {
+      var res = await fetch('/api/session', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify({ token: state.token }) });
+      if (!res.ok) { showError('Invalid or expired screen link. Copy a fresh link from the Master.'); return; }
+    } catch (e) { showError('Could not reach the party host.'); return; }
+    el.app.hidden = false; el.errorView.hidden = true;
+    await refresh();
+    state.pollTimer = setInterval(refresh, 2000);
+    state.clockTimer = setInterval(function () { text(el.clock, new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })); }, 15000);
+    text(el.clock, new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+  }
+  function stop() {
+    if (state.pollTimer) clearInterval(state.pollTimer);
+    if (state.clockTimer) clearInterval(state.clockTimer);
+  }
+  connect();
+})();
+</script>
+</body>
+</html>

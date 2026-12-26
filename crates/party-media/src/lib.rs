@@ -24,6 +24,8 @@ pub mod invidious;
 pub mod provider;
 pub mod soundcloud;
 pub mod soundcloud_anon;
+pub mod streaming;
+pub mod thumbnail;
 pub mod yt_dlp;
 
 pub use download::{
@@ -31,16 +33,16 @@ pub use download::{
     download_to_file, validate_download_url,
 };
 pub use innertube::{
-    DownloadedAudio, InnertubeAudioStream, InnertubeProvider, normalize_video_id,
-    parse_duration_label,
+    DownloadedAudio, InnertubeAudioStream, InnertubeDownloadJob, InnertubeProvider,
+    normalize_video_id, parse_duration_label,
 };
 pub use invidious::{
     DEFAULT_TIMEOUT_SECS, HttpGet, HttpResponse, InvidiousConfig, InvidiousHealth,
     InvidiousProvider, UreqHttpGet,
 };
 pub use provider::{
-    MAX_QUERY_CHARS, MAX_SEARCH_LIMIT, MIN_SEARCH_LIMIT, MediaError, MediaProvider, SearchRequest,
-    SearchResult, ValidatedSearch,
+    MAX_QUERY_CHARS, MAX_SEARCH_LIMIT, MIN_SEARCH_LIMIT, MediaError, MediaProvider, SearchPage,
+    SearchRequest, SearchResult, ValidatedSearch,
 };
 pub use soundcloud::{
     PkcePair, SoundCloudAuth, SoundCloudConfig, SoundCloudHttp, SoundCloudHttpRequest,
@@ -49,6 +51,11 @@ pub use soundcloud::{
 };
 pub use soundcloud_anon::{
     DownloadProgress, HlsPlaylist, SoundCloudAnonDownload, SoundCloudAnonProvider,
-    SoundCloudAnonStream, TranscodingKind,
+    SoundCloudAnonStream, SoundCloudDownloadJob, SoundCloudDownloadStart, TranscodingKind,
+};
+pub use streaming::{GrowingFile, GrowingFileReader, GrowingFileWriter, WaitOutcome};
+pub use thumbnail::{
+    MAX_THUMBNAIL_BYTES, download_thumbnail_to_file, thumbnail_content_type,
+    validate_thumbnail_url, youtube_thumbnail_url,
 };
 pub use yt_dlp::{CommandOutput, CommandRunner, ProcessRunner, YtDlpProvider};

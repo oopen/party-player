@@ -16,6 +16,7 @@
 	import {
 		formatDuration,
 		getPlaybackStatus,
+		publicInviteUrl,
 		getRuntimeStatus,
 		getSnapshot,
 		subscribePartyEvents,
@@ -51,7 +52,19 @@
 	const members = $derived(snapshot?.members ?? []);
 	const skip = $derived(snapshot?.skip ?? null);
 	const guestInfo = $derived(runtime?.guest_running ? runtime.info : null);
-
+	const publicUrl = $derived(
+		runtime?.public_invite_url ?? publicInviteUrl(runtime?.info, runtime?.tunnel)
+	);
+	const kioskQrSvg = $derived(
+		publicUrl ? (runtime?.public_qr_svg ?? guestInfo?.qr_svg ?? '') : (guestInfo?.qr_svg ?? '')
+	);
+	const kioskInviteUrl = $derived(publicUrl ?? guestInfo?.invite_url ?? '');
+	const localBaseUrl = $derived(guestInfo?.local_url ?? runtime?.info?.local_url ?? '');
+	const currentThumb = $derived(
+		current && localBaseUrl
+			? `${localBaseUrl.replace(/\/+$/, '')}/api/thumbnail/${encodeURIComponent(current.provider)}/${encodeURIComponent(current.source_id)}`
+			: null
+	);
 	// Keep the big-screen layout on a single page: fewer queue rows on short displays.
 	const queueLimit = $derived(
 		viewportHeight >= 1000 ? 7 : viewportHeight >= 860 ? 5 : viewportHeight >= 740 ? 3 : 2
@@ -95,6 +108,17 @@
 		if (!anchorRunning) return anchorPos;
 		return anchorPos + Math.max(0, (clockNow - anchorAt) / 1000);
 	});
+
+	const durationSecs = $derived(
+		typeof playback?.duration_secs === 'number' && playback.duration_secs > 0
+			? playback.duration_secs
+			: null
+	);
+	const progressPct = $derived(
+		elapsed != null && durationSecs
+			? Math.min(100, Math.max(0, (elapsed / durationSecs) * 100))
+			: 0
+	);
 
 	const queueContext = $derived.by(() => {
 		const round = snapshot?.current_round?.number ?? null;
@@ -151,8 +175,8 @@
 		const pollTimer = setInterval(() => void refreshAll(), 1500);
 		const tickTimer = setInterval(() => {
 			now = new Date();
-			clockNow = now.getTime();
-		}, 250);
+			if (anchorRunning) clockNow = now.getTime();
+		}, 500);
 		const onResize = () => {
 			viewportHeight = window.innerHeight;
 		};
@@ -205,6 +229,7 @@
 				? status.position_secs
 				: null;
 		anchorAt = Date.now();
+		clockNow = anchorAt;
 		anchorRunning = Boolean(status.playing && !status.paused);
 		if (status.playing) awaitingAudio = false;
 	}
@@ -245,13 +270,13 @@
 
 <div class="relative min-h-screen overflow-hidden">
 	<div
-		class="pointer-events-none fixed -top-48 -left-32 h-[620px] w-[820px] rounded-full bg-violet-600/[0.18] blur-[130px]"
+		class="pointer-events-none fixed -top-48 -left-32 h-[620px] w-[820px] rounded-full bg-violet-600/[0.18] hidden"
 	></div>
 	<div
-		class="pointer-events-none fixed top-1/4 -right-40 h-[560px] w-[680px] rounded-full bg-fuchsia-500/[0.12] blur-[130px]"
+		class="pointer-events-none fixed top-1/4 -right-40 h-[560px] w-[680px] rounded-full bg-fuchsia-500/[0.12] hidden"
 	></div>
 	<div
-		class="pointer-events-none fixed -bottom-56 left-1/3 h-[520px] w-[760px] rounded-full bg-orange-500/[0.08] blur-[130px]"
+		class="pointer-events-none fixed -bottom-56 left-1/3 h-[520px] w-[760px] rounded-full bg-orange-500/[0.08] hidden"
 	></div>
 
 	<div
@@ -340,10 +365,10 @@
 				class="panel isolate flex min-h-[440px] flex-col overflow-hidden rounded-[36px] p-6 sm:p-8 xl:p-10 2xl:p-12"
 			>
 				<div
-					class="pointer-events-none absolute -top-52 -right-36 -z-10 h-[560px] w-[560px] rounded-full bg-fuchsia-500/[0.15] blur-[130px]"
+					class="pointer-events-none absolute -top-52 -right-36 -z-10 h-[560px] w-[560px] rounded-full bg-fuchsia-500/[0.15] hidden"
 				></div>
 				<div
-					class="pointer-events-none absolute -bottom-60 -left-32 -z-10 h-[520px] w-[520px] rounded-full bg-violet-600/[0.18] blur-[130px]"
+					class="pointer-events-none absolute -bottom-60 -left-32 -z-10 h-[520px] w-[520px] rounded-full bg-violet-600/[0.18] hidden"
 				></div>
 
 				<div class="flex flex-wrap items-center justify-between gap-2.5">
@@ -400,7 +425,7 @@
 							aria-hidden="true"
 						>
 							<div
-								class="glow-breathe pointer-events-none absolute -inset-5 -z-10 rounded-[48px] opacity-75 blur-3xl"
+								class="pointer-events-none absolute -inset-5 -z-10 rounded-[48px] opacity-75 hidden"
 								style="background-image: {artworkGradient(current.participant || current.title)}"
 							></div>
 							<div
@@ -418,6 +443,16 @@
 								>
 									{initials(current.display_name ?? current.participant)}
 								</span>
+								{#if currentThumb}
+									<img
+										src={currentThumb}
+										alt=""
+										class="absolute inset-0 h-full w-full object-cover"
+										onerror={(event) => {
+											(event.currentTarget as HTMLImageElement).style.display = 'none';
+										}}
+									/>
+								{/if}
 								{#if audioState === 'playing'}
 									<div
 										class="absolute right-5 bottom-5 flex h-9 items-end gap-1.5"
@@ -432,7 +467,7 @@
 									</div>
 								{:else}
 									<div
-										class="absolute right-5 bottom-5 flex h-9 w-9 items-center justify-center rounded-full bg-black/25 text-white/80 backdrop-blur-sm"
+										class="absolute right-5 bottom-5 flex h-9 w-9 items-center justify-center rounded-full bg-black/25 text-white/80"
 									>
 										<Disc3 class="h-5 w-5 {audioState === 'loading' ? 'spin-slow' : ''}" />
 									</div>
@@ -467,12 +502,10 @@
 									role="progressbar"
 									aria-label="Track progress"
 									aria-valuetext={elapsed != null
-										? `${formatDuration(elapsed)} elapsed`
+										? `${formatDuration(elapsed)} ${durationSecs ? `of ${formatDuration(durationSecs)}` : 'elapsed'}`
 										: 'Elapsed time unavailable'}
 								>
-									{#if audioState === 'playing'}
-										<div class="progress-indeterminate"></div>
-									{:else if audioState === 'loading'}
+									{#if audioState === 'loading'}
 										{#if playback?.preparing && playback.prepare_progress != null}
 											<div
 												class="bg-accent-gradient absolute inset-y-0 left-0 rounded-full transition-[width] duration-300"
@@ -481,15 +514,18 @@
 										{:else}
 											<div class="progress-indeterminate"></div>
 										{/if}
-									{:else if audioState === 'paused'}
+									{:else if durationSecs}
 										<div
-											class="bg-accent-gradient absolute inset-y-0 left-0 w-1/3 rounded-full opacity-45"
+											class="bg-accent-gradient absolute inset-y-0 left-0 rounded-full transition-[width] duration-200"
+											style="width: {progressPct}%"
 										></div>
 									{/if}
 								</div>
 								<div class="mt-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
 									<span class="font-mono text-xl font-bold text-white/85 tabular-nums lg:text-2xl">
-										{elapsed != null ? formatDuration(elapsed) : '0:00'}
+										{elapsed != null ? formatDuration(elapsed) : '0:00'} / {durationSecs
+											? formatDuration(durationSecs)
+											: '—'}
 									</span>
 									<span
 										class="inline-flex items-center gap-2 text-base font-semibold lg:text-lg {audioState ===
@@ -535,7 +571,7 @@
 						{#if runtime && !runtime.active}
 							<div class="relative flex h-28 w-28 items-center justify-center">
 								<div
-									class="bg-accent-gradient absolute inset-0 rounded-[36px] opacity-25 blur-2xl"
+									class="bg-accent-gradient absolute inset-0 rounded-[36px] opacity-25 hidden"
 								></div>
 								<div
 									class="relative flex h-24 w-24 items-center justify-center rounded-[32px] border border-white/10 bg-white/[0.05] text-white/70"
@@ -554,7 +590,7 @@
 							</p>
 						{:else if proposals.length > 0}
 							<div class="relative flex h-28 w-28 items-center justify-center">
-								<div class="absolute inset-0 rounded-full bg-fuchsia-500/25 blur-2xl"></div>
+								<div class="absolute inset-0 rounded-full bg-fuchsia-500/25 hidden"></div>
 								<div
 									class="relative flex h-24 w-24 items-center justify-center rounded-full border border-white/10 bg-white/[0.05]"
 								>
@@ -574,10 +610,10 @@
 						{:else}
 							<div class="relative">
 								<div
-									class="bg-accent-gradient glow-breathe absolute -inset-8 -z-10 rounded-full opacity-30 blur-3xl"
+									class="bg-accent-gradient absolute -inset-8 -z-10 rounded-full opacity-30 hidden"
 								></div>
 								<div
-									class="float-soft relative flex h-28 w-28 items-center justify-center rounded-[36px] border border-white/10 bg-white/[0.05] text-white/85 shadow-2xl"
+									class="relative flex h-28 w-28 items-center justify-center rounded-[36px] border border-white/10 bg-white/[0.05] text-white/85 shadow-2xl"
 								>
 									<QrCode class="h-12 w-12" />
 								</div>
@@ -729,10 +765,10 @@
 						<div class="flex items-center gap-4 sm:gap-5 lg:gap-4 xl:gap-5 2xl:gap-6">
 							<div class="relative w-28 shrink-0 sm:w-36 lg:w-28 xl:w-40 2xl:w-48">
 								<div
-									class="pointer-events-none absolute -inset-3 -z-10 rounded-[32px] bg-gradient-to-br from-violet-500/25 via-fuchsia-500/10 to-orange-400/20 blur-xl"
+									class="pointer-events-none absolute -inset-3 -z-10 rounded-[32px] bg-gradient-to-br from-violet-500/25 via-fuchsia-500/10 to-orange-400/20 hidden"
 								></div>
 								<div class="qr-frame rounded-[22px] bg-white p-2.5 shadow-xl ring-1 ring-white/20">
-									{@html guestInfo.qr_svg}
+									{@html kioskQrSvg}
 								</div>
 							</div>
 							<div class="min-w-0 flex-1">
@@ -747,8 +783,9 @@
 								</p>
 								<p
 									class="mt-2 truncate font-mono text-[12.5px] text-white/70 2xl:mt-3 2xl:text-[13px]"
+									title={kioskInviteUrl}
 								>
-									{guestInfo.base_url}
+									{publicUrl ? publicUrl : guestInfo.base_url}
 								</p>
 								{#if guestInfo.mdns_host}
 									<p class="mt-0.5 truncate text-xs text-white/40">or {guestInfo.mdns_host}</p>

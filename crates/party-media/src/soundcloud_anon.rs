@@ -30,9 +30,10 @@ use url::Url;
 
 use crate::download::DownloadSummary;
 use crate::provider::{
-    MediaError, MediaProvider, SearchRequest, SearchResult, clamp_limit, normalize_query,
-    trimmed_non_empty,
+    MediaError, MediaProvider, SearchPage, SearchRequest, SearchResult, clamp_limit,
+    normalize_query, trimmed_non_empty,
 };
+use crate::streaming::{GrowingFile, GrowingFileWriter};
 
 /// Provider identifier stored in party proposals and search results.
 pub const PROVIDER_NAME: &str = "soundcloud";
@@ -96,6 +97,126 @@ pub struct HlsPlaylist {
     pub segments: Vec<String>,
 }
 
+/// Result of preparing a SoundCloud audio download for playback.
+#[derive(Debug)]
+pub enum SoundCloudDownloadStart {
+    /// A complete file was already in the cache.
+    Cached(SoundCloudAnonDownload),
+    /// A temporary growing file was created; run the job to finish the download.
+    Streaming(Box<SoundCloudDownloadJob>),
+}
+
+/// Prepared SoundCloud download whose growing file can be decoded while it is still running.
+#[derive(Debug)]
+pub struct SoundCloudDownloadJob {
+    growing: GrowingFile,
+    stream: SoundCloudAnonStream,
+    playlist: Option<HlsPlaylist>,
+    cache_dir: PathBuf,
+    dest: PathBuf,
+    temp_path: PathBuf,
+    max_bytes: u64,
+    track_id: u64,
+}
+
+impl SoundCloudDownloadJob {
+    /// Growing temporary file that receives bytes as the job downloads them.
+    #[must_use]
+    pub fn growing_file(&self) -> &GrowingFile {
+        &self.growing
+    }
+
+    /// Temporary path of the growing file (renamed into the cache on success).
+    #[must_use]
+    pub fn temp_path(&self) -> &Path {
+        &self.temp_path
+    }
+
+    /// MIME type of the resolved stream (used as a decoder hint while streaming).
+    #[must_use]
+    pub fn mime_type(&self) -> &str {
+        &self.stream.mime_type
+    }
+
+    /// Final cache path after a successful download.
+    #[must_use]
+    pub fn final_path(&self) -> &Path {
+        &self.dest
+    }
+
+    /// Track duration in seconds when known from SoundCloud metadata.
+    #[must_use]
+    pub fn duration_secs(&self) -> Option<f64> {
+        self.stream.duration_secs.map(|seconds| seconds as f64)
+    }
+
+    /// Runs the download, writing progressively to the growing file and then publishing it into
+    /// the cache atomically.
+    ///
+    /// `on_progress` returning `false` cancels the download and removes the temporary file,
+    /// returning [`MediaError::Cancelled`].
+    pub fn run<F>(self, mut on_progress: F) -> Result<SoundCloudAnonDownload, MediaError>
+    where
+        F: FnMut(DownloadProgress) -> bool,
+    {
+        let mut writer = match self.growing.writer() {
+            Ok(writer) => writer,
+            Err(error) => {
+                let _ = fs::remove_file(&self.temp_path);
+                return Err(io_error(error));
+            }
+        };
+        let result = if self.stream.protocol == "hls" {
+            match self.playlist.as_ref() {
+                Some(playlist) => {
+                    download_hls_to_writer(playlist, &mut writer, self.max_bytes, &mut on_progress)
+                }
+                None => Err(MediaError::Upstream(
+                    "SoundCloud HLS playlist is missing".to_owned(),
+                )),
+            }
+        } else {
+            download_progressive_to_writer(
+                &self.stream.url,
+                &mut writer,
+                self.max_bytes,
+                &mut on_progress,
+            )
+        };
+        let summary = match result {
+            Ok(summary) => summary,
+            Err(error) => {
+                writer.fail(error.to_string());
+                let _ = fs::remove_file(&self.temp_path);
+                return Err(error);
+            }
+        };
+        if let Err(error) = fs::rename(&self.temp_path, &self.dest) {
+            writer.fail(error.to_string());
+            let _ = fs::remove_file(&self.temp_path);
+            return Err(io_error(error));
+        }
+        if let Err(error) = writer.finish() {
+            let _ = fs::remove_file(&self.dest);
+            return Err(io_error(error));
+        }
+        let duration_secs = self.stream.duration_secs.map(|seconds| seconds as f64);
+        if let Some(seconds) = duration_secs {
+            let _ = fs::write(
+                duration_sidecar(&self.cache_dir, self.track_id),
+                seconds.to_string(),
+            );
+        }
+        Ok(SoundCloudAnonDownload {
+            path: self.dest,
+            mime_type: self.stream.mime_type,
+            summary,
+            cached: false,
+            duration_secs,
+        })
+    }
+}
+
 /// Kind of unencrypted SoundCloud transcoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TranscodingKind {
@@ -145,32 +266,60 @@ impl SoundCloudAnonProvider {
 
     /// Searches public SoundCloud tracks and maps them to [`SearchResult`].
     pub fn search(&self, request: SearchRequest) -> Result<Vec<SearchResult>, MediaError> {
+        self.search_page(request, None).map(|page| page.results)
+    }
+
+    /// Searches one page of SoundCloud tracks. The cursor is the numeric result offset.
+    pub fn search_page(
+        &self,
+        request: SearchRequest,
+        cursor: Option<&str>,
+    ) -> Result<SearchPage, MediaError> {
         let query = normalize_query(&request.query)?;
         let limit = clamp_limit(request.limit);
-        let fetch_limit = (limit * 2).min(20) as u32;
+        let offset = parse_search_offset(cursor)?;
         let tracks = self
             .runtime
-            .block_on(
-                self.client
-                    .search_tracks(query, CollectionParams::new(Some(fetch_limit), Some(0))),
-            )
+            .block_on(self.client.search_tracks(
+                query,
+                CollectionParams::new(Some(limit as u32), Some(offset as u32)),
+            ))
             .map_err(|error| {
                 MediaError::Upstream(format!(
                     "SoundCloud search failed: {}",
                     bounded_error(&error.to_string())
                 ))
             })?;
+        let fetched = tracks.len();
+        let results: Vec<SearchResult> = tracks
+            .iter()
+            .filter_map(track_to_search_result)
+            .take(limit)
+            .collect();
+        let next_cursor = if fetched >= limit {
+            Some((offset + limit).to_string())
+        } else {
+            None
+        };
+        Ok(SearchPage {
+            results,
+            next_cursor,
+        })
+    }
 
-        let mut results = Vec::with_capacity(limit);
-        for track in tracks {
-            if results.len() >= limit {
-                break;
-            }
-            if let Some(result) = track_to_search_result(&track) {
-                results.push(result);
-            }
-        }
-        Ok(results)
+    /// Resolves the artwork thumbnail URL for a track id, if it has one.
+    pub fn artwork_url(&self, source_id: &str) -> Result<Option<String>, MediaError> {
+        let track_id = parse_source_id(source_id)?;
+        let track = self
+            .runtime
+            .block_on(self.client.get_track(ResourceId::Id(track_id)))
+            .map_err(|error| {
+                MediaError::Upstream(format!(
+                    "SoundCloud track lookup failed: {}",
+                    bounded_error(&error.to_string())
+                ))
+            })?;
+        Ok(soundcloud_thumbnail_url(track.track.artwork_url.as_deref()))
     }
 
     /// Resolves the best unencrypted stream URL for a SoundCloud track id.
@@ -200,11 +349,28 @@ impl SoundCloudAnonProvider {
         source_id: &str,
         cache_dir: &Path,
         max_bytes: u64,
-        mut on_progress: F,
+        on_progress: F,
     ) -> Result<SoundCloudAnonDownload, MediaError>
     where
         F: FnMut(DownloadProgress) -> bool,
     {
+        match self.start_download_audio(source_id, cache_dir, max_bytes)? {
+            SoundCloudDownloadStart::Cached(download) => Ok(download),
+            SoundCloudDownloadStart::Streaming(job) => job.run(on_progress),
+        }
+    }
+
+    /// Resolves a track and either returns a cached file or prepares a streaming download job.
+    ///
+    /// The streaming job exposes a [`GrowingFile`] whose bytes can be decoded while the job is
+    /// still downloading in another thread. Calling [`SoundCloudDownloadJob::run`] finishes the
+    /// download, renames the temporary file into the cache and writes the duration sidecar.
+    pub fn start_download_audio(
+        &self,
+        source_id: &str,
+        cache_dir: &Path,
+        max_bytes: u64,
+    ) -> Result<SoundCloudDownloadStart, MediaError> {
         if cache_dir.as_os_str().is_empty() {
             return Err(MediaError::InvalidConfig(
                 "SoundCloud cache directory is empty".to_owned(),
@@ -218,14 +384,14 @@ impl SoundCloudAnonProvider {
         let track_id = parse_source_id(source_id)?;
         fs::create_dir_all(cache_dir).map_err(io_error)?;
         if let Some(cached) = cached_file(cache_dir, track_id, max_bytes)? {
-            return Ok(cached);
+            return Ok(SoundCloudDownloadStart::Cached(cached));
         }
 
         let (stream, playlist) = self.resolve_candidate(source_id)?;
         let extension = audio_extension_for_stream(&stream);
         let dest = cache_dir.join(format!("soundcloud-{track_id}.{extension}"));
         if let Some(cached) = cached_file(cache_dir, track_id, max_bytes)? {
-            return Ok(cached);
+            return Ok(SoundCloudDownloadStart::Cached(cached));
         }
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -235,36 +401,19 @@ impl SoundCloudAnonProvider {
             ".soundcloud-{track_id}-{}-{nonce}.part",
             std::process::id()
         ));
-        let result = if stream.protocol == "hls" {
-            let playlist = playlist.ok_or_else(|| {
-                MediaError::Upstream("SoundCloud HLS playlist is missing".to_owned())
-            })?;
-            download_hls_to_temp(&playlist, &temp_path, max_bytes, &mut on_progress)
-        } else {
-            download_progressive_to_temp(&stream.url, &temp_path, max_bytes, &mut on_progress)
-        };
-        let summary = match result {
-            Ok(summary) => summary,
-            Err(error) => {
-                let _ = fs::remove_file(&temp_path);
-                return Err(error);
-            }
-        };
-        if let Err(error) = fs::rename(&temp_path, &dest) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(io_error(error));
-        }
-        let duration_secs = stream.duration_secs.map(|seconds| seconds as f64);
-        if let Some(seconds) = duration_secs {
-            let _ = fs::write(duration_sidecar(cache_dir, track_id), seconds.to_string());
-        }
-        Ok(SoundCloudAnonDownload {
-            path: dest,
-            mime_type: stream.mime_type,
-            summary,
-            cached: false,
-            duration_secs,
-        })
+        let growing = GrowingFile::create(&temp_path).map_err(io_error)?;
+        Ok(SoundCloudDownloadStart::Streaming(Box::new(
+            SoundCloudDownloadJob {
+                growing,
+                stream,
+                playlist,
+                cache_dir: cache_dir.to_path_buf(),
+                dest,
+                temp_path,
+                max_bytes,
+                track_id,
+            },
+        )))
     }
 
     fn resolve_candidate(
@@ -385,7 +534,29 @@ fn track_to_search_result(track: &Track) -> Option<SearchResult> {
         author: trimmed_non_empty(&track.user.username).map(str::to_owned),
         duration_secs: track_duration_secs(&track.track),
         url: trimmed_non_empty(&track.track.permalink_url).map(str::to_owned),
+        thumbnail_url: soundcloud_thumbnail_url(track.track.artwork_url.as_deref()),
     })
+}
+
+/// Converts a SoundCloud artwork URL to a reasonably sized square thumbnail URL.
+#[must_use]
+pub fn soundcloud_thumbnail_url(artwork_url: Option<&str>) -> Option<String> {
+    let raw = artwork_url?.trim();
+    let upscaled = raw.replace("-large.", "-t500x500.");
+    validate_https_url(&upscaled).ok()?;
+    Some(upscaled)
+}
+
+fn parse_search_offset(cursor: Option<&str>) -> Result<usize, MediaError> {
+    let Some(cursor) = cursor.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(0);
+    };
+    if cursor.len() > 9 || !cursor.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(MediaError::InvalidQuery("invalid search cursor".to_owned()));
+    }
+    cursor
+        .parse::<usize>()
+        .map_err(|_| MediaError::InvalidQuery("invalid search cursor".to_owned()))
 }
 
 fn track_duration_secs(track: &rsoundcloud::models::track::BaseTrack) -> Option<u64> {
@@ -714,9 +885,9 @@ fn fetch_manifest_and_parse(url: &str) -> Result<HlsPlaylist, MediaError> {
     parse_hls_playlist(&text, url)
 }
 
-fn download_hls_to_temp<F>(
+fn download_hls_to_writer<F>(
     playlist: &HlsPlaylist,
-    temp_path: &Path,
+    writer: &mut GrowingFileWriter,
     max_bytes: u64,
     on_progress: &mut F,
 ) -> Result<DownloadSummary, MediaError>
@@ -724,7 +895,6 @@ where
     F: FnMut(DownloadProgress) -> bool,
 {
     let agent = build_http_agent();
-    let mut file = File::create(temp_path).map_err(io_error)?;
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
     let segments_total = playlist.segments.len();
@@ -746,7 +916,7 @@ where
         stream_https_to_file(
             &agent,
             init,
-            &mut file,
+            writer,
             &mut hasher,
             &mut total,
             max_bytes,
@@ -764,7 +934,7 @@ where
         stream_https_to_file(
             &agent,
             segment,
-            &mut file,
+            writer,
             &mut hasher,
             &mut total,
             max_bytes,
@@ -783,16 +953,16 @@ where
             "SoundCloud download returned empty audio".to_owned(),
         ));
     }
-    file.sync_all().map_err(io_error)?;
+    writer.flush().map_err(io_error)?;
     Ok(DownloadSummary {
         bytes: total,
         sha256: hex::encode(hasher.finalize()),
     })
 }
 
-fn download_progressive_to_temp<F>(
+fn download_progressive_to_writer<F>(
     url: &str,
-    temp_path: &Path,
+    writer: &mut GrowingFileWriter,
     max_bytes: u64,
     on_progress: &mut F,
 ) -> Result<DownloadSummary, MediaError>
@@ -801,7 +971,6 @@ where
 {
     validate_https_url(url)?;
     let agent = build_http_agent();
-    let mut file = File::create(temp_path).map_err(io_error)?;
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
     let mut progress = |bytes: u64| {
@@ -814,7 +983,7 @@ where
     stream_https_to_file(
         &agent,
         url,
-        &mut file,
+        writer,
         &mut hasher,
         &mut total,
         max_bytes,
@@ -825,17 +994,17 @@ where
             "SoundCloud download returned empty audio".to_owned(),
         ));
     }
-    file.sync_all().map_err(io_error)?;
+    writer.flush().map_err(io_error)?;
     Ok(DownloadSummary {
         bytes: total,
         sha256: hex::encode(hasher.finalize()),
     })
 }
 
-fn stream_https_to_file(
+fn stream_https_to_file<W: Write>(
     agent: &ureq::Agent,
     url: &str,
-    file: &mut File,
+    writer: &mut W,
     hasher: &mut Sha256,
     total: &mut u64,
     max_bytes: u64,
@@ -853,12 +1022,12 @@ fn stream_https_to_file(
             ))
         })?;
     let mut reader = response.body_mut().as_reader();
-    copy_bounded(&mut reader, file, hasher, total, max_bytes, on_progress)
+    copy_bounded(&mut reader, writer, hasher, total, max_bytes, on_progress)
 }
 
-fn copy_bounded<R: Read>(
+fn copy_bounded<R: Read, W: Write>(
     reader: &mut R,
-    file: &mut File,
+    writer: &mut W,
     hasher: &mut Sha256,
     total: &mut u64,
     max_bytes: u64,
@@ -882,7 +1051,7 @@ fn copy_bounded<R: Read>(
             )));
         }
         hasher.update(&buffer[..read]);
-        file.write_all(&buffer[..read]).map_err(io_error)?;
+        writer.write_all(&buffer[..read]).map_err(io_error)?;
     }
     Ok(())
 }
@@ -1055,6 +1224,16 @@ mod tests {
             mapped.url.as_deref(),
             Some("https://soundcloud.com/artist/42")
         );
+        assert!(mapped.thumbnail_url.is_none());
+        assert_eq!(
+            soundcloud_thumbnail_url(Some("https://i1.sndcdn.com/artworks-abc-large.jpg")),
+            Some("https://i1.sndcdn.com/artworks-abc-t500x500.jpg".to_owned())
+        );
+        assert!(soundcloud_thumbnail_url(Some("http://i1.sndcdn.com/a.jpg")).is_none());
+        assert_eq!(parse_search_offset(None).unwrap(), 0);
+        assert_eq!(parse_search_offset(Some(" 24 ")).unwrap(), 24);
+        assert!(parse_search_offset(Some("abc")).is_err());
+        assert!(parse_search_offset(Some("-1")).is_err());
 
         assert!(track_to_search_result(&track(42, "x", "Artist", false)).is_none());
         assert!(track_to_search_result(&track(0, "x", "Artist", true)).is_none());

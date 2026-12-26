@@ -11,8 +11,9 @@ use futures_util::{SinkExt, StreamExt};
 use party_core::VoteOutcome;
 use party_node::{PartyService, PartySnapshot};
 use party_server::{
-    GuestSearchItem, GuestSearchProvider, GuestServer, GuestServerConfig, GuestServerHandle,
-    GuestServerInfo, SharedParty, qr_svg,
+    GuestPlaybackView, GuestSearchItem, GuestSearchPage, GuestSearchProvider, GuestServer,
+    GuestServerConfig, GuestServerHandle, GuestServerInfo, GuestThumbnail, GuestThumbnailProvider,
+    SharedParty, qr_svg,
 };
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -40,6 +41,16 @@ impl TestServer {
         bind_addr: IpAddr,
         search: Option<Arc<dyn GuestSearchProvider>>,
     ) -> Self {
+        Self::start_with_services(enable_mdns, advertised_host, bind_addr, search, None)
+    }
+
+    fn start_with_services(
+        enable_mdns: bool,
+        advertised_host: Option<&str>,
+        bind_addr: IpAddr,
+        search: Option<Arc<dyn GuestSearchProvider>>,
+        thumbnails: Option<Arc<dyn GuestThumbnailProvider>>,
+    ) -> Self {
         // These guest-server tests exercise the host-approval lobby flow explicitly; the service
         // default is an open lobby.
         let party = Arc::new(Mutex::new(PartyService::new_with_policy(
@@ -52,8 +63,9 @@ impl TestServer {
             enable_mdns,
             advertised_host: advertised_host.map(str::to_owned),
         };
-        let handle = GuestServer::start_with_search(Arc::clone(&party), config, search)
-            .expect("start guest server");
+        let handle =
+            GuestServer::start_with_services(Arc::clone(&party), config, search, thumbnails)
+                .expect("start guest server");
         let token = handle
             .info()
             .invite_url
@@ -84,6 +96,19 @@ impl TestServer {
             Some("127.0.0.1"),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             Some(search),
+        )
+    }
+
+    fn start_services(
+        search: Option<Arc<dyn GuestSearchProvider>>,
+        thumbnails: Option<Arc<dyn GuestThumbnailProvider>>,
+    ) -> Self {
+        Self::start_with_services(
+            false,
+            Some("127.0.0.1"),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            search,
+            thumbnails,
         )
     }
 
@@ -214,6 +239,7 @@ fn sample_item(
         title: title.to_owned(),
         author: author.map(str::to_owned),
         duration_secs,
+        thumbnail_url: None,
     }
 }
 
@@ -311,6 +337,10 @@ fn invite_info_contains_urls_qr_and_token_fragment() {
             .token
             .chars()
             .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+    );
+    assert_eq!(
+        info.screen_url,
+        format!("{}/screen#{}", info.base_url, server.token)
     );
     assert_eq!(info.qr_svg, qr_svg(&info.invite_url).expect("qr svg"));
     assert!(info.qr_svg.contains("<svg"));
@@ -1223,7 +1253,10 @@ fn search_rejects_invalid_queries_malformed_bodies_and_oversized_bodies() {
     let boundary = "a".repeat(200);
     let mut ok = server.post_search(Some(&cookie), &json!({ "query": boundary }));
     assert_eq!(ok.status(), 200);
-    assert_eq!(json_body(&mut ok), json!({ "results": [] }));
+    assert_eq!(
+        json_body(&mut ok),
+        json!({ "results": [], "next_cursor": null })
+    );
     assert_eq!(provider.calls(), vec![(boundary, 8)]);
 }
 
@@ -1514,4 +1547,369 @@ async fn websocket_pending_guest_external_proposal_is_rejected() {
             .pending_proposals
             .is_empty()
     );
+}
+
+#[test]
+fn screen_page_is_public_read_only_and_uses_session_and_playback_apis() {
+    let server = TestServer::start();
+    let mut response = server
+        .agent
+        .get(&server.url("/screen"))
+        .call()
+        .expect("GET /screen");
+    assert_eq!(response.status(), 200);
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(content_type.starts_with("text/html"));
+    assert_eq!(
+        response
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    let body = response.body_mut().read_to_string().expect("screen body");
+    assert!(body.contains("<!doctype html>"));
+    assert!(body.contains("/api/session"));
+    assert!(body.contains("/api/state"));
+    assert!(body.contains("/api/playback"));
+    assert!(body.contains("/api/thumbnail/"));
+    assert!(body.contains("location.hash"));
+    assert!(body.contains("Up next"));
+    assert!(body.contains("Scan to join"));
+    assert!(
+        !body.contains("/api/search"),
+        "TV screen must not expose search or write actions"
+    );
+    assert!(!body.contains("http://"), "no external assets");
+    assert!(!body.contains("https://"), "no external assets");
+    assert!(!body.contains("innerHTML"));
+}
+
+struct PaginatedSearchProvider {
+    page_calls: Mutex<Vec<(String, Option<String>, usize)>>,
+    suggestion_calls: Mutex<Vec<(String, usize)>>,
+}
+
+impl GuestSearchProvider for PaginatedSearchProvider {
+    fn search(&self, _query: &str, _limit: usize) -> Result<Vec<GuestSearchItem>, String> {
+        Err("search() should be bypassed by search_page()".to_owned())
+    }
+
+    fn search_page(
+        &self,
+        query: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<GuestSearchPage, String> {
+        self.page_calls.lock().expect("page calls").push((
+            query.to_owned(),
+            cursor.map(str::to_owned),
+            limit,
+        ));
+        let (results, next_cursor) = if cursor == Some("page-2") {
+            (
+                vec![GuestSearchItem {
+                    provider: "soundcloud".to_owned(),
+                    source_id: "123".to_owned(),
+                    title: "Second page track".to_owned(),
+                    author: Some("Artist".to_owned()),
+                    duration_secs: Some(200),
+                    thumbnail_url: Some("/api/thumbnail/soundcloud/123".to_owned()),
+                }],
+                None,
+            )
+        } else {
+            (
+                vec![GuestSearchItem {
+                    provider: "youtube".to_owned(),
+                    source_id: "A2VpR8HahKc".to_owned(),
+                    title: "First page track".to_owned(),
+                    author: Some("Daft Punk".to_owned()),
+                    duration_secs: Some(321),
+                    thumbnail_url: Some("/api/thumbnail/youtube/A2VpR8HahKc".to_owned()),
+                }],
+                Some("page-2".to_owned()),
+            )
+        };
+        Ok(GuestSearchPage {
+            results,
+            next_cursor,
+        })
+    }
+
+    fn suggestions(&self, query: &str, limit: usize) -> Result<Vec<String>, String> {
+        self.suggestion_calls
+            .lock()
+            .expect("suggestion calls")
+            .push((query.to_owned(), limit));
+        Ok(vec![
+            "daft punk one more time".to_owned(),
+            "daft punk instant crush".to_owned(),
+            "daft punk get lucky".to_owned(),
+            "daft punk around the world".to_owned(),
+            "daft punk harder better faster stronger".to_owned(),
+            "daft punk aerodynamic".to_owned(),
+            "daft punk veridis quo".to_owned(),
+            "daft punk within".to_owned(),
+            "daft punk too many".to_owned(),
+        ])
+    }
+}
+
+#[test]
+fn search_pages_forward_cursor_and_include_thumbnails_plus_suggestions() {
+    let provider = Arc::new(PaginatedSearchProvider {
+        page_calls: Mutex::new(Vec::new()),
+        suggestion_calls: Mutex::new(Vec::new()),
+    });
+    let server = TestServer::start_search(provider.clone());
+    let cookie = server.create_session();
+
+    let mut first = server.post_search(
+        Some(&cookie),
+        &json!({ "query": "  daft punk ", "cursor": "  " }),
+    );
+    assert_eq!(first.status(), 200);
+    let body = json_body(&mut first);
+    assert_eq!(body["results"][0]["provider"], "youtube");
+    assert_eq!(
+        body["results"][0]["thumbnail_url"],
+        "/api/thumbnail/youtube/A2VpR8HahKc"
+    );
+    assert_eq!(body["next_cursor"], "page-2");
+
+    let mut second = server.post_search(
+        Some(&cookie),
+        &json!({ "query": "daft punk", "cursor": "page-2" }),
+    );
+    assert_eq!(second.status(), 200);
+    let body = json_body(&mut second);
+    assert_eq!(body["results"][0]["provider"], "soundcloud");
+    assert_eq!(body["results"][0]["source_id"], "123");
+    assert!(body["next_cursor"].is_null());
+
+    let mut third = server.post_search(Some(&cookie), &json!({ "query": "daft punk" }));
+    assert_eq!(third.status(), 200);
+    let _ = json_body(&mut third);
+
+    assert_eq!(
+        provider.page_calls.lock().expect("page calls").as_slice(),
+        &[
+            ("daft punk".to_owned(), None, 8),
+            ("daft punk".to_owned(), Some("page-2".to_owned()), 8),
+            ("daft punk".to_owned(), None, 8),
+        ]
+    );
+
+    // Malformed or control-character cursors are rejected without calling the provider.
+    let mut bad_cursor = server.post_search(
+        Some(&cookie),
+        &json!({ "query": "daft punk", "cursor": "bad\u{0007}cursor" }),
+    );
+    assert_eq!(bad_cursor.status(), 400);
+    assert_eq!(json_body(&mut bad_cursor)["error"], "invalid search cursor");
+
+    // Suggestions require a session, reject empty queries, and are capped to 8 items.
+    let anonymous = server
+        .agent
+        .post(&server.url("/api/suggest"))
+        .header("Content-Type", "application/json")
+        .send(&json!({ "query": "daft" }).to_string())
+        .expect("POST /api/suggest");
+    assert_eq!(anonymous.status(), 401);
+
+    let mut suggestions = server
+        .agent
+        .post(&server.url("/api/suggest"))
+        .header("Content-Type", "application/json")
+        .header("Cookie", &cookie)
+        .send(&json!({ "query": "  daft  " }).to_string())
+        .expect("POST /api/suggest");
+    assert_eq!(suggestions.status(), 200);
+    let body = json_body(&mut suggestions);
+    let values = body["suggestions"].as_array().expect("suggestions array");
+    assert_eq!(values.len(), 8);
+    assert_eq!(values[0], "daft punk one more time");
+    assert_eq!(
+        provider
+            .suggestion_calls
+            .lock()
+            .expect("suggestion calls")
+            .as_slice(),
+        &[("daft".to_owned(), 8)]
+    );
+
+    let empty = server
+        .agent
+        .post(&server.url("/api/suggest"))
+        .header("Content-Type", "application/json")
+        .header("Cookie", &cookie)
+        .send(&json!({ "query": "   " }).to_string())
+        .expect("POST /api/suggest empty");
+    assert_eq!(empty.status(), 400);
+}
+
+struct FakeThumbnails;
+
+impl GuestThumbnailProvider for FakeThumbnails {
+    fn thumbnail(&self, provider: &str, source_id: &str) -> Result<Option<GuestThumbnail>, String> {
+        if provider == "youtube" && source_id == "A2VpR8HahKc" {
+            return Ok(Some(GuestThumbnail {
+                content_type: "image/jpeg".to_owned(),
+                bytes: vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3],
+            }));
+        }
+        if provider == "soundcloud" && source_id == "123:456" {
+            return Ok(Some(GuestThumbnail {
+                content_type: "image/png".to_owned(),
+                bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
+            }));
+        }
+        if source_id == "explode" {
+            return Err("upstream failed for secret".to_owned());
+        }
+        Ok(None)
+    }
+}
+
+#[test]
+fn thumbnail_proxy_validates_provider_and_source_id_and_serves_images() {
+    let server = TestServer::start_services(None, Some(Arc::new(FakeThumbnails)));
+
+    let mut jpeg = server
+        .agent
+        .get(&server.url("/api/thumbnail/youtube/A2VpR8HahKc"))
+        .call()
+        .expect("GET thumbnail");
+    assert_eq!(jpeg.status(), 200);
+    assert_eq!(
+        jpeg.headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("image/jpeg")
+    );
+    assert_eq!(
+        jpeg.headers()
+            .get("x-content-type-options")
+            .and_then(|value| value.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        jpeg.headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut jpeg.body_mut().as_reader(), &mut bytes).expect("read bytes");
+    assert_eq!(bytes, vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3]);
+
+    // Encoded colon in SoundCloud ids is accepted by the route validator.
+    let png = server
+        .agent
+        .get(&server.url("/api/thumbnail/soundcloud/123%3A456"))
+        .call()
+        .expect("GET soundcloud thumbnail");
+    assert_eq!(png.status(), 200);
+    assert_eq!(
+        png.headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("image/png")
+    );
+
+    let mut unsupported = server
+        .agent
+        .get(&server.url("/api/thumbnail/spotify/abc"))
+        .call()
+        .expect("GET unsupported provider");
+    assert_eq!(unsupported.status(), 400);
+    assert_eq!(
+        json_body(&mut unsupported)["error"],
+        "unsupported thumbnail provider"
+    );
+
+    let mut invalid_id = server
+        .agent
+        .get(&server.url("/api/thumbnail/youtube/bad%20id"))
+        .call()
+        .expect("GET invalid id");
+    assert_eq!(invalid_id.status(), 400);
+    assert_eq!(json_body(&mut invalid_id)["error"], "invalid source id");
+
+    let mut missing = server
+        .agent
+        .get(&server.url("/api/thumbnail/youtube/missing"))
+        .call()
+        .expect("GET missing thumbnail");
+    assert_eq!(missing.status(), 404);
+    assert_eq!(json_body(&mut missing)["error"], "thumbnail not found");
+
+    let mut failing = server
+        .agent
+        .get(&server.url("/api/thumbnail/youtube/explode"))
+        .call()
+        .expect("GET failing thumbnail");
+    assert_eq!(failing.status(), 502);
+    let error = json_body(&mut failing)["error"]
+        .as_str()
+        .expect("error string")
+        .to_owned();
+    assert!(error.contains("thumbnail unavailable"), "error: {error}");
+    assert!(!error.contains("secret"), "provider details must be hidden");
+}
+
+#[test]
+fn thumbnail_endpoint_returns_404_when_no_provider_is_configured() {
+    let server = TestServer::start();
+    let mut response = server
+        .agent
+        .get(&server.url("/api/thumbnail/youtube/A2VpR8HahKc"))
+        .call()
+        .expect("GET thumbnail");
+    assert_eq!(response.status(), 404);
+    assert_eq!(json_body(&mut response)["error"], "thumbnail not found");
+}
+
+#[test]
+fn playback_endpoint_requires_session_and_returns_guest_safe_fields() {
+    let server = TestServer::start();
+    server.handle().set_playback(GuestPlaybackView {
+        playing: true,
+        paused: false,
+        preparing: false,
+        position_secs: Some(42.5),
+        duration_secs: Some(200.0),
+        prepare_progress: None,
+    });
+
+    let anonymous = server
+        .agent
+        .get(&server.url("/api/playback"))
+        .call()
+        .expect("GET playback anon");
+    assert_eq!(anonymous.status(), 401);
+
+    let cookie = server.create_session();
+    let mut response = server
+        .agent
+        .get(&server.url("/api/playback"))
+        .header("Cookie", &cookie)
+        .call()
+        .expect("GET playback");
+    assert_eq!(response.status(), 200);
+    let body = json_body(&mut response);
+    assert_eq!(body["playing"], true);
+    assert_eq!(body["paused"], false);
+    assert_eq!(body["preparing"], false);
+    assert_eq!(body["position_secs"], 42.5);
+    assert_eq!(body["duration_secs"], 200.0);
+    assert!(body["prepare_progress"].is_null());
+    assert!(body.get("path").is_none());
+    assert!(body.get("volume").is_none());
 }

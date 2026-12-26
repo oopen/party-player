@@ -42,7 +42,6 @@
 			radial-gradient(1100px 640px at 6% -12%, rgba(124, 58, 237, 0.24), transparent 62%),
 			radial-gradient(920px 560px at 97% -6%, rgba(217, 70, 239, 0.13), transparent 60%),
 			radial-gradient(1000px 640px at 55% 114%, rgba(251, 146, 60, 0.09), transparent 64%);
-		background-attachment: fixed;
 		text-rendering: optimizeLegibility;
 		-webkit-font-smoothing: antialiased;
 		-moz-osx-font-smoothing: grayscale;
@@ -103,7 +102,6 @@
 		box-shadow:
 			0 34px 80px -44px rgba(0, 0, 0, 0.92),
 			inset 0 1px 0 rgba(255, 255, 255, 0.06);
-		backdrop-filter: blur(18px);
 	}
 
 	.bg-accent-gradient {
@@ -133,7 +131,7 @@
 	}
 
 	.live-dot {
-		animation: pulse-dot 1.9s ease-in-out infinite;
+		animation: none;
 	}
 
 	.rise-in {
@@ -152,36 +150,36 @@
 		inset: 0;
 		transform: translateX(-100%);
 		background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.07), transparent);
-		animation: shimmer 1.7s ease-in-out infinite;
+		animation: none;
 	}
 
 	.eq-bar {
 		transform-origin: bottom;
-		animation: eq-bounce 1.05s ease-in-out infinite;
+		animation: none;
 	}
 
 	.progress-indeterminate {
 		position: absolute;
 		top: 0;
 		bottom: 0;
-		left: -40%;
+		left: 0;
 		width: 38%;
 		border-radius: 999px;
 		background-image: var(--accent-gradient);
-		box-shadow: 0 0 18px rgba(217, 70, 239, 0.55);
 		animation: progress-slide 2.7s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+		will-change: transform;
 	}
 
 	.spin-slow {
-		animation: spin-slow 14s linear infinite;
+		animation: none;
 	}
 
 	.float-soft {
-		animation: float-soft 4.5s ease-in-out infinite;
+		animation: none;
 	}
 
 	.glow-breathe {
-		animation: glow-breathe 4.5s ease-in-out infinite;
+		animation: none;
 	}
 
 	.qr-frame svg {
@@ -315,10 +313,10 @@
 
 @keyframes progress-slide {
 	0% {
-		left: -40%;
+		transform: translateX(-105%);
 	}
 	100% {
-		left: 102%;
+		transform: translateX(270%);
 	}
 }
 
@@ -372,6 +370,7 @@
 		left: 0;
 		width: 62%;
 		opacity: 0.75;
+		transform: none;
 	}
 
 	.eq-bar {

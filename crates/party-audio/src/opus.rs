@@ -10,7 +10,7 @@
 //! attached to a mixer.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::Duration;
 
@@ -20,9 +20,39 @@ use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use thiserror::Error;
+
+/// Wrapper allowing any `Read + Seek + Send + Sync` reader (for example a growing-file reader)
+/// to be probed and demuxed by Symphonia.
+struct ReaderMediaSource<R> {
+    inner: R,
+    byte_len: Option<u64>,
+    seekable: bool,
+}
+
+impl<R: Read + Seek + Send + Sync> Read for ReaderMediaSource<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl<R: Read + Seek + Send + Sync> Seek for ReaderMediaSource<R> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+impl<R: Read + Seek + Send + Sync> MediaSource for ReaderMediaSource<R> {
+    fn is_seekable(&self) -> bool {
+        self.seekable
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.byte_len
+    }
+}
 
 /// Opus always decodes at 48 kHz; the decoder outputs this rate for every stream.
 pub const OPUS_SAMPLE_RATE_HZ: u32 = 48_000;
@@ -267,9 +297,45 @@ impl OpusFileDecoder {
     /// the regular decoder.
     pub fn open(path: &Path) -> Result<Self, OpusDecodeError> {
         let file = File::open(path)?;
-        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+        let byte_len = file.metadata().ok().map(|metadata| metadata.len());
+        let extension = path.extension().and_then(|value| value.to_str());
+        Self::open_media_source(
+            Box::new(ReaderMediaSource {
+                inner: file,
+                byte_len,
+                seekable: true,
+            }),
+            extension,
+        )
+    }
+
+    /// Opens an Opus stream from an arbitrary seekable reader (for example a growing download
+    /// file). `extension` is an optional container hint such as `"webm"` or `"ogg"`.
+    pub fn open_reader<R>(
+        reader: R,
+        extension: Option<&str>,
+        byte_len: Option<u64>,
+    ) -> Result<Self, OpusDecodeError>
+    where
+        R: Read + Seek + Send + Sync + 'static,
+    {
+        Self::open_media_source(
+            Box::new(ReaderMediaSource {
+                inner: reader,
+                byte_len,
+                seekable: true,
+            }),
+            extension,
+        )
+    }
+
+    fn open_media_source(
+        source: Box<dyn MediaSource>,
+        extension: Option<&str>,
+    ) -> Result<Self, OpusDecodeError> {
+        let mss = MediaSourceStream::new(source, Default::default());
         let mut hint = Hint::new();
-        if let Some(extension) = path.extension().and_then(|value| value.to_str()) {
+        if let Some(extension) = extension {
             hint.with_extension(extension);
         }
         let format = symphonia::default::get_probe()
@@ -572,6 +638,18 @@ mod tests {
     ) -> Result<DecodedOpusPcm, OpusDecodeError> {
         let (_dir, path) = write_temp(name, bytes);
         decode_opus_file(&path)
+    }
+
+    #[test]
+    fn open_reader_decodes_streaming_webm_bytes() {
+        let reader = std::io::Cursor::new(FIXTURE_WEBM.to_vec());
+        let mut decoder =
+            OpusFileDecoder::open_reader(reader, Some("webm"), Some(FIXTURE_WEBM.len() as u64))
+                .expect("open reader");
+        let decoded = decoder.decode_all().expect("decode reader");
+        assert_eq!(decoded.channels, 2);
+        assert!(decoded.frames() > 0);
+        assert!(decoded.peak() > 0.05);
     }
 
     #[test]
