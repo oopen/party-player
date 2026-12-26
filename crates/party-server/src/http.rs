@@ -3,7 +3,7 @@
 use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Extension, Path as AxumPath, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -19,7 +19,7 @@ use crate::search::{
     validate_source_id,
 };
 use crate::session::{SessionId, session_cookie_value, session_id_from_headers};
-use crate::state::AppState;
+use crate::state::{AppState, PresenceTracker, collect_presence};
 
 /// Embedded self-contained guest page (HTML + CSS + JavaScript, no external assets).
 const GUEST_PAGE: &str = include_str!("guest/index.html");
@@ -48,6 +48,11 @@ struct OkResponse {
 struct ErrorResponse {
     ok: bool,
     error: String,
+}
+
+#[derive(Debug, Serialize)]
+struct MeResponse {
+    participant: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,7 +102,10 @@ fn unauthorized() -> Response {
 pub(crate) fn build_router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/api/state", get(api_state))
+        .route("/api/me", get(api_me))
         .route("/api/playback", get(api_playback))
+        .route("/api/presence", get(api_presence))
+        .route("/api/qr", get(api_qr))
         .route("/api/search", post(api_search))
         .route("/api/suggest", post(api_suggest))
         .route("/ws", get(ws_handler))
@@ -155,6 +163,10 @@ async fn require_session(
     if !state.sessions.exists(&session_id) {
         return unauthorized();
     }
+    // Any authenticated HTTP activity counts as presence for the session's participant.
+    if let Some(participant) = state.sessions.participant(&session_id) {
+        state.presence.touch(participant.as_str());
+    }
     request.extensions_mut().insert(SessionId(session_id));
     next.run(request).await
 }
@@ -172,6 +184,7 @@ async fn screen_page() -> Html<&'static str> {
 /// Exchanges a valid invite token for an `HttpOnly` session cookie.
 async fn create_session(
     State(state): State<AppState>,
+    headers: HeaderMap,
     payload: Result<Json<SessionRequest>, JsonRejection>,
 ) -> Response {
     let Json(request) = match payload {
@@ -189,6 +202,18 @@ async fn create_session(
 
     if !state.invite_token.matches(&request.token) {
         return error_response(StatusCode::UNAUTHORIZED, "invalid invite token");
+    }
+
+    // Reopening an invite link (or re-exchanging a token) in a browser that already has a valid
+    // session cookie must keep that session and its participant mapping instead of overwriting
+    // the cookie with a fresh session.
+    if let Some(existing_session) = session_id_from_headers(&headers)
+        && state.sessions.exists(&existing_session)
+    {
+        if let Some(participant) = state.sessions.participant(&existing_session) {
+            state.presence.touch(participant.as_str());
+        }
+        return (StatusCode::OK, Json(OkResponse { ok: true })).into_response();
     }
 
     let session_id = match state.sessions.create() {
@@ -227,12 +252,42 @@ async fn api_state(State(state): State<AppState>) -> Response {
     }
 }
 
-/// Returns the guest-safe playback view (progress, duration, preparing state).
+/// Returns which participant the authenticated session belongs to, if any.
+///
+/// Guests use this to recover their identity after a reload or in a new tab even when
+/// `sessionStorage` is unavailable; the server-side session mapping is authoritative.
+async fn api_me(
+    Extension(session_id): Extension<SessionId>,
+    State(state): State<AppState>,
+) -> Response {
+    let participant = state
+        .sessions
+        .participant(&session_id.0)
+        .map(|participant| participant.as_str().to_owned());
+    Json(MeResponse { participant }).into_response()
+}
+
+/// Returns the guest-safe playback view (progress, duration, preparing state, waveform peaks).
 async fn api_playback(State(state): State<AppState>) -> Response {
     match state.playback.lock() {
         Ok(guard) => Json(guard.clone()).into_response(),
         Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "playback is unavailable"),
     }
+}
+
+/// Returns the lightweight presence list for all approved party members.
+async fn api_presence(State(state): State<AppState>) -> Response {
+    Json(collect_presence(&state.party, &state.presence)).into_response()
+}
+
+/// Serves the invite QR code as a same-origin SVG image for the read-only TV screen.
+async fn api_qr(State(state): State<AppState>) -> Response {
+    let mut response = state.qr_svg.as_ref().to_owned().into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("image/svg+xml"),
+    );
+    response
 }
 
 /// Runs a guest search query through the host-provided provider on a blocking worker thread.
@@ -386,6 +441,59 @@ async fn ws_handler(
         .on_upgrade(move |socket| handle_socket(socket, state, session_id))
 }
 
+/// Tracks the presence registration of one live WebSocket connection.
+struct WsPresence {
+    tracker: PresenceTracker,
+    participant: Option<String>,
+}
+
+impl WsPresence {
+    fn new(state: &AppState) -> Self {
+        Self {
+            tracker: state.presence.clone(),
+            participant: None,
+        }
+    }
+
+    /// Synchronizes the tracked participant with the session (joining sets it, re-joining after
+    /// removal can change it) and refreshes `last_seen` on activity.
+    fn sync(&mut self, state: &AppState, session_id: &SessionId) {
+        let current = state
+            .sessions
+            .participant(&session_id.0)
+            .map(|participant| participant.as_str().to_owned());
+        if self.participant != current {
+            if let Some(previous) = &self.participant {
+                self.tracker.ws_disconnected(previous);
+            }
+            if let Some(next) = &current {
+                self.tracker.ws_connected(next);
+            }
+            self.participant = current;
+        } else if let Some(participant) = &self.participant {
+            self.tracker.touch(participant);
+        }
+    }
+
+    fn touch(&self) {
+        if let Some(participant) = &self.participant {
+            self.tracker.touch(participant);
+        }
+    }
+
+    fn participant(&self) -> Option<&str> {
+        self.participant.as_deref()
+    }
+}
+
+impl Drop for WsPresence {
+    fn drop(&mut self) {
+        if let Some(participant) = &self.participant {
+            self.tracker.ws_disconnected(participant);
+        }
+    }
+}
+
 async fn send_server_message(
     sink: &mut SplitSink<WebSocket, Message>,
     message: &ServerMessage,
@@ -395,11 +503,14 @@ async fn send_server_message(
 }
 
 /// Drives one guest WebSocket connection: initial snapshot, then a `select!` over incoming guest
-/// messages, snapshot broadcasts from other clients and server shutdown.
+/// messages, snapshot broadcasts from other clients, targeted pings and server shutdown.
 async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId) {
     let (mut sink, mut stream) = socket.split();
     let mut shutdown = state.shutdown.subscribe();
     let mut updates = state.updates.subscribe();
+    let mut pings = state.pings.subscribe();
+    let mut ws_presence = WsPresence::new(&state);
+    ws_presence.sync(&state, &session_id);
 
     match state.snapshot() {
         Ok(snapshot) => {
@@ -453,6 +564,25 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId
                     Err(RecvError::Closed) => break,
                 }
             }
+            ping = pings.recv() => {
+                match ping {
+                    Ok(event) => {
+                        if ws_presence.participant() == Some(event.participant.as_str()) {
+                            let message = ServerMessage::Ping {
+                                from: event.from,
+                                message: event.message,
+                            };
+                            if send_server_message(&mut sink, &message).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        // Pings are ephemeral; drop stale ones and keep the connection alive.
+                    }
+                    Err(RecvError::Closed) => break,
+                }
+            }
             incoming = stream.next() => {
                 let Some(incoming) = incoming else {
                     break;
@@ -462,7 +592,11 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId
                 };
                 match message {
                     Message::Text(text) => {
-                        match handle_guest_message(&state, &session_id, text.as_str()) {
+                        ws_presence.touch();
+                        let outcome = handle_guest_message(&state, &session_id, text.as_str());
+                        // A join message may have attached a participant to the session.
+                        ws_presence.sync(&state, &session_id);
+                        match outcome {
                             ActionOutcome::Broadcast(snapshot) => {
                                 if let Err(tokio::sync::broadcast::error::SendError(snapshot)) =
                                     state.updates.send(*snapshot)
@@ -491,6 +625,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId
                         }
                     }
                     Message::Binary(_) => {
+                        ws_presence.touch();
                         let message = ServerMessage::Error {
                             message: "binary messages are not supported".to_owned(),
                         };
@@ -499,7 +634,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId
                         }
                     }
                     Message::Close(_) => break,
-                    Message::Ping(_) | Message::Pong(_) => {}
+                    Message::Ping(_) | Message::Pong(_) => {
+                        ws_presence.touch();
+                    }
                 }
             }
         }
