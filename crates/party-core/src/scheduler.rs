@@ -63,6 +63,21 @@ pub struct FairTurnScheduler {
     current_round: Option<ActiveRound>,
 }
 
+impl Default for FairTurnScheduler {
+    fn default() -> Self {
+        Self {
+            max_pending_per_participant: DEFAULT_MAX_PENDING_PER_PARTICIPANT,
+            base_order: Vec::new(),
+            newcomers: Vec::new(),
+            pending: BTreeMap::new(),
+            pending_ids: BTreeSet::new(),
+            next_submission_seq: 0,
+            rounds_started: 0,
+            current_round: None,
+        }
+    }
+}
+
 impl FairTurnScheduler {
     /// Creates a scheduler with an initial member list and a per-participant pending cap.
     ///
@@ -114,6 +129,45 @@ impl FairTurnScheduler {
             self.newcomers.push(id);
         }
         Ok(())
+    }
+
+    /// Removes a participant from the rotation, the pending queues and the active round.
+    ///
+    /// All pending proposals of the participant are discarded and their identifiers are freed
+    /// for reuse. If a round is active, the participant is removed from its eligible order and
+    /// the cursor is adjusted so that every remaining eligible participant still receives their
+    /// turn without being skipped or played twice. A removed participant may be added again with
+    /// [`FairTurnScheduler::add_participant`], as a newcomer if a round has already started.
+    ///
+    /// Returns `true` if the participant was registered.
+    pub fn remove_participant(&mut self, participant: &ParticipantId) -> bool {
+        let removed_pending = self.pending.remove(participant);
+        if let Some(queue) = &removed_pending {
+            for proposal in queue {
+                self.pending_ids.remove(&proposal.id);
+            }
+        }
+        let in_base_order = remove_all_occurrences(&mut self.base_order, participant);
+        let in_newcomers = remove_all_occurrences(&mut self.newcomers, participant);
+
+        let in_active_round = if let Some(active) = self.current_round.as_mut()
+            && let Some(index) = active
+                .round
+                .eligible_order
+                .iter()
+                .position(|candidate| candidate == participant)
+        {
+            active.round.eligible_order.remove(index);
+            if index < active.cursor {
+                active.cursor -= 1;
+            }
+            active.cursor = active.cursor.min(active.round.eligible_order.len());
+            true
+        } else {
+            false
+        };
+
+        removed_pending.is_some() || in_base_order || in_newcomers || in_active_round
     }
 
     /// Submits a proposal for a participant.
@@ -288,6 +342,12 @@ impl FairTurnScheduler {
     pub fn total_pending(&self) -> usize {
         self.pending.values().map(VecDeque::len).sum()
     }
+}
+
+fn remove_all_occurrences(order: &mut Vec<ParticipantId>, participant: &ParticipantId) -> bool {
+    let before = order.len();
+    order.retain(|candidate| candidate != participant);
+    order.len() != before
 }
 
 #[cfg(test)]
@@ -497,5 +557,208 @@ mod tests {
         assert_eq!(round2.number, 2);
         assert_eq!(round2.eligible_order, vec![pid("alice")]);
         assert_eq!(s.rotation_order(), vec![pid("bob"), pid("alice")]);
+    }
+
+    #[test]
+    fn remove_participant_before_round_clears_rotation_pending_and_ids() {
+        let mut s = scheduler(&["alice", "bob", "carol"]);
+        submit(&mut s, "alice", "a1", "t1");
+        submit(&mut s, "alice", "a2", "t2");
+        submit(&mut s, "bob", "b1", "t3");
+
+        assert!(s.remove_participant(&pid("bob")));
+        assert!(!s.remove_participant(&pid("bob")));
+        assert!(!s.remove_participant(&pid("ghost")));
+        assert_eq!(s.rotation_order(), vec![pid("alice"), pid("carol")]);
+        assert_eq!(s.pending_count(&pid("bob")), None);
+        assert_eq!(s.pending_for(&pid("bob")), None);
+        assert_eq!(s.total_pending(), 2);
+
+        // Removed pending proposal ids are freed for reuse.
+        submit(&mut s, "alice", "b1", "t4");
+        assert_eq!(s.total_pending(), 3);
+
+        let round1 = s.start_next_round().unwrap();
+        assert_eq!(round1.eligible_order, vec![pid("alice")]);
+        while let Some(turn) = s.next_turn().unwrap() {
+            assert_ne!(turn.participant, pid("bob"));
+        }
+        assert_eq!(s.rotation_order(), vec![pid("alice"), pid("carol")]);
+
+        let round2 = s.start_next_round().unwrap();
+        assert_eq!(round2.eligible_order, vec![pid("alice")]);
+        assert_eq!(s.rotation_order(), vec![pid("carol"), pid("alice")]);
+    }
+
+    #[test]
+    fn remove_participant_before_cursor_keeps_remaining_turns() {
+        let mut s = scheduler(&["alice", "bob", "carol"]);
+        submit(&mut s, "alice", "a1", "t1");
+        submit(&mut s, "alice", "a2", "t2");
+        submit(&mut s, "bob", "b1", "t3");
+        submit(&mut s, "carol", "c1", "t4");
+
+        let round = s.start_next_round().unwrap();
+        assert_eq!(
+            round.eligible_order,
+            vec![pid("alice"), pid("bob"), pid("carol")]
+        );
+        let first = s.next_turn().unwrap().expect("alice turn");
+        assert_eq!(first.participant, pid("alice"));
+
+        // Alice already played (before cursor) and still had a pending proposal.
+        assert!(s.remove_participant(&pid("alice")));
+        assert_eq!(s.pending_count(&pid("alice")), None);
+        assert_eq!(s.total_pending(), 2);
+        assert_eq!(
+            s.current_round().unwrap().eligible_order,
+            vec![pid("bob"), pid("carol")]
+        );
+
+        let second = s.next_turn().unwrap().expect("bob turn");
+        assert_eq!(second.participant, pid("bob"));
+        let third = s.next_turn().unwrap().expect("carol turn");
+        assert_eq!(third.participant, pid("carol"));
+        assert!(s.next_turn().unwrap().is_none());
+
+        assert_eq!(s.rotation_order(), vec![pid("bob"), pid("carol")]);
+        submit(&mut s, "bob", "b2", "t5");
+        submit(&mut s, "carol", "c2", "t6");
+        let round2 = s.start_next_round().unwrap();
+        assert_eq!(round2.eligible_order, vec![pid("carol"), pid("bob")]);
+    }
+
+    #[test]
+    fn remove_participant_at_cursor_skips_to_following_turn() {
+        let mut s = scheduler(&["alice", "bob", "carol"]);
+        submit(&mut s, "alice", "a1", "t1");
+        submit(&mut s, "bob", "b1", "t2");
+        submit(&mut s, "carol", "c1", "t3");
+
+        let round = s.start_next_round().unwrap();
+        assert_eq!(
+            round.eligible_order,
+            vec![pid("alice"), pid("bob"), pid("carol")]
+        );
+        let first = s.next_turn().unwrap().expect("alice turn");
+        assert_eq!(first.participant, pid("alice"));
+
+        // Bob is the next participant at the cursor.
+        assert!(s.remove_participant(&pid("bob")));
+        assert_eq!(
+            s.current_round().unwrap().eligible_order,
+            vec![pid("alice"), pid("carol")]
+        );
+        let second = s.next_turn().unwrap().expect("carol turn");
+        assert_eq!(second.participant, pid("carol"));
+        assert_eq!(second.proposal.id, ProposalId::new("c1"));
+        assert!(s.next_turn().unwrap().is_none());
+    }
+
+    #[test]
+    fn remove_participant_after_cursor_does_not_skip_next() {
+        let mut s = scheduler(&["alice", "bob", "carol", "dave"]);
+        for member in ["alice", "bob", "carol", "dave"] {
+            submit(&mut s, member, &format!("{member}-1"), "t");
+        }
+        let round = s.start_next_round().unwrap();
+        assert_eq!(
+            round.eligible_order,
+            vec![pid("alice"), pid("bob"), pid("carol"), pid("dave")]
+        );
+        let first = s.next_turn().unwrap().expect("alice turn");
+        assert_eq!(first.participant, pid("alice"));
+
+        // Dave is after the cursor and must not disturb Bob/Carol's turns.
+        assert!(s.remove_participant(&pid("dave")));
+        assert_eq!(
+            s.current_round().unwrap().eligible_order,
+            vec![pid("alice"), pid("bob"), pid("carol")]
+        );
+        let second = s.next_turn().unwrap().expect("bob turn");
+        assert_eq!(second.participant, pid("bob"));
+        let third = s.next_turn().unwrap().expect("carol turn");
+        assert_eq!(third.participant, pid("carol"));
+        assert!(s.next_turn().unwrap().is_none());
+    }
+
+    #[test]
+    fn remove_ineligible_participant_keeps_active_round_intact() {
+        let mut s = scheduler(&["alice", "bob"]);
+        submit(&mut s, "alice", "a1", "t1");
+        let round = s.start_next_round().unwrap();
+        assert_eq!(round.eligible_order, vec![pid("alice")]);
+
+        assert!(s.remove_participant(&pid("bob")));
+        assert_eq!(
+            s.current_round().unwrap().eligible_order,
+            vec![pid("alice")]
+        );
+        let turn = s.next_turn().unwrap().expect("alice turn");
+        assert_eq!(turn.participant, pid("alice"));
+        assert!(s.next_turn().unwrap().is_none());
+    }
+
+    #[test]
+    fn removing_last_eligible_participant_completes_round_safely() {
+        let mut s = scheduler(&["alice", "bob"]);
+        submit(&mut s, "alice", "a1", "t1");
+        s.start_next_round().unwrap();
+
+        assert!(s.remove_participant(&pid("alice")));
+        assert!(s.current_round().is_some());
+        assert!(s.current_round().unwrap().eligible_order.is_empty());
+        assert_eq!(s.pending_count(&pid("alice")), None);
+        assert_eq!(s.total_pending(), 0);
+        assert!(s.next_turn().unwrap().is_none());
+        assert!(!s.is_round_active());
+    }
+
+    #[test]
+    fn removed_participant_can_be_added_again() {
+        let mut s = scheduler(&["alice", "bob"]);
+        submit(&mut s, "alice", "a1", "t1");
+        submit(&mut s, "bob", "b1", "t2");
+        let round1 = s.start_next_round().unwrap();
+        assert_eq!(round1.eligible_order, vec![pid("alice"), pid("bob")]);
+        let first = s.next_turn().unwrap().expect("alice turn");
+        assert_eq!(first.participant, pid("alice"));
+
+        assert!(s.remove_participant(&pid("alice")));
+        s.add_participant(pid("alice")).unwrap();
+        assert_eq!(s.pending_count(&pid("alice")), Some(0));
+        assert_eq!(s.current_round().unwrap().eligible_order, vec![pid("bob")]);
+        let second = s.next_turn().unwrap().expect("bob turn");
+        assert_eq!(second.participant, pid("bob"));
+        assert!(s.next_turn().unwrap().is_none());
+
+        // Re-added after the first round started: appended after the next left rotation.
+        submit(&mut s, "alice", "a2", "t3");
+        let round2 = s.start_next_round().unwrap();
+        assert_eq!(s.rotation_order(), vec![pid("bob"), pid("alice")]);
+        assert_eq!(round2.eligible_order, vec![pid("alice")]);
+        let third = s.next_turn().unwrap().expect("alice turn round 2");
+        assert_eq!(third.round, 2);
+        assert_eq!(third.proposal.id, ProposalId::new("a2"));
+    }
+
+    #[test]
+    fn remove_newcomer_before_next_round() {
+        let mut s = scheduler(&["alice"]);
+        submit(&mut s, "alice", "a1", "t1");
+        s.start_next_round().unwrap();
+        s.next_turn().unwrap().expect("alice turn");
+        assert!(s.next_turn().unwrap().is_none());
+
+        s.add_participant(pid("bob")).unwrap();
+        submit(&mut s, "bob", "b1", "t2");
+        assert!(s.remove_participant(&pid("bob")));
+        assert!(!s.remove_participant(&pid("bob")));
+        assert_eq!(s.rotation_order(), vec![pid("alice")]);
+        assert_eq!(s.pending_count(&pid("bob")), None);
+
+        submit(&mut s, "alice", "a2", "t3");
+        let round2 = s.start_next_round().unwrap();
+        assert_eq!(round2.eligible_order, vec![pid("alice")]);
     }
 }
