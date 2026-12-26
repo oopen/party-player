@@ -32,9 +32,12 @@ and presence across desktop, kiosk, TV and guest clients.
 > - **Local analysis + ReccoBeats:** the `party-analysis` crate runs **Beat This! ONNX** (beats,
 >   downbeats, tempo, confidence) and **PANNs MobileNetV2 AudioSet ONNX** (style probabilities/tags)
 >   locally through pure-Rust `rten`, with a DSP fallback and validated `.analysis.v1` sidecars
->   cached next to audio files. **ReccoBeats** keyless catalogue enrichment is enabled by default,
->   cached and failure-tolerant, and can be disabled in Settings. Model downloads are
->   SHA-256-verified; no audio is uploaded.
+>   cached next to audio files. Audio is decoded once and streamed in bounded chunks: WebM/Ogg
+>   Opus goes through `party-audio`'s pure-Rust Opus decoder and is resampled to the model rates,
+>   while MP3/AAC/M4A uses Symphonia. **ReccoBeats** keyless catalogue enrichment is enabled by
+>   default, cached and failure-tolerant, and can be disabled in Settings. Model downloads are
+>   SHA-256-verified; no audio is uploaded. Analysis runs off the UI thread with poison/panic
+>   recovery per track so a bad file never freezes the app or blocks playback.
 > - **Auto-DJ Smart mode:** `Off / Smooth / Smart` (Smart by default). Smart cuts long intros/outros
 >   up to `min(60 s, 40 % of track duration)` on trusted downbeats, with BPM/style-aware transition
 >   planning and fallback to plain fades when analysis is unavailable or the next track is not
@@ -59,19 +62,27 @@ and presence across desktop, kiosk, TV and guest clients.
 >   `party://waveform` updates to Master/kiosk and duration/peaks to guest/TV playback.
 >   `vendor/opus-decoder` carries a one-line local patch for an upstream 0.1.1 debug-build shift
 >   overflow in the CELT collapse mask that broke waveform analysis on long live Opus streams.
-> - **Guest client:** simplified 3-tab app (**Search / Queue / Room**) with a fixed
->   now-playing + Skip bar (thumbnail backdrop in the player sheet), full-page scrollable search
->   with sticky input, suggestions, provider filters, thumbnails and infinite scroll, skip vote
->   details, simplified members/presence with TV link, reconnect/offline banner, safe-area
->   insets, remembered nickname, swipe-down sheet dismissal and optional haptics. Join actions
->   are queued until the WebSocket opens; the server returns a direct `joined` acknowledgement
->   with the authoritative participant id and role, and `/api/me` recovery removes any
->   display-name matching. Instant join with instant search; no manual track entry.
-> - **TV/party screen:** public read-only `/screen` page with robust token/session handling
->   (`#token`, `#t=token`, reuses an existing guest session), artwork backdrop, real progress,
->   waveform/linear fallback, join QR/URL, queue and compact presence, plus a fullscreen toggle
->   and auto-hidden cursor. Accessible from the guest join first screen via **Show TV screen**.
->   No native Chromecast/DLNA (explicitly out of scope).
+> - **Guest client (WebSocket-first):** simplified 3-tab app (**Search / Queue / Room**) with a
+>   fixed now-playing + Skip bar (thumbnail artwork in the dock and player sheet), full-page
+>   scrollable search with sticky input, suggestions, provider filters, thumbnails and infinite
+>   scroll, skip vote details, live presence with TV link, reconnect/offline banner, safe-area
+>   insets, remembered nickname, swipe-down sheet dismissal and optional haptics. The WebSocket
+>   is the primary realtime channel (`snapshot`, `playback`, `presence`, `invite`); REST is only a
+>   bootstrap/session and disconnected fallback. Queue rows are keyed and grouped under `Round N`
+>   separators with BPM/style badges, and thumbnail images fade in over their fallback. Join
+>   actions are queued until the WebSocket opens; the server returns a direct `joined`
+>   acknowledgement with the authoritative participant id and role, and `/api/me` recovery
+>   removes any display-name matching. Instant join with instant search; no manual track entry.
+> - **Unified TV/party screen:** the read-only `/screen` page is the single party screen used
+>   both by TVs/browsers and by the Master's party-screen window (no separate `/kiosk` route).
+>   It mirrors the Master kiosk presentation — live hero with backdrop/artwork/waveform, Up next
+>   with round separators and BPM/style badges, compact presence and clock — and is powered by
+>   the WebSocket (`snapshot`, `playback`, `presence`, `invite`). The invite panel shows a large
+>   borderless QR, LAN/Tunnel selector, Copy and Share buttons without printing the raw URL.
+>   Robust token/session handling (`#token`, `#t=token`, reuses an existing session), fullscreen
+>   toggle and auto-hidden cursor. No native Chromecast/DLNA (explicitly out of scope).
+> - **Branding:** product name **Party Player** with tagline **Good music, fair turns**; the
+>   default party name is `Party Player` (no hardcoded fictional party name).
 > - **Host console / kiosk:** four theme-grouped workspaces (**Search, Share, Room,
 >   Settings**) with Search as home, responsive from desktop (3-column layout) down to phones
 >   (**320 px+**, no horizontal overflow). Search results are visible at the top while a
@@ -86,34 +97,40 @@ and presence across desktop, kiosk, TV and guest clients.
 >   header wraps the search full-width, a bottom workspace navigation bar replaces the sidebar,
 >   Up next / History open as a keyboard/Escape-dismissible slide-over from the header badge,
 >   and the Invite card appears embedded in **Share** (the desktop sidebar version remains
->   sticky-bottom with a large borderless QR, no displayed URL, Share/Copy link and Public/LAN
+>   sticky-bottom with a large borderless QR, no displayed URL, Share/Copy link and LAN/Tunnel
 >   toggle). Tauri's minimum window is 360×480 with safe-area padding and `viewport-fit=cover`.
 >   Share keeps runtime Start/Restart/Stop (with confirmations), network status, LAN +
->   OpenTunnel TV screen links with QR/copy and the kiosk window; Room consolidates pending
->   joins, join policy and moderation. UX quick wins: keyboard shortcuts (`Space`, `S`,
->   `Ctrl/Cmd+K`, `/`, `Esc`, `M`), aria-live announcements, local search history, add/dedupe
->   feedback, queue duration/fairness tooltip and unified loading/empty/error states. Kiosk/TV
->   have fullscreen and auto-hidden cursor.
+>   OpenTunnel TV screen links with QR/copy and opens the unified `/screen` party-screen window;
+>   Room consolidates pending joins, join policy and moderation. UX quick wins: keyboard
+>   shortcuts (`Space`, `S`, `Ctrl/Cmd+K`, `/`, `Esc`, `M`), aria-live announcements, local search
+>   history, add/dedupe feedback, queue duration/fairness tooltip and unified
+>   loading/empty/error states. The party screen has fullscreen and auto-hidden cursor.
 > - **Skip voting:** a guest Skip click is an automatic **Yes** vote (opens/joins the motion) and
 >   Keep is **No**; absence counts as keep. Passing requires a strict majority of eligible voters
 >   (`yes > eligible/2`). Each member gets one final vote per track and there is one motion per
 >   track; the host override (Skip) is retained in Master, which no longer shows a separate Vote
 >   button. A passed skip cancels any active download without incrementing `played_count`; the
 >   grace window is preserved.
-> - **Presence & Room:** real online presence via guest HTTP/WS heartbeat, host pinned, a Ping
->   action sends a lightweight toast to the guest; pending joins, join policy and moderation are
->   consolidated in Room; TV/kiosk show compact presence.
-> - **Invite UX:** the OpenTunnel public invite QR is shown by default when active, with one
->   click to switch to the LAN QR in the sticky-bottom left sidebar card (the raw link is not
->   displayed, only Share/Copy); Share exposes LAN + OpenTunnel TV screen links with QR/copy and
->   the kiosk window.
+> - **Presence & Room:** real online presence via guest WebSocket connections and HTTP activity,
+>   pushed over both `party://presence` (Master) and the guest/screen WebSocket. The host is
+>   pinned and has no Ping action (Ping was removed); disconnected guests become offline
+>   immediately and disappear from Room/presence after a 60-second grace period without losing
+>   their session or queued titles, then reappear on reconnect. Pending joins, join policy and
+>   moderation are consolidated in Room; the screen shows compact presence.
+> - **Invite UX:** the OpenTunnel invite QR is shown by default when active, with one click to
+>   switch to the LAN QR in the sticky-bottom left sidebar card (the raw link is not displayed,
+>   only Share/Copy); the party screen adds the same LAN/Tunnel selector with a large QR and
+>   Copy/Share. Share exposes LAN + OpenTunnel TV screen links with QR/copy and the party-screen
+>   window.
 > - **Thumbnails & search:** high-resolution thumbnails everywhere with fallback and a v2
 >   on-disk cache through the validated `/api/thumbnail/{provider}/{source_id}` proxy; that
->   route alone carries `Cross-Origin-Resource-Policy: cross-origin` so the Tauri Master WebView
->   can load loopback artwork while every other route keeps `same-origin`. `TrackThumb` keys
->   load state by `src` without an effect reset race; guest/TV images keep `hidden` authoritative.
->   Suggestions/autocomplete remain enabled, with provider filters and infinite scroll. Long
->   provider titles are sanitized and truncated to the 120-character proposal limit with an
+>   route alone carries `Cross-Origin-Resource-Policy: cross-origin` and immutable browser
+>   caching (`Cache-Control: public, max-age=86400`) so the Tauri Master WebView and guest/TV
+>   pages can load artwork without redownloading it on each realtime update. Guest and screen
+>   images fade in over their fallback instead of being hidden while lazy-loading (which
+>   prevented browsers from fetching them), and queue/member DOM rows are keyed to avoid
+>   flicker. Suggestions/autocomplete remain enabled, with provider filters and infinite scroll.
+>   Long provider titles are sanitized and truncated to the 120-character proposal limit with an
 >   ellipsis in both Master and guest before queueing.
 > - **System integration:** Linux MPRIS2 via `souvlaki` (pure-Rust zbus, MIT): metadata/artwork,
 >   playback status/position/volume, and play/pause/toggle/next/previous/seek/volume handling routed
@@ -132,13 +149,13 @@ and presence across desktop, kiosk, TV and guest clients.
 ## Repository layout
 
 ```text
-apps/master/          Tauri 2 + SvelteKit 3 Master app (console, kiosk, MPRIS2 media controls, guest bridge)
+apps/master/          Tauri 2 + SvelteKit 3 Master app (console, MPRIS2 media controls, guest bridge)
 crates/party-core/    Pure domain: fair-turn scheduler, strict-majority skip voting, lobby, audit, Auto-DJ Director
 crates/party-node/    Orchestration service: PartyService, snapshots, auto-advance, presence, moderation
 crates/party-media/   Providers: innertube-rs (YouTube), rsoundcloud (SoundCloud default), optional official
                       SoundCloud OAuth, optional Invidious/yt-dlp experimental providers, bounded downloads
 crates/party-audio/   Pure-Rust Opus/WebM + AAC/M4A playback, fades, Auto-DJ automation/DSP, duration probe
-crates/party-server/  Embedded axum guest server: 3-tab guest app, /screen TV page, sessions, WebSocket, QR, mDNS, search API
+crates/party-server/  Embedded axum guest server: WS-first 3-tab guest app, unified /screen party page, sessions, QR/invite, mDNS, search API
 crates/party-tunnel/  Embedded OpenTunnel 0.7.0 lifecycle manager behind a tunnel abstraction
 crates/party-toolchain/ Experimental yt-dlp/Deno/FFmpeg toolchain manager (not bundled in the app)
 dist/linux-arm64/     Built Linux arm64 binaries and packages (see docs/build-linux-arm64.md)

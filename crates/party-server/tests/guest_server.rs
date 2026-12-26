@@ -11,9 +11,9 @@ use futures_util::{SinkExt, StreamExt};
 use party_core::VoteOutcome;
 use party_node::{PartyService, PartySnapshot};
 use party_server::{
-    GuestPlaybackView, GuestPresence, GuestSearchItem, GuestSearchPage, GuestSearchProvider,
-    GuestServer, GuestServerConfig, GuestServerHandle, GuestServerInfo, GuestThumbnail,
-    GuestThumbnailProvider, SharedParty, qr_svg,
+    GuestInviteView, GuestPlaybackView, GuestPresence, GuestSearchItem, GuestSearchPage,
+    GuestSearchProvider, GuestServer, GuestServerConfig, GuestServerHandle, GuestServerInfo,
+    GuestThumbnail, GuestThumbnailProvider, SharedParty, qr_svg,
 };
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -285,23 +285,32 @@ async fn send_json(stream: &mut WsStream, message: Value) {
 }
 
 async fn next_json(stream: &mut WsStream) -> Value {
-    let message = timeout(Duration::from_secs(5), stream.next())
-        .await
-        .expect("websocket message timeout")
-        .expect("websocket stream ended")
-        .expect("websocket message");
-    match message {
-        WsMessage::Text(text) => {
-            serde_json::from_str(text.as_str()).expect("websocket JSON payload")
+    loop {
+        let message = timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("websocket message timeout")
+            .expect("websocket stream ended")
+            .expect("websocket message");
+        match message {
+            WsMessage::Text(text) => {
+                return serde_json::from_str(text.as_str()).expect("websocket JSON payload");
+            }
+            // Server heartbeat control frames are not JSON app messages.
+            WsMessage::Ping(_) | WsMessage::Pong(_) => continue,
+            other => panic!("unexpected websocket message: {other:?}"),
         }
-        other => panic!("unexpected websocket message: {other:?}"),
     }
+}
+
+fn is_realtime_update(message_type: Option<&str>) -> bool {
+    matches!(message_type, Some("playback" | "presence" | "invite"))
 }
 
 async fn expect_snapshot(stream: &mut WsStream) -> PartySnapshot {
     loop {
         let message = next_json(stream).await;
-        if message["type"] == "joined" {
+        let message_type = message["type"].as_str();
+        if message_type == Some("joined") || is_realtime_update(message_type) {
             continue;
         }
         assert_eq!(
@@ -318,23 +327,114 @@ async fn expect_joined(stream: &mut WsStream) -> Value {
         if message["type"] == "joined" {
             return message;
         }
-        assert_eq!(
-            message["type"], "joined",
-            "expected joined acknowledgement, got {message}"
-        );
+        if is_realtime_update(message["type"].as_str()) {
+            continue;
+        }
+        panic!("expected joined acknowledgement, got {message}");
     }
 }
 
 async fn expect_error(stream: &mut WsStream) -> String {
-    let message = next_json(stream).await;
+    loop {
+        let message = next_json(stream).await;
+        if message["type"] == "joined" || is_realtime_update(message["type"].as_str()) {
+            continue;
+        }
+        assert_eq!(
+            message["type"], "error",
+            "expected error message, got {message}"
+        );
+        return message["message"]
+            .as_str()
+            .expect("error message string")
+            .to_owned();
+    }
+}
+
+async fn expect_initial_messages(
+    stream: &mut WsStream,
+) -> (
+    PartySnapshot,
+    GuestPlaybackView,
+    Vec<GuestPresence>,
+    GuestInviteView,
+) {
+    let snapshot_message = next_json(stream).await;
     assert_eq!(
-        message["type"], "error",
-        "expected error message, got {message}"
+        snapshot_message["type"], "snapshot",
+        "first message must be snapshot, got {snapshot_message}"
     );
-    message["message"]
-        .as_str()
-        .expect("error message string")
-        .to_owned()
+    let snapshot: PartySnapshot =
+        serde_json::from_value(snapshot_message["data"].clone()).expect("snapshot payload");
+
+    let playback_message = next_json(stream).await;
+    assert_eq!(
+        playback_message["type"], "playback",
+        "second message must be playback, got {playback_message}"
+    );
+    let playback: GuestPlaybackView =
+        serde_json::from_value(playback_message["data"].clone()).expect("playback payload");
+
+    let presence_message = next_json(stream).await;
+    assert_eq!(
+        presence_message["type"], "presence",
+        "third message must be presence, got {presence_message}"
+    );
+    let presence: Vec<GuestPresence> =
+        serde_json::from_value(presence_message["data"].clone()).expect("presence payload");
+
+    let invite_message = next_json(stream).await;
+    assert_eq!(
+        invite_message["type"], "invite",
+        "fourth message must be invite, got {invite_message}"
+    );
+    let invite: GuestInviteView =
+        serde_json::from_value(invite_message["data"].clone()).expect("invite payload");
+
+    (snapshot, playback, presence, invite)
+}
+
+async fn expect_realtime_message(stream: &mut WsStream, expected_type: &str) -> Value {
+    loop {
+        let message = next_json(stream).await;
+        let message_type = message["type"].as_str().expect("message type string");
+        assert_ne!(
+            message_type, "ping",
+            "server must not send ping messages: {message}"
+        );
+        if message_type == expected_type {
+            return message;
+        }
+        if message_type == "joined" || is_realtime_update(Some(message_type)) {
+            continue;
+        }
+        panic!("expected {expected_type} message, got {message}");
+    }
+}
+
+async fn expect_presence_matching<F>(stream: &mut WsStream, predicate: F) -> Vec<GuestPresence>
+where
+    F: Fn(&[GuestPresence]) -> bool,
+{
+    loop {
+        let message = next_json(stream).await;
+        let message_type = message["type"].as_str().expect("message type string");
+        assert_ne!(
+            message_type, "ping",
+            "server must not send ping messages: {message}"
+        );
+        if message_type == "presence" {
+            let entries: Vec<GuestPresence> =
+                serde_json::from_value(message["data"].clone()).expect("presence payload");
+            if predicate(&entries) {
+                return entries;
+            }
+        } else if message_type == "joined" || is_realtime_update(Some(message_type)) {
+            // Skip unrelated realtime updates while waiting for a matching presence broadcast.
+        } else if message_type != "snapshot" {
+            panic!("unexpected message while waiting for presence: {message}");
+        }
+    }
 }
 
 #[test]
@@ -453,11 +553,26 @@ fn guest_page_is_embedded_self_contained_and_hardened() {
         assert!(body.contains("Keep"));
         assert!(body.contains("up next"));
         assert!(body.contains("peaks"));
-        assert!(body.contains("The host pinged you"));
-        assert!(body.contains("message.type === 'ping'"));
+        assert!(!body.contains("The host pinged you"));
+        assert!(!body.contains("message.type === 'ping'"));
+        assert!(!body.contains("STATE_POLL_MS"));
+        assert!(!body.contains("PLAYBACK_POLL_MS"));
+        assert!(body.contains("FALLBACK_POLL_MS"));
+        assert!(body.contains("message.type === 'playback'"));
+        assert!(body.contains("message.type === 'presence'"));
+        assert!(body.contains("message.type === 'invite'"));
+        assert!(body.contains("startFallbackPolling"));
+        assert!(body.contains("stopFallbackPolling"));
+        assert!(body.contains("bindThumbImage"));
+        assert!(body.contains("is-loaded"));
+        assert!(
+            !body.contains("img.hidden = true"),
+            "thumbnails must fade in via is-loaded instead of toggling hidden"
+        );
+        assert!(body.contains("queue-round"));
+        assert!(body.contains("qbadge-bpm"));
+        assert!(body.contains("qbadge-style"));
         assert!(body.contains("Strict majority"));
-        assert!(body.contains("1500"));
-        assert!(body.contains("1000"));
         assert!(
             !body.contains("innerHTML"),
             "upstream data must be rendered with textContent only"
@@ -946,7 +1061,7 @@ async fn websocket_oversized_message_is_rejected_without_killing_server() {
     let server = TestServer::start();
     let cookie = server.create_session();
     let mut stream = connect_ws(server.port(), &cookie).await;
-    expect_snapshot(&mut stream).await;
+    expect_initial_messages(&mut stream).await;
 
     let oversized = json!({
         "type": "join",
@@ -1062,7 +1177,7 @@ async fn shutdown_closes_open_websocket_and_stops_listener() {
     let mut server = TestServer::start();
     let cookie = server.create_session();
     let mut stream = connect_ws(server.port(), &cookie).await;
-    expect_snapshot(&mut stream).await;
+    expect_initial_messages(&mut stream).await;
 
     let port = server.port();
     server.shutdown();
@@ -1630,34 +1745,70 @@ fn screen_page_is_public_read_only_and_uses_session_and_playback_apis() {
         .call()
         .expect("GET /screen");
     assert_eq!(response.status(), 200);
-    let content_type = response
-        .headers()
+    let headers = response.headers().clone();
+    let content_type = headers
         .get("content-type")
         .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_owned();
+        .unwrap_or_default();
     assert!(content_type.starts_with("text/html"));
+    let csp = headers
+        .get("content-security-policy")
+        .and_then(|value| value.to_str().ok())
+        .expect("CSP header");
+    assert!(csp.contains("default-src 'none'"));
+    assert!(csp.contains("connect-src 'self'"));
+    assert!(!csp.contains("http:") && !csp.contains("https:"));
     assert_eq!(
-        response
-            .headers()
+        headers
+            .get("x-content-type-options")
+            .and_then(|value| value.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        headers
+            .get("referrer-policy")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-referrer")
+    );
+    assert_eq!(
+        headers
             .get("cache-control")
             .and_then(|value| value.to_str().ok()),
         Some("no-store")
     );
+    assert_eq!(
+        headers
+            .get("cross-origin-resource-policy")
+            .and_then(|value| value.to_str().ok()),
+        Some("same-origin")
+    );
+    assert!(headers.get("access-control-allow-origin").is_none());
+
     let body = response.body_mut().read_to_string().expect("screen body");
     assert!(body.contains("<!doctype html>"));
-    assert!(body.contains("/api/session"));
+    assert!(body.contains("/api/session"), "session bootstrap");
     assert!(body.contains("/api/state"));
     assert!(body.contains("/api/playback"));
     assert!(body.contains("/api/presence"));
-    assert!(body.contains("/api/qr"));
+    assert!(body.contains("/api/invite"));
     assert!(body.contains("/api/thumbnail/"));
     assert!(body.contains("location.hash"));
+    assert!(body.contains("new WebSocket"));
+    assert!(body.contains("/ws"));
+    assert!(body.contains("id=\"route-lan\"") || body.contains("route-lan"));
+    assert!(body.contains("id=\"route-tunnel\"") || body.contains("route-tunnel"));
+    assert!(body.contains("copyInviteUrl"));
+    assert!(body.contains("shareInviteUrl"));
+    assert!(body.contains("navigator.clipboard"));
+    assert!(body.contains("navigator.share"));
+    assert!(body.contains("data:image/svg+xml"));
+    assert!(body.contains("qr-frame"));
+    assert!(body.contains("qr-img"));
+    assert!(body.contains("stopFallbackPolling"));
+    assert!(!body.contains("pollTimer"));
     assert!(body.contains("Up next"));
     assert!(body.contains("Scan to join"));
     assert!(body.contains("Join the party"));
-    assert!(body.contains("Show"));
-    assert!(body.contains("/join#"));
     assert!(body.contains("peaks"));
     assert!(body.contains("drawWaveform"));
     assert!(
@@ -1671,11 +1822,20 @@ fn screen_page_is_public_read_only_and_uses_session_and_playback_apis() {
         "existing session check must run before token exchange"
     );
     assert!(
+        !body.contains("/join#"),
+        "TV screen must not display a raw invite URL"
+    );
+    assert!(
         !body.contains("/api/search"),
         "TV screen must not expose search or write actions"
     );
+    assert!(!body.contains("img.hidden = true"));
+    assert!(!body.contains("loading = 'lazy'"));
+    assert!(!body.contains("loading=\"lazy\""));
+    assert!(!body.contains("ping") && !body.contains("Ping"));
     assert!(!body.contains("http://"), "no external assets");
     assert!(!body.contains("https://"), "no external assets");
+    assert!(!body.contains("cdn."), "no CDN references");
     assert!(!body.contains("innerHTML"));
 }
 
@@ -1892,7 +2052,7 @@ fn thumbnail_proxy_validates_provider_and_source_id_and_serves_images() {
         jpeg.headers()
             .get("cache-control")
             .and_then(|value| value.to_str().ok()),
-        Some("no-store")
+        Some("public, max-age=86400")
     );
     // Thumbnails must be embeddable from the Tauri WebView (tauri://localhost); all other routes
     // keep the same-origin policy.
@@ -1930,6 +2090,18 @@ fn thumbnail_proxy_validates_provider_and_source_id_and_serves_images() {
             .and_then(|value| value.to_str().ok()),
         Some("image/png")
     );
+    assert_eq!(
+        png.headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("public, max-age=86400")
+    );
+    assert_eq!(
+        png.headers()
+            .get("cross-origin-resource-policy")
+            .and_then(|value| value.to_str().ok()),
+        Some("cross-origin")
+    );
 
     let mut unsupported = server
         .agent
@@ -1937,6 +2109,20 @@ fn thumbnail_proxy_validates_provider_and_source_id_and_serves_images() {
         .call()
         .expect("GET unsupported provider");
     assert_eq!(unsupported.status(), 400);
+    assert_eq!(
+        unsupported
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        unsupported
+            .headers()
+            .get("cross-origin-resource-policy")
+            .and_then(|value| value.to_str().ok()),
+        Some("cross-origin")
+    );
     assert_eq!(
         json_body(&mut unsupported)["error"],
         "unsupported thumbnail provider"
@@ -1948,6 +2134,13 @@ fn thumbnail_proxy_validates_provider_and_source_id_and_serves_images() {
         .call()
         .expect("GET invalid id");
     assert_eq!(invalid_id.status(), 400);
+    assert_eq!(
+        invalid_id
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
     assert_eq!(json_body(&mut invalid_id)["error"], "invalid source id");
 
     let mut missing = server
@@ -1956,6 +2149,13 @@ fn thumbnail_proxy_validates_provider_and_source_id_and_serves_images() {
         .call()
         .expect("GET missing thumbnail");
     assert_eq!(missing.status(), 404);
+    assert_eq!(
+        missing
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
     assert_eq!(json_body(&mut missing)["error"], "thumbnail not found");
 
     let mut failing = server
@@ -1964,6 +2164,13 @@ fn thumbnail_proxy_validates_provider_and_source_id_and_serves_images() {
         .call()
         .expect("GET failing thumbnail");
     assert_eq!(failing.status(), 502);
+    assert_eq!(
+        failing
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
     let error = json_body(&mut failing)["error"]
         .as_str()
         .expect("error string")
@@ -2148,6 +2355,13 @@ fn thumbnail_endpoint_returns_404_when_no_provider_is_configured() {
         .call()
         .expect("GET thumbnail");
     assert_eq!(response.status(), 404);
+    assert_eq!(
+        response
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
     assert_eq!(json_body(&mut response)["error"], "thumbnail not found");
 }
 
@@ -2453,6 +2667,72 @@ fn qr_endpoint_requires_session_and_serves_svg() {
     let body = response.body_mut().read_to_string().expect("qr svg");
     assert!(body.contains("<svg"));
     assert_eq!(body, server.info().qr_svg);
+}
+
+#[test]
+fn invite_endpoint_requires_session_and_reflects_public_tunnel_url_and_qr() {
+    let server = TestServer::start();
+
+    let mut anonymous = server
+        .agent
+        .get(&server.url("/api/invite"))
+        .call()
+        .expect("GET /api/invite anon");
+    assert_eq!(anonymous.status(), 401);
+    assert_eq!(
+        anonymous
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
+    assert_eq!(json_body(&mut anonymous)["ok"], false);
+
+    let cookie = server.create_session();
+    let fetch_invite = || {
+        let mut response = server
+            .agent
+            .get(&server.url("/api/invite"))
+            .header("Cookie", &cookie)
+            .call()
+            .expect("GET /api/invite");
+        assert_eq!(response.status(), 200);
+        let invite: GuestInviteView =
+            serde_json::from_value(json_body(&mut response)).expect("invite JSON");
+        invite
+    };
+
+    let initial = fetch_invite();
+    assert_eq!(initial.lan_invite_url, server.info().invite_url);
+    assert_eq!(initial.lan_qr_svg, server.info().qr_svg);
+    assert!(initial.lan_qr_svg.contains("<svg"));
+    assert_eq!(initial.public_invite_url, None);
+    assert_eq!(initial.public_qr_svg, None);
+    assert_eq!(initial, server.handle().invite());
+
+    let public_url = "https://party.example.test/join#public-token";
+    server
+        .handle()
+        .set_public_invite_url(Some(public_url.to_owned()));
+    let with_tunnel = fetch_invite();
+    assert_eq!(with_tunnel.lan_invite_url, server.info().invite_url);
+    assert_eq!(with_tunnel.lan_qr_svg, server.info().qr_svg);
+    assert_eq!(with_tunnel.public_invite_url.as_deref(), Some(public_url));
+    let public_qr = with_tunnel
+        .public_qr_svg
+        .as_deref()
+        .expect("public tunnel QR svg");
+    assert!(public_qr.contains("<svg"));
+    assert_eq!(public_qr, qr_svg(public_url).expect("public QR"));
+    assert_eq!(with_tunnel, server.handle().invite());
+
+    server.handle().set_public_invite_url(None);
+    let cleared = fetch_invite();
+    assert_eq!(cleared.lan_invite_url, server.info().invite_url);
+    assert_eq!(cleared.lan_qr_svg, server.info().qr_svg);
+    assert_eq!(cleared.public_invite_url, None);
+    assert_eq!(cleared.public_qr_svg, None);
+    assert_eq!(cleared, server.handle().invite());
 }
 
 struct GuestConn {
@@ -2767,10 +3047,16 @@ async fn presence_endpoint_requires_session_and_tracks_http_and_websocket_activi
     assert_eq!(json_body(&mut anonymous)["ok"], false);
 
     let mut guests = connect_guests(&server, &["Alice", "Bob"]).await;
-    {
+    let ghost = {
         let mut party = server.party.lock().expect("party");
         party.ensure_host_member("DJ Host").expect("host member");
-    }
+        // Approved guest that has never touched HTTP or opened a WebSocket: omitted from presence.
+        let join = party.request_join("Ghost").expect("ghost join");
+        party
+            .approve_join(&join.participant)
+            .expect("approve ghost");
+        join.participant
+    };
     server.handle().notify_state_changed();
     for guest in guests.iter_mut() {
         expect_snapshot(&mut guest.stream).await;
@@ -2778,6 +3064,12 @@ async fn presence_endpoint_requires_session_and_tracks_http_and_websocket_activi
 
     let presence = server.handle().presence();
     assert_eq!(presence.len(), 3);
+    assert!(
+        !presence
+            .iter()
+            .any(|entry| entry.participant == ghost.as_str()),
+        "never-seen approved guest must be omitted"
+    );
     let host = presence
         .iter()
         .find(|entry| entry.participant == "host")
@@ -2809,24 +3101,57 @@ async fn presence_endpoint_requires_session_and_tracks_http_and_websocket_activi
             .iter()
             .any(|entry| entry.participant == "host" && entry.online)
     );
+    assert!(
+        !payload
+            .iter()
+            .any(|entry| entry.participant == ghost.as_str())
+    );
 
-    // Disconnecting Bob's WebSocket marks him offline immediately.
+    // Disconnecting Bob's WebSocket marks him offline immediately, but he stays visible during
+    // the presence grace period with his disconnect time recorded.
     let bob_id = guests[1].participant.as_str().to_owned();
     let bob_cookie = guests[1].cookie.clone();
     let dropped = guests.remove(1);
     drop(dropped.stream);
-    let mut went_offline = false;
+    let mut bob_entry = None;
     for _ in 0..100 {
         let entries = server.handle().presence();
         if let Some(entry) = entries.iter().find(|entry| entry.participant == bob_id)
             && !entry.online
         {
-            went_offline = true;
+            bob_entry = Some(entry.clone());
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(went_offline, "Bob must go offline after WS disconnect");
+    let bob_entry = bob_entry.expect("Bob must go offline after WS disconnect but stay visible");
+    assert!(!bob_entry.online);
+    assert_eq!(bob_entry.last_seen_secs, Some(0));
+    assert_eq!(server.handle().presence().len(), 3);
+
+    // The HTTP presence endpoint exposes the recently disconnected guest as offline and still
+    // omits guests that have never been seen.
+    let mut offline_response = server
+        .agent
+        .get(&server.url("/api/presence"))
+        .header("Cookie", &guests[0].cookie)
+        .call()
+        .expect("GET /api/presence after disconnect");
+    assert_eq!(offline_response.status(), 200);
+    let offline_payload: Vec<GuestPresence> =
+        serde_json::from_value(json_body(&mut offline_response)).expect("presence JSON");
+    assert_eq!(offline_payload.len(), 3);
+    let offline_bob = offline_payload
+        .iter()
+        .find(|entry| entry.participant == bob_id)
+        .expect("disconnected guest remains listed");
+    assert!(!offline_bob.online);
+    assert_eq!(offline_bob.last_seen_secs, Some(0));
+    assert!(
+        !offline_payload
+            .iter()
+            .any(|entry| entry.participant == ghost.as_str())
+    );
 
     // Authenticated HTTP activity (state fetch) brings him back online.
     let mut state_response = server.state(Some(&bob_cookie));
@@ -2839,6 +3164,11 @@ async fn presence_endpoint_requires_session_and_tracks_http_and_websocket_activi
         .expect("bob presence");
     assert!(bob_entry.online);
     assert_eq!(bob_entry.last_seen_secs, Some(0));
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry.participant == ghost.as_str())
+    );
 
     // Alice is still online through her open WebSocket.
     let alice_id = guests[0].participant.as_str();
@@ -2852,65 +3182,250 @@ async fn presence_endpoint_requires_session_and_tracks_http_and_websocket_activi
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ping_participant_forwards_only_to_matching_websocket() {
+async fn websocket_sends_initial_state_and_broadcasts_playback_and_invite() {
     let server = TestServer::start();
-    let mut guests = connect_guests(&server, &["Alice", "Bob"]).await;
-    let alice_id = guests[0].participant.as_str().to_owned();
-    let bob_id = guests[1].participant.as_str().to_owned();
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
 
-    assert!(
-        server
-            .handle()
-            .ping_participant(&alice_id)
-            .expect("ping alice")
-    );
-    let ping = next_json(&mut guests[0].stream).await;
-    assert_eq!(ping["type"], "ping");
-    assert_eq!(ping["from"], "host");
-    let message = ping["message"].as_str().expect("ping message");
-    assert!(
-        message.contains("The host pinged you"),
-        "message: {message}"
-    );
+    let (snapshot, playback, presence, invite) = expect_initial_messages(&mut stream).await;
+    assert_eq!(snapshot.party_name, "Test Party");
+    assert_eq!(playback, GuestPlaybackView::default());
+    assert!(presence.is_empty());
+    assert_eq!(invite.lan_invite_url, server.info().invite_url);
+    assert_eq!(invite.lan_qr_svg, server.info().qr_svg);
+    assert!(invite.lan_qr_svg.contains("<svg"));
+    assert_eq!(invite.public_invite_url, None);
+    assert_eq!(invite.public_qr_svg, None);
+    assert_eq!(invite, server.handle().invite());
 
-    // Bob must not receive Alice's ping.
-    let bob_next = timeout(Duration::from_millis(250), guests[1].stream.next()).await;
-    assert!(
-        bob_next.is_err(),
-        "non-target guest must not receive the ping"
-    );
-    // Bob's socket still works after the unrelated ping.
-    send_json(&mut guests[1].stream, json!({ "type": "refresh" })).await;
-    expect_snapshot(&mut guests[1].stream).await;
-
-    // Approved participant without any open WebSocket is not reachable.
-    let ghost = {
-        let mut party = server.party.lock().expect("party");
-        let join = party.request_join("Ghost").expect("join");
-        party.approve_join(&join.participant).expect("approve");
-        join.participant
+    // Playback updates are broadcast over the socket; unchanged views are not re-sent.
+    let first_view = GuestPlaybackView {
+        playing: true,
+        paused: false,
+        preparing: false,
+        position_secs: Some(12.5),
+        duration_secs: Some(180.0),
+        prepare_progress: None,
+        peaks: vec![0.1, 0.4, 0.9],
     };
+    server.handle().set_playback(first_view.clone());
+    let message = expect_realtime_message(&mut stream, "playback").await;
+    let received: GuestPlaybackView =
+        serde_json::from_value(message["data"].clone()).expect("playback payload");
+    assert_eq!(received, first_view);
+    let unchanged = timeout(Duration::from_millis(250), stream.next()).await;
     assert!(
-        !server
-            .handle()
-            .ping_participant(ghost.as_str())
-            .expect("ping ghost")
+        unchanged.is_err(),
+        "unchanged playback must not broadcast a duplicate update"
     );
-    assert!(
-        !server
-            .handle()
-            .ping_participant("p-missing")
-            .expect("ping missing")
-    );
-    assert!(server.handle().ping_participant("   ").is_err());
 
-    assert!(server.handle().ping_participant(&bob_id).expect("ping bob"));
-    let bob_ping = next_json(&mut guests[1].stream).await;
-    assert_eq!(bob_ping["type"], "ping");
+    let second_view = GuestPlaybackView {
+        playing: true,
+        paused: true,
+        preparing: false,
+        position_secs: Some(30.0),
+        duration_secs: Some(180.0),
+        prepare_progress: None,
+        peaks: vec![0.9, 0.2],
+    };
+    server.handle().set_playback(second_view.clone());
+    let message = expect_realtime_message(&mut stream, "playback").await;
+    let received: GuestPlaybackView =
+        serde_json::from_value(message["data"].clone()).expect("playback payload");
+    assert_eq!(received, second_view);
+
+    // Invite updates broadcast the tunnel URL and its self-contained QR SVG.
+    let public_url = "https://party.example.test/join#tunnel-token";
+    server
+        .handle()
+        .set_public_invite_url(Some(public_url.to_owned()));
+    let message = expect_realtime_message(&mut stream, "invite").await;
+    let updated: GuestInviteView =
+        serde_json::from_value(message["data"].clone()).expect("invite payload");
+    assert_eq!(updated.lan_invite_url, server.info().invite_url);
+    assert_eq!(updated.lan_qr_svg, server.info().qr_svg);
+    assert_eq!(updated.public_invite_url.as_deref(), Some(public_url));
+    let public_qr = updated.public_qr_svg.as_deref().expect("public qr svg");
+    assert!(public_qr.contains("<svg"));
+    assert_eq!(public_qr, qr_svg(public_url).expect("public qr"));
+    assert_eq!(server.handle().invite(), updated);
+    assert_eq!(
+        server.handle().invite().public_qr_svg.as_deref(),
+        Some(public_qr)
+    );
+
+    // Clearing the tunnel removes both its URL and its QR code.
+    server.handle().set_public_invite_url(None);
+    let message = expect_realtime_message(&mut stream, "invite").await;
+    let cleared: GuestInviteView =
+        serde_json::from_value(message["data"].clone()).expect("invite payload");
+    assert_eq!(cleared.public_invite_url, None);
+    assert_eq!(cleared.public_qr_svg, None);
+    assert_eq!(cleared.lan_invite_url, server.info().invite_url);
+    assert_eq!(cleared.lan_qr_svg, server.info().qr_svg);
+
+    // The retired ping message type is no longer part of the guest protocol.
+    send_json(&mut stream, json!({ "type": "ping" })).await;
+    assert_eq!(expect_error(&mut stream).await, "unknown message type");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_broadcasts_presence_on_connect_disconnect_and_join() {
+    let server = TestServer::start();
+    server
+        .party
+        .lock()
+        .expect("party")
+        .ensure_host_member("DJ Host")
+        .expect("host member");
+
+    let alice_cookie = server.create_session();
+    let mut alice = connect_ws(server.port(), &alice_cookie).await;
+    let (snapshot, playback, presence, invite) = expect_initial_messages(&mut alice).await;
+    assert_eq!(snapshot.party_name, "Test Party");
+    assert_eq!(playback, GuestPlaybackView::default());
+    assert_eq!(presence.len(), 1);
+    let host = presence
+        .iter()
+        .find(|entry| entry.participant == "host")
+        .expect("host presence");
+    assert_eq!(host.display_name, "DJ Host");
+    assert!(host.online);
+    assert_eq!(host.last_seen_secs, None);
+    assert_eq!(invite.lan_invite_url, server.info().invite_url);
+
+    send_json(
+        &mut alice,
+        json!({ "type": "join", "display_name": "Alice" }),
+    )
+    .await;
+    let ack = expect_joined(&mut alice).await;
+    let alice_id = ack["participant"]
+        .as_str()
+        .expect("alice participant id")
+        .to_owned();
+    let pending = expect_snapshot(&mut alice).await;
+    assert_eq!(pending.pending_joins.len(), 1);
+    server
+        .party
+        .lock()
+        .expect("party")
+        .approve_join(&party_core::ParticipantId::new(alice_id.clone()))
+        .expect("approve alice");
+    server.handle().notify_state_changed();
+    let approved = expect_snapshot(&mut alice).await;
+    assert_eq!(approved.members.len(), 2);
+    let presence = expect_presence_matching(&mut alice, |entries| {
+        entries.len() == 2
+            && entries
+                .iter()
+                .any(|entry| entry.participant == alice_id && entry.online)
+    })
+    .await;
     assert!(
-        bob_ping["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("The host pinged you")
+        presence
+            .iter()
+            .any(|entry| entry.participant == "host" && entry.online)
+    );
+    let alice_entry = presence
+        .iter()
+        .find(|entry| entry.participant == alice_id)
+        .expect("alice presence");
+    assert!(alice_entry.online);
+    assert!(alice_entry.last_seen_secs.is_some());
+
+    // Bob connects with a fresh session and receives the current presence in his initial burst.
+    let bob_cookie = server.create_session();
+    let mut bob = connect_ws(server.port(), &bob_cookie).await;
+    let (bob_snapshot, _bob_playback, bob_presence, _bob_invite) =
+        expect_initial_messages(&mut bob).await;
+    assert_eq!(bob_snapshot.members.len(), 2);
+    assert_eq!(bob_presence.len(), 2);
+    assert!(
+        bob_presence
+            .iter()
+            .any(|entry| entry.participant == "host" && entry.online)
+    );
+    assert!(
+        bob_presence
+            .iter()
+            .any(|entry| entry.participant == alice_id && entry.online)
+    );
+
+    // Bob joins, is approved, and both sockets receive the updated presence list.
+    send_json(&mut bob, json!({ "type": "join", "display_name": "Bob" })).await;
+    let bob_ack = expect_joined(&mut bob).await;
+    let bob_id = bob_ack["participant"]
+        .as_str()
+        .expect("bob participant id")
+        .to_owned();
+    expect_snapshot(&mut bob).await;
+    expect_snapshot(&mut alice).await;
+    server
+        .party
+        .lock()
+        .expect("party")
+        .approve_join(&party_core::ParticipantId::new(bob_id.clone()))
+        .expect("approve bob");
+    server.handle().notify_state_changed();
+    expect_snapshot(&mut bob).await;
+    expect_snapshot(&mut alice).await;
+    let presence_matches_bob = |entries: &[GuestPresence]| {
+        entries.len() == 3
+            && entries
+                .iter()
+                .any(|entry| entry.participant == bob_id && entry.online)
+    };
+    let alice_view = expect_presence_matching(&mut alice, presence_matches_bob).await;
+    let bob_view = expect_presence_matching(&mut bob, presence_matches_bob).await;
+    for view in [&alice_view, &bob_view] {
+        assert!(view.iter().any(|entry| entry.participant == "host"
+            && entry.online
+            && entry.last_seen_secs.is_none()));
+        assert!(
+            view.iter()
+                .any(|entry| entry.participant == alice_id && entry.online)
+        );
+        assert!(view.iter().any(|entry| entry.participant == bob_id
+            && entry.online
+            && entry.last_seen_secs.is_some()));
+    }
+
+    // Disconnecting Bob broadcasts him as offline but still visible during the grace period.
+    drop(bob);
+    let after_disconnect = expect_presence_matching(&mut alice, |entries| {
+        entries.len() == 3
+            && entries
+                .iter()
+                .any(|entry| entry.participant == bob_id && !entry.online)
+    })
+    .await;
+    let bob_entry = after_disconnect
+        .iter()
+        .find(|entry| entry.participant == bob_id)
+        .expect("bob presence");
+    assert!(!bob_entry.online);
+    assert!(bob_entry.last_seen_secs.is_some());
+
+    // Reconnecting Bob's session broadcasts him online again and his initial presence includes
+    // himself.
+    let mut bob = connect_ws(server.port(), &bob_cookie).await;
+    let (_snap, _play, bob_initial_presence, _invite) = expect_initial_messages(&mut bob).await;
+    let bob_initial_entry = bob_initial_presence
+        .iter()
+        .find(|entry| entry.participant == bob_id)
+        .expect("bob online in initial presence");
+    assert!(bob_initial_entry.online);
+    let reconnected = expect_presence_matching(&mut alice, |entries| {
+        entries.len() == 3
+            && entries
+                .iter()
+                .any(|entry| entry.participant == bob_id && entry.online)
+    })
+    .await;
+    assert!(
+        reconnected
+            .iter()
+            .any(|entry| entry.participant == bob_id && entry.online)
     );
 }

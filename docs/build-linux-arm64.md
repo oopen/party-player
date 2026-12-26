@@ -41,49 +41,56 @@ Notes:
 
 ## Produced artifacts
 
-005 sliding rounds + Auto-DJ build (2026-12-26 16:16), copied to `dist/linux-arm64/` (git-ignored):
+006 realtime UI + unified screen + Opus analysis fix build (2026-12-26 16:46), copied to
+`dist/linux-arm64/` (git-ignored):
 
 | Artifact | Size | Notes |
 |---|---|---|
-| `party-player-master` | 52.3 MiB (54,884,376 B) | ELF 64-bit ARM aarch64 PIE, dynamically linked (includes local ONNX runtime/models support) |
-| `party-player-master_0.1.0_arm64.deb` | 18.9 MiB (19,841,654 B) | Debian/Ubuntu arm64 package |
-| `party-player-master-0.1.0-1.aarch64.rpm` | 18.9 MiB (19,846,322 B) | Fedora/RHEL aarch64 package |
+| `party-player-master` | 52.5 MiB (55,059,640 B) | ELF 64-bit ARM aarch64 PIE, dynamically linked (includes local ONNX runtime/models support) |
+| `party-player-master_0.1.0_arm64.deb` | 19.0 MiB (19,877,068 B) | Debian/Ubuntu arm64 package |
+| `party-player-master-0.1.0-1.aarch64.rpm` | 19.0 MiB (19,881,637 B) | Fedora/RHEL aarch64 package |
 | `SHA256SUMS` | — | Checksums for all three files |
 
 At build time the Tauri release compiled `tauri 2.13.1`, `innertube-rs 0.15.0`,
 `rsoundcloud 0.2.6`, `rodio 0.23.0`, `cpal 0.18.2`, `symphonia 0.6.1`, `opus-decoder 0.1.1`,
-`souvlaki 0.9.3` (zbus MPRIS2), `biquad 0.6.0`, `axum 0.8.9`, `mdns-sd 0.23.1`,
-`opentunnel 0.7.0`, `party-core`, `party-node`, `party-media`, `party-audio`, `party-server` and
-`party-tunnel` for aarch64. `party-toolchain` is no longer linked into the Master app.
+`rubato 3.0.0`, `souvlaki 0.9.3` (zbus MPRIS2), `biquad 0.6.0`, `axum 0.8.9`, `mdns-sd 0.23.1`,
+`opentunnel 0.7.0`, `party-core`, `party-node`, `party-media`, `party-audio`, `party-analysis`,
+`party-server` and `party-tunnel` for aarch64. `party-toolchain` is no longer linked into the
+Master app.
 
-Current `SHA256SUMS` — 005 build (2026-12-26: sliding rounds + BPM/style anchored ordering +
-cascade, Up next round separators, local Beat This!/PANNs ONNX analysis + DSP + ReccoBeats default,
-Auto-DJ Smart cuts 60 s/40 %, plus all prior 003/004 fixes and responsive Master):
+Current `SHA256SUMS` — 006 build (2026-12-26: WebSocket-first guest/screen realtime channel,
+unified `/screen` presentation with large LAN/Tunnel QR + Copy/Share, fixed guest/TV thumbnails
+with HTTP cache, Ping removal + 60 s presence grace expiry, Party Player / Good music, fair turns
+branding, streaming Opus WebM/Ogg analysis decode + UI-freeze hardening, plus all prior
+003/004/005 features):
 
 ```text
-44a16fe8a86696ad72660db4c82bbd12cf7efeac5c7678020aca1460f4ecd36f  party-player-master
-a592b45e52157bf218e531f1889bc5a2c9a1830808d65499520d8a2f217a7618  party-player-master_0.1.0_arm64.deb
-1df793d6ab9988080c2461662550b68f9fcd0a50fd6e2cd01cb42720601146aa  party-player-master-0.1.0-1.aarch64.rpm
+b81aaaffee7efd3abeda143aa3f7eda77e737469148d44326c591bef44e8779c  party-player-master
+1df4de92e91490a2877d71aa22fa1342ca3bc07de2ef48f8dc3c8a3990ebe155  party-player-master_0.1.0_arm64.deb
+d04d04c59755fa8bb7f69b0368f85b3f773af9db2a94151fb2acc42854f43556  party-player-master-0.1.0-1.aarch64.rpm
 ```
 
 ## Smoke check
 
 - `./dist/linux-arm64/party-player-master` launched on the host stayed alive with no crash:
-  it auto-started the guest server on an ephemeral `0.0.0.0:<port>` (observed `38371` in the
-  005 build smoke run).
+  it auto-started the guest server on an ephemeral `0.0.0.0:<port>` (observed `46275` in the
+  006 build smoke run).
   - `GET /` -> HTTP 200, `content-type: text/html; charset=utf-8`,
-    `cross-origin-resource-policy: same-origin`, 127,957 B; body contains the embedded guest page
-    (`join-form`, `/ws`, **Show TV screen**, full-page search, `truncateProposalTitle`,
-    `MAX_PROPOSAL_TITLE_CHARS = 120`) with no `Or add manually`; its 81,609 B inline script
-    passed `node --check`.
+    `cross-origin-resource-policy: same-origin`, 137,509 B; body contains the WebSocket-first
+    guest page (`bindThumbImage`, `queue-round`, `/ws`, round/badge UI, **Show TV screen**,
+    full-page search, `truncateProposalTitle`, `MAX_PROPOSAL_TITLE_CHARS = 120`) with no Ping
+    message handler; its inline script passed `node --check`.
   - `GET /screen` -> HTTP 200, `content-type: text/html; charset=utf-8`,
-    `cross-origin-resource-policy: same-origin`, 33,119 B; body contains the read-only screen
-    markers `[hidden] { display: none !important; }` and `fullscreen`; its 20,553 B inline script
-    passed `node --check`.
+    `cross-origin-resource-policy: same-origin`, 77,908 B; body contains the unified kiosk-style
+    party screen (`new WebSocket`, `route-tunnel`, `copy-invite-btn`, `share-invite-btn`,
+    `data:image/svg+xml`, fullscreen/cursor auto-hide) with no raw invite URL printout and no
+    Ping; its inline script passed `node --check`.
   - `GET /api/thumbnail/youtube/A2VpR8HahKc` -> HTTP 200, `content-type: image/jpeg`,
-    `cross-origin-resource-policy: cross-origin`, 81,613 B (1280x720 JPEG, SHA-256
-    `20e24b423845b7619634c571fac030e59870dc35b0013e8115019bdd8095b713`).
-  - Unauthenticated `POST /api/search` and `POST /api/suggest` -> HTTP 401
+    `cross-origin-resource-policy: cross-origin`, `cache-control: public, max-age=86400`,
+    81,613 B (1280x720 JPEG, SHA-256
+    `20e24b423845b7619634c571fac030e59870dc35b0013e8115019bdd8095b713`) — verified in 006
+    smoke (JPEG size/hash unchanged from cached 005 smoke; new headers confirmed).
+  - Unauthenticated `POST /api/search`, `POST /api/suggest` and `GET /api/invite` -> HTTP 401
     `{"ok":false,"error":"unauthorized"}`.
 - MPRIS2 verified under `dbus-run-session`: `busctl --user list` showed
   `org.mpris.MediaPlayer2.partyplayer` owned by `party-player-master`, and `busctl --user
@@ -108,13 +115,14 @@ a592b45e52157bf218e531f1889bc5a2c9a1830808d65499520d8a2f217a7618  party-player-m
   `analyze_waveform_with_duration` produced **128/128 non-zero peaks, max 1.000, decoded
   duration 1225.01 s** in 822,097 ms; the vendored `opus-decoder` patch avoids the debug
    shift-overflow panic on the long live Opus stream.
-- `cargo test --workspace`: **331 passed, 0 failed, 7 ignored** (offline workspace tests,
-  including unlimited pending queue/re-rank additions, host pending-proposal removal, in-memory
-  history/replay snapshot coverage, join ack/queue/rejection, CORP headers, title length
-  boundary, JS syntax checks and lock-free seek tests; ignored tests are the live
-  provider/streaming probes). `cargo clippy --workspace --all-targets -- -D warnings`: clean;
-  Tauri crate `cargo clippy --all-targets -- -D warnings`: clean; Tauri lib unit tests
-  **2 passed** (waveform peak validation + `.waveform.v3` cache validation/regeneration).
+- `cargo test --workspace`: **328 passed, 0 failed, 8 ignored** (offline workspace tests,
+  including realtime WS snapshot/playback/presence/invite broadcasts, presence 60 s grace
+  expiry, Ping removal, `/api/invite` auth + tunnel QR, thumbnail CORP/cache headers, unified
+  screen markers, Opus WebM fixture analysis regression, JS syntax checks and lock-free seek
+  tests; ignored tests are the live provider/streaming probes + local ONNX probe).
+  `cargo clippy --workspace --all-targets -- -D warnings`: clean; Tauri crate `cargo clippy
+  --all-targets -- -D warnings`: clean; Tauri lib unit tests **3 passed** (waveform peak
+  validation + `.waveform.v3` cache validation/regeneration + loopback party-screen URL).
 - `party-audio` with `--features rodio --lib`: **51 passed, 0 failed, 2 ignored** (buffered
   decoding, lock-free seek responsiveness/stale cancellation, waveform decoded duration,
   streaming reader-backed WebM/WAV tests). Live progressive checks:
@@ -133,12 +141,12 @@ On launch the Master app starts the party automatically without any activation s
   LAN URL, `_partyplayer._tcp.local.` mDNS advertisement, and an OpenTunnel route
   (`party-tunnel`, embedded `opentunnel 0.7.0`, random route name, torn down on stop/exit).
   Tunnel failures are non-blocking and surfaced as a friendly notice while LAN joining keeps
-  working. The host console and TV/kiosk show the public OpenTunnel invite link/QR by default
-  when active, with a one-click switch to the LAN invite QR. In Master, the Invite card is
-  sticky at the bottom of the left sidebar with a large borderless QR, Share/Copy link and
-  Public/LAN toggle (the raw URL is not displayed); **Share** exposes the runtime
-  (Start/Restart/Stop with confirmations), network status, LAN + OpenTunnel TV screen links
-  with QR/copy and the kiosk window.
+  working. The host console and unified party screen show the OpenTunnel invite link/QR by
+  default when active, with a one-click switch to the LAN invite QR (LAN/Tunnel selector). In
+  Master, the Invite card is sticky at the bottom of the left sidebar with a large borderless
+  QR, Share/Copy link and LAN/Tunnel toggle (the raw URL is not displayed); **Share** exposes
+  the runtime (Start/Restart/Stop with confirmations), network status, LAN + OpenTunnel TV
+  screen links with QR/copy and opens the unified `/screen` party-screen window.
 - **Sliding fair rounds, ordering & analysis**: pending titles are grouped into sliding rounds
   with one title per participant per round and unlimited pending additions across rounds. A late
   participant joins the active round before future rounds; host removal frees the slot. Titles in
@@ -190,7 +198,11 @@ On launch the Master app starts the party automatically without any activation s
   Local `party-analysis` runs Beat This! (small ONNX, MIT) + PANNs MobileNetV2 AudioSet ONNX
   (CC BY 4.0) via pure-Rust `rten` with SHA-256 model downloads and `.analysis.v1` sidecars; DSP
   and keyless ReccoBeats enrichment (enabled by default, cached/circuit-broken) provide graceful
-  fallback. No audio uploads and no time-stretch.
+  fallback. Audio is decoded once per analysis: WebM/Ogg Opus via `party-audio` streaming
+  decoder + bounded resampling (32 kHz / 22.05 kHz), MP3/AAC/M4A via Symphonia; the analysis
+  worker recovers poisoned mutexes and turns panics into per-track errors, and PANNs samples at
+  most 8 evenly spaced 10 s windows with cooperative pauses to keep CPU/battery usage bounded on
+  ARM devices. No audio uploads and no time-stretch.
 - **Skip voting**: a guest Skip click is an automatic **Yes** vote (opens or joins the vote) and
   Keep is **No**; absence counts as keep. Passing requires a strict majority of eligible voters
   (`yes > eligible/2`), with one final vote per member and one motion per track. The host keeps
@@ -213,9 +225,12 @@ On launch the Master app starts the party automatically without any activation s
   fullscreen toggle and auto-hidden cursor. It is reachable from the guest join first screen
   via **Show TV screen** and from Master **Share** (LAN + OpenTunnel links with QR/copy plus the
   kiosk window). Native Chromecast/DLNA casting is explicitly out of scope.
-- **Presence & Room**: real online presence through guest HTTP/WS heartbeat, host pinned, a Ping
-  action sends a lightweight toast to the guest; pending joins, join policy and moderation are
-  consolidated in Room; TV/kiosk render compact presence.
+- **Presence & Room**: live presence through guest WebSocket connections and HTTP activity,
+  pushed over `party://presence` and the guest/screen WebSocket. The host is pinned and has no
+  Ping action (Ping removed end-to-end); a disconnected guest immediately becomes offline, stays
+  visible for a 60 s grace period, then disappears from Room/presence without losing their
+  session or queued titles, and reappears on reconnect. Pending joins, join policy and moderation
+  are consolidated in Room; the party screen renders compact presence.
 - **YouTube with session downloads**: search, stream resolution, and audio download/playback
   use the in-process `innertube-rs 0.15.0` session HTTP client (the cause of the old HTTP 403
   was downloading with a separate HTTP client). Downloads are streamed size-capped, SHA-256
@@ -259,24 +274,32 @@ On launch the Master app starts the party automatically without any activation s
 - **Search and thumbnails**: both Master and guest search use provider pagination cursors,
   debounced autocomplete suggestions, lazy-loaded larger thumbnails through the cached
   `/api/thumbnail/{provider}/{source_id}` proxy (HTTPS host allowlist and source-id validation),
-  and infinite scroll. Only real search results can be queued; manual titles are rejected
+  and infinite scroll. Successful thumbnail responses carry
+  `Cross-Origin-Resource-Policy: cross-origin` + `Cache-Control: public, max-age=86400`; guest
+  and screen thumbnails fade in over fallbacks (never `hidden` while lazy-loading) and keyed DOM
+  rows reuse loaded images. Only real search results can be queued; manual titles are rejected
   server-side. Master suggestions and guest `/api/suggest` autocomplete are covered by
   regression guards.
-- **Guest page** (self-contained inline HTML/CSS/JS, mobile-first): silent invite exchange,
-  one-field nickname join with queued WS actions and direct server acknowledgement, open lobby
-  by default, 3 tabs (Search / Queue / Room), fixed now-playing + Skip bar, sticky search with
-  suggestions, provider filters, hi-res thumbnails and infinite scroll, one-tap Queue, skip vote
-  details, simplified member/presence list with TV link, reconnect banner, safe areas,
-  remembered nickname, swipe-down sheet and optional haptics. First screen links to **Show TV
-  screen**.
-- **TV screen**: `/screen` read-only page with robust session/token handling (`#token`,
-  `#t=token`, reuses an existing session) showing artwork backdrop/thumbnail/title, real
-  progress and duration with waveform/linear fallback, audio state, public/LAN join QR and URL,
-  fair up-next queue with played counts, compact room presence, fullscreen toggle and
-  auto-hidden cursor.
-- **Host console / kiosk**: responsive desktop + mobile console with four theme-grouped
-  workspaces (**Search, Share, Room, Settings**) where Search is home. Desktop (≥1024 px) keeps
-  the 3-column layout; below 1024 px the top bar wraps search full-width, a bottom workspace nav
+- **Guest page** (self-contained inline HTML/CSS/JS, mobile-first, WebSocket-first): silent
+  invite exchange, one-field nickname join with queued WS actions and direct server
+  acknowledgement, open lobby by default, 3 tabs (Search / Queue / Room), fixed now-playing +
+  Skip bar, sticky search with suggestions, provider filters, hi-res thumbnails (fade-in over
+  fallback, no hidden+lazy trap) and infinite scroll, one-tap Queue, skip vote details, live
+  room presence with TV link, reconnect banner, safe areas, remembered nickname, swipe-down
+  sheet and optional haptics. The authenticated `/ws` stream pushes `snapshot`, `playback`,
+  `presence` and `invite`; REST is used only for bootstrap/session/search and fallback while
+  disconnected. Queue groups titles under `Round N · current` separators with BPM/style badges
+  and keyed DOM rows avoid flicker. First screen links to **Show TV screen**.
+- **Unified party screen**: the single read-only `/screen` page (no separate Svelte `/kiosk`
+  route; Master opens the loopback `/screen#token` URL) mirrors the Master kiosk presentation:
+  artwork backdrop/title/waveform/progress/skip pill, round-grouped Up next with BPM/style
+  badges and thumbnails, compact live presence, clock, fullscreen toggle and auto-hidden cursor.
+  It is WebSocket-driven (`snapshot`/`playback`/`presence`/`invite`) with session reuse
+  (`#token`, `#t=token`) and shows a large borderless QR, LAN/Tunnel selector, Copy and Share
+  buttons without displaying the raw URL.
+- **Host console**: responsive desktop + mobile console with four theme-grouped workspaces
+  (**Search, Share, Room, Settings**) where Search is home. Desktop (≥1024 px) keeps the
+  3-column layout; below 1024 px the top bar wraps search full-width, a bottom workspace nav
   replaces the sidebar, Up next / History open as a slide-over from the header badge, Invite is
   embedded in Share, and the sticky-bottom Now Playing dock keeps full-height artwork with
   wrapping controls and responsive waveform height. Desktop center column: scrollable search
@@ -286,15 +309,16 @@ On launch the Master app starts the party automatically without any activation s
   waveform, Play/Pause, Skip and volume. Right column: full-height **Up next / History** tabs
   with queue duration/fairness tooltip, per-track host remove button and replayable history
   entries. Left sidebar: navigation plus a sticky-bottom Invite card with a large borderless QR
-  (no displayed URL), Share/Copy link and Public/LAN toggle. Share keeps runtime
+  (no displayed URL), Share/Copy link and LAN/Tunnel toggle. Share keeps runtime
   Start/Restart/Stop (with confirmations), network status, LAN/OpenTunnel TV screen links with
-  QR/copy and the kiosk window; Room consolidates pending joins, join policy, presence/Ping and
-  moderation; Settings holds volume, Auto-DJ info, audio diagnostics, activity log and
-  app/version details. Keyboard shortcuts (Space, S, Ctrl/Cmd+K, /, Esc, M), aria-live
+  QR/copy and opens the unified party-screen window; Room consolidates pending joins, join
+  policy and moderation (no Ping: the host is pinned with no remote action, and disconnected
+  guests disappear after 60 s); Settings holds volume, Auto-DJ info, audio diagnostics, activity
+  log and app/version details. Keyboard shortcuts (Space, S, Ctrl/Cmd+K, /, Esc, M), aria-live
   announcements, local search history, add/dedupe feedback and unified loading/empty/error
   states are included. Tauri window minimum is 360×480 with `viewport-fit=cover` and safe-area
-  padding; no horizontal overflow at 320 px. Kiosk has artwork backdrop, waveform states,
-  fullscreen and cursor auto-hide; read-only TV/kiosk and toasts remain available.
+  padding; no horizontal overflow at 320 px. The party screen has artwork backdrop, waveform
+  states, fullscreen and cursor auto-hide; read-only screen and toasts remain available.
 - **System integration**: Linux MPRIS2 via `souvlaki 0.9.3` (pure-Rust `zbus` backend, MIT)
   publishes metadata/artwork, playback status/position/volume and routes play/pause/toggle/
   next/previous/seek/volume to host actions; unavailable D-Bus is non-fatal. The abstraction is
@@ -306,11 +330,12 @@ On launch the Master app starts the party automatically without any activation s
 - **Lobby**: open by default (instant join/propose), approval-required and closed available in
   Room; host can kick an approved member (removes their turn/proposals, clears current
   playback if theirs, logs audit event).
-- **Tests**: Rust workspace tests (**331 passed / 7 ignored**), rodio library tests (**51
-  passed / 2 ignored**), Tauri lib tests (**2 passed**), `svelte-check` (0 errors/warnings),
-  `vite build`, release build and final smoke (guest/TV pages, thumbnail CORP, unauth
-  401s, node `--check`, MPRIS), live waveform probe (1225.01 s decoded duration / 128 peaks),
-  plus live YouTube/SoundCloud probes.
+- **Tests**: Rust workspace tests (**328 passed / 8 ignored**), rodio library tests (**51
+  passed / 2 ignored**), Tauri lib tests (**3 passed**), `svelte-check` (0 errors/warnings),
+  `vite build`, release build and final smoke (guest/screen pages, thumbnail CORP/cache,
+  `/api/invite` 401, node `--check`, MPRIS), local ONNX probe on Opus WebM fixture (BPM 130.4,
+  beats/downbeats, models loaded), live waveform probe (1225.01 s decoded duration / 128 peaks),
+  plus prior live YouTube/SoundCloud probes.
 
 Not part of this build yet: loudness/beat analysis feeding `BeatGrid` into automatic overlap
 crossfades (Auto-DJ engine and planner exist; automatic playback uses timed fades), Android

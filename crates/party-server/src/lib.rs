@@ -151,7 +151,8 @@ pub struct GuestPlaybackView {
 /// Returned by [`GuestServerHandle::presence`] and `GET /api/presence`. The host participant
 /// (`"host"`) is always reported online with `last_seen_secs = None`; guests report whether they
 /// had recent authenticated activity or an open WebSocket (`online`) and, when known, how many
-/// whole seconds elapsed since their last activity (`last_seen_secs`).
+/// whole seconds elapsed since their last activity (`last_seen_secs`). Guests who stay offline
+/// beyond the presence grace period are omitted from the list until they reconnect.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestPresence {
     /// Party-scoped participant identifier.
@@ -163,6 +164,23 @@ pub struct GuestPresence {
     /// Whole seconds elapsed since the participant was last seen, or `None` when never seen (or
     /// for the host entry).
     pub last_seen_secs: Option<u64>,
+}
+
+/// Invite links and QR codes shown on the read-only party screen.
+///
+/// The LAN route is always available; the tunnel route appears when the Master's OpenTunnel lease
+/// is active. Neither URL is meant to be printed verbatim by the TV screen: it only renders the QR
+/// code and exposes Copy / Share actions for the selected route.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestInviteView {
+    /// LAN invitation URL (`<base_url>/join#<token>`).
+    pub lan_invite_url: String,
+    /// Public tunnel invitation URL when the tunnel is active.
+    pub public_invite_url: Option<String>,
+    /// Self-contained SVG QR code for the LAN invitation URL.
+    pub lan_qr_svg: String,
+    /// Self-contained SVG QR code for the public tunnel invitation URL, when available.
+    pub public_qr_svg: Option<String>,
 }
 
 /// Information about a running guest server, intended for the Master UI.
@@ -200,9 +218,11 @@ pub struct GuestServerHandle {
     info: GuestServerInfo,
     party: SharedParty,
     updates: broadcast::Sender<PartySnapshot>,
-    pings: broadcast::Sender<state::PingEvent>,
-    presence: state::PresenceTracker,
     playback: Arc<Mutex<GuestPlaybackView>>,
+    playback_updates: broadcast::Sender<GuestPlaybackView>,
+    invite: Arc<Mutex<GuestInviteView>>,
+    invite_updates: broadcast::Sender<GuestInviteView>,
+    presence: state::PresenceTracker,
     shutdown: watch::Sender<bool>,
     server_thread: Option<std::thread::JoinHandle<()>>,
     mdns: Option<mdns::MdnsRegistration>,
@@ -219,7 +239,7 @@ impl GuestServerHandle {
     ///
     /// Call this after host-side mutations of the party (approve/reject, starting a round,
     /// granting a turn, opening a skip motion, host skip, policy changes) so guests update
-    /// without waiting for their polling fallback.
+    /// immediately over the real-time socket.
     pub fn notify_state_changed(&self) {
         let snapshot = match self.party.lock() {
             Ok(party) => party.snapshot(),
@@ -228,42 +248,70 @@ impl GuestServerHandle {
         let _ = self.updates.send(snapshot);
     }
 
-    /// Updates the guest-safe playback view served by `GET /api/playback`.
+    /// Updates the guest-safe playback view and broadcasts it when it changed.
     pub fn set_playback(&self, view: GuestPlaybackView) {
-        if let Ok(mut guard) = self.playback.lock() {
-            *guard = view;
+        let changed = match self.playback.lock() {
+            Ok(mut guard) => {
+                if *guard == view {
+                    false
+                } else {
+                    *guard = view.clone();
+                    true
+                }
+            }
+            Err(_) => false,
+        };
+        if changed {
+            let _ = self.playback_updates.send(view);
         }
     }
 
-    /// Returns the presence of every approved member in the current party snapshot.
+    /// Updates the public tunnel invitation URL exposed to the read-only party screen.
     ///
-    /// Online participants are sorted first, then by display name. The reserved host participant
-    /// is always reported online with `last_seen_secs = None`.
+    /// The LAN invite URL and QR code are immutable for the lifetime of the server; only the
+    /// OpenTunnel route changes as the Master starts or refreshes it. Passing `None` (or an empty
+    /// string) hides the tunnel route.
+    pub fn set_public_invite_url(&self, public_invite_url: Option<String>) {
+        let normalized = public_invite_url
+            .map(|url| url.trim().to_owned())
+            .filter(|url| !url.is_empty());
+        let public_qr_svg = normalized.as_deref().and_then(|url| qr_svg(url).ok());
+        let updated = match self.invite.lock() {
+            Ok(mut guard) => {
+                if guard.public_invite_url == normalized && guard.public_qr_svg == public_qr_svg {
+                    return;
+                }
+                guard.public_invite_url = normalized;
+                guard.public_qr_svg = public_qr_svg;
+                guard.clone()
+            }
+            Err(_) => return,
+        };
+        let _ = self.invite_updates.send(updated);
+    }
+
+    /// Returns the invite links and QR codes for the read-only party screen.
+    #[must_use]
+    pub fn invite(&self) -> GuestInviteView {
+        self.invite
+            .lock()
+            .map(|invite| invite.clone())
+            .unwrap_or_else(|_| GuestInviteView {
+                lan_invite_url: self.info.invite_url.clone(),
+                public_invite_url: None,
+                lan_qr_svg: self.info.qr_svg.clone(),
+                public_qr_svg: None,
+            })
+    }
+
+    /// Returns the presence of every visible member in the current party snapshot.
+    ///
+    /// Online participants are sorted first, then by display name. Recently disconnected guests
+    /// remain visible for a grace period; stale guests are omitted until they reconnect. The
+    /// reserved host participant is always reported online with `last_seen_secs = None`.
     #[must_use]
     pub fn presence(&self) -> Vec<GuestPresence> {
         state::collect_presence(&self.party, &self.presence)
-    }
-
-    /// Sends a lightweight ping toast to one participant's open guest WebSocket(s).
-    ///
-    /// Returns `Ok(true)` when at least one WebSocket for `participant` was targeted, `Ok(false)`
-    /// when the participant has no open guest WebSocket, and `Err` for an empty participant id.
-    /// The ping is delivered as `{"type":"ping","from":"host","message":"👋 The host pinged you"}` and
-    /// does not play any sound on the guest device.
-    pub fn ping_participant(&self, participant: &str) -> Result<bool, String> {
-        let participant = participant.trim();
-        if participant.is_empty() {
-            return Err("participant is required".to_owned());
-        }
-        if !self.presence.has_ws_connection(participant) {
-            return Ok(false);
-        }
-        let event = state::PingEvent {
-            participant: participant.to_owned(),
-            from: Some("host".to_owned()),
-            message: "👋 The host pinged you".to_owned(),
-        };
-        Ok(self.pings.send(event).is_ok())
     }
 
     /// Stops the HTTP/WebSocket server, closes guest WebSockets and unregisters mDNS.
@@ -373,9 +421,20 @@ impl GuestServer {
         let invite_token = InviteToken::new(token);
 
         let (updates, _) = broadcast::channel::<PartySnapshot>(state::SNAPSHOT_CHANNEL_CAPACITY);
-        let (pings, _) = broadcast::channel::<state::PingEvent>(state::PING_CHANNEL_CAPACITY);
+        let (playback_updates, _) =
+            broadcast::channel::<GuestPlaybackView>(state::PLAYBACK_CHANNEL_CAPACITY);
+        let (invite_updates, _) =
+            broadcast::channel::<GuestInviteView>(state::INVITE_CHANNEL_CAPACITY);
+        let (presence_updates, _) =
+            broadcast::channel::<Vec<GuestPresence>>(state::PRESENCE_CHANNEL_CAPACITY);
         let (shutdown, _) = watch::channel(false);
         let playback = Arc::new(Mutex::new(GuestPlaybackView::default()));
+        let invite = Arc::new(Mutex::new(GuestInviteView {
+            lan_invite_url: invite_url.clone(),
+            public_invite_url: None,
+            lan_qr_svg: qr_svg.clone(),
+            public_qr_svg: None,
+        }));
         let presence = state::PresenceTracker::new();
 
         let state = AppState {
@@ -384,7 +443,11 @@ impl GuestServer {
             invite_token,
             qr_svg: qr_svg.as_str().into(),
             updates: updates.clone(),
-            pings: pings.clone(),
+            playback_updates: playback_updates.clone(),
+            invite_updates: invite_updates.clone(),
+            presence_updates: presence_updates.clone(),
+            last_presence: Arc::new(Mutex::new(Vec::new())),
+            invite: Arc::clone(&invite),
             presence: presence.clone(),
             playback: Arc::clone(&playback),
             shutdown: shutdown.clone(),
@@ -436,9 +499,11 @@ impl GuestServer {
             },
             party,
             updates,
-            pings,
-            presence,
             playback,
+            playback_updates,
+            invite,
+            invite_updates,
+            presence,
             shutdown,
             server_thread: Some(server_thread),
             mdns,
@@ -590,6 +655,7 @@ mod tests {
         assert_send_sync::<GuestServerInfo>();
         assert_send_sync::<GuestServerConfig>();
         assert_send_sync::<GuestPresence>();
+        assert_send_sync::<GuestInviteView>();
         assert_send_sync::<ServerError>();
     }
 

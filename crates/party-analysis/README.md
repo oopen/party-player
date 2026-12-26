@@ -11,6 +11,9 @@ Local music-analysis pipeline for party-player:
   PANNs weights are CC BY 4.0 (Kong et al., 2020); the ONNX conversion is from
   `minhducjp/webdonhac-models` (`panns_mnv2.onnx`). AudioSet ontology labels are CC BY-SA 4.0
   (`assets/audioset_labels.txt` derived from the public `class_labels_indices.csv`).
+- **Audio decoding**: WebM/Ogg Opus (YouTube) is decoded in bounded chunks with `party-audio`'s
+  pure-Rust Opus decoder and resampled with `rubato` to 32 kHz / 22.05 kHz; MP3/AAC/M4A falls back
+  to Symphonia via `beat-this`. Each file is decoded once per analysis.
 - **DSP fallback** in pure Rust: energy, low-band ratio, brightness and onset-autocorrelation BPM.
 - **ReccoBeats** keyless catalogue enrichment (enabled by default in Master; cached; circuit-breaker;
   no audio uploads).

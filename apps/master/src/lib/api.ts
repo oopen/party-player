@@ -229,8 +229,6 @@ export const openKioskWindow = () => invoke<void>('open_kiosk_window');
 export const getAppInfo = () => invoke<AppInfo>('get_app_info');
 export const makeQrSvg = (url: string) => invoke<string>('make_qr_svg', { url });
 export const getPresence = () => invoke<GuestPresence[]>('get_presence');
-export const pingParticipant = (participant: string) =>
-	invoke<boolean>('ping_participant', { participant });
 export const hostVoteSkip = (choice: 'yes' | 'no') =>
 	invoke<PartySnapshot>('host_vote_skip', { choice });
 export const getSettings = () => invoke<AppSettings>('get_settings');
@@ -246,6 +244,7 @@ export const setReccobeatsEnabled = (enabled: boolean) =>
 export const PARTY_EVENT = {
 	state: 'party://state',
 	playback: 'party://playback',
+	presence: 'party://presence',
 	runtime: 'party://runtime',
 	notice: 'party://notice',
 	waveform: 'party://waveform'
@@ -263,6 +262,10 @@ export function onPartyRuntime(handler: (runtime: RuntimeStatus) => void): Promi
 	return listen<RuntimeStatus>(PARTY_EVENT.runtime, (event) => handler(event.payload));
 }
 
+export function onPartyPresence(handler: (presence: GuestPresence[]) => void): Promise<UnlistenFn> {
+	return listen<GuestPresence[]>(PARTY_EVENT.presence, (event) => handler(event.payload));
+}
+
 export function onPartyNotice(handler: (notice: PartyNotice) => void): Promise<UnlistenFn> {
 	return listen<PartyNotice>(PARTY_EVENT.notice, (event) => handler(event.payload));
 }
@@ -275,6 +278,7 @@ export interface PartyEventHandlers {
 	onState?: (snapshot: PartySnapshot) => void;
 	onPlayback?: (status: PlaybackStatus) => void;
 	onRuntime?: (runtime: RuntimeStatus) => void;
+	onPresence?: (presence: GuestPresence[]) => void;
 	onNotice?: (notice: PartyNotice) => void;
 	onWaveform?: (waveform: Waveform) => void;
 }
@@ -288,6 +292,7 @@ export async function subscribePartyEvents(handlers: PartyEventHandlers): Promis
 		handlers.onState ? onPartyState(handlers.onState) : Promise.resolve(null),
 		handlers.onPlayback ? onPartyPlayback(handlers.onPlayback) : Promise.resolve(null),
 		handlers.onRuntime ? onPartyRuntime(handlers.onRuntime) : Promise.resolve(null),
+		handlers.onPresence ? onPartyPresence(handlers.onPresence) : Promise.resolve(null),
 		handlers.onNotice ? onPartyNotice(handlers.onNotice) : Promise.resolve(null),
 		handlers.onWaveform ? onPartyWaveform(handlers.onWaveform) : Promise.resolve(null)
 	]);
