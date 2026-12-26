@@ -35,6 +35,7 @@
 
 	body {
 		margin: 0;
+		overscroll-behavior: none;
 		font-family: var(--font-sans);
 		color: #f6f3fc;
 		background-color: #07060c;

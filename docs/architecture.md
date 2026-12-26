@@ -378,6 +378,13 @@ recorded in [ADR 0001](adr/0001-foundation-decisions.md).
   sidebar holds navigation plus a sticky-bottom Invite card with a large borderless QR code (no
   displayed URL), Share/Copy link and Public/LAN toggle. The default fair queue has no pending
   cap per participant; every addition is accepted and immediately re-ranks pending proposals.
+  Below `1024px` the console switches to a phone-first single-column layout: the top bar wraps
+  the search input onto its own full-width row, a bottom workspace bar replaces the desktop
+  sidebar, Up next / History become a slide-over triggered by the header queue badge (with
+  backdrop, Escape and inert background), the Invite card is embedded in Share, and Now Playing
+  keeps its full-height artwork with responsive spacing. The Tauri window minimum is 360×480;
+  safe-area insets and `viewport-fit=cover` are applied for mobile shells, and the layout has no
+  horizontal overflow at 320px.
 - **Queue moderation and history**: `FairTurnScheduler` defaults to an unbounded pending queue
   (`DEFAULT_MAX_PENDING_PER_PARTICIPANT = usize::MAX`; explicit caps remain supported by `new`).
   `PartyService::remove_pending_proposal` removes a queued track, audits

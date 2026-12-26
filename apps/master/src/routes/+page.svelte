@@ -158,6 +158,9 @@
 
 	let workspace = $state<Workspace>('search');
 	let rightTab = $state<RightColumnTab>('queue');
+	let mobileQueueOpen = $state(false);
+	let mobileQueueCloseEl = $state<HTMLButtonElement | null>(null);
+	let isDesktop = $state(typeof window !== 'undefined' ? window.innerWidth >= 1024 : true);
 	let expandedOpen = $state(false);
 	let expandedCloseEl = $state<HTMLButtonElement | null>(null);
 	let expandedDialogEl = $state<HTMLDivElement | null>(null);
@@ -514,6 +517,13 @@
 
 	onMount(() => {
 		disposed = false;
+		const desktopQuery = window.matchMedia('(min-width: 1024px)');
+		const syncDesktopLayout = () => {
+			isDesktop = desktopQuery.matches;
+			if (isDesktop) mobileQueueOpen = false;
+		};
+		syncDesktopLayout();
+		desktopQuery.addEventListener('change', syncDesktopLayout);
 		loadSearchHistory();
 		void connect();
 		const pollTimer = setInterval(() => void pollPlayback(), 3000);
@@ -524,6 +534,7 @@
 		}, 250);
 		return () => {
 			disposed = true;
+			desktopQuery.removeEventListener('change', syncDesktopLayout);
 			clearInterval(pollTimer);
 			clearInterval(presenceTimer);
 			clearInterval(tickTimer);
@@ -987,13 +998,19 @@
 	// -----------------------------------------------------------------------
 
 	function selectWorkspace(next: Workspace) {
-		if (workspace === next) return;
+		if (workspace === next) {
+			mobileQueueOpen = false;
+			return;
+		}
 		if (confirmKick && !kickBusy) confirmKick = null;
+		mobileQueueOpen = false;
+		volumeMenuOpen = false;
 		workspace = next;
 		void tick().then(() => mainEl?.scrollTo({ top: 0 }));
 	}
 
 	function focusSearch() {
+		mobileQueueOpen = false;
 		void tick().then(() => {
 			searchInputEl?.focus();
 			searchInputEl?.select();
@@ -1001,7 +1018,13 @@
 		});
 	}
 
+	function openMobileQueue() {
+		mobileQueueOpen = true;
+		void tick().then(() => mobileQueueCloseEl?.focus());
+	}
+
 	function openExpandedNowPlaying() {
+		mobileQueueOpen = false;
 		expandedReturnFocus =
 			document.activeElement instanceof HTMLElement ? document.activeElement : null;
 		expandedOpen = true;
@@ -1061,6 +1084,13 @@
 				closeExpandedNowPlaying();
 			} else if (event.key === 'Tab') {
 				trapExpandedFocus(event);
+			}
+			return;
+		}
+		if (mobileQueueOpen) {
+			if (event.key === 'Escape') {
+				event.preventDefault();
+				mobileQueueOpen = false;
 			}
 			return;
 		}
@@ -1498,23 +1528,25 @@
 {/snippet}
 
 <div
-	class="h-screen w-full overflow-x-auto overflow-y-hidden"
-	inert={expandedOpen}
-	aria-hidden={expandedOpen ? 'true' : undefined}
+	class="w-full overflow-hidden"
+	style="height: 100vh; height: 100dvh; padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom);"
 >
-	<div class="flex h-full min-w-[1040px] flex-col">
+	<div class="flex h-full min-h-0 min-w-0 flex-col">
 		<p class="sr-only" aria-live="polite">{liveMessage}</p>
 
-		<!-- Top persistent bar -->
+		<!-- Top persistent bar (wraps to two rows on mobile) -->
 		<header
-			class="relative z-30 flex h-16 shrink-0 items-center gap-3 border-b border-white/[0.07] bg-[#0a0812] px-4"
+			inert={expandedOpen || mobileQueueOpen}
+			class="relative z-30 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-white/[0.07] bg-[#0a0812] px-3 py-2.5 lg:h-16 lg:flex-nowrap lg:gap-3 lg:px-4 lg:py-0"
 		>
-			<div class="flex w-[212px] shrink-0 items-center gap-3">
+			<div class="flex min-w-0 flex-1 items-center gap-2.5 lg:w-[212px] lg:flex-none lg:shrink-0 lg:gap-3">
 				<div class="brand-mark">
 					<Disc3 class="h-[21px] w-[21px]" strokeWidth={2.2} />
 				</div>
 				<div class="min-w-0 leading-tight">
-					<p class="text-[10px] font-bold tracking-[0.2em] text-white/40 uppercase">Party Player</p>
+					<p class="hidden text-[10px] font-bold tracking-[0.2em] text-white/40 uppercase sm:block">
+						Party Player
+					</p>
 					<h1
 						class="mt-0.5 truncate text-[15px] font-extrabold tracking-tight text-white"
 						title={partyName}
@@ -1529,7 +1561,7 @@
 			</div>
 
 			<!-- Unique always-visible search input with live suggestions and local history -->
-			<div class="flex min-w-0 flex-1 justify-center px-2">
+			<div class="order-3 flex w-full min-w-0 justify-center lg:order-none lg:w-auto lg:flex-1 lg:px-2">
 				<div bind:this={searchWrapEl} class="relative w-full max-w-[560px]">
 					<form
 						role="search"
@@ -1652,8 +1684,26 @@
 				</div>
 			</div>
 
-			<!-- Compact status pills -->
-			<div class="flex shrink-0 items-center gap-2">
+			<!-- Compact status pills + mobile queue/history trigger -->
+			<div class="flex shrink-0 items-center gap-1.5 sm:gap-2">
+				<button
+					type="button"
+					class="relative inline-flex h-9 w-9 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/70 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none lg:hidden"
+					onclick={openMobileQueue}
+					aria-label="Open queue and history"
+					aria-controls="queue-history-panel"
+					aria-expanded={mobileQueueOpen}
+					title="Queue and history"
+				>
+					<ListMusic class="h-4 w-4" />
+					{#if pendingProposals.length > 0}
+						<span
+							class="absolute -top-1 -right-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-fuchsia-500 px-1 text-[9px] font-bold text-white tabular-nums"
+						>
+							{pendingProposals.length > 99 ? '99+' : pendingProposals.length}
+						</span>
+					{/if}
+				</button>
 				{#if runtime}
 					{#if liveState === 'live'}
 						<span
@@ -1683,7 +1733,7 @@
 
 					{#if runtime.tunnel.active}
 						<span
-							class="inline-flex h-8 items-center gap-2 rounded-full border border-sky-400/25 bg-sky-500/10 px-3 text-xs font-semibold text-sky-100"
+							class="hidden h-8 items-center gap-2 rounded-full border border-sky-400/25 bg-sky-500/10 px-3 text-xs font-semibold text-sky-100 sm:inline-flex"
 							title="Reachable from the Internet — OpenTunnel active"
 						>
 							<Globe class="h-3.5 w-3.5" />
@@ -1691,7 +1741,7 @@
 						</span>
 					{:else}
 						<span
-							class="inline-flex h-8 items-center gap-2 rounded-full border border-white/[0.08] bg-white/[0.04] px-3 text-xs font-semibold text-white/55"
+							class="hidden h-8 items-center gap-2 rounded-full border border-white/[0.08] bg-white/[0.04] px-3 text-xs font-semibold text-white/55 sm:inline-flex"
 							title="Guests on this Wi-Fi can join"
 						>
 							<Wifi class="h-3.5 w-3.5" />
@@ -1700,7 +1750,7 @@
 					{/if}
 				{:else if !booted}
 					<span class="skeleton h-8 w-16 rounded-full"></span>
-					<span class="skeleton h-8 w-24 rounded-full"></span>
+					<span class="skeleton hidden h-8 w-24 rounded-full sm:inline-block"></span>
 				{:else}
 					<span
 						class="inline-flex h-8 items-center gap-2 rounded-full border border-white/[0.08] bg-white/[0.04] px-3 text-xs font-semibold text-white/55"
@@ -1709,7 +1759,7 @@
 						Offline
 					</span>
 					<span
-						class="inline-flex h-8 items-center gap-2 rounded-full border border-white/[0.08] bg-white/[0.04] px-3 text-xs font-semibold text-white/55"
+						class="hidden h-8 items-center gap-2 rounded-full border border-white/[0.08] bg-white/[0.04] px-3 text-xs font-semibold text-white/55 sm:inline-flex"
 					>
 						<Wifi class="h-3.5 w-3.5" />
 						Local
@@ -1719,9 +1769,10 @@
 		</header>
 
 		<div class="flex min-h-0 flex-1">
-			<!-- Left sidebar: scrollable navigation + sticky-bottom Invite card -->
+			<!-- Left sidebar: desktop navigation + sticky-bottom Invite card -->
 			<aside
-				class="flex w-[228px] shrink-0 flex-col overflow-hidden border-r border-white/[0.07] bg-[#0a0812]/60"
+				inert={expandedOpen || mobileQueueOpen}
+				class="hidden w-[228px] shrink-0 flex-col overflow-hidden border-r border-white/[0.07] bg-[#0a0812]/60 lg:flex"
 			>
 				<nav class="min-h-0 flex-1 overflow-y-auto p-3" aria-label="Workspaces">
 					<p class="{EYEBROW} px-3 pt-2 pb-2">Workspace</p>
@@ -1788,11 +1839,12 @@
 			<!-- Main column: workspace content + sticky bottom Now Playing -->
 			<main
 				bind:this={mainEl}
-				class="min-h-0 min-w-0 flex-1 overflow-y-auto"
+				inert={expandedOpen || mobileQueueOpen}
+				class="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain"
 				onscroll={handleMainScroll}
 			>
 				{#if !booted}
-					<div class="space-y-5 p-5 lg:p-7" aria-busy="true" aria-label="Loading party">
+					<div class="space-y-5 p-4 sm:p-5 lg:p-7" aria-busy="true" aria-label="Loading party">
 						<div class="skeleton h-[380px] rounded-[28px]"></div>
 						<div class="grid grid-cols-2 gap-5">
 							<div class="skeleton h-36 rounded-[28px]"></div>
@@ -1832,11 +1884,11 @@
 						</div>
 					</div>
 				{:else}
-					<div class="flex min-h-[calc(100vh-4rem)] flex-col">
+					<div class="flex min-h-full flex-col">
 						<div class="min-w-0 flex-1">
 					{#if workspace === 'search'}
 						<!-- ========================== SEARCH ========================== -->
-						<div class="mx-auto w-full max-w-[940px] p-5 lg:p-7">
+						<div class="mx-auto w-full max-w-[940px] p-4 sm:p-5 lg:p-7">
 							<header class="flex flex-wrap items-end justify-between gap-3">
 								<div class="min-w-0">
 									<p class={EYEBROW}>Search</p>
@@ -1850,7 +1902,7 @@
 								</div>
 								{#if submittedQuery}
 									<div
-										class="flex items-center gap-1 rounded-full border border-white/[0.07] bg-black/25 p-1"
+										class="flex max-w-full items-center gap-1 overflow-x-auto rounded-full border border-white/[0.07] bg-black/25 p-1"
 										role="group"
 										aria-label="Filter results by provider"
 									>
@@ -1902,9 +1954,9 @@
 									<div class="space-y-2.5" aria-label="Searching">
 										{#each [0, 1, 2, 3, 4] as index (index)}
 											<div
-												class="flex items-center gap-3.5 rounded-2xl border border-white/[0.05] bg-white/[0.025] p-2.5"
+												class="flex items-center gap-3 rounded-2xl border border-white/[0.05] bg-white/[0.025] p-2 sm:gap-3.5 sm:p-2.5"
 											>
-												<div class="skeleton h-[68px] w-[68px] shrink-0 rounded-2xl"></div>
+												<div class="skeleton h-14 w-14 shrink-0 rounded-2xl sm:h-[68px] sm:w-[68px]"></div>
 												<div class="min-w-0 flex-1 space-y-2">
 													<div class="skeleton h-4 w-3/4 rounded-full"></div>
 													<div class="skeleton h-3 w-1/2 rounded-full"></div>
@@ -1979,14 +2031,14 @@
 												{const itemState = $derived(trackState(item))}
 												{const busy = $derived(addingKey === key)}
 												<li
-													class="flex items-center gap-3.5 rounded-2xl border border-white/[0.05] bg-white/[0.03] p-2.5 transition hover:border-white/[0.09] hover:bg-white/[0.05]"
+													class="flex items-center gap-3 rounded-2xl border border-white/[0.05] bg-white/[0.03] p-2 transition hover:border-white/[0.09] hover:bg-white/[0.05] sm:gap-3.5 sm:p-2.5"
 												>
 													<TrackThumb
 														baseUrl={localBaseUrl}
 														provider={item.provider}
 														sourceId={item.source_id}
 														label={item.title}
-														class="h-[68px] w-[68px] rounded-2xl text-lg"
+														class="h-14 w-14 rounded-2xl text-base sm:h-[68px] sm:w-[68px] sm:text-lg"
 													/>
 													<div class="min-w-0 flex-1">
 														<p
@@ -2063,7 +2115,7 @@
 						</div>
 					{:else if workspace === 'share'}
 						<!-- =========================== SHARE =========================== -->
-						<div class="mx-auto w-full max-w-[980px] space-y-5 p-5 lg:p-7">
+						<div class="mx-auto w-full max-w-[980px] space-y-5 p-4 sm:p-5 lg:p-7">
 							<header>
 								<p class={EYEBROW}>Share</p>
 								<h2 class="mt-1 text-2xl font-extrabold tracking-tight text-white">
@@ -2071,12 +2123,27 @@
 								</h2>
 								<p class="mt-1 text-sm text-white/50">
 									Runtime controls, network status and read-only TV screen links. The guest invite
-									QR and copy button live in the left sidebar.
+									QR and copy button live in the left sidebar on desktop and appear below on mobile.
 								</p>
 							</header>
 
+							{#if booted}
+								<div class="lg:hidden">
+									<InviteCard
+										active={Boolean(guestInfo)}
+										opening={Boolean(partyActive && !guestInfo)}
+										qrSvg={displayedQrSvg}
+										usingPublic={usingPublicInvite}
+										publicAvailable={Boolean(publicUrl)}
+										embedded
+										onshare={() => void shareInviteAction()}
+										ontoggle={() => (showLanInvite = !showLanInvite)}
+									/>
+								</div>
+							{/if}
+
 							<!-- Runtime actions + network status -->
-							<section aria-labelledby="share-runtime-title" class="panel rounded-[28px] p-5 lg:p-6">
+							<section aria-labelledby="share-runtime-title" class="panel rounded-[28px] p-4 sm:p-5 lg:p-6">
 								<div class="flex flex-wrap items-start justify-between gap-3">
 									<div class="min-w-0">
 										<p class={EYEBROW}>Runtime</p>
@@ -2262,7 +2329,7 @@
 							</section>
 
 							<!-- TV screen -->
-							<section aria-labelledby="share-tv-title" class="panel rounded-[28px] p-5 lg:p-6">
+							<section aria-labelledby="share-tv-title" class="panel rounded-[28px] p-4 sm:p-5 lg:p-6">
 								<div class="flex flex-wrap items-start justify-between gap-3">
 									<div>
 										<p class={EYEBROW}>TV screen</p>
@@ -2305,9 +2372,9 @@
 									<div class="mt-4 space-y-3">
 										{#each tvLinks as link (link.key)}
 											<div
-												class="flex items-center gap-4 rounded-2xl border border-white/[0.07] bg-white/[0.03] p-3.5"
+												class="flex flex-col gap-3 rounded-2xl border border-white/[0.07] bg-white/[0.03] p-3 sm:flex-row sm:items-center sm:gap-4 sm:p-3.5"
 											>
-												<div class="qr-frame w-24 shrink-0 rounded-2xl bg-white p-2 xl:w-28">
+												<div class="qr-frame mx-auto w-28 shrink-0 rounded-2xl bg-white p-2 sm:mx-0 sm:w-24 xl:w-28">
 													{#if link.qr}
 														{@html link.qr}
 													{:else if link.qrError}
@@ -2370,7 +2437,7 @@
 						</div>
 					{:else if workspace === 'salon'}
 						<!-- ============================ ROOM ============================ -->
-						<div class="mx-auto w-full max-w-[940px] space-y-5 p-5 lg:p-7">
+						<div class="mx-auto w-full max-w-[940px] space-y-5 p-4 sm:p-5 lg:p-7">
 							<header class="flex flex-wrap items-end justify-between gap-3">
 								<div>
 									<p class={EYEBROW}>Room</p>
@@ -2439,7 +2506,7 @@
 							{/if}
 
 							<!-- Join policy -->
-							<section aria-labelledby="salon-policy-title" class="panel rounded-[28px] p-5 lg:p-6">
+							<section aria-labelledby="salon-policy-title" class="panel rounded-[28px] p-4 sm:p-5 lg:p-6">
 								<div class="flex items-center gap-3">
 									<span class="{ICON_TILE} text-fuchsia-200">
 										<ShieldCheck class="h-5 w-5" />
@@ -2455,7 +2522,7 @@
 									</div>
 								</div>
 								<div
-									class="mt-4 grid grid-cols-3 gap-1 rounded-2xl border border-white/[0.07] bg-black/25 p-1"
+									class="mt-4 grid grid-cols-1 gap-1 rounded-2xl border border-white/[0.07] bg-black/25 p-1 sm:grid-cols-3"
 									role="radiogroup"
 									aria-label="Who can join"
 								>
@@ -2481,7 +2548,7 @@
 							</section>
 
 							<!-- Presence & moderation -->
-							<section aria-labelledby="salon-members-title" class="panel rounded-[28px] p-5 lg:p-6">
+							<section aria-labelledby="salon-members-title" class="panel rounded-[28px] p-4 sm:p-5 lg:p-6">
 								<div class="flex items-center gap-3">
 									<span class="{ICON_TILE} text-violet-200">
 										<Users class="h-5 w-5" />
@@ -2608,7 +2675,7 @@
 						</div>
 					{:else}
 						<!-- =========================== SETTINGS =========================== -->
-						<div class="mx-auto w-full max-w-[900px] space-y-5 p-5 lg:p-7">
+						<div class="mx-auto w-full max-w-[900px] space-y-5 p-4 sm:p-5 lg:p-7">
 							<header>
 								<p class={EYEBROW}>Settings</p>
 								<h2 class="mt-1 text-2xl font-extrabold tracking-tight text-white">Settings</h2>
@@ -2618,7 +2685,7 @@
 							<!-- Playback volume + Auto-DJ -->
 							<section
 								aria-labelledby="settings-playback-title"
-								class="panel rounded-[28px] p-5 lg:p-6"
+								class="panel rounded-[28px] p-4 sm:p-5 lg:p-6"
 							>
 								<div class="flex items-center gap-3">
 									<span class="{ICON_TILE} text-fuchsia-200">
@@ -2659,7 +2726,7 @@
 							</section>
 
 							<!-- Audio diagnostics -->
-							<section aria-labelledby="settings-audio-title" class="panel rounded-[28px] p-5 lg:p-6">
+							<section aria-labelledby="settings-audio-title" class="panel rounded-[28px] p-4 sm:p-5 lg:p-6">
 								<div class="flex items-center gap-3">
 									<span class="{ICON_TILE} text-sky-200">
 										<Activity class="h-5 w-5" />
@@ -2736,7 +2803,7 @@
 							</section>
 
 							<!-- System integration -->
-							<section aria-label="System integration" class="panel rounded-[28px] p-5 lg:p-6">
+							<section aria-label="System integration" class="panel rounded-[28px] p-4 sm:p-5 lg:p-6">
 								<div class="flex items-start gap-3">
 									<span class="{ICON_TILE} text-emerald-200">
 										<Radio class="h-5 w-5" />
@@ -2754,7 +2821,7 @@
 							</section>
 
 							<!-- Audit activity log -->
-							<section aria-labelledby="settings-audit-title" class="panel rounded-[28px] p-5 lg:p-6">
+							<section aria-labelledby="settings-audit-title" class="panel rounded-[28px] p-4 sm:p-5 lg:p-6">
 								<div class="flex items-center justify-between gap-3">
 									<div class="flex items-center gap-3">
 										<span class="{ICON_TILE} text-violet-200">
@@ -2829,7 +2896,7 @@
 					{/if}
 						</div>
 						<!-- Compact Now Playing dock: full-height artwork, expanded-size waveform -->
-						<div class="sticky bottom-0 z-20 border-t border-white/[0.07] bg-[#090711] px-3 py-2.5 lg:px-5">
+						<div class="sticky bottom-0 z-20 border-t border-white/[0.07] bg-[#090711] px-2.5 py-2 sm:px-3 sm:py-2.5 lg:px-5">
 							{#if current}
 								<section
 									aria-label="Now playing"
@@ -2841,7 +2908,7 @@
 										sourceId={current.source_id}
 										label={current.title}
 									/>
-									<div class="relative z-10 flex items-stretch gap-3 p-3">
+									<div class="relative z-10 flex items-stretch gap-2.5 p-2.5 sm:gap-3 sm:p-3">
 										<button
 											type="button"
 											class="flex shrink-0 self-stretch rounded-2xl transition hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none"
@@ -2855,13 +2922,13 @@
 												sourceId={current.source_id}
 												label={current.title}
 												eager
-												class="h-full min-h-[104px] w-28 rounded-2xl text-2xl ring-1 ring-white/15"
+												class="h-full min-h-[72px] w-24 rounded-2xl text-xl ring-1 ring-white/15 sm:min-h-[88px] sm:w-24 sm:text-2xl lg:min-h-[104px] lg:w-28"
 											/>
 										</button>
 
 										<div class="flex min-w-0 flex-1 flex-col justify-center gap-2">
-											<div class="flex items-center gap-3">
-												<div class="min-w-0 flex-1">
+											<div class="flex flex-wrap items-center gap-x-3 gap-y-2">
+												<div class="min-w-[7.5rem] flex-1">
 													<div class="flex min-w-0 items-center gap-2">
 														<p
 															class="truncate text-[15px] leading-tight font-extrabold tracking-tight text-white"
@@ -2900,10 +2967,10 @@
 													</p>
 												</div>
 
-												<div class="flex shrink-0 items-center gap-1.5">
+												<div class="flex shrink-0 items-center gap-1 sm:gap-1.5">
 													<button
 														type="button"
-														class="bg-accent-gradient flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-white shadow-[0_10px_24px_-12px_rgba(217,70,239,0.8)] transition duration-150 hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none active:scale-95 disabled:pointer-events-none disabled:opacity-40"
+														class="bg-accent-gradient flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-white shadow-[0_10px_24px_-12px_rgba(217,70,239,0.8)] transition duration-150 hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none active:scale-95 disabled:pointer-events-none disabled:opacity-40 sm:h-10 sm:w-10"
 														onclick={() => void togglePlayback()}
 														disabled={audioBusy || (audioState !== 'playing' && audioState !== 'paused')}
 														aria-label={audioState === 'paused'
@@ -2930,7 +2997,7 @@
 
 													<button
 														type="button"
-														class={buttonClass('secondary', 'sm', 'px-3')}
+														class={buttonClass('secondary', 'sm', 'px-2 sm:px-3')}
 														onclick={() => void skipAction()}
 														disabled={skipBusy}
 														title="Skip this track (S)"
@@ -2947,7 +3014,7 @@
 													<div class="relative">
 														<button
 															type="button"
-															class="flex h-9 w-9 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/70 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
+															class="flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/70 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none sm:h-9 sm:w-9"
 															onclick={() => (volumeMenuOpen = !volumeMenuOpen)}
 															aria-label={volume <= 0.005 ? 'Unmute' : 'Volume'}
 															aria-expanded={volumeMenuOpen}
@@ -2970,7 +3037,7 @@
 
 													<button
 														type="button"
-														class="flex h-9 w-9 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/70 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
+														class="flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/70 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none sm:h-9 sm:w-9"
 														onclick={openExpandedNowPlaying}
 														aria-label="Expand now playing"
 														title="Expand now playing"
@@ -2980,12 +3047,12 @@
 												</div>
 											</div>
 
-											<div class="flex items-center gap-2.5">
+											<div class="flex items-center gap-2 sm:gap-2.5">
 												<div class="min-w-0 flex-1">
 													{@render nowWaveform('lg')}
 												</div>
 												<span
-													class="shrink-0 font-mono text-[10.5px] whitespace-nowrap text-white/65 tabular-nums"
+													class="shrink-0 font-mono text-[9.5px] whitespace-nowrap text-white/65 tabular-nums sm:text-[10.5px]"
 												>
 													{formatDuration(displayPosition ?? 0)} / {formatDuration(durationSecs)}
 												</span>
@@ -3030,7 +3097,7 @@
 							{:else}
 								<section
 									aria-label="Now playing"
-									class="flex min-h-[84px] items-center gap-3 rounded-2xl border border-white/[0.07] bg-white/[0.03] px-3.5 py-3"
+									class="flex min-h-[72px] items-center gap-2.5 rounded-2xl border border-white/[0.07] bg-white/[0.03] px-3 py-2.5 sm:min-h-[84px] sm:gap-3 sm:px-3.5 sm:py-3"
 								>
 									{#if runtime && !runtime.active}
 										<span
@@ -3099,10 +3166,25 @@
 				{/if}
 			</main>
 
-			<!-- Right column: full-height Up next / History tabs -->
+			<!-- Mobile backdrop for the queue/history slide-over -->
+			{#if mobileQueueOpen}
+				<button
+					type="button"
+					class="fixed inset-0 z-40 bg-black/70 lg:hidden"
+					onclick={() => (mobileQueueOpen = false)}
+					aria-label="Close queue and history"
+				></button>
+			{/if}
+
+			<!-- Right column: full-height on desktop, slide-over on mobile -->
 			<aside
+				id="queue-history-panel"
 				aria-label="Queue and playback history"
-				class="hidden w-[330px] shrink-0 flex-col border-l border-white/[0.07] bg-[#0a0812]/60 lg:flex"
+				inert={expandedOpen || (!isDesktop && !mobileQueueOpen)}
+				aria-hidden={expandedOpen || (!isDesktop && !mobileQueueOpen) ? 'true' : undefined}
+				class="fixed inset-y-0 right-0 z-50 flex w-[92vw] max-w-[360px] flex-col overflow-hidden border-l border-white/[0.07] bg-[#0a0812] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] shadow-[-24px_0_60px_-30px_rgba(0,0,0,0.9)] transition-[transform,opacity] duration-200 ease-out lg:static lg:z-auto lg:w-[330px] lg:shrink-0 lg:translate-x-0 lg:bg-[#0a0812]/60 lg:pt-0 lg:pb-0 lg:opacity-100 lg:shadow-none lg:pointer-events-auto {mobileQueueOpen
+					? 'translate-x-0 opacity-100'
+					: 'pointer-events-none translate-x-full opacity-0'}"
 			>
 				<header class="shrink-0 space-y-2.5 border-b border-white/[0.07] px-4 py-3.5">
 					<div class="flex items-center justify-between gap-2">
@@ -3146,17 +3228,29 @@
 								</span>
 							</button>
 						</div>
-						<span
-							class="{ICON_TILE} h-9 w-9 rounded-xl {rightTab === 'queue'
-								? 'text-sky-200'
-								: 'text-violet-200'}"
-						>
-							{#if rightTab === 'queue'}
-								<ListMusic class="h-4 w-4" />
-							{:else}
-								<HistoryIcon class="h-4 w-4" />
-							{/if}
-						</span>
+						<div class="flex items-center gap-1.5">
+							<span
+								class="{ICON_TILE} hidden h-9 w-9 rounded-xl sm:inline-flex {rightTab === 'queue'
+									? 'text-sky-200'
+									: 'text-violet-200'}"
+							>
+								{#if rightTab === 'queue'}
+									<ListMusic class="h-4 w-4" />
+								{:else}
+									<HistoryIcon class="h-4 w-4" />
+								{/if}
+							</span>
+							<button
+								bind:this={mobileQueueCloseEl}
+								type="button"
+								class="flex h-9 w-9 items-center justify-center rounded-full border border-white/10 bg-white/[0.05] text-white/70 transition hover:bg-white/[0.1] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none lg:hidden"
+								onclick={() => (mobileQueueOpen = false)}
+								aria-label="Close queue and history"
+								title="Close"
+							>
+								<X class="h-4 w-4" />
+							</button>
+						</div>
 					</div>
 					{#if rightTab === 'queue'}
 						<div class="flex flex-wrap items-center gap-2">
@@ -3397,12 +3491,53 @@
 				{/if}
 			</aside>
 		</div>
+
+		<!-- Mobile bottom navigation -->
+		<nav
+			inert={expandedOpen || mobileQueueOpen}
+			class="shrink-0 border-t border-white/[0.07] bg-[#0a0812] px-1.5 py-1.5 lg:hidden"
+			aria-label="Workspaces"
+		>
+			<ul class="grid grid-cols-4 gap-1">
+				{#each NAV_ITEMS as item (item.id)}
+					{const Icon = $derived(item.icon)}
+					<li>
+						<button
+							type="button"
+							class="flex min-h-12 w-full flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1 text-[10px] font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none {workspace ===
+							item.id
+								? 'bg-white/[0.08] text-white ring-1 ring-white/10'
+								: 'text-white/55 hover:bg-white/[0.05] hover:text-white'}"
+							aria-current={workspace === item.id ? 'page' : undefined}
+							onclick={() => selectWorkspace(item.id)}
+						>
+							<span
+								class="relative flex h-6 w-6 items-center justify-center rounded-lg {workspace ===
+								item.id
+									? 'bg-accent-gradient text-white shadow-[0_8px_20px_-10px_rgba(217,70,239,0.8)]'
+									: 'bg-white/[0.05] text-white/55'}"
+							>
+								<Icon class="h-3.5 w-3.5" />
+								{#if item.id === 'salon' && pendingJoins.length > 0}
+									<span
+										class="absolute -top-1.5 -right-2 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-400/25 px-1 text-[9px] font-bold text-amber-100 tabular-nums"
+									>
+										{pendingJoins.length > 9 ? '9+' : pendingJoins.length}
+									</span>
+								{/if}
+							</span>
+							<span class="truncate">{item.label}</span>
+						</button>
+					</li>
+				{/each}
+			</ul>
+		</nav>
 	</div>
 </div>
 
 <!-- Expanded Now Playing modal -->
 {#if expandedOpen && current}
-	<div class="fixed inset-0 z-[60] flex items-center justify-center p-4">
+	<div class="fixed inset-0 z-[60] flex items-center justify-center p-2 sm:p-4">
 		<button
 			type="button"
 			class="absolute inset-0 cursor-default bg-black/75"
@@ -3414,7 +3549,7 @@
 			role="dialog"
 			aria-modal="true"
 			aria-labelledby="expanded-now-title"
-			class="relative max-h-[92vh] w-full max-w-4xl overflow-y-auto rounded-[30px] border border-white/12 bg-[#0c0916] shadow-[0_45px_100px_-35px_rgba(0,0,0,0.98)]"
+			class="relative max-h-[calc(100dvh-1rem)] w-full max-w-4xl overflow-y-auto rounded-2xl border border-white/12 bg-[#0c0916] shadow-[0_45px_100px_-35px_rgba(0,0,0,0.98)] sm:max-h-[92vh] sm:rounded-[30px]"
 		>
 			<NowPlayingBackdrop
 				baseUrl={localBaseUrl}
@@ -3422,7 +3557,7 @@
 				sourceId={current.source_id}
 				label={current.title}
 			/>
-			<div class="relative z-10 p-5 sm:p-7">
+			<div class="relative z-10 p-4 sm:p-7">
 				<div class="flex items-start justify-between gap-3">
 					<div class="flex flex-wrap items-center gap-2">
 						<span
@@ -3461,13 +3596,13 @@
 						sourceId={current.source_id}
 						label={current.title}
 						eager
-						class="aspect-square w-56 shrink-0 rounded-[28px] text-6xl shadow-[0_30px_60px_-25px_rgba(0,0,0,0.85)] ring-1 ring-white/15 sm:w-64 lg:w-72 xl:w-80"
+						class="aspect-square w-48 shrink-0 self-center rounded-[28px] text-6xl shadow-[0_30px_60px_-25px_rgba(0,0,0,0.85)] ring-1 ring-white/15 sm:w-64 sm:self-start lg:w-72 xl:w-80"
 					/>
 
 					<div class="min-w-0 flex-1">
 						<h2
 							id="expanded-now-title"
-							class="line-clamp-3 text-3xl leading-[1.05] font-extrabold tracking-[-0.03em] text-balance text-white [overflow-wrap:anywhere] lg:text-4xl"
+							class="line-clamp-3 text-2xl leading-[1.05] font-extrabold tracking-[-0.03em] text-balance text-white [overflow-wrap:anywhere] sm:text-3xl lg:text-4xl"
 							title={current.title}
 						>
 							{current.title}

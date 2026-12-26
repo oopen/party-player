@@ -24,7 +24,7 @@
 </script>
 
 <div
-	class="pointer-events-none fixed inset-x-4 bottom-4 z-[80] flex flex-col items-stretch gap-2.5 sm:inset-x-auto sm:right-6 sm:bottom-6 sm:w-[380px]"
+	class="pointer-events-none fixed inset-x-4 bottom-[calc(4.75rem+env(safe-area-inset-bottom))] z-[80] flex flex-col items-stretch gap-2.5 sm:inset-x-auto sm:right-6 sm:bottom-6 sm:w-[380px]"
 	aria-live="polite"
 	aria-atomic="false"
 >
