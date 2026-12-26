@@ -49,6 +49,7 @@
 		getPlaybackStatus,
 		getPresence,
 		getRuntimeStatus,
+		getSettings,
 		getSnapshot,
 		hostAddTrack,
 		kickParticipant,
@@ -63,13 +64,17 @@
 		searchMusicPage,
 		searchMusicSuggestions,
 		seekPlayback,
+		setAutoDjProfile,
 		setJoinPolicy,
 		setPlaybackVolume,
+		setReccobeatsEnabled,
 		skipCurrent,
 		startParty,
 		stopParty,
 		subscribePartyEvents,
 		type AppInfo,
+		type AppSettings,
+		type AutoDjProfile,
 		type GuestPresence,
 		type HistoryEntry,
 		type JoinPolicy,
@@ -152,6 +157,8 @@
 	let runtime = $state<RuntimeStatus | null>(null);
 	let playback = $state<PlaybackStatus | null>(null);
 	let appInfo = $state<AppInfo | null>(null);
+	let appSettings = $state<AppSettings | null>(null);
+	let settingsBusy = $state(false);
 	let booted = $state(false);
 	let booting = $state(true);
 	let bootError = $state<string | null>(null);
@@ -353,7 +360,17 @@
 		return '';
 	});
 	const fairnessTooltip =
-		'Fair queue: every addition re-ranks the queue by completed tracks; guests with the fewest played tracks go first and skipped or failed tracks never count as played.';
+		'Sliding rounds: one title per participant per round; every round is ordered by BPM/style compatibility, anchored on the previous round last title.';
+	const queueGroups = $derived.by(() => {
+		const groups: Array<{ round: number; items: PendingProposalView[] }> = [];
+		for (const proposal of pendingProposals) {
+			const round = proposal.round ?? 1;
+			const last = groups[groups.length - 1];
+			if (!last || last.round !== round) groups.push({ round, items: [proposal] });
+			else last.items.push(proposal);
+		}
+		return groups;
+	});
 
 	const liveState = $derived.by<'live' | 'starting' | 'offline' | 'unknown'>(() => {
 		if (!runtime) return 'unknown';
@@ -386,9 +403,9 @@
 	});
 
 	const fairQueueHint = $derived.by(() => {
-		const round = snapshot?.current_round?.number ?? null;
-		if (round != null) return `Round ${round} · fewest played go first`;
-		return 'Fewest played tracks go first';
+		const round = snapshot?.current_round?.number ?? queueGroups[0]?.round ?? null;
+		if (round != null) return `Round ${round} · one title per person`;
+		return 'One title per person per round';
 	});
 
 	const filteredResults = $derived(
@@ -688,15 +705,17 @@
 	async function bootstrap() {
 		booting = true;
 		try {
-			const [snap, audio, rt] = await Promise.all([
+			const [snap, audio, rt, settings] = await Promise.all([
 				getSnapshot(),
 				getPlaybackStatus(),
-				getRuntimeStatus()
+				getRuntimeStatus(),
+				getSettings().catch(() => null)
 			]);
 			if (disposed) return;
 			snapshot = snap;
 			applyPlayback(audio);
 			runtime = rt;
+			if (settings) appSettings = settings;
 			bootError = null;
 			void getAppInfo()
 				.then((info) => {
@@ -864,6 +883,44 @@
 			}
 		}
 		await copyText(url, usingPublicInvite ? 'Public invite link' : 'Invite link');
+	}
+
+	async function changeAutoDjProfile(profile: AutoDjProfile) {
+		if (settingsBusy || appSettings?.auto_dj_profile === profile) return;
+		settingsBusy = true;
+		try {
+			appSettings = await setAutoDjProfile(profile);
+			toasts.success(
+				'Auto-DJ updated',
+				profile === 'smart'
+					? 'Smart mix with BPM-aligned cuts enabled.'
+					: profile === 'smooth'
+						? 'Smooth crossfades only.'
+						: 'Auto-DJ disabled.'
+			);
+		} catch (err) {
+			toasts.error("Couldn't update Auto-DJ", err);
+		} finally {
+			settingsBusy = false;
+		}
+	}
+
+	async function toggleReccoBeats() {
+		if (settingsBusy || !appSettings) return;
+		settingsBusy = true;
+		try {
+			appSettings = await setReccobeatsEnabled(!appSettings.reccobeats_enabled);
+			toasts.success(
+				appSettings.reccobeats_enabled ? 'ReccoBeats enabled' : 'ReccoBeats disabled',
+				appSettings.reccobeats_enabled
+					? 'Catalogue BPM/style enrichment is back on.'
+					: 'Analysis now relies only on local models and DSP.'
+			);
+		} catch (err) {
+			toasts.error("Couldn't update ReccoBeats", err);
+		} finally {
+			settingsBusy = false;
+		}
 	}
 
 	// -----------------------------------------------------------------------
@@ -2708,19 +2765,82 @@
 								</div>
 
 								<div
-									class="mt-3 flex items-start gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-4"
+									class="mt-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-4"
 								>
-									<span
-										class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-fuchsia-400/20 bg-fuchsia-500/10 text-fuchsia-200"
+									<div class="flex items-start gap-3">
+										<span
+											class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-fuchsia-400/20 bg-fuchsia-500/10 text-fuchsia-200"
+										>
+											<Sparkles class="h-4 w-4" />
+										</span>
+										<div class="min-w-0">
+											<p class="text-sm font-semibold text-white/90">Auto-DJ</p>
+											<p class="mt-1 text-xs leading-relaxed text-white/50">
+												Smart mix cuts long intros/outros on reliable downbeats, crossfades BPM-compatible
+												tracks and orders each round for a smooth handoff.
+											</p>
+										</div>
+									</div>
+									<div
+										class="mt-3 grid grid-cols-3 gap-1 rounded-xl border border-white/[0.07] bg-black/25 p-1"
+										role="group"
+										aria-label="Auto-DJ mode"
 									>
-										<Sparkles class="h-4 w-4" />
-									</span>
-									<div class="min-w-0">
-										<p class="text-sm font-semibold text-white/90">Auto-DJ</p>
-										<p class="mt-1 text-xs leading-relaxed text-white/50">
-											Smart mix — automatic, fades always on. Tracks start on their own and blend
-											into the next one, so the room never goes quiet.
-										</p>
+										{#each [{ value: 'off', label: 'Off' }, { value: 'smooth', label: 'Smooth' }, { value: 'smart', label: 'Smart' }] as option (option.value)}
+											<button
+												type="button"
+												class="rounded-lg px-2 py-2 text-xs font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 {(appSettings?.auto_dj_profile ??
+													'smart') === option.value
+													? 'bg-accent-gradient text-white shadow-[0_8px_24px_-10px_rgba(217,70,239,0.8)]'
+													: 'text-white/55 hover:bg-white/[0.06] hover:text-white'}"
+												aria-pressed={(appSettings?.auto_dj_profile ?? 'smart') === option.value}
+												disabled={settingsBusy}
+												onclick={() => void changeAutoDjProfile(option.value as AutoDjProfile)}
+											>
+												{option.label}
+											</button>
+										{/each}
+									</div>
+									<p class="mt-2 text-[11px] leading-relaxed text-white/45">
+										{#if appSettings?.auto_dj_profile === 'off'}
+											Auto-DJ disabled: tracks play in full with standard fades.
+										{:else if appSettings?.auto_dj_profile === 'smooth'}
+											Smooth: beat-aligned fades/crossfades without intro or aggressive outro cuts.
+										{:else}
+											Smart: intro/outro cuts up to 60 s or 40% of the track on trusted downbeats, with
+											automatic fallback when analysis is unavailable.
+										{/if}
+									</p>
+									<div
+										class="mt-3 flex items-center justify-between gap-3 border-t border-white/[0.06] pt-3"
+									>
+										<div class="min-w-0">
+											<p class="text-xs font-semibold text-white/85">ReccoBeats enrichment</p>
+											<p class="mt-0.5 text-[11px] leading-relaxed text-white/45">
+												Keyless catalogue lookup for BPM, energy and style metadata. Cached and
+												failure-tolerant; local analysis remains authoritative.
+											</p>
+										</div>
+										<button
+											type="button"
+											role="switch"
+											aria-checked={appSettings?.reccobeats_enabled ?? true}
+											aria-label="ReccoBeats enrichment"
+											class="relative h-7 w-12 shrink-0 rounded-full border transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 {appSettings?.reccobeats_enabled ??
+											true
+												? 'border-emerald-300/30 bg-emerald-400/30'
+												: 'border-white/10 bg-white/[0.06]'}"
+											disabled={settingsBusy || !appSettings}
+											onclick={() => void toggleReccoBeats()}
+											title="Enable or disable ReccoBeats catalogue enrichment"
+										>
+											<span
+												class="absolute top-1/2 h-5 w-5 -translate-y-1/2 rounded-full bg-white shadow transition-all {appSettings?.reccobeats_enabled ??
+												true
+													? 'left-6'
+													: 'left-1'}"
+											></span>
+										</button>
 									</div>
 								</div>
 							</section>
@@ -3322,63 +3442,93 @@
 							</div>
 						{:else}
 							<ol class="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
-								{#each pendingProposals as proposal, index (proposal.proposal_id)}
+								{#each queueGroups as group, groupIndex (group.round)}
 									<li
-										class="rise-in flex items-center gap-2.5 rounded-2xl border px-2.5 py-2.5 transition duration-150 {index ===
-										0
-											? 'border-fuchsia-300/20 bg-fuchsia-500/[0.06]'
-											: 'border-transparent bg-white/[0.03] hover:border-white/[0.07] hover:bg-white/[0.05]'}"
+										class="flex items-center gap-2 px-1 {groupIndex === 0 ? 'pt-0' : 'pt-2'} pb-1"
+										role="separator"
+										aria-label="Round {group.round}"
 									>
+										<span class="h-px flex-1 bg-white/[0.08]"></span>
 										<span
-											class="w-5 shrink-0 text-center font-mono text-[11px] font-bold text-white/35 tabular-nums"
+											class="inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-bold tracking-[0.14em] uppercase {group.round ===
+											(snapshot?.current_round?.number ?? queueGroups[0]?.round)
+												? 'border-fuchsia-300/20 bg-fuchsia-500/10 text-fuchsia-100'
+												: 'border-white/[0.07] bg-white/[0.03] text-white/45'}"
 										>
-											{String(index + 1).padStart(2, '0')}
+											Round {group.round}
+											{#if group.round === (snapshot?.current_round?.number ?? queueGroups[0]?.round)}
+												· current
+											{/if}
+											<span class="font-mono text-[9px] opacity-60">
+												{group.items.length}
+											</span>
 										</span>
-										<TrackThumb
-											baseUrl={localBaseUrl}
-											provider={proposal.provider ?? null}
-											sourceId={proposal.source_id ?? null}
-											label={proposal.title}
-											class="h-12 w-12 rounded-xl text-sm"
-										/>
-										<div class="min-w-0 flex-1">
-											<p
-												class="truncate text-[13px] font-semibold text-white/95"
-												title={proposal.title}
-											>
-												{proposal.title}
-											</p>
-											<p class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] text-white/45">
-												<span class="truncate">{proposal.display_name}</span>
-												<span class="shrink-0 text-white/25">·</span>
-												<span class="shrink-0 tabular-nums">
-													{proposal.played_count ?? 0} played
-												</span>
-											</p>
-											{#if index === 0}
-												<span
-													class="mt-1 inline-flex items-center gap-1 text-[10px] font-bold tracking-[0.12em] text-fuchsia-200 uppercase"
-												>
-													<span class="h-1 w-1 rounded-full bg-fuchsia-300"></span>
-													up next
-												</span>
-											{/if}
-										</div>
-										<button
-											type="button"
-											class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/10 bg-black/20 text-white/45 transition hover:border-rose-400/30 hover:bg-rose-500/15 hover:text-rose-100 focus-visible:ring-2 focus-visible:ring-rose-400/70 focus-visible:outline-none disabled:opacity-40"
-											onclick={() => void removePendingProposalAction(proposal)}
-											disabled={removingProposalId !== null}
-											aria-label="Remove {proposal.title} from the queue"
-											title="Remove from queue (host moderation)"
-										>
-											{#if removingProposalId === proposal.proposal_id}
-												<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-											{:else}
-												<Trash2 class="h-3.5 w-3.5" />
-											{/if}
-										</button>
+										<span class="h-px flex-1 bg-white/[0.08]"></span>
 									</li>
+									{#each group.items as proposal, itemIndex (proposal.proposal_id)}
+										<li
+											class="rise-in flex items-center gap-2.5 rounded-2xl border px-2.5 py-2.5 transition duration-150 {groupIndex ===
+												0 && itemIndex === 0
+												? 'border-fuchsia-300/20 bg-fuchsia-500/[0.06]'
+												: 'border-transparent bg-white/[0.03] hover:border-white/[0.07] hover:bg-white/[0.05]'}"
+										>
+											<span
+												class="w-5 shrink-0 text-center font-mono text-[11px] font-bold text-white/35 tabular-nums"
+											>
+												{String(itemIndex + 1).padStart(2, '0')}
+											</span>
+											<TrackThumb
+												baseUrl={localBaseUrl}
+												provider={proposal.provider ?? null}
+												sourceId={proposal.source_id ?? null}
+												label={proposal.title}
+												class="h-12 w-12 rounded-xl text-sm"
+											/>
+											<div class="min-w-0 flex-1">
+												<p
+													class="truncate text-[13px] font-semibold text-white/95"
+													title={proposal.title}
+												>
+													{proposal.title}
+												</p>
+												<p class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] text-white/45">
+													<span class="truncate">{proposal.display_name}</span>
+													{#if proposal.bpm}
+														<span class="shrink-0 text-white/25">·</span>
+														<span class="shrink-0 font-mono tabular-nums">
+															{Math.round(proposal.bpm)} BPM
+														</span>
+													{/if}
+													{#if proposal.style_tags && proposal.style_tags.length > 0}
+														<span class="shrink-0 text-white/25">·</span>
+														<span class="truncate">{proposal.style_tags[0]}</span>
+													{/if}
+												</p>
+												{#if groupIndex === 0 && itemIndex === 0}
+													<span
+														class="mt-1 inline-flex items-center gap-1 text-[10px] font-bold tracking-[0.12em] text-fuchsia-200 uppercase"
+													>
+														<span class="h-1 w-1 rounded-full bg-fuchsia-300"></span>
+														up next
+													</span>
+												{/if}
+											</div>
+											<button
+												type="button"
+												class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/10 bg-black/20 text-white/45 transition hover:border-rose-400/30 hover:bg-rose-500/15 hover:text-rose-100 focus-visible:ring-2 focus-visible:ring-rose-400/70 focus-visible:outline-none disabled:opacity-40"
+												onclick={() => void removePendingProposalAction(proposal)}
+												disabled={removingProposalId !== null}
+												aria-label="Remove {proposal.title} from the queue"
+												title="Remove from queue (host moderation)"
+											>
+												{#if removingProposalId === proposal.proposal_id}
+													<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+												{:else}
+													<Trash2 class="h-3.5 w-3.5" />
+												{/if}
+											</button>
+										</li>
+									{/each}
 								{/each}
 							</ol>
 						{/if}

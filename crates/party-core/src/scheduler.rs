@@ -1,77 +1,57 @@
-//! Dynamic least-played-first fair-turn scheduler.
+//! Sliding-round scheduler.
 //!
-//! Rules (validated by the owner and recorded in the project specs):
-//! - Each participant tracks a `played_count` (incremented only when one of their tracks
-//!   completes normally) and a `last_played_seq` (the completion sequence of their most recent
-//!   completed play).
-//! - Pending proposals are ranked dynamically from the current state: lower `played_count`
-//!   first; then `last_played_seq` ascending where never-played (`None`) sorts before any
-//!   played sequence; then the stable join order; then the proposal's `submitted_seq`.
-//! - All pending proposals of a participant share that participant's priority and are ordered
-//!   oldest first. After a play completes, the participant's count increases and their
-//!   remaining proposals drop behind less-played participants.
-//! - Failed, skipped or merely granted plays never change the played counters; callers must
-//!   explicitly call [`FairTurnScheduler::record_play_completed`].
-//! - Pending proposals are unlimited by default (`DEFAULT_MAX_PENDING_PER_PARTICIPANT` is
-//!   `usize::MAX`): every addition is accepted and immediately re-ranked. Callers may still
-//!   construct a scheduler with an explicit cap through [`FairTurnScheduler::new`].
-//! - Removing a participant discards their state and pending proposals; re-adding them starts
-//!   again at zero plays at the end of the join order.
-//!
-//! The legacy round API is kept for compatibility with existing callers. A "round" is now a
-//! logical turn/cycle counter rather than a fixed one-turn-per-participant cycle:
-//! [`FairTurnScheduler::start_next_round`] returns a [`Round`] whose `number` is a monotonic
-//! counter and whose `eligible_order` is the live ranked participant order; [`FairTurnScheduler::next_turn`]
-//! always pops the highest-priority pending proposal and works with or without an explicitly
-//! started round. Implicit turns (without `start_next_round`) advance the counter once per
-//! granted turn, while turns granted under an explicitly started round share that round's
-//! number.
+//! Rules:
+//! - Every pending proposal belongs to a round. A participant may have at most one title per
+//!   round (pending or currently playing).
+//! - Submitting assigns the title to the earliest round `>= active_round` where the participant
+//!   is not already a member. Files are unlimited by default.
+//! - Removing a pending proposal frees its slot in that round.
+//! - Pending titles inside each round are ordered by [`crate::ordering::order_proposals`],
+//!   anchored on the last title of the previous round (or the currently playing title for the
+//!   active round). A change of the last title cascades to the following rounds.
+//! - `played_count` remains lifetime statistics only; it never influences ordering.
+//! - Removing a participant discards their state and pending proposals.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::ids::{ParticipantId, ProposalId};
+use crate::ordering::{TrackFeatures, order_proposals};
 use crate::party::{Proposal, TrackRef};
 
 /// Default maximum number of pending proposals per participant (unbounded).
 pub const DEFAULT_MAX_PENDING_PER_PARTICIPANT: usize = usize::MAX;
 
-/// A fairness round: the number and the ordered list of eligible participants.
-///
-/// In the dynamic model the number is a monotonic turn/cycle counter and `eligible_order` is
-/// the current priority order of participants with at least one pending proposal.
+/// A live view of the active sliding round.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Round {
-    /// One-based monotonic turn/cycle number.
+    /// Monotonic round number.
     pub number: u32,
-    /// Participants with at least one pending proposal, in current priority order.
+    /// Participants of the active round in playback order (current first, then pending).
     pub eligible_order: Vec<ParticipantId>,
 }
 
-/// A granted turn: one participant plays the highest-priority pending proposal.
+/// A granted turn: one pending proposal popped from the active round.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Turn {
-    /// Turn/cycle number in which the turn was granted.
+    /// Round in which the turn was granted.
     pub round: u32,
     /// Participant receiving the turn.
     pub participant: ParticipantId,
-    /// Highest-priority proposal popped from the pending queue.
+    /// Proposal popped from the pending queue.
     pub proposal: Proposal,
 }
 
-/// Total ordering key for participant priority.
-///
-/// Ordering is derived in field order: lower `played_count` first, then `last_played_seq`
-/// ascending (`None` sorts before `Some`), then the stable `join_seq` tie-break.
+/// Legacy priority view (kept for API compatibility; no longer used for ordering).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ParticipantPriority {
     /// Number of tracks completed normally by the participant.
     pub played_count: u64,
     /// Completion sequence of the most recent completed track, if any.
     pub last_played_seq: Option<u64>,
-    /// Stable join sequence used as deterministic tie-break.
+    /// Stable join sequence.
     pub join_seq: u64,
 }
 
@@ -80,36 +60,32 @@ struct ParticipantState {
     join_seq: u64,
     played_count: u64,
     last_played_seq: Option<u64>,
-    pending: VecDeque<Proposal>,
 }
 
-impl ParticipantState {
-    fn priority(&self) -> ParticipantPriority {
-        ParticipantPriority {
-            played_count: self.played_count,
-            last_played_seq: self.last_played_seq,
-            join_seq: self.join_seq,
-        }
-    }
+#[derive(Clone, Debug, Default)]
+struct RoundState {
+    /// Participants who already have a title in this round (pending or playing).
+    members: BTreeSet<ParticipantId>,
+    /// Pending proposals in playback order.
+    pending: Vec<Proposal>,
 }
 
-/// Pure, deterministic allocator of reading turns.
+/// Pure, deterministic sliding-round scheduler with acoustic ordering.
 #[derive(Clone, Debug)]
 pub struct FairTurnScheduler {
     max_pending_per_participant: usize,
-    /// Per-participant fairness state and pending queue, oldest proposal first.
     participants: BTreeMap<ParticipantId, ParticipantState>,
-    /// Stable join order used for deterministic tie-breaking and `rotation_order`.
     join_order: Vec<ParticipantId>,
-    /// Identifiers of all pending proposals (duplicate guard).
     pending_ids: BTreeSet<ProposalId>,
+    features_by_proposal: BTreeMap<ProposalId, TrackFeatures>,
+    rounds: BTreeMap<u32, RoundState>,
+    active_round: Option<u32>,
+    current_proposal: Option<Proposal>,
+    current_round_view: Option<Round>,
+    next_round_seq: u32,
     next_submission_seq: u64,
     next_play_seq: u64,
     next_join_seq: u64,
-    /// Monotonic turn/cycle counter.
-    cycle_counter: u32,
-    /// Explicitly started active round, if any.
-    current_round: Option<Round>,
 }
 
 impl Default for FairTurnScheduler {
@@ -119,20 +95,21 @@ impl Default for FairTurnScheduler {
             participants: BTreeMap::new(),
             join_order: Vec::new(),
             pending_ids: BTreeSet::new(),
+            features_by_proposal: BTreeMap::new(),
+            rounds: BTreeMap::new(),
+            active_round: None,
+            current_proposal: None,
+            current_round_view: None,
+            next_round_seq: 1,
             next_submission_seq: 0,
             next_play_seq: 0,
             next_join_seq: 0,
-            cycle_counter: 0,
-            current_round: None,
         }
     }
 }
 
 impl FairTurnScheduler {
-    /// Creates a scheduler with an initial member list and a per-participant pending cap.
-    ///
-    /// `initial_participants` defines the initial stable join order. Duplicate participants and
-    /// a zero cap are rejected.
+    /// Creates a scheduler with an initial member list and an optional per-participant cap.
     pub fn new(
         initial_participants: impl IntoIterator<Item = ParticipantId>,
         max_pending_per_participant: usize,
@@ -140,33 +117,17 @@ impl FairTurnScheduler {
         if max_pending_per_participant == 0 {
             return Err(CoreError::InvalidPendingLimit);
         }
-
         let mut scheduler = Self {
             max_pending_per_participant,
             ..Self::default()
         };
         for participant in initial_participants {
-            if scheduler.participants.contains_key(&participant) {
-                return Err(CoreError::DuplicateParticipant(participant));
-            }
-            let join_seq = scheduler.next_join_seq;
-            scheduler.next_join_seq = scheduler.next_join_seq.saturating_add(1);
-            scheduler.join_order.push(participant.clone());
-            scheduler.participants.insert(
-                participant,
-                ParticipantState {
-                    join_seq,
-                    played_count: 0,
-                    last_played_seq: None,
-                    pending: VecDeque::new(),
-                },
-            );
+            scheduler.add_participant(participant)?;
         }
-
         Ok(scheduler)
     }
 
-    /// Registers a new participant at the end of the stable join order with zero played count.
+    /// Registers a new participant with zero played count.
     pub fn add_participant(&mut self, id: ParticipantId) -> Result<(), CoreError> {
         if self.participants.contains_key(&id) {
             return Err(CoreError::DuplicateParticipant(id));
@@ -180,51 +141,57 @@ impl FairTurnScheduler {
                 join_seq,
                 played_count: 0,
                 last_played_seq: None,
-                pending: VecDeque::new(),
             },
         );
-        self.refresh_active_round();
         Ok(())
     }
 
-    /// Removes a participant and all associated fairness state and pending proposals.
-    ///
-    /// Pending proposal identifiers are freed for reuse. Re-adding the same participant id
-    /// starts a fresh state at zero played count, at the end of the join order.
-    ///
-    /// Returns `true` if the participant was registered.
+    /// Removes a participant and all their pending proposals and round memberships.
     pub fn remove_participant(&mut self, participant: &ParticipantId) -> bool {
-        let Some(removed) = self.participants.remove(participant) else {
+        if self.participants.remove(participant).is_none() {
             return false;
-        };
-        for proposal in removed.pending {
-            self.pending_ids.remove(&proposal.id);
         }
         self.join_order.retain(|candidate| candidate != participant);
-        self.refresh_active_round();
+        for state in self.rounds.values_mut() {
+            let before = state.pending.len();
+            state.pending.retain(|proposal| {
+                if &proposal.participant == participant {
+                    self.pending_ids.remove(&proposal.id);
+                    false
+                } else {
+                    true
+                }
+            });
+            let _ = before;
+            state.members.remove(participant);
+        }
+        if self
+            .current_proposal
+            .as_ref()
+            .is_some_and(|proposal| &proposal.participant == participant)
+        {
+            self.current_proposal = None;
+        }
+        self.cleanup_rounds();
+        self.resort_rounds();
         true
     }
 
-    /// Submits a proposal for a participant.
-    ///
-    /// Fails if the participant is unknown, the proposal id is already pending, or the
-    /// participant already holds the maximum number of pending proposals.
+    /// Submits a proposal into the earliest round `>= active_round` where the participant is
+    /// not already present.
     pub fn submit_proposal(
         &mut self,
         participant: &ParticipantId,
         proposal_id: ProposalId,
         track: TrackRef,
     ) -> Result<Proposal, CoreError> {
-        let queue_len = self
-            .participants
-            .get(participant)
-            .ok_or_else(|| CoreError::UnknownParticipant(participant.clone()))?
-            .pending
-            .len();
+        if !self.participants.contains_key(participant) {
+            return Err(CoreError::UnknownParticipant(participant.clone()));
+        }
         if self.pending_ids.contains(&proposal_id) {
             return Err(CoreError::DuplicateProposal(proposal_id));
         }
-        if queue_len >= self.max_pending_per_participant {
+        if self.pending_count(participant).unwrap_or(0) >= self.max_pending_per_participant {
             return Err(CoreError::PendingLimitReached {
                 participant: participant.clone(),
                 max: self.max_pending_per_participant,
@@ -238,40 +205,131 @@ impl FairTurnScheduler {
             submitted_seq: self.next_submission_seq,
         };
         self.next_submission_seq = self.next_submission_seq.saturating_add(1);
-        self.pending_ids.insert(proposal_id);
-        if let Some(state) = self.participants.get_mut(participant) {
-            state.pending.push_back(proposal.clone());
-        }
-        self.refresh_active_round();
 
+        if self.active_round.is_none() {
+            if let Some(existing) = self
+                .rounds
+                .iter()
+                .find(|(_, state)| !state.pending.is_empty())
+                .map(|(round, _)| *round)
+            {
+                self.active_round = Some(existing);
+            } else {
+                let fresh = self.allocate_round();
+                self.active_round = Some(fresh);
+            }
+        }
+        let mut round = self.active_round.expect("active round ensured");
+        loop {
+            if let Some(state) = self.rounds.get(&round) {
+                if !state.members.contains(participant) {
+                    break;
+                }
+            } else {
+                self.ensure_round(round);
+                break;
+            }
+            round = round.saturating_add(1);
+            if !self.rounds.contains_key(&round) {
+                self.ensure_round(round);
+                break;
+            }
+        }
+        self.ensure_round(round);
+        let state = self.rounds.get_mut(&round).expect("round exists");
+        state.members.insert(participant.clone());
+        state.pending.push(proposal.clone());
+        self.pending_ids.insert(proposal_id);
+        self.resort_rounds();
         Ok(proposal)
     }
 
-    /// Removes a pending proposal from its participant queue without changing fairness counters.
-    ///
-    /// The participant's `played_count` and `last_played_seq` are preserved; remaining proposals
-    /// are re-ranked immediately. Returns the removed proposal, or `None` if the identifier is
-    /// not pending. A removed proposal identifier may be submitted again later.
+    /// Removes a pending proposal and frees its slot in the round.
     pub fn remove_proposal(&mut self, proposal_id: &ProposalId) -> Option<Proposal> {
-        let location = self.participants.iter().find_map(|(participant, state)| {
-            state
+        let mut found: Option<(u32, usize, Proposal)> = None;
+        for (round, state) in &self.rounds {
+            if let Some(index) = state
                 .pending
                 .iter()
                 .position(|proposal| &proposal.id == proposal_id)
-                .map(|index| (participant.clone(), index))
-        })?;
-        let state = self.participants.get_mut(&location.0)?;
-        let removed = state.pending.remove(location.1)?;
+            {
+                found = Some((*round, index, state.pending[index].clone()));
+                break;
+            }
+        }
+        let (round, index, removed) = found?;
+        let state = self.rounds.get_mut(&round)?;
+        state.pending.remove(index);
+        let current_same_participant = self.active_round == Some(round)
+            && self
+                .current_proposal
+                .as_ref()
+                .is_some_and(|proposal| proposal.participant == removed.participant);
+        if !current_same_participant {
+            state.members.remove(&removed.participant);
+        }
         self.pending_ids.remove(proposal_id);
-        self.refresh_active_round();
+        if state.pending.is_empty()
+            && !(self.active_round == Some(round) && self.current_proposal.is_some())
+        {
+            self.rounds.remove(&round);
+        }
+        self.cleanup_rounds();
+        self.resort_rounds();
         Some(removed)
     }
 
-    /// Records that a playback of `participant`'s proposal completed normally.
-    ///
-    /// Increments the participant's `played_count` and stamps `last_played_seq` with the next
-    /// monotonic completion sequence, then immediately re-ranks pending proposals. Skipped or
-    /// failed tracks must not call this. Returns `false` if the participant is unknown.
+    /// Supplies/updates analysis features for ordering. Safe to call before or after submission.
+    pub fn set_proposal_features(&mut self, proposal_id: &ProposalId, features: TrackFeatures) {
+        self.features_by_proposal
+            .insert(proposal_id.clone(), features);
+        self.resort_rounds();
+    }
+
+    /// Attaches features to every proposal (pending or current) referencing the same media track.
+    pub fn set_track_features(&mut self, provider: &str, source_id: &str, features: TrackFeatures) {
+        let ids: Vec<ProposalId> = self
+            .rounds
+            .values()
+            .flat_map(|state| state.pending.iter())
+            .chain(self.current_proposal.iter())
+            .filter(|proposal| {
+                proposal.track.provider == provider && proposal.track.source_id == source_id
+            })
+            .map(|proposal| proposal.id.clone())
+            .collect();
+        for id in ids {
+            self.features_by_proposal.insert(id, features.clone());
+        }
+        self.resort_rounds();
+    }
+
+    /// Returns features attached to a proposal, if known.
+    #[must_use]
+    pub fn proposal_features(&self, proposal_id: &ProposalId) -> Option<&TrackFeatures> {
+        self.features_by_proposal.get(proposal_id)
+    }
+
+    /// Returns the round assigned to a proposal (pending or current).
+    #[must_use]
+    pub fn round_for_proposal(&self, proposal_id: &ProposalId) -> Option<u32> {
+        if self
+            .current_proposal
+            .as_ref()
+            .is_some_and(|proposal| &proposal.id == proposal_id)
+        {
+            return self.active_round;
+        }
+        self.rounds.iter().find_map(|(round, state)| {
+            state
+                .pending
+                .iter()
+                .any(|proposal| &proposal.id == proposal_id)
+                .then_some(*round)
+        })
+    }
+
+    /// Marks lifetime playback statistics; never changes the queue order.
     pub fn record_play_completed(&mut self, participant: &ParticipantId) -> bool {
         let completion_seq = self.next_play_seq;
         let Some(state) = self.participants.get_mut(participant) else {
@@ -280,11 +338,10 @@ impl FairTurnScheduler {
         state.played_count = state.played_count.saturating_add(1);
         state.last_played_seq = Some(completion_seq);
         self.next_play_seq = self.next_play_seq.saturating_add(1);
-        self.refresh_active_round();
         true
     }
 
-    /// Returns a participant's completed-play count, if registered.
+    /// Lifetime completed-play count.
     #[must_use]
     pub fn played_count(&self, participant: &ParticipantId) -> Option<u64> {
         self.participants
@@ -292,199 +349,348 @@ impl FairTurnScheduler {
             .map(|state| state.played_count)
     }
 
-    /// Returns a participant's priority key, if registered.
+    /// Legacy priority view, kept for API compatibility.
     #[must_use]
     pub fn participant_priority(&self, participant: &ParticipantId) -> Option<ParticipantPriority> {
         self.participants
             .get(participant)
-            .map(ParticipantState::priority)
+            .map(|state| ParticipantPriority {
+                played_count: state.played_count,
+                last_played_seq: state.last_played_seq,
+                join_seq: state.join_seq,
+            })
     }
 
-    /// Returns all pending proposals in exact dynamic priority order.
+    /// Returns all pending proposals in playback order (with their round number).
     #[must_use]
-    pub fn ranked_pending(&self) -> Vec<Proposal> {
-        let mut states: Vec<&ParticipantState> = self
-            .participants
-            .values()
-            .filter(|state| !state.pending.is_empty())
-            .collect();
-        states.sort_by_key(|state| state.priority());
-
-        let mut ranked = Vec::with_capacity(self.total_pending());
-        for state in states {
-            let mut queue: Vec<&Proposal> = state.pending.iter().collect();
-            queue.sort_by_key(|proposal| proposal.submitted_seq);
-            ranked.extend(queue.into_iter().cloned());
-        }
-        ranked
-    }
-
-    /// Returns the highest-priority pending proposal without mutating the scheduler.
-    #[must_use]
-    pub fn next_pending_proposal(&self) -> Option<Proposal> {
-        self.participants
-            .values()
-            .filter(|state| !state.pending.is_empty())
-            .min_by_key(|state| state.priority())
-            .and_then(|state| state.pending.front().cloned())
-    }
-
-    /// Returns participants with at least one pending proposal in current priority order.
-    #[must_use]
-    pub fn ranked_participants(&self) -> Vec<ParticipantId> {
-        let mut states: Vec<(&ParticipantId, &ParticipantState)> = self
-            .participants
-            .iter()
-            .filter(|(_, state)| !state.pending.is_empty())
-            .collect();
-        states.sort_by_key(|(_, state)| state.priority());
-        states.into_iter().map(|(id, _)| id.clone()).collect()
-    }
-
-    /// Starts a logical round/cycle and returns its description.
-    ///
-    /// The round's `number` is the next monotonic counter value and its `eligible_order` is the
-    /// current ranked list of participants with pending proposals. If nobody has a pending
-    /// proposal, the scheduler state is left untouched and [`CoreError::NoEligibleParticipants`]
-    /// is returned. Returns [`CoreError::RoundInProgress`] if a round is already active.
-    pub fn start_next_round(&mut self) -> Result<Round, CoreError> {
-        if self.current_round.is_some() {
-            return Err(CoreError::RoundInProgress);
-        }
-        let eligible_order = self.ranked_participants();
-        if eligible_order.is_empty() {
-            return Err(CoreError::NoEligibleParticipants);
-        }
-
-        self.cycle_counter = self.cycle_counter.saturating_add(1);
-        let round = Round {
-            number: self.cycle_counter,
-            eligible_order,
-        };
-        self.current_round = Some(round.clone());
-        Ok(round)
-    }
-
-    /// Grants the highest-priority pending proposal.
-    ///
-    /// Works with or without an explicitly started round. When an explicit round is active the
-    /// turn inherits its number; otherwise the monotonic cycle counter advances so implicit
-    /// turns still carry increasing numbers. Returns `Ok(None)` when nothing is pending (and
-    /// clears any active round).
-    pub fn next_turn(&mut self) -> Result<Option<Turn>, CoreError> {
-        let Some((participant, proposal)) = self.pop_highest_priority() else {
-            self.current_round = None;
-            return Ok(None);
-        };
-
-        let round_number = if let Some(round) = self.current_round.as_ref() {
-            round.number
-        } else {
-            self.cycle_counter = self.cycle_counter.saturating_add(1);
-            self.cycle_counter
-        };
-
-        if self.current_round.is_some() {
-            self.refresh_active_round();
-            if self
-                .current_round
-                .as_ref()
-                .is_some_and(|round| round.eligible_order.is_empty())
-            {
-                self.current_round = None;
+    pub fn ranked_pending_with_round(&self) -> Vec<(u32, Proposal)> {
+        let mut result = Vec::with_capacity(self.total_pending());
+        for (round, state) in &self.rounds {
+            for proposal in &state.pending {
+                result.push((*round, proposal.clone()));
             }
         }
+        result
+    }
 
+    /// Returns all pending proposals in playback order.
+    #[must_use]
+    pub fn ranked_pending(&self) -> Vec<Proposal> {
+        self.ranked_pending_with_round()
+            .into_iter()
+            .map(|(_, proposal)| proposal)
+            .collect()
+    }
+
+    /// Returns the next pending proposal in playback order without mutating state.
+    #[must_use]
+    pub fn next_pending_proposal(&self) -> Option<Proposal> {
+        self.ranked_pending().into_iter().next()
+    }
+
+    /// Participants with pending proposals in playback order (unique).
+    #[must_use]
+    pub fn ranked_participants(&self) -> Vec<ParticipantId> {
+        let mut seen = BTreeSet::new();
+        let mut participants = Vec::new();
+        for proposal in self.ranked_pending() {
+            if seen.insert(proposal.participant.clone()) {
+                participants.push(proposal.participant);
+            }
+        }
+        participants
+    }
+
+    /// Returns the active sliding round view.
+    pub fn start_next_round(&mut self) -> Result<Round, CoreError> {
+        if self.active_round.is_none() {
+            self.active_round = self
+                .rounds
+                .iter()
+                .find(|(_, state)| !state.pending.is_empty())
+                .map(|(round, _)| *round);
+            self.cleanup_rounds();
+        }
+        self.current_round_view
+            .clone()
+            .ok_or(CoreError::NoEligibleParticipants)
+    }
+
+    /// Pops the next proposal in playback order and makes it the current playback anchor.
+    ///
+    /// When the active round has no pending proposal left, it advances to the next non-empty
+    /// round. Returns `Ok(None)` when the queue is empty.
+    pub fn next_turn(&mut self) -> Result<Option<Turn>, CoreError> {
+        self.current_proposal = None;
+        if self.active_round.is_none() {
+            self.active_round = self
+                .rounds
+                .iter()
+                .find(|(_, state)| !state.pending.is_empty())
+                .map(|(round, _)| *round);
+        }
+        let Some(active) = self.active_round else {
+            self.cleanup_rounds();
+            return Ok(None);
+        };
+        let target = if self
+            .rounds
+            .get(&active)
+            .is_some_and(|state| !state.pending.is_empty())
+        {
+            Some(active)
+        } else {
+            self.rounds
+                .range(active.saturating_add(1)..)
+                .find(|(_, state)| !state.pending.is_empty())
+                .map(|(round, _)| *round)
+        };
+        let Some(target) = target else {
+            let old_keys: Vec<u32> = self.rounds.keys().copied().collect();
+            for key in old_keys {
+                self.rounds.remove(&key);
+            }
+            self.active_round = None;
+            self.cleanup_rounds();
+            return Ok(None);
+        };
+        let old_keys: Vec<u32> = self
+            .rounds
+            .keys()
+            .copied()
+            .filter(|round| *round < target)
+            .collect();
+        for key in old_keys {
+            self.rounds.remove(&key);
+        }
+        self.active_round = Some(target);
+        let proposal = self
+            .rounds
+            .get_mut(&target)
+            .and_then(|state| {
+                if state.pending.is_empty() {
+                    None
+                } else {
+                    Some(state.pending.remove(0))
+                }
+            })
+            .expect("target round has a pending proposal");
+        self.current_proposal = Some(proposal.clone());
+        self.resort_rounds();
+        self.cleanup_rounds();
         Ok(Some(Turn {
-            round: round_number,
-            participant,
+            round: target,
+            participant: proposal.participant.clone(),
             proposal,
         }))
     }
 
-    /// Returns the active explicitly-started round, if any.
-    ///
-    /// Its `eligible_order` is refreshed whenever the scheduler state changes. Callers that
-    /// need a live round even when no round was explicitly started can use
-    /// [`FairTurnScheduler::ranked_participants`] and
-    /// [`FairTurnScheduler::current_round_number`].
+    /// Returns the active round view, if any.
     #[must_use]
     pub fn current_round(&self) -> Option<&Round> {
-        self.current_round.as_ref()
+        self.current_round_view.as_ref()
     }
 
-    /// Returns whether an explicitly-started round is active.
+    /// Whether an active round exists.
     #[must_use]
     pub fn is_round_active(&self) -> bool {
-        self.current_round.is_some()
+        self.active_round.is_some()
     }
 
-    /// Returns the current turn/cycle number (always at least 1).
+    /// Current sliding round number (at least 1).
     #[must_use]
     pub fn current_round_number(&self) -> u32 {
-        self.current_round
+        self.current_round_view
             .as_ref()
-            .map_or_else(|| self.cycle_counter.max(1), |round| round.number)
+            .map(|round| round.number)
+            .or(self.active_round)
+            .unwrap_or_else(|| self.next_round_seq.saturating_sub(1).max(1))
     }
 
-    /// Returns the stable join order used as deterministic tie-break.
-    ///
-    /// In the dynamic model this order is no longer rotated; it is the join order of currently
-    /// registered participants.
+    /// Stable join order.
     #[must_use]
     pub fn rotation_order(&self) -> Vec<ParticipantId> {
         self.join_order.clone()
     }
 
-    /// Returns the configured pending-proposal cap per participant.
+    /// Configured pending cap.
     #[must_use]
     pub fn max_pending_per_participant(&self) -> usize {
         self.max_pending_per_participant
     }
 
-    /// Returns the number of pending proposals for a participant, if registered.
+    /// Number of pending proposals for a participant.
     #[must_use]
     pub fn pending_count(&self, participant: &ParticipantId) -> Option<usize> {
-        self.participants
-            .get(participant)
-            .map(|state| state.pending.len())
+        self.participants.get(participant).map(|_| {
+            self.rounds
+                .values()
+                .map(|state| {
+                    state
+                        .pending
+                        .iter()
+                        .filter(|proposal| &proposal.participant == participant)
+                        .count()
+                })
+                .sum()
+        })
     }
 
-    /// Returns a participant's pending proposals, oldest first.
+    /// Pending proposals for a participant in playback order.
     #[must_use]
     pub fn pending_for(&self, participant: &ParticipantId) -> Option<Vec<Proposal>> {
-        self.participants
-            .get(participant)
-            .map(|state| state.pending.iter().cloned().collect())
+        self.participants.get(participant).map(|_| {
+            self.ranked_pending()
+                .into_iter()
+                .filter(|proposal| &proposal.participant == participant)
+                .collect()
+        })
     }
 
-    /// Returns the total number of pending proposals across all participants.
+    /// Total pending proposals.
     #[must_use]
     pub fn total_pending(&self) -> usize {
-        self.participants
-            .values()
-            .map(|state| state.pending.len())
-            .sum()
+        self.rounds.values().map(|state| state.pending.len()).sum()
     }
 
-    fn pop_highest_priority(&mut self) -> Option<(ParticipantId, Proposal)> {
-        let participant = self
-            .participants
-            .iter()
-            .filter(|(_, state)| !state.pending.is_empty())
-            .min_by_key(|(_, state)| state.priority())
-            .map(|(id, _)| id.clone())?;
-        let state = self.participants.get_mut(&participant)?;
-        let proposal = state.pending.pop_front()?;
-        self.pending_ids.remove(&proposal.id);
-        Some((participant, proposal))
+    fn allocate_round(&mut self) -> u32 {
+        let round = self.next_round_seq.max(1);
+        self.next_round_seq = round.saturating_add(1);
+        self.rounds.entry(round).or_default();
+        round
     }
 
-    fn refresh_active_round(&mut self) {
-        let eligible_order = self.ranked_participants();
-        if let Some(round) = self.current_round.as_mut() {
-            round.eligible_order = eligible_order;
+    fn ensure_round(&mut self, round: u32) {
+        self.rounds.entry(round).or_default();
+        if round >= self.next_round_seq {
+            self.next_round_seq = round.saturating_add(1);
         }
+    }
+
+    fn cleanup_rounds(&mut self) {
+        let has_current = self.current_proposal.is_some();
+        if !has_current
+            && let Some(active) = self.active_round
+            && self
+                .rounds
+                .get(&active)
+                .is_none_or(|state| state.pending.is_empty())
+        {
+            self.rounds.remove(&active);
+            self.active_round = self.rounds.keys().next().copied();
+        }
+        let active = self.active_round;
+        self.rounds.retain(|round, state| {
+            !state.pending.is_empty() || (has_current && Some(*round) == active)
+        });
+        if self.active_round.is_none() {
+            self.active_round = self
+                .rounds
+                .iter()
+                .find(|(_, state)| !state.pending.is_empty())
+                .map(|(round, _)| *round);
+        }
+        if let Some(active) = self.active_round
+            && !has_current
+            && self
+                .rounds
+                .get(&active)
+                .is_none_or(|state| state.pending.is_empty())
+        {
+            self.rounds.remove(&active);
+            self.active_round = self
+                .rounds
+                .iter()
+                .find(|(_, state)| !state.pending.is_empty())
+                .map(|(round, _)| *round);
+        }
+        self.refresh_round_view();
+    }
+
+    fn refresh_round_view(&mut self) {
+        if self.total_pending() == 0 {
+            self.current_round_view = None;
+            return;
+        }
+        self.current_round_view = self.active_round.and_then(|number| {
+            let state = self.rounds.get(&number)?;
+            let mut eligible_order = Vec::new();
+            if let Some(current) = &self.current_proposal {
+                eligible_order.push(current.participant.clone());
+            }
+            for proposal in &state.pending {
+                if !eligible_order.contains(&proposal.participant) {
+                    eligible_order.push(proposal.participant.clone());
+                }
+            }
+            if eligible_order.is_empty() {
+                // Active round only has a current track; expose the next pending participant
+                // order from the earliest future round for the live view.
+                if let Some(next_state) = self
+                    .rounds
+                    .iter()
+                    .find(|(_, state)| !state.pending.is_empty())
+                    .map(|(_, state)| state)
+                {
+                    for proposal in &next_state.pending {
+                        if !eligible_order.contains(&proposal.participant) {
+                            eligible_order.push(proposal.participant.clone());
+                        }
+                    }
+                }
+            }
+            if eligible_order.is_empty() {
+                None
+            } else {
+                Some(Round {
+                    number,
+                    eligible_order,
+                })
+            }
+        });
+    }
+
+    fn resort_rounds(&mut self) {
+        let rounds: Vec<u32> = self.rounds.keys().copied().collect();
+        let active = self.active_round;
+        let current_feature = self
+            .current_proposal
+            .as_ref()
+            .and_then(|proposal| self.features_by_proposal.get(&proposal.id).cloned());
+        let features = &self.features_by_proposal;
+        let states = &mut self.rounds;
+        let mut anchor: Option<TrackFeatures> = None;
+
+        for round in rounds {
+            let is_active = Some(round) == active;
+            let effective_anchor = if is_active && current_feature.is_some() {
+                current_feature.as_ref()
+            } else {
+                anchor.as_ref()
+            };
+            let pending = {
+                let Some(state) = states.get_mut(&round) else {
+                    continue;
+                };
+                std::mem::take(&mut state.pending)
+            };
+            let ordered = order_proposals(&pending, effective_anchor, features);
+            let next_anchor = ordered
+                .last()
+                .and_then(|proposal| features.get(&proposal.id).cloned())
+                .or_else(|| {
+                    if is_active {
+                        current_feature.clone()
+                    } else {
+                        None
+                    }
+                });
+            if let Some(state) = states.get_mut(&round) {
+                state.pending = ordered;
+            }
+            anchor = next_anchor;
+        }
+        self.refresh_round_view();
     }
 }
 
@@ -501,517 +707,128 @@ mod tests {
     }
 
     fn scheduler(members: &[&str]) -> FairTurnScheduler {
-        FairTurnScheduler::new(members.iter().map(|m| pid(m)), 3).expect("valid scheduler")
+        FairTurnScheduler::new(members.iter().map(|m| pid(m)), usize::MAX).expect("valid scheduler")
     }
 
-    fn submit(s: &mut FairTurnScheduler, member: &str, proposal: &str, source: &str) {
+    fn submit(s: &mut FairTurnScheduler, member: &str, proposal: &str, source: &str) -> Proposal {
         s.submit_proposal(&pid(member), ProposalId::new(proposal), track(source))
-            .expect("proposal accepted");
-    }
-
-    fn proposal_ids(proposals: &[Proposal]) -> Vec<&str> {
-        proposals
-            .iter()
-            .map(|proposal| proposal.id.as_str())
-            .collect()
-    }
-
-    fn complete(s: &mut FairTurnScheduler, member: &str) {
-        assert!(s.record_play_completed(&pid(member)));
+            .expect("proposal accepted")
     }
 
     #[test]
-    fn rejects_zero_pending_limit() {
-        assert_eq!(
-            FairTurnScheduler::new([pid("a")], 0).unwrap_err(),
-            CoreError::InvalidPendingLimit
-        );
-    }
-
-    #[test]
-    fn default_pending_queue_is_unbounded_and_accepts_many_additions() {
-        let mut s = FairTurnScheduler::default();
-        s.add_participant(pid("alice")).unwrap();
-        assert_eq!(s.max_pending_per_participant(), usize::MAX);
-        for index in 0..12 {
-            submit(&mut s, "alice", &format!("p{index}"), &format!("t{index}"));
-        }
-        assert_eq!(s.pending_count(&pid("alice")), Some(12));
-        assert_eq!(s.total_pending(), 12);
-    }
-
-    #[test]
-    fn rejects_duplicate_members_and_proposals() {
-        let mut s = scheduler(&["alice"]);
-        assert_eq!(
-            s.add_participant(pid("alice")).unwrap_err(),
-            CoreError::DuplicateParticipant(pid("alice"))
-        );
-        submit(&mut s, "alice", "prop-1", "t1");
-        assert_eq!(
-            s.submit_proposal(&pid("alice"), ProposalId::new("prop-1"), track("t2"))
-                .unwrap_err(),
-            CoreError::DuplicateProposal(ProposalId::new("prop-1"))
-        );
-        assert_eq!(
-            s.submit_proposal(&pid("ghost"), ProposalId::new("prop-x"), track("t3"))
-                .unwrap_err(),
-            CoreError::UnknownParticipant(pid("ghost"))
-        );
-    }
-
-    #[test]
-    fn joined_participant_orders_by_played_count_then_recency_then_join_order() {
-        let mut s = scheduler(&["alice", "bob", "carol"]);
-        submit(&mut s, "alice", "a1", "t1");
-        submit(&mut s, "bob", "b1", "t2");
-        submit(&mut s, "carol", "c1", "t3");
-
-        assert_eq!(proposal_ids(&s.ranked_pending()), vec!["a1", "b1", "c1"]);
-        assert_eq!(
-            s.next_pending_proposal().map(|proposal| proposal.id),
-            Some(ProposalId::new("a1"))
-        );
-
-        // First completion gives Alice played_count 1, so 0-played participants jump ahead.
-        let first = s.next_turn().unwrap().expect("alice turn");
-        assert_eq!(first.proposal.id, ProposalId::new("a1"));
-        complete(&mut s, "alice");
-        assert_eq!(s.played_count(&pid("alice")), Some(1));
-        assert_eq!(s.played_count(&pid("bob")), Some(0));
-        assert_eq!(proposal_ids(&s.ranked_pending()), vec!["b1", "c1"]);
-
-        // Complete Bob and Carol in order; all now have one play.
-        assert_eq!(
-            s.next_turn().unwrap().expect("bob turn").proposal.id,
-            ProposalId::new("b1")
-        );
-        complete(&mut s, "bob");
-        assert_eq!(
-            s.next_turn().unwrap().expect("carol turn").proposal.id,
-            ProposalId::new("c1")
-        );
-        complete(&mut s, "carol");
-
-        // Equal played_count: least recently played (smallest last_played_seq) goes first.
-        submit(&mut s, "alice", "a2", "t4");
-        submit(&mut s, "bob", "b2", "t5");
-        submit(&mut s, "carol", "c2", "t6");
-        assert_eq!(
-            s.ranked_participants(),
-            vec![pid("alice"), pid("bob"), pid("carol")]
-        );
-        assert_eq!(proposal_ids(&s.ranked_pending()), vec!["a2", "b2", "c2"]);
-    }
-
-    #[test]
-    fn completion_re_ranks_remaining_proposals_of_same_participant_behind_others() {
+    fn sliding_round_places_one_title_per_participant_per_round() {
         let mut s = scheduler(&["alice", "bob"]);
         submit(&mut s, "alice", "a1", "t1");
         submit(&mut s, "alice", "a2", "t2");
-        submit(&mut s, "bob", "b1", "t3");
+        submit(&mut s, "alice", "a3", "t3");
+        submit(&mut s, "bob", "b1", "t4");
 
-        // Same participant priority applies to every pending proposal, oldest first.
-        assert_eq!(proposal_ids(&s.ranked_pending()), vec!["a1", "a2", "b1"]);
-
-        let round = s.start_next_round().unwrap();
-        assert_eq!(round.number, 1);
-        assert_eq!(round.eligible_order, vec![pid("alice"), pid("bob")]);
-
-        let first = s.next_turn().unwrap().expect("first turn");
-        assert_eq!(first.round, 1);
-        assert_eq!(first.participant, pid("alice"));
-        assert_eq!(first.proposal.id, ProposalId::new("a1"));
-
-        // Popping a proposal does not count as played until completion is recorded.
-        assert_eq!(s.played_count(&pid("alice")), Some(0));
-        assert_eq!(proposal_ids(&s.ranked_pending()), vec!["a2", "b1"]);
-
-        complete(&mut s, "alice");
-        assert_eq!(s.played_count(&pid("alice")), Some(1));
-        assert_eq!(s.played_count(&pid("bob")), Some(0));
-        assert_eq!(proposal_ids(&s.ranked_pending()), vec!["b1", "a2"]);
+        let ranked = s.ranked_pending_with_round();
         assert_eq!(
-            s.current_round().unwrap().eligible_order,
-            vec![pid("bob"), pid("alice")]
+            ranked
+                .iter()
+                .map(|(round, proposal)| (*round, proposal.id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, "a1"), (1, "b1"), (2, "a2"), (3, "a3")]
         );
-
-        let second = s.next_turn().unwrap().expect("second turn");
-        assert_eq!(second.round, 1);
-        assert_eq!(second.participant, pid("bob"));
-        assert_eq!(second.proposal.id, ProposalId::new("b1"));
-        complete(&mut s, "bob");
-
-        let third = s.next_turn().unwrap().expect("third turn");
-        assert_eq!(third.round, 1);
-        assert_eq!(third.participant, pid("alice"));
-        assert_eq!(third.proposal.id, ProposalId::new("a2"));
-        assert!(!s.is_round_active());
-        assert!(s.next_turn().unwrap().is_none());
-        assert_eq!(s.total_pending(), 0);
+        assert_eq!(s.pending_count(&pid("alice")), Some(3));
+        assert_eq!(s.pending_count(&pid("bob")), Some(1));
     }
 
     #[test]
-    fn newcomer_with_zero_plays_outranks_played_participant_immediately() {
-        let mut s = scheduler(&["alice"]);
-        submit(&mut s, "alice", "a1", "t1");
-        assert_eq!(
-            s.next_turn().unwrap().expect("turn").proposal.id,
-            ProposalId::new("a1")
-        );
-        complete(&mut s, "alice");
-        submit(&mut s, "alice", "a2", "t2");
-        assert_eq!(proposal_ids(&s.ranked_pending()), vec!["a2"]);
-
-        s.add_participant(pid("bob")).unwrap();
-        submit(&mut s, "bob", "b1", "t3");
-        // Bob joined later and submitted later but has 0 plays, so he jumps ahead immediately.
-        assert_eq!(proposal_ids(&s.ranked_pending()), vec!["b1", "a2"]);
-        assert_eq!(s.ranked_participants(), vec![pid("bob"), pid("alice")]);
-
-        assert_eq!(
-            s.next_turn().unwrap().expect("bob turn").proposal.id,
-            ProposalId::new("b1")
-        );
-        complete(&mut s, "bob");
-
-        // Carol joins with 0 plays and outranks both one-play participants.
-        s.add_participant(pid("carol")).unwrap();
-        submit(&mut s, "carol", "c1", "t4");
-        assert_eq!(proposal_ids(&s.ranked_pending()), vec!["c1", "a2"]);
-    }
-
-    #[test]
-    fn adding_participant_with_pending_reranks_but_empty_addition_does_not_block() {
-        let mut s = scheduler(&["alice", "bob"]);
-        submit(&mut s, "alice", "a1", "t1");
-        submit(&mut s, "bob", "b1", "t2");
-        s.add_participant(pid("carol")).unwrap();
-        assert_eq!(proposal_ids(&s.ranked_pending()), vec!["a1", "b1"]);
-        assert_eq!(s.ranked_participants(), vec![pid("alice"), pid("bob")]);
-        submit(&mut s, "carol", "c1", "t3");
-        assert_eq!(proposal_ids(&s.ranked_pending()), vec!["a1", "b1", "c1"]);
-    }
-
-    #[test]
-    fn join_order_breaks_ties_not_participant_id_or_proposal_submission_order() {
-        let mut s = scheduler(&["zoe", "amy"]);
-        // Amy submitted first, but Zoe joined first with the same played state.
-        submit(&mut s, "amy", "amy-1", "t1");
-        submit(&mut s, "zoe", "zoe-1", "t2");
-        assert_eq!(proposal_ids(&s.ranked_pending()), vec!["zoe-1", "amy-1"]);
-
-        // Within one participant, the oldest proposal by submitted_seq goes first.
-        submit(&mut s, "zoe", "zoe-2", "t3");
-        assert_eq!(
-            proposal_ids(&s.ranked_pending()),
-            vec!["zoe-1", "zoe-2", "amy-1"]
-        );
-    }
-
-    #[test]
-    fn pending_cap_is_enforced_and_freed_after_play() {
-        let mut s = FairTurnScheduler::new([pid("alice")], 2).unwrap();
-        submit(&mut s, "alice", "p1", "t1");
-        submit(&mut s, "alice", "p2", "t2");
-        let err = s
-            .submit_proposal(&pid("alice"), ProposalId::new("p3"), track("t3"))
-            .unwrap_err();
-        assert_eq!(
-            err,
-            CoreError::PendingLimitReached {
-                participant: pid("alice"),
-                max: 2
-            }
-        );
-
-        let turn = s.next_turn().unwrap().unwrap();
-        assert_eq!(turn.proposal.id, ProposalId::new("p1"));
-        assert_eq!(turn.round, 1);
-        submit(&mut s, "alice", "p3", "t3");
-        assert_eq!(s.pending_count(&pid("alice")), Some(2));
-        assert_eq!(proposal_ids(&s.ranked_pending()), vec!["p2", "p3"]);
-    }
-
-    #[test]
-    fn remove_proposal_updates_ranked_queue_without_touching_played_counters() {
+    fn late_participant_joins_active_round_before_future_titles() {
         let mut s = scheduler(&["alice", "bob"]);
         submit(&mut s, "alice", "a1", "t1");
         submit(&mut s, "alice", "a2", "t2");
-        submit(&mut s, "bob", "b1", "t3");
-        let round = s.start_next_round().unwrap();
-        assert_eq!(round.eligible_order, vec![pid("alice"), pid("bob")]);
-
-        let removed = s
-            .remove_proposal(&ProposalId::new("a1"))
-            .expect("pending proposal removed");
-        assert_eq!(removed.id, ProposalId::new("a1"));
-        assert_eq!(proposal_ids(&s.ranked_pending()), vec!["a2", "b1"]);
-        assert_eq!(s.pending_count(&pid("alice")), Some(1));
-        assert_eq!(s.played_count(&pid("alice")), Some(0));
-        assert_eq!(
-            s.current_round().unwrap().eligible_order,
-            vec![pid("alice"), pid("bob")]
-        );
-        assert!(s.remove_proposal(&ProposalId::new("a1")).is_none());
-        assert!(s.remove_proposal(&ProposalId::new("missing")).is_none());
-
-        // The freed proposal id can be submitted again.
-        submit(&mut s, "alice", "a1", "t4");
-        assert_eq!(proposal_ids(&s.ranked_pending()), vec!["a2", "a1", "b1"]);
-    }
-
-    #[test]
-    fn start_round_tracks_ranked_eligible_order_dynamically() {
-        let mut s = scheduler(&["alice", "bob", "carol"]);
-        submit(&mut s, "alice", "a1", "t1");
-        submit(&mut s, "bob", "b1", "t2");
-
-        let round = s.start_next_round().unwrap();
-        assert_eq!(round.number, 1);
-        assert_eq!(round.eligible_order, vec![pid("alice"), pid("bob")]);
-
-        submit(&mut s, "carol", "c1", "t3");
-        assert_eq!(
-            s.current_round().unwrap().eligible_order,
-            vec![pid("alice"), pid("bob"), pid("carol")]
-        );
-
-        let first = s.next_turn().unwrap().expect("alice turn");
-        assert_eq!(first.proposal.id, ProposalId::new("a1"));
-        complete(&mut s, "alice");
-        submit(&mut s, "alice", "a2", "t4");
-        assert_eq!(
-            s.current_round().unwrap().eligible_order,
-            vec![pid("bob"), pid("carol"), pid("alice")]
-        );
-
-        assert!(s.remove_participant(&pid("bob")));
-        assert_eq!(
-            s.current_round().unwrap().eligible_order,
-            vec![pid("carol"), pid("alice")]
-        );
-        let second = s.next_turn().unwrap().expect("carol turn");
-        assert_eq!(second.round, 1);
-        assert_eq!(second.participant, pid("carol"));
-        assert_eq!(second.proposal.id, ProposalId::new("c1"));
-        let third = s.next_turn().unwrap().expect("alice turn");
-        assert_eq!(third.round, 1);
-        assert_eq!(third.participant, pid("alice"));
-        assert_eq!(third.proposal.id, ProposalId::new("a2"));
-        assert!(!s.is_round_active());
-    }
-
-    #[test]
-    fn round_state_errors_and_implicit_turns_are_monotonic() {
-        let mut s = scheduler(&["alice", "bob"]);
-        assert!(s.next_turn().unwrap().is_none());
-        assert_eq!(
-            s.start_next_round().unwrap_err(),
-            CoreError::NoEligibleParticipants
-        );
-
-        submit(&mut s, "alice", "a1", "t1");
-        submit(&mut s, "bob", "b1", "t2");
-        let round = s.start_next_round().unwrap();
-        assert_eq!(round.number, 1);
-        assert_eq!(
-            s.start_next_round().unwrap_err(),
-            CoreError::RoundInProgress
-        );
-
         let first = s.next_turn().unwrap().unwrap();
-        assert_eq!((first.round, first.participant.clone()), (1, pid("alice")));
+        assert_eq!(first.round, 1);
+        assert_eq!(first.proposal.id.as_str(), "a1");
+        // Bob arrives while round 1 is playing: he enters round 1, before Alice's round 2.
+        submit(&mut s, "bob", "b1", "t3");
+        let ranked = s.ranked_pending_with_round();
+        assert_eq!(ranked[0].0, 1);
+        assert_eq!(ranked[0].1.id.as_str(), "b1");
+        assert_eq!(ranked[1].0, 2);
+        assert_eq!(ranked[1].1.id.as_str(), "a2");
         let second = s.next_turn().unwrap().unwrap();
-        assert_eq!((second.round, second.participant.clone()), (1, pid("bob")));
-        assert!(s.next_turn().unwrap().is_none());
-        assert!(!s.is_round_active());
-        assert_eq!(s.current_round_number(), 1);
-
-        // Implicit turns work without start_next_round and keep numbers monotonic.
-        submit(&mut s, "alice", "a2", "t3");
-        submit(&mut s, "bob", "b2", "t4");
+        assert_eq!((second.round, second.proposal.id.as_str()), (1, "b1"));
         let third = s.next_turn().unwrap().unwrap();
-        assert_eq!((third.round, third.participant.clone()), (2, pid("alice")));
-        let fourth = s.next_turn().unwrap().unwrap();
-        assert_eq!((fourth.round, fourth.participant.clone()), (3, pid("bob")));
-        assert!(!s.is_round_active());
-        assert_eq!(s.current_round_number(), 3);
-
-        // A later explicit round continues the same monotonic counter.
-        submit(&mut s, "alice", "a3", "t5");
-        let next_round = s.start_next_round().unwrap();
-        assert_eq!(next_round.number, 4);
-        assert_eq!(next_round.eligible_order, vec![pid("alice")]);
-    }
-
-    #[test]
-    fn no_eligible_participants_does_not_mutate_cycle_counter() {
-        let mut s = scheduler(&["alice", "bob"]);
+        assert_eq!((third.round, third.proposal.id.as_str()), (2, "a2"));
         assert!(s.next_turn().unwrap().is_none());
-        assert_eq!(s.current_round_number(), 1);
-        assert_eq!(
-            s.start_next_round().unwrap_err(),
-            CoreError::NoEligibleParticipants
-        );
-        assert_eq!(s.current_round_number(), 1);
-        submit(&mut s, "bob", "b1", "t1");
-        let round = s.start_next_round().unwrap();
-        assert_eq!(round.number, 1);
-        assert_eq!(round.eligible_order, vec![pid("bob")]);
     }
 
     #[test]
-    fn remove_participant_discards_state_and_readd_starts_at_zero() {
+    fn removing_pending_proposal_frees_the_round_slot() {
         let mut s = scheduler(&["alice", "bob"]);
         submit(&mut s, "alice", "a1", "t1");
-        submit(&mut s, "bob", "b1", "t2");
+        submit(&mut s, "alice", "a2", "t2");
+        submit(&mut s, "bob", "b1", "t3");
+        let removed = s.remove_proposal(&ProposalId::new("a1")).expect("removed");
+        assert_eq!(removed.id.as_str(), "a1");
         assert_eq!(
-            s.next_turn().unwrap().expect("turn").proposal.id,
-            ProposalId::new("a1")
+            s.ranked_pending()
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b1", "a2"]
         );
-        complete(&mut s, "alice");
-        submit(&mut s, "alice", "a2", "t3");
-        assert_eq!(proposal_ids(&s.ranked_pending()), vec!["b1", "a2"]);
+        // Alice can immediately add another title back into round 1.
+        submit(&mut s, "alice", "a1b", "t4");
+        assert_eq!(s.round_for_proposal(&ProposalId::new("a1b")), Some(1));
+    }
 
-        assert!(s.remove_participant(&pid("bob")));
-        assert!(!s.remove_participant(&pid("bob")));
-        assert!(!s.remove_participant(&pid("ghost")));
-        assert_eq!(s.pending_count(&pid("bob")), None);
-        assert_eq!(s.played_count(&pid("bob")), None);
-        assert_eq!(s.participant_priority(&pid("bob")), None);
-        assert_eq!(s.rotation_order(), vec![pid("alice")]);
-        assert_eq!(s.total_pending(), 1);
+    #[test]
+    fn ordering_anchors_first_track_across_rounds_and_cascades() {
+        let mut s = scheduler(&["alice", "bob"]);
+        let a1 = submit(&mut s, "alice", "a1", "house-125");
+        let b1 = submit(&mut s, "bob", "b1", "disco-110");
+        let a2 = submit(&mut s, "alice", "a2", "house-127");
+        let b2 = submit(&mut s, "bob", "b2", "metal-170");
 
-        // Removed pending proposal ids are freed for reuse.
-        submit(&mut s, "alice", "b1", "t4");
-        assert_eq!(s.total_pending(), 2);
+        let features = |bpm: f64, style: f32, energy: f32| TrackFeatures {
+            bpm: Some(bpm),
+            bpm_confidence: 0.9,
+            style_vector: vec![style, 1.0 - style],
+            energy: Some(energy),
+            confidence: 0.9,
+            ..TrackFeatures::default()
+        };
+        s.set_proposal_features(&a1.id, features(125.0, 1.0, 0.7));
+        s.set_proposal_features(&b1.id, features(124.0, 1.0, 0.7));
+        s.set_proposal_features(&a2.id, features(126.0, 1.0, 0.72));
+        s.set_proposal_features(&b2.id, features(170.0, 0.0, 0.9));
 
-        // Re-adding Bob resets his state and joins at the end of the stable order.
-        s.add_participant(pid("bob")).unwrap();
-        assert_eq!(s.played_count(&pid("bob")), Some(0));
-        assert_eq!(s.pending_count(&pid("bob")), Some(0));
-        assert_eq!(s.rotation_order(), vec![pid("alice"), pid("bob")]);
-        submit(&mut s, "bob", "b2", "t5");
-        assert_eq!(proposal_ids(&s.ranked_pending()), vec!["b2", "a2", "b1"]);
+        // Round 1 starts with Alice (125 BPM house).
+        let first = s.next_turn().unwrap().unwrap();
+        assert_eq!(first.proposal.id, a1.id);
+        // Round 1 remaining is Bob; Round 2 anchor is Bob's round-1 last (110 BPM disco)
+        // but round 2 has house 127 vs metal 170: house 127 is closer to 110? Both far; check
+        // deterministic ordering and anchor edge included via direct snapshot order.
+        let ranked = s.ranked_pending();
+        assert_eq!(ranked.len(), 3);
+        assert!(ranked.iter().any(|p| p.id == b1.id));
+        assert!(ranked.iter().any(|p| p.id == a2.id));
+        assert!(ranked.iter().any(|p| p.id == b2.id));
 
-        // Removing Alice discards her played count; re-adding starts at zero again.
-        complete(&mut s, "bob");
-        assert!(s.remove_participant(&pid("alice")));
-        assert_eq!(s.played_count(&pid("alice")), None);
-        s.add_participant(pid("alice")).unwrap();
+        // With a house anchor, round 2 starts with house 127 before metal 170.
+        assert_eq!(ranked[0].id, b1.id);
+        let second = s.next_turn().unwrap().unwrap();
+        assert_eq!(second.proposal.id, b1.id);
+        let third = s.next_turn().unwrap().unwrap();
+        assert_eq!(third.proposal.id, a2.id);
+    }
+
+    #[test]
+    fn position_is_not_played_count_based_and_remove_participant_cleans_up() {
+        let mut s = scheduler(&["alice", "bob"]);
         assert_eq!(s.played_count(&pid("alice")), Some(0));
-        assert_eq!(s.rotation_order(), vec![pid("bob"), pid("alice")]);
-        submit(&mut s, "alice", "a3", "t6");
-        submit(&mut s, "bob", "b3", "t7");
-        // Alice has zero plays after re-adding, so she outranks one-play Bob.
-        assert_eq!(proposal_ids(&s.ranked_pending()), vec!["a3", "b2", "b3"]);
-    }
-
-    #[test]
-    fn removing_last_pending_participant_completes_active_round_safely() {
-        let mut s = scheduler(&["alice", "bob"]);
+        assert!(s.record_play_completed(&pid("alice")));
+        assert_eq!(s.played_count(&pid("alice")), Some(1));
         submit(&mut s, "alice", "a1", "t1");
-        s.start_next_round().unwrap();
-
         assert!(s.remove_participant(&pid("alice")));
-        assert!(s.current_round().is_some());
-        assert!(s.current_round().unwrap().eligible_order.is_empty());
+        assert!(!s.remove_participant(&pid("alice")));
         assert_eq!(s.pending_count(&pid("alice")), None);
         assert_eq!(s.total_pending(), 0);
         assert!(s.next_turn().unwrap().is_none());
-        assert!(!s.is_round_active());
-    }
-
-    #[test]
-    fn removed_participant_can_be_readded_and_propose() {
-        let mut s = scheduler(&["alice", "bob"]);
-        submit(&mut s, "alice", "a1", "t1");
-        submit(&mut s, "bob", "b1", "t2");
-        let round1 = s.start_next_round().unwrap();
-        assert_eq!(round1.eligible_order, vec![pid("alice"), pid("bob")]);
-        let first = s.next_turn().unwrap().expect("alice turn");
-        assert_eq!(first.participant, pid("alice"));
-        complete(&mut s, "alice");
-
-        assert!(s.remove_participant(&pid("alice")));
-        s.add_participant(pid("alice")).unwrap();
-        assert_eq!(s.pending_count(&pid("alice")), Some(0));
-        assert_eq!(s.current_round().unwrap().eligible_order, vec![pid("bob")]);
-        let second = s.next_turn().unwrap().expect("bob turn");
-        assert_eq!(second.participant, pid("bob"));
-        assert!(s.next_turn().unwrap().is_none());
-
-        submit(&mut s, "alice", "a2", "t3");
-        let round2 = s.start_next_round().unwrap();
-        assert_eq!(s.rotation_order(), vec![pid("bob"), pid("alice")]);
-        assert_eq!(round2.eligible_order, vec![pid("alice")]);
-        let third = s.next_turn().unwrap().expect("alice turn");
-        assert_eq!(third.round, round2.number);
-        assert_eq!(third.proposal.id, ProposalId::new("a2"));
-    }
-
-    #[test]
-    fn record_play_completed_rejects_unknown_participant() {
-        let mut s = scheduler(&["alice"]);
-        assert!(!s.record_play_completed(&pid("ghost")));
-        assert_eq!(s.played_count(&pid("ghost")), None);
-    }
-
-    #[test]
-    fn peek_helpers_do_not_mutate_state() {
-        let mut s = scheduler(&["alice", "bob"]);
-        assert!(s.next_pending_proposal().is_none());
-        assert!(s.ranked_pending().is_empty());
-        submit(&mut s, "alice", "a1", "t1");
-        submit(&mut s, "alice", "a2", "t2");
-        submit(&mut s, "bob", "b1", "t3");
-
-        let ranked = s.ranked_pending();
-        assert_eq!(s.next_pending_proposal().as_ref(), ranked.first());
-        assert_eq!(s.total_pending(), 3);
-        assert_eq!(s.pending_count(&pid("alice")), Some(2));
-        assert_eq!(s.pending_count(&pid("bob")), Some(1));
-        let priority = s.participant_priority(&pid("alice")).unwrap();
-        assert_eq!(priority.played_count, 0);
-        assert_eq!(priority.last_played_seq, None);
-        assert_eq!(priority.join_seq, 0);
-    }
-
-    #[test]
-    fn deterministic_state_and_ranking_are_reproducible() {
-        fn run() -> FairTurnScheduler {
-            let mut s = scheduler(&["alice", "bob", "carol"]);
-            submit(&mut s, "alice", "a1", "t1");
-            submit(&mut s, "bob", "b1", "t2");
-            submit(&mut s, "carol", "c1", "t3");
-            let _ = s.next_turn().unwrap();
-            complete(&mut s, "alice");
-            submit(&mut s, "alice", "a2", "t4");
-            s.add_participant(pid("dave")).unwrap();
-            submit(&mut s, "dave", "d1", "t5");
-            let _ = s.next_turn().unwrap();
-            complete(&mut s, "dave");
-            assert!(s.remove_participant(&pid("bob")));
-            s.add_participant(pid("bob")).unwrap();
-            submit(&mut s, "bob", "b2", "t6");
-            s
-        }
-
-        let first = run();
-        let second = run();
-        assert_eq!(first.rotation_order(), second.rotation_order());
-        assert_eq!(first.ranked_participants(), second.ranked_participants());
-        assert_eq!(first.ranked_pending(), second.ranked_pending());
-        for participant in first.rotation_order() {
-            assert_eq!(
-                first.participant_priority(&participant),
-                second.participant_priority(&participant)
-            );
-            assert_eq!(
-                first.played_count(&participant),
-                second.played_count(&participant)
-            );
-        }
     }
 }

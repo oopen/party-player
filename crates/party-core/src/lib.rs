@@ -10,6 +10,7 @@ pub mod autodj;
 pub mod error;
 pub mod ids;
 pub mod lobby;
+pub mod ordering;
 pub mod party;
 pub mod scheduler;
 pub mod vote;
@@ -22,6 +23,7 @@ pub use autodj::{
 pub use error::CoreError;
 pub use ids::{ParticipantId, PlaybackId, ProposalId, TrackId};
 pub use lobby::{JoinOutcome, JoinPolicy, JoinRequest, Lobby, LobbyError, MAX_DISPLAY_NAME_CHARS};
+pub use ordering::{TrackFeatures, order_proposals, transition_cost};
 pub use party::{Participant, Proposal, TrackRef};
 pub use scheduler::{
     DEFAULT_MAX_PENDING_PER_PARTICIPANT, FairTurnScheduler, ParticipantPriority, Round, Turn,

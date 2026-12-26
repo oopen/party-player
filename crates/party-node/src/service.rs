@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, VecDeque};
 use party_core::{
     AuditEntry, AuditEvent, AuditLog, CoreError, FairTurnScheduler, GraceWindow, HostOverride,
     JoinOutcome, JoinPolicy, JoinRequest, Lobby, LobbyError, MAX_DISPLAY_NAME_CHARS, ParticipantId,
-    PlaybackId, Proposal, ProposalId, Round, SkipMotion, SkipVoteChoice, TrackRef, Turn, VoteError,
-    VoteOutcome,
+    PlaybackId, Proposal, ProposalId, Round, SkipMotion, SkipVoteChoice, TrackFeatures, TrackRef,
+    Turn, VoteError, VoteOutcome,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -106,7 +106,7 @@ pub struct MemberView {
 }
 
 /// Pending proposal view.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PendingProposalView {
     /// Participant who submitted the proposal.
     pub participant: ParticipantId,
@@ -124,6 +124,17 @@ pub struct PendingProposalView {
     pub source_id: String,
     /// Proposer's completed-play count at snapshot time.
     pub played_count: u64,
+    /// Sliding round assigned to this proposal (one title per participant per round).
+    pub round: u32,
+    /// Estimated BPM when analysis is available.
+    #[serde(default)]
+    pub bpm: Option<f64>,
+    /// Broad style tags when analysis is available.
+    #[serde(default)]
+    pub style_tags: Vec<String>,
+    /// Global analysis confidence `0.0..=1.0`.
+    #[serde(default)]
+    pub analysis_confidence: f32,
 }
 
 /// Currently playing track view.
@@ -186,7 +197,7 @@ pub struct SkipView {
 }
 
 /// Serializable snapshot of the party sent to the UI.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PartySnapshot {
     /// Party display name.
     pub party_name: String,
@@ -236,6 +247,7 @@ pub struct PartyService {
     next_playback_seq: u64,
     current_playback: Option<PlaybackState>,
     history: VecDeque<PlaybackHistoryEntry>,
+    track_features: BTreeMap<(String, String), TrackFeatures>,
     skip: Option<SkipMotion>,
 }
 
@@ -273,6 +285,7 @@ impl PartyService {
             next_playback_seq: 0,
             current_playback: None,
             history: VecDeque::new(),
+            track_features: BTreeMap::new(),
             skip: None,
         }
     }
@@ -519,11 +532,35 @@ impl PartyService {
             .submit_proposal(participant, proposal_id, track)?;
         self.proposal_titles
             .insert(proposal.id.clone(), trimmed_title.to_owned());
+        if let Some(features) = self.track_features.get(&(
+            proposal.track.provider.clone(),
+            proposal.track.source_id.clone(),
+        )) {
+            self.scheduler
+                .set_proposal_features(&proposal.id, features.clone());
+        }
         self.audit.record(AuditEvent::ProposalSubmitted {
             participant: participant.clone(),
             proposal: proposal.id.clone(),
         });
         Ok(proposal)
+    }
+
+    /// Updates analysis features for a media track and re-sorts affected rounds.
+    pub fn set_track_features(&mut self, provider: &str, source_id: &str, features: TrackFeatures) {
+        self.track_features.insert(
+            (provider.to_owned(), source_id.to_owned()),
+            features.clone(),
+        );
+        self.scheduler
+            .set_track_features(provider, source_id, features);
+    }
+
+    /// Returns cached analysis features for a media track.
+    #[must_use]
+    pub fn track_features(&self, provider: &str, source_id: &str) -> Option<&TrackFeatures> {
+        self.track_features
+            .get(&(provider.to_owned(), source_id.to_owned()))
     }
 
     /// Host moderation: removes a pending proposal from the queue.
@@ -845,9 +882,9 @@ impl PartyService {
 
         let pending_proposals = self
             .scheduler
-            .ranked_pending()
+            .ranked_pending_with_round()
             .into_iter()
-            .map(|proposal| {
+            .map(|(round_number, proposal)| {
                 let display_name = self
                     .display_names
                     .get(&proposal.participant)
@@ -858,6 +895,12 @@ impl PartyService {
                     .get(&proposal.id)
                     .cloned()
                     .unwrap_or_else(|| proposal.track.source_id.clone());
+                let features = self.scheduler.proposal_features(&proposal.id).or_else(|| {
+                    self.track_features.get(&(
+                        proposal.track.provider.clone(),
+                        proposal.track.source_id.clone(),
+                    ))
+                });
                 PendingProposalView {
                     played_count: self
                         .scheduler
@@ -870,19 +913,17 @@ impl PartyService {
                     submitted_seq: proposal.submitted_seq,
                     provider: proposal.track.provider.clone(),
                     source_id: proposal.track.source_id.clone(),
+                    round: round_number,
+                    bpm: features.and_then(|features| features.bpm),
+                    style_tags: features
+                        .map(|features| features.style_tags.clone())
+                        .unwrap_or_default(),
+                    analysis_confidence: features.map_or(0.0, |features| features.confidence),
                 }
             })
             .collect();
 
-        let ranked_participants = self.scheduler.ranked_participants();
-        let current_round = if ranked_participants.is_empty() {
-            self.scheduler.current_round().cloned()
-        } else {
-            Some(Round {
-                number: self.scheduler.current_round_number(),
-                eligible_order: ranked_participants,
-            })
-        };
+        let current_round = self.scheduler.current_round().cloned();
         let current_playback = self.current_playback.as_ref().map(|playback| PlaybackView {
             playback_id: playback.playback_id.clone(),
             round: playback.round,
@@ -1039,7 +1080,7 @@ mod tests {
             .iter()
             .map(|proposal| proposal.title.as_str())
             .collect();
-        assert_eq!(titles, vec!["Track A1", "Track A2", "Track B1"]);
+        assert_eq!(titles, vec!["Track A1", "Track B1", "Track A2"]);
         assert!(snapshot.pending_proposals.iter().all(|proposal| {
             proposal.provider == "manual"
                 && proposal.played_count == 0
@@ -1116,7 +1157,7 @@ mod tests {
         );
         assert_eq!(
             snapshot.current_round.expect("live round").eligible_order,
-            vec![ids[1].clone(), ids[0].clone()]
+            vec![ids[0].clone(), ids[1].clone()]
         );
 
         let second = service.next_turn().expect("turn").expect("second turn");
@@ -1321,12 +1362,12 @@ mod tests {
         let alice = service.request_join("Alice").expect("join").participant;
         let bob = service.request_join("Bob").expect("join").participant;
         service
-            .submit_external_proposal(&bob, "Second", "soundcloud", "12345")
-            .expect("proposal");
-        service
             .submit_external_proposal(&alice, "First", "youtube", "video-a")
             .expect("proposal");
-        // Alice joined before Bob, so her later submission still ranks first at equal plays.
+        service
+            .submit_external_proposal(&bob, "Second", "soundcloud", "12345")
+            .expect("proposal");
+        // Submission order defines the FIFO order inside round 1 without analysis features.
         assert_eq!(
             service
                 .peek_next_turn()
@@ -1459,10 +1500,9 @@ mod tests {
             service
                 .peek_next_turn()
                 .map(|proposal| proposal.track.source_id),
-            Some("A2".to_owned())
+            Some("B1".to_owned())
         );
         assert!(service.mark_playback_completed(&first_playback).unwrap());
-        // Bob has 0 plays and now jumps ahead of one-play Alice's remaining A2.
         assert_eq!(
             service
                 .peek_next_turn()
@@ -1474,7 +1514,7 @@ mod tests {
             .auto_advance()
             .expect("advance")
             .expect("second turn");
-        assert_eq!((second.round, second.participant.clone()), (2, bob.clone()));
+        assert_eq!((second.round, second.participant.clone()), (1, bob.clone()));
         assert_eq!(second.proposal.track.source_id, "B1");
         let second_playback = service
             .snapshot()
@@ -1489,7 +1529,7 @@ mod tests {
             .auto_advance()
             .expect("advance")
             .expect("third turn");
-        assert_eq!((third.round, third.participant.clone()), (3, alice.clone()));
+        assert_eq!((third.round, third.participant.clone()), (2, alice.clone()));
         assert_eq!(third.proposal.track.source_id, "A2");
         let third_playback = service
             .snapshot()
@@ -1504,7 +1544,7 @@ mod tests {
             .auto_advance()
             .expect("advance")
             .expect("fourth turn");
-        assert_eq!((fourth.round, fourth.participant.clone()), (4, bob.clone()));
+        assert_eq!((fourth.round, fourth.participant.clone()), (2, bob.clone()));
         assert_eq!(fourth.proposal.track.source_id, "B2");
         let fourth_playback = service
             .snapshot()
@@ -1670,7 +1710,7 @@ mod tests {
             .iter()
             .map(|proposal| proposal.title.as_str())
             .collect();
-        assert_eq!(titles, vec!["A1", "A2", "C1"]);
+        assert_eq!(titles, vec!["A1", "C1", "A2"]);
         assert!(snapshot.audit.iter().any(|entry| matches!(
             &entry.event,
             AuditEvent::HostOverride {
@@ -1720,8 +1760,8 @@ mod tests {
             turns,
             vec![
                 (1, alice.clone(), "A1".to_owned()),
-                (2, carol.clone(), "C1".to_owned()),
-                (3, alice.clone(), "A2".to_owned()),
+                (1, carol.clone(), "C1".to_owned()),
+                (2, alice.clone(), "A2".to_owned()),
             ]
         );
         assert!(turns.iter().all(|(_, participant, _)| participant != &bob));
@@ -1774,10 +1814,9 @@ mod tests {
             ServiceError::NotApproved(participant) if participant == alice
         ));
 
-        // The remaining participant still gets the next turn; cycle numbers stay monotonic.
+        // The remaining participant still gets the next turn in the sliding round.
         let next = service.auto_advance().expect("advance").expect("next turn");
-        assert!(next.round > first_round);
-        assert_eq!(next.round, 2);
+        assert_eq!(next.round, first_round);
         assert_eq!(next.participant, bob);
         assert_eq!(next.proposal.track.source_id, "B");
     }
@@ -1956,7 +1995,7 @@ mod tests {
         );
         assert_eq!(
             snapshot.current_round.expect("live round").eligible_order,
-            vec![host.clone(), alice.clone()]
+            vec![alice.clone(), host.clone()]
         );
         let host_member = snapshot
             .members
@@ -1977,7 +2016,7 @@ mod tests {
 
         let host_turn = service.auto_advance().expect("advance").expect("host turn");
         assert_eq!(host_turn.participant, host);
-        assert_eq!(host_turn.round, 2);
+        assert_eq!(host_turn.round, 1);
         assert_eq!(host_turn.proposal.track.source_id, "Host Track");
         let host_playback = service
             .snapshot()
@@ -2005,7 +2044,7 @@ mod tests {
             .expect("advance")
             .expect("alice turn");
         assert_eq!(alice_turn.participant, alice);
-        assert_eq!(alice_turn.round, 3);
+        assert_eq!(alice_turn.round, 2);
         assert_eq!(alice_turn.proposal.track.source_id, "A2");
     }
 
@@ -2167,14 +2206,14 @@ mod tests {
 
         let snapshot = service.snapshot();
         assert_eq!(snapshot.current_playback, None);
-        // The skipped track did not count, so Alice's remaining A2 still leads Bob's B1.
+        // Skipping consumed Alice's round-1 slot, so Bob's round-1 title is next.
         assert_eq!(
             snapshot
                 .pending_proposals
                 .iter()
                 .map(|proposal| proposal.title.as_str())
                 .collect::<Vec<_>>(),
-            vec!["A2", "B1"]
+            vec!["B1", "A2"]
         );
         assert_eq!(
             snapshot
@@ -2197,7 +2236,8 @@ mod tests {
             .auto_advance()
             .expect("advance")
             .expect("second turn");
-        assert_eq!(second.proposal.track.source_id, "A2");
+        assert_eq!(second.proposal.track.source_id, "B1");
+        assert_eq!(second.participant, bob);
         service.host_skip_current().expect("host skip");
         assert_eq!(
             service
@@ -2210,13 +2250,13 @@ mod tests {
             0
         );
 
-        // Advancing without a completion callback also leaves Bob's count untouched.
+        // Advancing without a completion callback also leaves Alice's count untouched.
         let third = service
             .auto_advance()
             .expect("advance")
             .expect("third turn");
-        assert_eq!(third.participant, bob);
-        assert_eq!(third.proposal.track.source_id, "B1");
+        assert_eq!(third.participant, alice);
+        assert_eq!(third.proposal.track.source_id, "A2");
         assert!(service.auto_advance().expect("advance").is_none());
         let snapshot = service.snapshot();
         assert_eq!(snapshot.current_playback, None);
@@ -2243,13 +2283,13 @@ mod tests {
         let bob = service.request_join("Bob").expect("join").participant;
         let carol = service.request_join("Carol").expect("join").participant;
         service
-            .submit_external_proposal(&bob, "B1", "soundcloud", "b-src")
-            .expect("proposal");
-        service
             .submit_external_proposal(&alice, "A1", "youtube", "a1-src")
             .expect("proposal");
         service
             .submit_external_proposal(&alice, "A2", "youtube", "a2-src")
+            .expect("proposal");
+        service
+            .submit_external_proposal(&bob, "B1", "soundcloud", "b-src")
             .expect("proposal");
         service.submit_proposal(&carol, "C1").expect("proposal");
 
@@ -2260,7 +2300,7 @@ mod tests {
                 .iter()
                 .map(|proposal| proposal.title.as_str())
                 .collect::<Vec<_>>(),
-            vec!["A1", "A2", "B1", "C1"]
+            vec!["A1", "B1", "C1", "A2"]
         );
         assert_eq!(
             snapshot
@@ -2275,9 +2315,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 ("Alice", "youtube", "a1-src", 0),
-                ("Alice", "youtube", "a2-src", 0),
                 ("Bob", "soundcloud", "b-src", 0),
                 ("Carol", "manual", "C1", 0),
+                ("Alice", "youtube", "a2-src", 0),
             ]
         );
         let round = snapshot.current_round.expect("live round");
@@ -2320,14 +2360,14 @@ mod tests {
         assert_eq!(round.number, 1);
         assert_eq!(
             round.eligible_order,
-            vec![bob.clone(), carol.clone(), alice.clone()]
+            vec![alice.clone(), bob.clone(), carol.clone()]
         );
         assert_eq!(snapshot.current_playback.expect("playback").played_count, 1);
 
         let expected_turns = [
-            (2u32, bob.clone(), "b-src"),
-            (3, carol.clone(), "C1"),
-            (4, alice.clone(), "a2-src"),
+            (1u32, bob.clone(), "b-src"),
+            (1, carol.clone(), "C1"),
+            (2, alice.clone(), "a2-src"),
         ];
         for (round_number, participant, source) in expected_turns {
             let turn = service
@@ -2385,7 +2425,7 @@ mod tests {
         assert_eq!(snapshot.pending_proposals[0].title, "Bob 0");
         assert_eq!(
             snapshot.current_round.expect("live round").eligible_order,
-            vec![bob.clone(), alice.clone()]
+            vec![alice.clone(), bob.clone()]
         );
 
         let before = snapshot.pending_proposals.len();

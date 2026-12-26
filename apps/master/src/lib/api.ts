@@ -31,6 +31,18 @@ export interface PendingProposalView {
 	provider?: string;
 	source_id?: string;
 	played_count?: number;
+	round?: number;
+	bpm?: number | null;
+	style_tags?: string[];
+	analysis_confidence?: number;
+}
+
+export type AutoDjProfile = 'off' | 'smooth' | 'smart';
+
+export interface AppSettings {
+	auto_dj_profile: AutoDjProfile;
+	reccobeats_enabled: boolean;
+	allow_audio_upload: boolean;
 }
 
 export interface RoundView {
@@ -221,6 +233,11 @@ export const pingParticipant = (participant: string) =>
 	invoke<boolean>('ping_participant', { participant });
 export const hostVoteSkip = (choice: 'yes' | 'no') =>
 	invoke<PartySnapshot>('host_vote_skip', { choice });
+export const getSettings = () => invoke<AppSettings>('get_settings');
+export const setAutoDjProfile = (profile: AutoDjProfile) =>
+	invoke<AppSettings>('set_auto_dj_profile', { profile });
+export const setReccobeatsEnabled = (enabled: boolean) =>
+	invoke<AppSettings>('set_reccobeats_enabled', { enabled });
 
 // ---------------------------------------------------------------------------
 // Events

@@ -23,11 +23,22 @@ and presence across desktop, kiosk, TV and guest clients.
 >   [`rsoundcloud`](https://github.com/barthofu/rsoundcloud) (search + HLS fMP4/AAC or MP3
 >   downloads with segment progress, cooperative cancellation and cleanup); the official
 >   OAuth 2.1 + PKCE provider remains available for hosts with approved developer credentials.
-> - **Dynamic fair queue:** guests (and the Host as a normal participant with moderation
->   powers) are ranked by completed tracks played, then least-recently played; only normal
->   track completion increments the played count (skips and failures do not). Pending additions
->   are unlimited by default and the queue re-ranks on every add/remove/completion. Master
->   moderation can remove any queued track from Up next.
+> - **Sliding fair rounds & Auto-DJ ordering:** pending titles are grouped into sliding rounds
+>   with **one title per participant per round** (unlimited pending additions across rounds). A
+>   late newcomer joins the active round before already queued future rounds; host moderation frees
+>   the removed slot. Titles inside each round are ordered by BPM/style/energy compatibility with an
+>   anchored chain from the previous round's last title, cascading re-sorts when a round's last
+>   title changes. Up next renders `Round N` separators and BPM/style analysis badges.
+> - **Local analysis + ReccoBeats:** the `party-analysis` crate runs **Beat This! ONNX** (beats,
+>   downbeats, tempo, confidence) and **PANNs MobileNetV2 AudioSet ONNX** (style probabilities/tags)
+>   locally through pure-Rust `rten`, with a DSP fallback and validated `.analysis.v1` sidecars
+>   cached next to audio files. **ReccoBeats** keyless catalogue enrichment is enabled by default,
+>   cached and failure-tolerant, and can be disabled in Settings. Model downloads are
+>   SHA-256-verified; no audio is uploaded.
+> - **Auto-DJ Smart mode:** `Off / Smooth / Smart` (Smart by default). Smart cuts long intros/outros
+>   up to `min(60 s, 40 % of track duration)` on trusted downbeats, with BPM/style-aware transition
+>   planning and fallback to plain fades when analysis is unavailable or the next track is not
+>   ready. Cuts count as normal playback completion; no time-stretch is attempted.
 > - **Prefetch & progressive playback:** the next ranked track is prefetched while the current
 >   one plays, and playback can start from a growing download file before the download
 >   completes when the container supports streaming (Opus/WebM, fragmented MP4/AAC, MP3),

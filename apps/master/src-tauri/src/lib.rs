@@ -7,14 +7,17 @@
 
 mod media_controls;
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use party_analysis::{AnalysisEngine, AnalysisOptions, TrackAnalysisData};
 use party_audio::{AudioPlayer, PlaybackStatus, StreamingInput};
 use party_core::{
-    JoinPolicy, ParticipantId, PlaybackId, ProposalId, SkipVoteChoice, VoteOutcome,
+    AutoDjDirector, AutoDjProfile, AutoDjSettings, BeatGrid, CuePoint, JoinPolicy, ParticipantId,
+    PlaybackId, ProposalId, SkipVoteChoice, TrackAnalysis, TransitionDecision, VoteOutcome,
 };
 use party_media::{
     DownloadProgress, GrowingFile, InnertubeDownloadJob, InnertubeProvider, MAX_AUDIO_BYTES,
@@ -57,7 +60,45 @@ struct AppState {
     host_participant: ParticipantId,
     waveform: Arc<Mutex<WaveformState>>,
     media_controls: Arc<Mutex<Option<media_controls::MediaService>>>,
+    analysis: Arc<Mutex<AnalysisEngine>>,
+    analysis_records: Arc<Mutex<HashMap<String, TrackAnalysisData>>>,
+    analysis_meta_attempted: Arc<Mutex<HashSet<String>>>,
+    analysis_local_done: Arc<Mutex<HashSet<String>>>,
+    analysis_inflight: Arc<Mutex<HashSet<String>>>,
+    settings: Arc<Mutex<AppSettings>>,
+    settings_path: Arc<OnceLock<PathBuf>>,
+    planned_mixes: Arc<Mutex<HashMap<String, PlannedMix>>>,
+    pending_intro_cuts: Arc<Mutex<HashMap<(String, String), f64>>>,
     app: Arc<OnceLock<tauri::AppHandle>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct AppSettings {
+    auto_dj_profile: AutoDjProfile,
+    reccobeats_enabled: bool,
+    allow_audio_upload: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            auto_dj_profile: AutoDjProfile::Smart,
+            reccobeats_enabled: true,
+            allow_audio_upload: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PlannedMix {
+    next_key: (String, String),
+    outgoing_start_secs: f64,
+    outgoing_end_secs: f64,
+    decision: TransitionDecision,
+}
+
+fn track_key(provider: &str, source_id: &str) -> String {
+    format!("{provider}:{source_id}")
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -101,6 +142,7 @@ struct ControllerState {
     busy: bool,
     handled_playback_id: Option<String>,
     active_playback_id: Option<String>,
+    next_start_after: Option<Instant>,
 }
 
 #[derive(Debug, Default)]
@@ -262,6 +304,17 @@ impl AppState {
             host_participant,
             waveform: Arc::new(Mutex::new(WaveformState::default())),
             media_controls: Arc::new(Mutex::new(None)),
+            analysis: Arc::new(Mutex::new(AnalysisEngine::new(AnalysisOptions::new(
+                std::env::temp_dir().join("party-player-models"),
+            )))),
+            analysis_records: Arc::new(Mutex::new(HashMap::new())),
+            analysis_meta_attempted: Arc::new(Mutex::new(HashSet::new())),
+            analysis_local_done: Arc::new(Mutex::new(HashSet::new())),
+            analysis_inflight: Arc::new(Mutex::new(HashSet::new())),
+            settings: Arc::new(Mutex::new(AppSettings::default())),
+            settings_path: Arc::new(OnceLock::new()),
+            planned_mixes: Arc::new(Mutex::new(HashMap::new())),
+            pending_intro_cuts: Arc::new(Mutex::new(HashMap::new())),
             app: Arc::new(OnceLock::new()),
         }
     }
@@ -1141,17 +1194,31 @@ fn cached_file_usable(path: &std::path::Path) -> bool {
 }
 
 fn cached_audio_usable(state: &AppState, provider: &str, source_id: &str) -> bool {
+    cached_audio_path(state, provider, source_id).is_some()
+}
+
+fn cached_audio_path(state: &AppState, provider: &str, source_id: &str) -> Option<PathBuf> {
     let cache_dir = audio_cache_dir(state);
     match provider {
-        "youtube" => normalize_video_id(source_id).is_ok_and(|video_id| {
-            cached_file_usable(&cache_dir.join(format!("{video_id}.webm")))
-                || cached_file_usable(&cache_dir.join(format!("{video_id}.m4a")))
+        "youtube" => normalize_video_id(source_id).ok().and_then(|video_id| {
+            let webm = cache_dir.join(format!("{video_id}.webm"));
+            if cached_file_usable(&webm) {
+                return Some(webm);
+            }
+            let m4a = cache_dir.join(format!("{video_id}.m4a"));
+            cached_file_usable(&m4a).then_some(m4a)
         }),
-        "soundcloud" => party_media::soundcloud_anon::parse_source_id(source_id).is_ok_and(|id| {
-            cached_file_usable(&cache_dir.join(format!("soundcloud-{id}.m4a")))
-                || cached_file_usable(&cache_dir.join(format!("soundcloud-{id}.mp3")))
-        }),
-        _ => false,
+        "soundcloud" => party_media::soundcloud_anon::parse_source_id(source_id)
+            .ok()
+            .and_then(|id| {
+                let m4a = cache_dir.join(format!("soundcloud-{id}.m4a"));
+                if cached_file_usable(&m4a) {
+                    return Some(m4a);
+                }
+                let mp3 = cache_dir.join(format!("soundcloud-{id}.mp3"));
+                cached_file_usable(&mp3).then_some(mp3)
+            }),
+        _ => None,
     }
 }
 
@@ -1414,6 +1481,7 @@ async fn try_play_stream(
 async fn play_complete_file(
     state: &AppState,
     path: PathBuf,
+    start_secs: f64,
     duration_hint: Option<f64>,
     playback_id: &str,
     cancel: &Arc<AtomicBool>,
@@ -1427,7 +1495,11 @@ async fn play_complete_file(
     let audio = state.audio.clone();
     let play_path = path.clone();
     let play_result = tauri::async_runtime::spawn_blocking(move || {
-        audio.play_file_with_fades_and_duration(&play_path, 1.5, 2.0, duration_hint)
+        if start_secs > 0.25 {
+            audio.play_file_with_fades_duration_from(&play_path, start_secs, 0.5, 2.0, duration_hint)
+        } else {
+            audio.play_file_with_fades_and_duration(&play_path, 1.5, 2.0, duration_hint)
+        }
     })
     .await
     .map_err(|error| format!("playback task failed: {error}"))?;
@@ -1604,6 +1676,12 @@ async fn fetch_and_play(
     let provider_name = playback.provider.clone();
     let source_id = playback.source_id.clone();
     let playback_id = playback.playback_id.as_str().to_owned();
+    let start_secs = state
+        .pending_intro_cuts
+        .lock()
+        .ok()
+        .and_then(|cuts| cuts.get(&(provider_name.clone(), source_id.clone())).copied())
+        .unwrap_or(0.0);
     let prefetch_key = (provider_name.clone(), source_id.clone());
     loop {
         if cancel.load(Ordering::SeqCst)
@@ -1647,7 +1725,15 @@ async fn fetch_and_play(
             path,
             duration_hint,
         }) => {
-            return play_complete_file(state, path, duration_hint, &playback_id, &cancel).await;
+            return play_complete_file(
+                state,
+                path,
+                start_secs,
+                duration_hint,
+                &playback_id,
+                &cancel,
+            )
+            .await;
         }
         Ok(PreparedAudio::Streaming(job)) => {
             let growing = job.growing().clone();
@@ -1756,7 +1842,15 @@ async fn fetch_and_play(
         Err(ResolveFailure::Cancelled) => return Ok(PlayOutcome::Aborted),
         Err(ResolveFailure::Failed(error)) => return Err(error),
     };
-    play_complete_file(state, path, duration_hint, &playback_id, &cancel).await
+    play_complete_file(
+        state,
+        path,
+        start_secs,
+        duration_hint,
+        &playback_id,
+        &cancel,
+    )
+    .await
 }
 
 fn advance_party_locked(state: &AppState) -> Result<PartySnapshot, String> {
@@ -1951,6 +2045,314 @@ async fn prefetch_loop(state: AppState) {
     }
 }
 
+fn apply_analysis_features(
+    state: &AppState,
+    provider: &str,
+    source_id: &str,
+    data: &TrackAnalysisData,
+) {
+    let features = data.to_track_features();
+    if !features.has_signal() {
+        return;
+    }
+    let snapshot = {
+        let Ok(mut party) = state.party.lock() else {
+            return;
+        };
+        party.set_track_features(provider, source_id, features);
+        party.snapshot()
+    };
+    state.publish_snapshot(&snapshot);
+}
+
+fn store_analysis_record(state: &AppState, key: &str, data: &TrackAnalysisData) {
+    if let Ok(mut records) = state.analysis_records.lock() {
+        records.insert(key.to_owned(), data.clone());
+    }
+}
+
+async fn analysis_loop(state: AppState) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if !runtime_active(&state) {
+            continue;
+        }
+        let Ok(snapshot) = current_party_snapshot(&state) else {
+            continue;
+        };
+        let mut candidates: Vec<(String, String, String)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        if let Some(current) = &snapshot.current_playback {
+            let key = track_key(&current.provider, &current.source_id);
+            if seen.insert(key.clone()) {
+                candidates.push((current.provider.clone(), current.source_id.clone(), current.title.clone()));
+            }
+        }
+        for proposal in &snapshot.pending_proposals {
+            let provider = proposal.provider.clone();
+            let source_id = proposal.source_id.clone();
+            let key = track_key(&provider, &source_id);
+            if seen.insert(key) {
+                candidates.push((provider, source_id, proposal.title.clone()));
+            }
+        }
+
+        let mut worked = false;
+        for (provider, source_id, title) in candidates {
+            let key = track_key(&provider, &source_id);
+            let has_local = state
+                .analysis_local_done
+                .lock()
+                .map(|done| done.contains(&key))
+                .unwrap_or(false);
+            let cached = cached_audio_path(&state, &provider, &source_id);
+            if let Some(path) = cached.filter(|_| !has_local) {
+                let inserted = state
+                    .analysis_inflight
+                    .lock()
+                    .map(|mut inflight| inflight.insert(key.clone()))
+                    .unwrap_or(false);
+                if !inserted {
+                    continue;
+                }
+                let task_state = state.clone();
+                let task_title = title.clone();
+                let result = tauri::async_runtime::spawn_blocking(move || {
+                    let mut engine = task_state
+                        .analysis
+                        .lock()
+                        .map_err(|_| "analysis engine lock poisoned".to_owned())?;
+                    engine.analyze_file(&path, &task_title, None)
+                })
+                .await;
+                if let Ok(mut inflight) = state.analysis_inflight.lock() {
+                    inflight.remove(&key);
+                }
+                match result {
+                    Ok(Ok(data)) => {
+                        if let Ok(mut done) = state.analysis_local_done.lock() {
+                            done.insert(key.clone());
+                        }
+                        if let Ok(mut attempted) = state.analysis_meta_attempted.lock() {
+                            attempted.insert(key.clone());
+                        }
+                        store_analysis_record(&state, &key, &data);
+                        apply_analysis_features(&state, &provider, &source_id, &data);
+                    }
+                    Ok(Err(error)) => {
+                        eprintln!("local analysis failed for {key}: {error}");
+                        if let Ok(mut done) = state.analysis_local_done.lock() {
+                            done.insert(key.clone());
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("analysis task failed for {key}: {error}");
+                    }
+                }
+                worked = true;
+                break;
+            }
+
+            let attempted = state
+                .analysis_meta_attempted
+                .lock()
+                .map(|attempted| attempted.contains(&key))
+                .unwrap_or(true);
+            if attempted {
+                continue;
+            }
+            if let Ok(mut attempted) = state.analysis_meta_attempted.lock()
+                && !attempted.insert(key.clone())
+            {
+                continue;
+            }
+            let task_state = state.clone();
+            let task_title = title.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                let mut engine = task_state
+                    .analysis
+                    .lock()
+                    .map_err(|_| "analysis engine lock poisoned".to_owned())?;
+                Ok::<TrackAnalysisData, String>(engine.metadata_only(&task_title, None))
+            })
+            .await;
+            if let Ok(Ok(data)) = result
+                && data.source != "none"
+            {
+                store_analysis_record(&state, &key, &data);
+                apply_analysis_features(&state, &provider, &source_id, &data);
+            }
+            worked = true;
+            break;
+        }
+        if !worked {
+            continue;
+        }
+    }
+}
+
+fn analysis_record_to_track(record: &TrackAnalysisData) -> TrackAnalysis {
+    let grid = match (record.bpm, record.beats.is_empty()) {
+        (Some(bpm), false) if bpm.is_finite() && bpm > 0.0 => Some(BeatGrid {
+            bpm,
+            beats: record.beats.iter().map(|value| f64::from(*value)).collect(),
+            downbeats: record
+                .downbeats
+                .iter()
+                .map(|value| f64::from(*value))
+                .collect(),
+            confidence: f64::from(record.bpm_confidence.clamp(0.0, 1.0)),
+        }),
+        _ => None,
+    };
+    let intro_cue = record
+        .intro_cue_secs
+        .filter(|secs| secs.is_finite() && *secs > 0.0)
+        .map(|time_secs| CuePoint {
+            time_secs,
+            confidence: if record.downbeats.len() >= 2 { 0.9 } else { 0.4 },
+        });
+    TrackAnalysis {
+        duration_secs: record.duration_secs,
+        grid,
+        intro_cue,
+        intro_energy: record.energy.unwrap_or(0.5),
+        outro_energy: record.energy.unwrap_or(0.5),
+        low_band_energy: record.low_band_energy,
+    }
+}
+
+fn ensure_auto_dj_plan(state: &AppState, playback: &PlaybackView, snapshot: &PartySnapshot) {
+    let settings = state
+        .settings
+        .lock()
+        .map(|settings| settings.clone())
+        .unwrap_or_default();
+    if settings.auto_dj_profile != AutoDjProfile::Smart {
+        return;
+    }
+    let Some(next) = snapshot.pending_proposals.first() else {
+        return;
+    };
+    let next_key = (next.provider.clone(), next.source_id.clone());
+    if cached_audio_path(state, &next.provider, &next.source_id).is_none() {
+        return;
+    }
+    let current_key = track_key(&playback.provider, &playback.source_id);
+    let next_record_key = track_key(&next.provider, &next.source_id);
+    let (current_record, next_record) = {
+        let Ok(records) = state.analysis_records.lock() else {
+            return;
+        };
+        let Some(current) = records.get(&current_key).cloned() else {
+            return;
+        };
+        let Some(next_record) = records.get(&next_record_key).cloned() else {
+            return;
+        };
+        (current, next_record)
+    };
+    let outgoing = analysis_record_to_track(&current_record);
+    let incoming = analysis_record_to_track(&next_record);
+    if outgoing.duration_secs <= 1.0 || incoming.duration_secs <= 1.0 {
+        return;
+    }
+    let auto_settings = AutoDjSettings {
+        profile: AutoDjProfile::Smart,
+        intro_cut_enabled: true,
+        ..AutoDjSettings::default()
+    };
+    let decision = AutoDjDirector::plan(&outgoing, &incoming, &auto_settings);
+    let intro_cut = decision.incoming_start_secs > 0.25;
+    let early_outro = decision.outgoing_end_secs + 0.5 < outgoing.duration_secs;
+    if !intro_cut && !early_outro {
+        return;
+    }
+    if let Ok(mut cuts) = state.pending_intro_cuts.lock() {
+        if intro_cut {
+            cuts.insert(next_key.clone(), decision.incoming_start_secs);
+        } else {
+            cuts.remove(&next_key);
+        }
+    }
+    let plan = PlannedMix {
+        next_key,
+        outgoing_start_secs: decision.outgoing_start_secs,
+        outgoing_end_secs: decision.outgoing_end_secs,
+        decision,
+    };
+    if let Ok(mut mixes) = state.planned_mixes.lock() {
+        mixes.insert(playback.playback_id.to_string(), plan);
+    }
+}
+
+fn maybe_apply_auto_dj_cut(
+    state: &AppState,
+    playback: &PlaybackView,
+    snapshot: &PartySnapshot,
+    position_secs: Option<f64>,
+) -> bool {
+    let settings = state
+        .settings
+        .lock()
+        .map(|settings| settings.clone())
+        .unwrap_or_default();
+    if settings.auto_dj_profile != AutoDjProfile::Smart {
+        return false;
+    }
+    let plan = state
+        .planned_mixes
+        .lock()
+        .ok()
+        .and_then(|mixes| mixes.get(playback.playback_id.as_str()).cloned());
+    let Some(plan) = plan else {
+        ensure_auto_dj_plan(state, playback, snapshot);
+        return false;
+    };
+    let still_same_next = snapshot
+        .pending_proposals
+        .first()
+        .is_some_and(|next| (next.provider.as_str(), next.source_id.as_str()) == (plan.next_key.0.as_str(), plan.next_key.1.as_str()));
+    if !still_same_next {
+        if let Ok(mut mixes) = state.planned_mixes.lock() {
+            mixes.remove(playback.playback_id.as_str());
+        }
+        return false;
+    }
+    if cached_audio_path(state, &plan.next_key.0, &plan.next_key.1).is_none() {
+        return false;
+    }
+    let Some(position) = position_secs else {
+        return false;
+    };
+    let duration = state
+        .analysis_records
+        .lock()
+        .ok()
+        .and_then(|records| {
+            records
+                .get(&track_key(&playback.provider, &playback.source_id))
+                .map(|record| record.duration_secs)
+        })
+        .unwrap_or(0.0);
+    let early_outro = duration > 1.0 && plan.outgoing_end_secs + 0.5 < duration;
+    if !early_outro {
+        return false;
+    }
+    if position + 0.05 < plan.outgoing_start_secs {
+        return false;
+    }
+    if let Ok(mut mixes) = state.planned_mixes.lock() {
+        mixes.remove(playback.playback_id.as_str());
+    }
+    let _ = plan.decision;
+    if complete_and_advance_party(state, playback.playback_id.as_str()).is_ok() {
+        state.audio.stop_with_fade(0.6);
+        return true;
+    }
+    false
+}
+
 async fn controller_tick(state: AppState) {
     if !runtime_active(&state) {
         return;
@@ -1962,6 +2364,12 @@ async fn controller_tick(state: AppState) {
 
     let step = {
         let mut controller = state.controller.lock().await;
+        if let Some(until) = controller.next_start_after {
+            if Instant::now() < until {
+                return;
+            }
+            controller.next_start_after = None;
+        }
         if controller.busy {
             return;
         }
@@ -2007,6 +2415,13 @@ async fn controller_tick(state: AppState) {
 
         if controller.active_playback_id.as_deref() == Some(playback.playback_id.as_str()) {
             if audio.playing || audio.paused {
+                if maybe_apply_auto_dj_cut(&state, &playback, &snapshot, audio.position_secs) {
+                    controller.active_playback_id = None;
+                    controller.handled_playback_id = None;
+                    controller.busy = false;
+                    controller.next_start_after =
+                        Some(Instant::now() + Duration::from_millis(550));
+                }
                 return;
             }
             // The active track finished on its own: count it as played, then advance.
@@ -2456,6 +2871,81 @@ fn get_app_info() -> AppInfoDto {
     }
 }
 
+#[tauri::command]
+fn get_settings(state: State<'_, AppState>) -> AppSettings {
+    state
+        .settings
+        .lock()
+        .map(|settings| settings.clone())
+        .unwrap_or_default()
+}
+
+fn persist_settings(state: &AppState) {
+    let Some(path) = state.settings_path.get() else {
+        return;
+    };
+    let Ok(settings) = state.settings.lock().map(|settings| settings.clone()) else {
+        return;
+    };
+    if let Ok(text) = serde_json::to_string_pretty(&settings) {
+        let _ = fs::write(path, text);
+    }
+}
+
+#[tauri::command]
+fn set_auto_dj_profile(
+    state: State<'_, AppState>,
+    profile: String,
+) -> Result<AppSettings, String> {
+    let parsed = match profile.trim().to_ascii_lowercase().as_str() {
+        "off" => AutoDjProfile::Off,
+        "smooth" => AutoDjProfile::Smooth,
+        "smart" => AutoDjProfile::Smart,
+        _ => return Err("invalid Auto-DJ profile".to_owned()),
+    };
+    let updated = {
+        let mut settings = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock is poisoned".to_owned())?;
+        settings.auto_dj_profile = parsed;
+        settings.clone()
+    };
+    if parsed != AutoDjProfile::Smart {
+        if let Ok(mut mixes) = state.planned_mixes.lock() {
+            mixes.clear();
+        }
+        if let Ok(mut cuts) = state.pending_intro_cuts.lock() {
+            cuts.clear();
+        }
+    }
+    persist_settings(&state);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn set_reccobeats_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<AppSettings, String> {
+    let updated = {
+        let mut settings = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock is poisoned".to_owned())?;
+        settings.reccobeats_enabled = enabled;
+        settings.clone()
+    };
+    if let Ok(mut engine) = state.analysis.lock() {
+        engine.set_reccobeats_enabled(enabled);
+    }
+    if enabled && let Ok(mut attempted) = state.analysis_meta_attempted.lock() {
+        attempted.clear();
+    }
+    persist_settings(&state);
+    Ok(updated)
+}
+
 fn compile_target() -> &'static str {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
@@ -2488,6 +2978,22 @@ pub fn run() {
                 eprintln!("removed {cleaned} orphaned partial download(s) from cache");
             }
             prune_audio_cache(&cache_dir, MAX_AUDIO_CACHE_BYTES);
+            let models_dir = cache_root.join("models");
+            if let Ok(mut engine) = state.analysis.lock() {
+                engine.set_models_dir(models_dir);
+            }
+            let settings_path = cache_root.join("settings.json");
+            if let Ok(text) = fs::read_to_string(&settings_path)
+                && let Ok(loaded) = serde_json::from_str::<AppSettings>(&text)
+            {
+                if let Ok(mut settings) = state.settings.lock() {
+                    *settings = loaded.clone();
+                }
+                if let Ok(mut engine) = state.analysis.lock() {
+                    engine.set_reccobeats_enabled(loaded.reccobeats_enabled);
+                }
+            }
+            let _ = state.settings_path.set(settings_path);
             let _ = state.cache_dir.set(cache_dir);
             let _ = state.thumbnail_dir.set(thumbnail_dir);
 
@@ -2500,6 +3006,7 @@ pub fn run() {
             }
             tauri::async_runtime::spawn(monitor_loop(state.clone()));
             tauri::async_runtime::spawn(controller_loop(state.clone()));
+            tauri::async_runtime::spawn(analysis_loop(state.clone()));
             tauri::async_runtime::spawn(prefetch_loop(state));
             Ok(())
         })
@@ -2530,6 +3037,9 @@ pub fn run() {
             reject_join,
             open_kiosk_window,
             get_app_info,
+            get_settings,
+            set_auto_dj_profile,
+            set_reccobeats_enabled,
         ]);
 
     let app = match builder.build(tauri::generate_context!()) {

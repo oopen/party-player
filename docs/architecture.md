@@ -385,13 +385,28 @@ recorded in [ADR 0001](adr/0001-foundation-decisions.md).
   keeps its full-height artwork with responsive spacing. The Tauri window minimum is 360×480;
   safe-area insets and `viewport-fit=cover` are applied for mobile shells, and the layout has no
   horizontal overflow at 320px.
-- **Queue moderation and history**: `FairTurnScheduler` defaults to an unbounded pending queue
-  (`DEFAULT_MAX_PENDING_PER_PARTICIPANT = usize::MAX`; explicit caps remain supported by `new`).
-  `PartyService::remove_pending_proposal` removes a queued track, audits
-  `ProposalRemoved` and re-ranks without touching played counters; Tauri exposes the host-only
-  `remove_pending_proposal` command. `PartySnapshot.history` (`PlaybackHistoryEntry`) records
-  playback_id, round, participant/display name, title, provider and source_id when playback
-  starts; replay re-adds it through `host_add_track` and audio cache paths are reused.
+- **Sliding rounds, ordering & history**: `FairTurnScheduler` assigns each proposal to the
+  earliest round `>= active_round` where the participant is absent (one title per participant per
+  round, unlimited pending). Newcomers enter the active round before future rounds; host removal
+  frees the round slot. `party-core::ordering` computes transition costs from BPM/style/energy/cut
+  features and orders each round with an anchored nearest-neighbor + 2-opt path, chaining the first
+  title of a round to the last title of the previous round and cascading when that last title
+  changes. `PendingProposalView` exposes `round`, BPM, style tags and confidence. `PartyService`
+  keeps lifetime `played_count` as statistics only (no ranking influence), and
+  `remove_pending_proposal` audits `ProposalRemoved`. `PartySnapshot.history`
+  (`PlaybackHistoryEntry`) records started tracks newest-first; replay re-adds through
+  `host_add_track` and reuses cached audio/analysis.
+- **Local analysis & Auto-DJ**: `crates/party-analysis` integrates Beat This! ONNX (small model via
+  pure-Rust `rten`) for beats/downbeats/tempo/confidence and PANNs MobileNetV2 AudioSet ONNX for
+  style probabilities/tags, with pure-Rust DSP fallback (energy/brightness/bass/onset BPM),
+  SHA-256-verified model downloads and `.analysis.v1` JSON sidecars validated by file size and
+  version. A keyless ReccoBeats client (enabled by default, cached, circuit-broken, no audio upload)
+  enriches missing metadata. The Tauri analysis worker prioritizes current playback then pending
+  rounds, publishes feature updates through `PartyService::set_track_features` (triggering
+  anchored re-sorts), and feeds `AutoDjDirector`. Settings persist `Auto-DJ` mode
+  (`Off`/`Smooth`/`Smart`, Smart default) and ReccoBeats toggle. Smart mode plans intro/outro cuts
+  up to `min(60 s, 40 % duration)` on trusted downbeats, applies intro cut on complete files and
+  early outro completion with fade fallback when analysis or the next file is not ready.
 - **Seek concurrency**: `AudioPlayer` keeps a monotonic generation token. `seek` snapshots the
   active single-track metadata under a short lock, opens/seeks/prebuffers outside the lock, then
   commits only if the token and active generation still match. Streaming sources are non-seekable

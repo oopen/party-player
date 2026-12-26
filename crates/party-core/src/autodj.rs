@@ -28,16 +28,18 @@ pub const DEFAULT_MIN_GRID_CONFIDENCE: f64 = 0.70;
 /// Default minimum confidence for an intro cut cue.
 pub const DEFAULT_MIN_INTRO_CUE_CONFIDENCE: f64 = 0.80;
 /// Default maximum amount of outgoing tail that Auto-DJ may cut early (seconds).
-pub const DEFAULT_MAX_EARLY_CUT_SECS: f64 = 8.0;
+pub const DEFAULT_MAX_EARLY_CUT_SECS: f64 = 60.0;
 
 /// Lower bound of a computed crossfade duration (seconds).
 pub const MIN_CROSSFADE_SECS: f64 = 2.0;
 /// Upper bound of a computed crossfade duration (seconds).
 pub const MAX_CROSSFADE_SECS: f64 = 6.0;
 /// Maximum intro cut in seconds.
-pub const MAX_INTRO_CUT_SECS: f64 = 30.0;
+pub const MAX_INTRO_CUT_SECS: f64 = 60.0;
 /// Maximum intro cut as a fraction of the incoming track duration.
-pub const MAX_INTRO_CUT_FRACTION: f64 = 0.20;
+pub const MAX_INTRO_CUT_FRACTION: f64 = 0.40;
+/// Maximum outro cut as a fraction of the outgoing track duration.
+pub const MAX_OUTRO_CUT_FRACTION: f64 = 0.40;
 /// Minimum low-band energy (0..=1) on both tracks for a bass swap.
 pub const LOW_BAND_THRESHOLD: f64 = 0.35;
 /// Minimum outgoing outro energy (0..=1) for filter sweep and downbeat cut.
@@ -103,7 +105,7 @@ impl Default for AutoDjSettings {
     fn default() -> Self {
         Self {
             profile: AutoDjProfile::default(),
-            intro_cut_enabled: false,
+            intro_cut_enabled: true,
             crossfade_bars: DEFAULT_CROSSFADE_BARS,
             bpm_tolerance_pct: DEFAULT_BPM_TOLERANCE_PCT,
             fade_in_secs: DEFAULT_FADE_IN_SECS,
@@ -422,6 +424,12 @@ fn is_phrase_boundary(sorted_index: usize) -> bool {
     sorted_index.is_multiple_of(4)
 }
 
+fn allowed_outro_cut(resolved: &Resolved, duration_out: f64) -> f64 {
+    resolved
+        .max_early_cut
+        .min(valid_duration(duration_out) * MAX_OUTRO_CUT_FRACTION)
+}
+
 fn effective_incoming_start(incoming: &TrackAnalysis, resolved: &Resolved) -> (f64, String) {
     if !resolved.intro_cut_enabled {
         return (
@@ -510,7 +518,7 @@ fn beat_aligned_fade(
         return None;
     }
     let early_cut = duration_out - downbeat;
-    if early_cut > resolved.max_early_cut + EPSILON {
+    if early_cut > allowed_outro_cut(resolved, duration_out) + EPSILON {
         return None;
     }
 
@@ -596,7 +604,7 @@ impl CrossfadeContext {
         let downbeats = valid_downbeats(out_grid, limit);
         let (index, handoff) = *downbeats.last()?;
         let early_cut = duration_out - (handoff + crossfade_secs);
-        if early_cut < -EPSILON || early_cut > resolved.max_early_cut + EPSILON {
+        if early_cut < -EPSILON || early_cut > allowed_outro_cut(resolved, duration_out) + EPSILON {
             return None;
         }
 
@@ -752,7 +760,7 @@ fn downbeat_cut(
     let downbeats = valid_downbeats(out_grid, duration_out);
     let (index, downbeat) = *downbeats.last()?;
     let early_cut = duration_out - downbeat;
-    if downbeat <= EPSILON || early_cut > resolved.max_early_cut + EPSILON {
+    if downbeat <= EPSILON || early_cut > allowed_outro_cut(resolved, duration_out) + EPSILON {
         return None;
     }
 
@@ -1010,7 +1018,7 @@ mod tests {
     }
 
     #[test]
-    fn intro_cut_is_off_by_default_and_requires_a_trusted_quantized_cue() {
+    fn intro_cut_is_enabled_by_default_and_requires_a_trusted_quantized_cue() {
         let mut inc = track(180.0, 120.0, 0.9, 0.8, 0.5, 0.7);
         inc.intro_cue = Some(CuePoint {
             time_secs: 8.0,
@@ -1018,15 +1026,8 @@ mod tests {
         });
         // Incoming grid has downbeats every 2s, so 8.0s is quantized.
         let default = AutoDjSettings::default();
-        assert!(!default.intro_cut_enabled);
+        assert!(default.intro_cut_enabled);
         let decision = AutoDjDirector::plan(&outgoing(), &inc, &default);
-        assert_eq!(decision.incoming_start_secs, 0.0);
-
-        let enabled = AutoDjSettings {
-            intro_cut_enabled: true,
-            ..AutoDjSettings::default()
-        };
-        let decision = AutoDjDirector::plan(&outgoing(), &inc, &enabled);
         assert_eq!(decision.incoming_start_secs, 8.0);
         assert!(
             decision
@@ -1034,6 +1035,15 @@ mod tests {
                 .iter()
                 .any(|reason| reason.contains("intro cut at 8.00s"))
         );
+
+        let disabled = AutoDjSettings {
+            intro_cut_enabled: false,
+            ..AutoDjSettings::default()
+        };
+        let decision = AutoDjDirector::plan(&outgoing(), &inc, &disabled);
+        assert_eq!(decision.incoming_start_secs, 0.0);
+
+        let enabled = default;
 
         // Low confidence cue is ignored.
         inc.intro_cue = Some(CuePoint {
@@ -1051,10 +1061,10 @@ mod tests {
         let decision = AutoDjDirector::plan(&outgoing(), &inc, &enabled);
         assert_eq!(decision.incoming_start_secs, 0.0);
 
-        // Cue beyond min(30s, 20% of duration) is ignored.
+        // Cue beyond min(60s, 40% of duration) is ignored.
         let mut short = track(60.0, 120.0, 0.9, 0.8, 0.5, 0.7);
         short.intro_cue = Some(CuePoint {
-            time_secs: 20.0,
+            time_secs: 30.0,
             confidence: 0.95,
         });
         let decision = AutoDjDirector::plan(&outgoing(), &short, &enabled);

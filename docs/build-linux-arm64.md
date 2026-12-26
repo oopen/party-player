@@ -41,13 +41,13 @@ Notes:
 
 ## Produced artifacts
 
-003 + 004 responsive build (2026-12-26 15:01), copied to `dist/linux-arm64/` (git-ignored):
+005 sliding rounds + Auto-DJ build (2026-12-26 16:16), copied to `dist/linux-arm64/` (git-ignored):
 
 | Artifact | Size | Notes |
 |---|---|---|
-| `party-player-master` | 43.8 MiB (45,894,520 B) | ELF 64-bit ARM aarch64 PIE, dynamically linked |
-| `party-player-master_0.1.0_arm64.deb` | 15.9 MiB (16,630,752 B) | Debian/Ubuntu arm64 package |
-| `party-player-master-0.1.0-1.aarch64.rpm` | 15.9 MiB (16,635,474 B) | Fedora/RHEL aarch64 package |
+| `party-player-master` | 52.3 MiB (54,884,376 B) | ELF 64-bit ARM aarch64 PIE, dynamically linked (includes local ONNX runtime/models support) |
+| `party-player-master_0.1.0_arm64.deb` | 18.9 MiB (19,841,654 B) | Debian/Ubuntu arm64 package |
+| `party-player-master-0.1.0-1.aarch64.rpm` | 18.9 MiB (19,846,322 B) | Fedora/RHEL aarch64 package |
 | `SHA256SUMS` | — | Checksums for all three files |
 
 At build time the Tauri release compiled `tauri 2.13.1`, `innertube-rs 0.15.0`,
@@ -56,22 +56,21 @@ At build time the Tauri release compiled `tauri 2.13.1`, `innertube-rs 0.15.0`,
 `opentunnel 0.7.0`, `party-core`, `party-node`, `party-media`, `party-audio`, `party-server` and
 `party-tunnel` for aarch64. `party-toolchain` is no longer linked into the Master app.
 
-Current `SHA256SUMS` — 003 + 004 responsive build (2026-12-26: waveform, thumbnails everywhere,
-guest 3-tab app + presence + skip requests, TV links, session reuse, MPRIS, sticky-bottom Now
-Playing dock, Up next/History tabs, unlimited dynamic queue, host queue moderation, borderless
-Invite QR, responsive desktop + mobile Master layout):
+Current `SHA256SUMS` — 005 build (2026-12-26: sliding rounds + BPM/style anchored ordering +
+cascade, Up next round separators, local Beat This!/PANNs ONNX analysis + DSP + ReccoBeats default,
+Auto-DJ Smart cuts 60 s/40 %, plus all prior 003/004 fixes and responsive Master):
 
 ```text
-8504ffd0fb1533f072537dce32d07613f2b95e76e8303db40b7e20b591a57811  party-player-master
-c58449d1c86052ee69998de70febc519176e7f90f7c473357e54d19c4f4805cc  party-player-master_0.1.0_arm64.deb
-5118ee675d8333be52e7344ae7a17440707c850c4e98ea54b42ab8f8bca5c358  party-player-master-0.1.0-1.aarch64.rpm
+44a16fe8a86696ad72660db4c82bbd12cf7efeac5c7678020aca1460f4ecd36f  party-player-master
+a592b45e52157bf218e531f1889bc5a2c9a1830808d65499520d8a2f217a7618  party-player-master_0.1.0_arm64.deb
+1df793d6ab9988080c2461662550b68f9fcd0a50fd6e2cd01cb42720601146aa  party-player-master-0.1.0-1.aarch64.rpm
 ```
 
 ## Smoke check
 
 - `./dist/linux-arm64/party-player-master` launched on the host stayed alive with no crash:
-  it auto-started the guest server on an ephemeral `0.0.0.0:<port>` (observed `41151` in the
-  responsive-build smoke run).
+  it auto-started the guest server on an ephemeral `0.0.0.0:<port>` (observed `38371` in the
+  005 build smoke run).
   - `GET /` -> HTTP 200, `content-type: text/html; charset=utf-8`,
     `cross-origin-resource-policy: same-origin`, 127,957 B; body contains the embedded guest page
     (`join-form`, `/ws`, **Show TV screen**, full-page search, `truncateProposalTitle`,
@@ -140,15 +139,19 @@ On launch the Master app starts the party automatically without any activation s
   Public/LAN toggle (the raw URL is not displayed); **Share** exposes the runtime
   (Start/Restart/Stop with confirmations), network status, LAN + OpenTunnel TV screen links
   with QR/copy and the kiosk window.
-- **Dynamic least-played fair queue**: pending additions are unlimited per participant by
-  default. Pending tracks are re-ranked on every add, remove and completion by `played_count`
-  ascending, then least-recently completed, then stable join order and submission order. Only
-  normal track completion increments `played_count` (host skips, passed skip votes and failures
-  do not). The Host is a normal approved participant with the same fair priority and its own
-  played count, while retaining all moderation powers (including removing a pending track from
-  Up next with an audit entry) and never being kickable. An in-memory playback history
-  (newest-first, up to 50 entries) powers a History tab with one-click Replay re-adding titles
-  through the normal queue and reusing cached audio when available.
+- **Sliding fair rounds, ordering & analysis**: pending titles are grouped into sliding rounds
+  with one title per participant per round and unlimited pending additions across rounds. A late
+  participant joins the active round before future rounds; host removal frees the slot. Titles in
+  each round are ordered by BPM/style/energy/cut cost with an anchored chain from the previous
+  round's last title and cascading re-sorts; Up next shows `Round N` separators and BPM/style
+  badges. A new `party-analysis` crate runs local **Beat This! ONNX** (beats/downbeats/BPM) and
+  **PANNs MobileNetV2 AudioSet ONNX** (style probabilities/tags) via pure-Rust `rten`, with DSP
+  fallback, SHA-256-verified model downloads to app cache and `.analysis.v1` sidecars. Keyless
+  **ReccoBeats** enrichment is enabled by default, cached and circuit-broken, and toggleable in
+  Settings. The analysis worker prioritizes the current track then pending rounds. Host moderation
+  can remove pending tracks with an audit entry; lifetime `played_count` remains statistics only.
+  An in-memory playback history (newest-first, up to 50 entries) powers the History tab with
+  one-click Replay reusing cached audio/analysis.
 - **Automatic playback controller**: when the queue receives a proposal, the first turn starts
   automatically; track end, host Skip, or a passed skip vote advances to the next ranked turn
   and starts audio without manual Start round / Next turn buttons. The next ranked pending
@@ -181,6 +184,13 @@ On launch the Master app starts the party automatically without any activation s
   with a local patch in `vendor/opus-decoder` for an upstream debug shift-overflow panic.
   UI removes expensive backdrop blurs/continuous decorative animations and throttles playback
   events/polling to reduce CPU.
+- **Auto-DJ & analysis**: `Off / Smooth / Smart` (Smart default) with persisted Settings and
+  ReccoBeats toggle; Smart allows intro/outro cuts up to `min(60 s, 40 % duration)` on trusted
+  downbeats and falls back to plain fades when analysis or the next cached track is unavailable.
+  Local `party-analysis` runs Beat This! (small ONNX, MIT) + PANNs MobileNetV2 AudioSet ONNX
+  (CC BY 4.0) via pure-Rust `rten` with SHA-256 model downloads and `.analysis.v1` sidecars; DSP
+  and keyless ReccoBeats enrichment (enabled by default, cached/circuit-broken) provide graceful
+  fallback. No audio uploads and no time-stretch.
 - **Skip voting**: a guest Skip click is an automatic **Yes** vote (opens or joins the vote) and
   Keep is **No**; absence counts as keep. Passing requires a strict majority of eligible voters
   (`yes > eligible/2`), with one final vote per member and one motion per track. The host keeps
