@@ -65,6 +65,9 @@ struct LoadingState {
 #[derive(Debug, Default)]
 struct PrefetchState {
     in_flight: Option<(String, String)>,
+    failed: Vec<(String, String)>,
+    bytes: u64,
+    progress: Option<f64>,
 }
 
 #[derive(Debug, Default)]
@@ -480,6 +483,9 @@ fn start_party_sync(state: &AppState) -> Result<RuntimeStatusDto, String> {
     if let Ok(mut guard) = state.prefetch_cancel.lock() {
         *guard = None;
     }
+    if let Ok(mut prefetch) = state.prefetch.lock() {
+        prefetch.failed.clear();
+    }
     {
         let mut runtime = state
             .runtime
@@ -599,6 +605,22 @@ fn clear_loading(state: &AppState) {
     }
 }
 
+fn update_prefetch_progress(state: &AppState, progress: DownloadProgress) {
+    if let Ok(mut prefetch) = state.prefetch.lock()
+        && prefetch.in_flight.is_some()
+    {
+        prefetch.bytes = progress.bytes;
+        prefetch.progress = if progress.segments_total > 0 {
+            Some(
+                (progress.segments_completed as f64 / progress.segments_total as f64)
+                    .clamp(0.0, 1.0),
+            )
+        } else {
+            None
+        };
+    }
+}
+
 fn cancel_active_download(state: &AppState) {
     if let Ok(mut guard) = state.download_cancel.lock()
         && let Some(token) = guard.take()
@@ -696,6 +718,7 @@ fn download_soundcloud_audio(
     source_id: &str,
     cancel: Arc<AtomicBool>,
     loading_id: Option<&str>,
+    prefetch_progress: bool,
 ) -> Result<SoundCloudAnonDownload, ResolveFailure> {
     if cancel.load(Ordering::SeqCst) {
         return Err(ResolveFailure::Cancelled);
@@ -709,7 +732,9 @@ fn download_soundcloud_audio(
             if cancel.load(Ordering::SeqCst) {
                 return false;
             }
-            if let Some(target_id) = loading_id.as_deref() {
+            if prefetch_progress {
+                update_prefetch_progress(&loading_state, progress);
+            } else if let Some(target_id) = loading_id.as_deref() {
                 update_loading_progress(&loading_state, target_id, progress);
             }
             true
@@ -726,6 +751,7 @@ fn resolve_audio_path(
     source_id: &str,
     cancel: &Arc<AtomicBool>,
     loading_id: Option<&str>,
+    prefetch_progress: bool,
 ) -> Result<(PathBuf, Option<f64>), ResolveFailure> {
     if cancel.load(Ordering::SeqCst) {
         return Err(ResolveFailure::Cancelled);
@@ -735,8 +761,13 @@ fn resolve_audio_path(
             .map(|path| (path, None))
             .map_err(ResolveFailure::Failed),
         "soundcloud" => {
-            let download =
-                download_soundcloud_audio(state, source_id, Arc::clone(cancel), loading_id)?;
+            let download = download_soundcloud_audio(
+                state,
+                source_id,
+                Arc::clone(cancel),
+                loading_id,
+                prefetch_progress,
+            )?;
             Ok((download.path, download.duration_secs))
         }
         other => Err(ResolveFailure::Failed(format!(
@@ -778,6 +809,13 @@ async fn fetch_and_play(
         if !waiting_for_prefetch {
             break;
         }
+        if let Ok(prefetch) = state.prefetch.lock()
+            && let Ok(mut loading) = state.loading.lock()
+            && loading.playback_id.as_deref() == Some(playback.playback_id.as_str())
+        {
+            loading.bytes = prefetch.bytes;
+            loading.progress = prefetch.progress;
+        }
         let _ = tokio::time::timeout(Duration::from_millis(150), state.prefetch_notify.notified())
             .await;
     }
@@ -793,6 +831,7 @@ async fn fetch_and_play(
             &source_id,
             &download_cancel,
             Some(&download_id),
+            false,
         )
     })
     .await
@@ -953,29 +992,50 @@ async fn prefetch_loop(state: AppState) {
             let Ok(mut prefetch) = state.prefetch.lock() else {
                 continue;
             };
-            if prefetch.in_flight.is_some() {
+            if prefetch.in_flight.is_some() || prefetch.failed.contains(&key) {
                 continue;
             }
             prefetch.in_flight = Some(key.clone());
+            prefetch.bytes = 0;
+            prefetch.progress = None;
         }
         let token = begin_prefetch_token(&state);
         let task_state = state.clone();
         let task_provider = provider.clone();
         let task_source = source_id.clone();
         let result = tauri::async_runtime::spawn_blocking(move || {
-            resolve_audio_path(&task_state, &task_provider, &task_source, &token, None)
+            resolve_audio_path(
+                &task_state,
+                &task_provider,
+                &task_source,
+                &token,
+                None,
+                true,
+            )
         })
         .await;
-        if let Ok(Err(ResolveFailure::Failed(error))) = result {
-            eprintln!(
-                "prefetch failed (provider={}, source_id={}): {error}",
-                key.0, key.1
-            );
-        }
-        if let Ok(mut prefetch) = state.prefetch.lock()
-            && prefetch.in_flight.as_ref() == Some(&key)
-        {
-            prefetch.in_flight = None;
+        let failed = match result {
+            Ok(Err(ResolveFailure::Failed(error))) => {
+                eprintln!(
+                    "prefetch failed (provider={}, source_id={}): {error}",
+                    key.0, key.1
+                );
+                true
+            }
+            _ => false,
+        };
+        if let Ok(mut prefetch) = state.prefetch.lock() {
+            if prefetch.in_flight.as_ref() == Some(&key) {
+                prefetch.in_flight = None;
+                prefetch.bytes = 0;
+                prefetch.progress = None;
+            }
+            if failed && !prefetch.failed.contains(&key) {
+                if prefetch.failed.len() >= 32 {
+                    prefetch.failed.remove(0);
+                }
+                prefetch.failed.push(key);
+            }
         }
         state.prefetch_notify.notify_waiters();
     }

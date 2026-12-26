@@ -72,8 +72,9 @@ afe4e119eb52103e11bd3a3b826c0ccbb76486193db9ba87e962185a96607047  party-player-m
   SHA-256 `f8093d5e...c0518c3b8`) and AAC/M4A itag 140 (5,186,748 bytes); `soundcloud_anon_live`
   searched, resolved, downloaded and cached a SoundCloud HLS fMP4/AAC track
   (3,005,996 bytes, SHA-256 `cec29597...a4da42c3b`).
-- `cargo test --workspace`: **286 passed, 0 failed, 3 ignored** (offline workspace tests).
-  `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+- `cargo test --workspace`: **288 passed, 0 failed, 5 ignored** (offline workspace tests;
+  ignored tests are the live provider probes). `cargo clippy --workspace --all-targets -- -D warnings`:
+  clean.
 - Frontend: `pnpm --dir apps/master check` (0 errors, 0 warnings) and
   `pnpm --dir apps/master build` (adapter-static SPA written to `apps/master/build`).
 
@@ -93,10 +94,23 @@ On launch the Master app starts the party automatically without any activation s
   downloads are discarded if the track changed.
 - **YouTube with session downloads**: search, stream resolution, and audio download/playback
   use the in-process `innertube-rs 0.15.0` session HTTP client (the cause of the old HTTP 403
-  was downloading with a separate HTTP client). Downloads are streamed with `Range`, size-capped,
-  SHA-256 hashed, atomic, retried once with a refreshed URL on 403, trying Opus/WebM (itag 251)
-  first then AAC/M4A. Live probe downloaded both (itag 251: 5,216,064 bytes; itag 140:
-  5,186,748 bytes).
+  was downloading with a separate HTTP client). Downloads are streamed size-capped, SHA-256
+  hashed and atomic, trying Opus/WebM (itag 251) first then AAC/M4A. On HTTP 403 the downloader
+  retries the default client (3 attempts with a short backoff and fresh URL), tries the legacy
+  YouTube.js range-query/stream-header request style, then falls back across `VISIONOS`,
+  `ANDROID_VR` and `iOS` clients with their matching media User-Agent and top audio formats.
+  Failures log a bounded diagnostic with provider, source id, title, client/itag and status.
+- **Manual entries removed from guest queue**: the guest page no longer exposes an "add
+  manually" form and the server rejects any proposal without a `source_id`, so unplayable
+  `manual` items can no longer enter the party queue.
+- **SoundCloud cancellation, progress and prefetch**: HLS downloads report segment progress via
+  `download_audio_with_progress`, support cooperative cancellation (skip, stop, kick, track
+  change) with temporary `.part` cleanup, and orphaned `.part` files are removed from the cache
+  at startup. While a track plays, the oldest pending proposal is prefetched; if it becomes
+  current while prefetch is still running, playback waits for that prefetch instead of
+  downloading twice. The UI shows `Preparing… N%` (or downloaded MB) while preparing.
+- **Audio output**: rodio sinks disable the `Dropping DeviceSink` log message via
+  `.log_on_drop(false)`.
 - **Default SoundCloud without authentication**: the `SoundCloudAnonProvider` is backed by
   [`rsoundcloud`](https://github.com/barthofu/rsoundcloud) 0.2.6 (MIT, internal v2 API, public
   web client id discovered automatically). It searches tracks and downloads unencrypted HLS
