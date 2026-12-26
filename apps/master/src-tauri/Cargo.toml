@@ -24,6 +24,7 @@ party-core = { path = "../../../crates/party-core" }
 party-node = { path = "../../../crates/party-node" }
 party-media = { path = "../../../crates/party-media" }
 party-audio = { path = "../../../crates/party-audio", features = ["rodio"] }
+party-analysis = { path = "../../../crates/party-analysis" }
 party-server = { path = "../../../crates/party-server" }
 party-tunnel = { path = "../../../crates/party-tunnel" }
 

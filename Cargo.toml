@@ -5,6 +5,7 @@ members = [
     "crates/party-node",
     "crates/party-media",
     "crates/party-audio",
+    "crates/party-analysis",
     "crates/party-toolchain",
     "crates/party-server",
     "crates/party-tunnel",

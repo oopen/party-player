@@ -1457,9 +1457,45 @@ impl AudioPlayer {
         )
     }
 
+    /// Like [`Self::play_file_with_fades_and_duration`], starting at `start_secs` (used by
+    /// Auto-DJ to skip a long intro without altering the displayed total duration).
+    pub fn play_file_with_fades_duration_from(
+        &self,
+        path: &Path,
+        start_secs: f64,
+        fade_in_secs: f64,
+        fade_out_secs: f64,
+        duration_hint_secs: Option<f64>,
+    ) -> Result<(), AudioError> {
+        self.play_spec_with_fades_and_duration_from(
+            RawSourceSpec::from_path(path),
+            start_secs.max(0.0),
+            fade_in_secs,
+            fade_out_secs,
+            duration_hint_secs,
+        )
+    }
+
     fn play_spec_with_fades_and_duration(
         &self,
         spec: RawSourceSpec,
+        fade_in_secs: f64,
+        fade_out_secs: f64,
+        duration_hint_secs: Option<f64>,
+    ) -> Result<(), AudioError> {
+        self.play_spec_with_fades_and_duration_from(
+            spec,
+            0.0,
+            fade_in_secs,
+            fade_out_secs,
+            duration_hint_secs,
+        )
+    }
+
+    fn play_spec_with_fades_and_duration_from(
+        &self,
+        spec: RawSourceSpec,
+        start_secs: f64,
         fade_in_secs: f64,
         fade_out_secs: f64,
         duration_hint_secs: Option<f64>,
@@ -1469,15 +1505,34 @@ impl AudioPlayer {
 
         // Open/decode before touching the shared sink or current playback so corrupt files and
         // missing files fail with the existing error taxonomy without opening an output stream.
-        let raw = open_source_spec(&spec)?;
+        let mut raw = open_source_spec(&spec)?;
         let duration_secs = effective_duration_secs(raw.total_duration(), duration_hint_secs);
+        let start_secs = start_secs
+            .max(0.0)
+            .min((duration_secs.unwrap_or(start_secs) - 0.25).max(0.0));
+        if start_secs > 0.0 {
+            let cue = Duration::try_from_secs_f64(start_secs).map_err(|error| {
+                AudioError::decode(spec.path.as_path(), format!("invalid start cue: {error}"))
+            })?;
+            raw.try_seek(cue).map_err(|error| {
+                AudioError::decode(
+                    spec.path.as_path(),
+                    format!("cannot seek to start cue {start_secs:.3}s: {error}"),
+                )
+            })?;
+        }
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(previous) = guard.take() {
             previous.stop_immediate();
         }
         let mixer = self.shared_mixer()?;
-        let (buffered, tracker) =
-            spawn_buffered_faded_source(raw, fade_in_secs, fade_out_secs, duration_hint_secs, 0.0)?;
+        let (buffered, tracker) = spawn_buffered_faded_source(
+            raw,
+            fade_in_secs,
+            fade_out_secs,
+            duration_hint_secs,
+            start_secs,
+        )?;
         let sample_rate = buffered.sample_rate().get();
         let player = Player::connect_new(&mixer);
         player.set_volume(volume);
@@ -1489,7 +1544,7 @@ impl AudioPlayer {
             spec,
             tracker,
             sample_rate,
-            base_secs: 0.0,
+            base_secs: start_secs,
             duration_secs,
             fade_in_secs,
             fade_out_secs,
