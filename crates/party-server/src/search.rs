@@ -1,9 +1,10 @@
 //! Guest search abstraction and validation helpers.
 //!
 //! The guest server never talks to a search backend directly: the host supplies an optional
-//! [`GuestSearchProvider`] implementation (for example an adapter around `party-media`'s
-//! `InnertubeProvider`) when starting the server. Keeping the trait in this crate avoids a
-//! dependency on any concrete search client.
+//! [`GuestSearchProvider`] implementation (for example an adapter over `party-media`'s
+//! `InnertubeProvider` and `SoundCloudAnonProvider`) when starting the server. Keeping the trait
+//! in this crate avoids a dependency on any concrete search client. Each item carries its
+//! provider key so guests can queue YouTube or SoundCloud results.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,7 +21,10 @@ const MAX_PROVIDER_ERROR_CHARS: usize = 200;
 /// A single search result shown to guests.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestSearchItem {
-    /// Provider-specific identifier (for example a YouTube video id).
+    /// Media provider key (`youtube`, `soundcloud`, ...).
+    #[serde(default = "default_provider")]
+    pub provider: String,
+    /// Provider-specific identifier (for example a YouTube video id or SoundCloud track id).
     pub source_id: String,
     /// Human-readable title.
     pub title: String,
@@ -28,6 +32,10 @@ pub struct GuestSearchItem {
     pub author: Option<String>,
     /// Duration in whole seconds when known.
     pub duration_secs: Option<u64>,
+}
+
+fn default_provider() -> String {
+    "youtube".to_owned()
 }
 
 /// Host-provided search backend used by `POST /api/search`.

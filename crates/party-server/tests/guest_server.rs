@@ -209,6 +209,7 @@ fn sample_item(
     duration_secs: Option<u64>,
 ) -> GuestSearchItem {
     GuestSearchItem {
+        provider: "youtube".to_owned(),
         source_id: source_id.to_owned(),
         title: title.to_owned(),
         author: author.map(str::to_owned),
@@ -1327,6 +1328,60 @@ async fn websocket_external_proposal_queues_youtube_source() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_external_proposal_queues_soundcloud_source() {
+    let server = TestServer::start();
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut stream).await;
+    join_and_approve(&server, &mut stream, "Alice").await;
+
+    send_json(
+        &mut stream,
+        json!({
+            "type": "submit_proposal",
+            "title": "Daft Punk - Around the World",
+            "provider": "soundcloud",
+            "source_id": "254112221"
+        }),
+    )
+    .await;
+    let proposed = expect_snapshot(&mut stream).await;
+    assert_eq!(proposed.pending_proposals.len(), 1);
+    assert_eq!(
+        proposed.pending_proposals[0].title,
+        "Daft Punk - Around the World"
+    );
+
+    {
+        let mut party = server.party.lock().expect("party");
+        party.start_next_round().expect("round");
+        let turn = party.next_turn().expect("turn").expect("turn exists");
+        assert_eq!(turn.proposal.track.provider, "soundcloud");
+        assert_eq!(turn.proposal.track.source_id, "254112221");
+    }
+    server.handle().notify_state_changed();
+    let playing = expect_snapshot(&mut stream).await;
+    let playback = playing.current_playback.expect("current playback");
+    assert_eq!(playback.provider, "soundcloud");
+    assert_eq!(playback.source_id, "254112221");
+
+    // Legacy clients that omit `provider` still queue numeric SoundCloud ids correctly.
+    send_json(
+        &mut stream,
+        json!({
+            "type": "submit_proposal",
+            "title": "Daft Punk - Voyager",
+            "source_id": "254112005"
+        }),
+    )
+    .await;
+    let proposed = expect_snapshot(&mut stream).await;
+    assert_eq!(proposed.pending_proposals.len(), 1);
+    let proposal = &proposed.pending_proposals[0];
+    assert_eq!(proposal.title, "Daft Punk - Voyager");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn websocket_manual_proposal_fallback_still_works() {
     let server = TestServer::start();
     let cookie = server.create_session();
@@ -1420,6 +1475,15 @@ async fn websocket_external_proposal_validates_title_and_source_id() {
         (
             json!({ "type": "submit_proposal", "title": "Valid", "source_id": 42 }),
             "invalid message",
+        ),
+        (
+            json!({
+                "type": "submit_proposal",
+                "title": "Valid",
+                "provider": "manual",
+                "source_id": "A2VpR8HahKc"
+            }),
+            "unsupported media provider",
         ),
         (json!({ "type": "submit_proposal" }), "title is required"),
     ];

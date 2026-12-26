@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use party_audio::{AudioPlayer, PlaybackStatus};
 use party_core::{JoinPolicy, ParticipantId, VoteOutcome};
-use party_media::{InnertubeProvider, MAX_AUDIO_BYTES, SearchRequest, normalize_video_id};
+use party_media::{
+    InnertubeProvider, MAX_AUDIO_BYTES, SearchRequest, SoundCloudAnonProvider, normalize_video_id,
+};
 use party_node::{PartyService, PartySnapshot, PlaybackView};
 use party_server::{
     GuestSearchItem, GuestSearchProvider, GuestServer, GuestServerConfig, GuestServerHandle,
@@ -22,11 +24,13 @@ use serde::Serialize;
 use tauri::{Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 
 type InnertubeSlot = Arc<Mutex<Option<Arc<InnertubeProvider>>>>;
+type SoundCloudSlot = Arc<Mutex<Option<Arc<SoundCloudAnonProvider>>>>;
 
 #[derive(Clone)]
 struct AppState {
     party: Arc<Mutex<PartyService>>,
     innertube: InnertubeSlot,
+    soundcloud: SoundCloudSlot,
     audio: AudioPlayer,
     guest_server: Arc<Mutex<Option<GuestServerHandle>>>,
     tunnel: Arc<TunnelManager>,
@@ -109,6 +113,7 @@ impl AppState {
         Self {
             party: Arc::new(Mutex::new(PartyService::new("Friday Night Party"))),
             innertube: Arc::new(Mutex::new(None)),
+            soundcloud: Arc::new(Mutex::new(None)),
             audio: AudioPlayer::new(),
             guest_server: Arc::new(Mutex::new(None)),
             tunnel: Arc::new(TunnelManager::new(OpenTunnelProvider::new())),
@@ -184,27 +189,104 @@ fn runtime_active(state: &AppState) -> bool {
         .unwrap_or(false)
 }
 
-/// Bridges the guest server's search endpoint to the shared lazy `innertube-rs` client.
-/// The guest server calls this from a blocking worker thread.
-struct InnertubeGuestSearch {
-    slot: InnertubeSlot,
+/// Bridges the guest server's search endpoint to the shared lazy `innertube-rs` and
+/// `rsoundcloud` clients, interleaving results from both providers. The guest server calls this
+/// from a blocking worker thread.
+struct CompositeGuestSearch {
+    innertube: InnertubeSlot,
+    soundcloud: SoundCloudSlot,
 }
 
-impl GuestSearchProvider for InnertubeGuestSearch {
+impl GuestSearchProvider for CompositeGuestSearch {
     fn search(&self, query: &str, limit: usize) -> Result<Vec<GuestSearchItem>, String> {
-        let provider = innertube_from_slot(&self.slot)?;
-        let results = provider
-            .search_videos(SearchRequest::new(query, limit))
-            .map_err(|error| error.to_string())?;
-        Ok(results
-            .into_iter()
-            .map(|result| GuestSearchItem {
-                source_id: result.source_id,
-                title: result.title,
-                author: result.author,
-                duration_secs: result.duration_secs,
-            })
-            .collect())
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let (youtube, soundcloud) = std::thread::scope(|scope| {
+            let youtube = scope.spawn(|| {
+                let provider = innertube_from_slot(&self.innertube)?;
+                let results = provider
+                    .search_videos(SearchRequest::new(query, limit))
+                    .map_err(|error| error.to_string())?;
+                Ok::<Vec<GuestSearchItem>, String>(
+                    results
+                        .into_iter()
+                        .map(|result| GuestSearchItem {
+                            provider: "youtube".to_owned(),
+                            source_id: result.source_id,
+                            title: result.title,
+                            author: result.author,
+                            duration_secs: result.duration_secs,
+                        })
+                        .collect(),
+                )
+            });
+            let soundcloud = scope.spawn(|| {
+                let provider = soundcloud_from_slot(&self.soundcloud)?;
+                let results = provider
+                    .search(SearchRequest::new(query, limit))
+                    .map_err(|error| error.to_string())?;
+                Ok::<Vec<GuestSearchItem>, String>(
+                    results
+                        .into_iter()
+                        .map(|result| GuestSearchItem {
+                            provider: "soundcloud".to_owned(),
+                            source_id: result.source_id,
+                            title: result.title,
+                            author: result.author,
+                            duration_secs: result.duration_secs,
+                        })
+                        .collect(),
+                )
+            });
+            (
+                youtube
+                    .join()
+                    .unwrap_or_else(|_| Err("YouTube search task failed".to_owned())),
+                soundcloud
+                    .join()
+                    .unwrap_or_else(|_| Err("SoundCloud search task failed".to_owned())),
+            )
+        });
+        let mut errors = Vec::new();
+        let youtube = match youtube {
+            Ok(results) => results,
+            Err(error) => {
+                errors.push(format!("youtube: {error}"));
+                Vec::new()
+            }
+        };
+        let soundcloud = match soundcloud {
+            Ok(results) => results,
+            Err(error) => {
+                errors.push(format!("soundcloud: {error}"));
+                Vec::new()
+            }
+        };
+        if youtube.is_empty() && soundcloud.is_empty() && !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        let mut youtube = youtube.into_iter();
+        let mut soundcloud = soundcloud.into_iter();
+        let mut combined = Vec::with_capacity(limit);
+        while combined.len() < limit {
+            let mut added = false;
+            if let Some(item) = youtube.next() {
+                combined.push(item);
+                added = true;
+                if combined.len() >= limit {
+                    break;
+                }
+            }
+            if let Some(item) = soundcloud.next() {
+                combined.push(item);
+                added = true;
+            }
+            if !added {
+                break;
+            }
+        }
+        Ok(combined)
     }
 }
 
@@ -216,6 +298,18 @@ fn innertube_from_slot(slot: &InnertubeSlot) -> Result<Arc<InnertubeProvider>, S
         return Ok(Arc::clone(provider));
     }
     let provider = Arc::new(InnertubeProvider::new().map_err(|error| error.to_string())?);
+    *guard = Some(Arc::clone(&provider));
+    Ok(provider)
+}
+
+fn soundcloud_from_slot(slot: &SoundCloudSlot) -> Result<Arc<SoundCloudAnonProvider>, String> {
+    let mut guard = slot
+        .lock()
+        .map_err(|_| "soundcloud provider lock is poisoned".to_owned())?;
+    if let Some(provider) = guard.as_ref() {
+        return Ok(Arc::clone(provider));
+    }
+    let provider = Arc::new(SoundCloudAnonProvider::new().map_err(|error| error.to_string())?);
     *guard = Some(Arc::clone(&provider));
     Ok(provider)
 }
@@ -248,7 +342,7 @@ fn current_playback_id(state: &AppState) -> Option<String> {
     current_party_snapshot(state).ok().and_then(|snapshot| {
         snapshot
             .current_playback
-            .map(|playback| playback.playback_id)
+            .map(|playback| playback.playback_id.to_string())
     })
 }
 
@@ -268,8 +362,9 @@ fn ensure_guest_server(state: &AppState) -> Result<u16, String> {
     if let Some(handle) = guard.as_ref() {
         return Ok(handle.info().port);
     }
-    let search: Arc<dyn GuestSearchProvider> = Arc::new(InnertubeGuestSearch {
-        slot: Arc::clone(&state.innertube),
+    let search: Arc<dyn GuestSearchProvider> = Arc::new(CompositeGuestSearch {
+        innertube: Arc::clone(&state.innertube),
+        soundcloud: Arc::clone(&state.soundcloud),
     });
     let handle = GuestServer::start_with_search(
         Arc::clone(&state.party),
@@ -450,8 +545,33 @@ fn cached_file_usable(path: &std::path::Path) -> bool {
     std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0)
 }
 
+fn resolve_audio_path(
+    state: &AppState,
+    provider: &str,
+    source_id: &str,
+) -> Result<PathBuf, String> {
+    match provider {
+        "youtube" => download_youtube_audio(state, source_id),
+        "soundcloud" => {
+            let cache_dir = state
+                .cache_dir
+                .get()
+                .cloned()
+                .unwrap_or_else(|| std::env::temp_dir().join("party-player-audio"));
+            let provider = soundcloud_from_slot(&state.soundcloud)?;
+            let download = provider
+                .download_audio(source_id, &cache_dir, MAX_AUDIO_BYTES)
+                .map_err(|error| format!("audio download failed: {error}"))?;
+            Ok(download.path)
+        }
+        other => Err(format!(
+            "provider '{other}' has no playable audio source yet"
+        )),
+    }
+}
+
 async fn fetch_and_play(state: &AppState, playback: &PlaybackView) -> Result<PlayOutcome, String> {
-    if playback.provider != "youtube" {
+    if playback.provider != "youtube" && playback.provider != "soundcloud" {
         return Err(format!(
             "provider '{}' has no playable audio source yet",
             playback.provider
@@ -460,15 +580,16 @@ async fn fetch_and_play(state: &AppState, playback: &PlaybackView) -> Result<Pla
     if !runtime_active(state) {
         return Ok(PlayOutcome::Aborted);
     }
+    let provider_name = playback.provider.clone();
     let source_id = playback.source_id.clone();
     let download_state = state.clone();
     let path = tauri::async_runtime::spawn_blocking(move || {
-        download_youtube_audio(&download_state, &source_id)
+        resolve_audio_path(&download_state, &provider_name, &source_id)
     })
     .await
     .map_err(|error| format!("playback task failed: {error}"))??;
 
-    if !runtime_active(state) || !playback_is_current(state, &playback.playback_id) {
+    if !runtime_active(state) || !playback_is_current(state, playback.playback_id.as_str()) {
         return Ok(PlayOutcome::Aborted);
     }
 
@@ -481,7 +602,7 @@ async fn fetch_and_play(state: &AppState, playback: &PlaybackView) -> Result<Pla
     .map_err(|error| format!("playback task failed: {error}"))?;
     play_result.map_err(|error| format!("playback failed: {error}"))?;
 
-    if !runtime_active(state) || !playback_is_current(state, &playback.playback_id) {
+    if !runtime_active(state) || !playback_is_current(state, playback.playback_id.as_str()) {
         state.audio.stop_with_fade(0.3);
         return Ok(PlayOutcome::Aborted);
     }
@@ -525,7 +646,7 @@ fn skip_and_advance(state: &AppState, from_host: bool) -> Result<PartySnapshot, 
 }
 
 async fn play_and_record(state: AppState, playback: PlaybackView) {
-    let id = playback.playback_id.clone();
+    let id = playback.playback_id.as_str().to_owned();
     let title = playback.title.clone();
     let outcome = fetch_and_play(&state, &playback).await;
     match outcome {
@@ -631,7 +752,7 @@ async fn controller_tick(state: AppState) {
                 Ok(next_snapshot) => match next_snapshot.current_playback {
                     Some(next) => {
                         controller.busy = true;
-                        controller.handled_playback_id = Some(next.playback_id.clone());
+                        controller.handled_playback_id = Some(next.playback_id.to_string());
                         Step::Play(next)
                     }
                     None => Step::Idle,
@@ -648,11 +769,11 @@ async fn controller_tick(state: AppState) {
                 return;
             }
             controller.busy = true;
-            controller.handled_playback_id = Some(playback.playback_id.clone());
+            controller.handled_playback_id = Some(playback.playback_id.to_string());
             Step::Play(playback)
         } else {
             controller.busy = true;
-            controller.handled_playback_id = Some(playback.playback_id.clone());
+            controller.handled_playback_id = Some(playback.playback_id.to_string());
             Step::Play(playback)
         }
     };
@@ -843,7 +964,7 @@ async fn kick_participant(
     let after_id = snapshot
         .current_playback
         .as_ref()
-        .map(|playback| playback.playback_id.clone());
+        .map(|playback| playback.playback_id.to_string());
     if previous_id != after_id || after_id.is_none() {
         state.audio.stop_with_fade(0.8);
         let mut controller = state.controller.lock().await;
