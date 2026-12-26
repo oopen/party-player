@@ -16,6 +16,7 @@ tauri-build = { version = "2.8.1", features = [] }
 
 [dependencies]
 tauri = { version = "2.13.1", features = [] }
+tokio = { version = "1.55.0", features = ["sync", "time"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0"
 party-core = { path = "../../../crates/party-core" }
@@ -24,7 +25,6 @@ party-media = { path = "../../../crates/party-media" }
 party-audio = { path = "../../../crates/party-audio", features = ["rodio"] }
 party-server = { path = "../../../crates/party-server" }
 party-tunnel = { path = "../../../crates/party-tunnel" }
-party-toolchain = { path = "../../../crates/party-toolchain" }
 
 # Standalone Cargo workspace: Tauri builds into src-tauri/target and keeps its own lockfile.
 [workspace]

@@ -279,6 +279,124 @@ impl Source for OpusSource {
     }
 }
 
+/// Wraps a source and linearly fades out the last `fade_out_secs` of its known duration.
+struct TailFadeSource {
+    inner: Box<dyn Source<Item = f32> + Send>,
+    channels: usize,
+    sample_rate: u32,
+    total_frames: Option<u64>,
+    fade_out_frames: u64,
+    elapsed_frames: u64,
+    sample_in_frame: usize,
+    current_gain: f32,
+}
+
+impl TailFadeSource {
+    fn new(
+        inner: Box<dyn Source<Item = f32> + Send>,
+        fade_out_secs: f64,
+        duration_hint_secs: Option<f64>,
+    ) -> Self {
+        let channels = usize::from(inner.channels().get()).max(1);
+        let sample_rate = inner.sample_rate().get();
+        let fade_out = if fade_out_secs.is_finite() && fade_out_secs > 0.0 {
+            fade_out_secs
+        } else {
+            0.0
+        };
+        let duration_secs = inner
+            .total_duration()
+            .map(|duration| duration.as_secs_f64())
+            .or_else(|| duration_hint_secs.filter(|seconds| seconds.is_finite() && *seconds > 0.0));
+        let total_frames =
+            duration_secs.map(|seconds| (seconds * f64::from(sample_rate)).round() as u64);
+        let fade_out_frames = (fade_out * f64::from(sample_rate)).round() as u64;
+        Self {
+            inner,
+            channels,
+            sample_rate,
+            total_frames,
+            fade_out_frames,
+            elapsed_frames: 0,
+            sample_in_frame: 0,
+            current_gain: 1.0,
+        }
+    }
+
+    fn gain_at_frame(&self, frame: u64) -> f32 {
+        if self.fade_out_frames == 0 {
+            return 1.0;
+        }
+        let Some(total) = self.total_frames else {
+            return 1.0;
+        };
+        let fade_start = total.saturating_sub(self.fade_out_frames);
+        if frame < fade_start {
+            return 1.0;
+        }
+        let remaining = total.saturating_sub(frame);
+        (remaining as f32 / self.fade_out_frames as f32).clamp(0.0, 1.0)
+    }
+}
+
+impl Iterator for TailFadeSource {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let sample = self.inner.next()?;
+        if self.sample_in_frame == 0 {
+            self.current_gain = self.gain_at_frame(self.elapsed_frames);
+        }
+        self.sample_in_frame += 1;
+        if self.sample_in_frame >= self.channels {
+            self.sample_in_frame = 0;
+            self.elapsed_frames = self.elapsed_frames.saturating_add(1);
+        }
+        Some(sample * self.current_gain)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl Source for TailFadeSource {
+    fn current_span_len(&self) -> Option<usize> {
+        Some(self.channels)
+    }
+
+    fn channels(&self) -> ChannelCount {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> SampleRate {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        self.inner.try_seek(pos)?;
+        self.elapsed_frames = (pos.as_secs_f64() * f64::from(self.sample_rate)).round() as u64;
+        self.sample_in_frame = 0;
+        self.current_gain = 1.0;
+        Ok(())
+    }
+}
+
+/// Probes a local audio file without opening an output device and returns its duration.
+///
+/// Uses the same pure-Rust Opus or rodio/Symphonia decoder path as [`AudioPlayer::play_file`],
+/// so it also serves as a decode preflight (corrupt/unsupported files return [`AudioError`]).
+pub fn probe_audio_duration(path: &Path) -> Result<Option<f64>, AudioError> {
+    let source = open_raw_source(path)?;
+    Ok(source
+        .total_duration()
+        .map(|duration| duration.as_secs_f64()))
+}
+
 /// Opens a local file as a rodio-compatible PCM f32 source.
 ///
 /// WebM/Matroska/Ogg Opus streams are decoded by the pure-Rust Opus pipeline; everything else
@@ -504,6 +622,29 @@ impl AudioPlayer {
     /// device is opened lazily, so decode errors and missing audio hardware are reported when
     /// playback is requested, not at application startup.
     pub fn play_file(&self, path: &Path, fade_in_secs: f64) -> Result<(), AudioError> {
+        self.play_file_with_fades(path, fade_in_secs, 0.0)
+    }
+
+    /// Plays `path` with a fade-in and a tail fade-out lasting the last `fade_out_secs` when the
+    /// track duration is known (0 disables either fade).
+    pub fn play_file_with_fades(
+        &self,
+        path: &Path,
+        fade_in_secs: f64,
+        fade_out_secs: f64,
+    ) -> Result<(), AudioError> {
+        self.play_file_with_fades_and_duration(path, fade_in_secs, fade_out_secs, None)
+    }
+
+    /// Like [`Self::play_file_with_fades`], with an optional duration hint used when the decoder
+    /// cannot report total duration (for example SoundCloud fragmented MP4/AAC streams).
+    pub fn play_file_with_fades_and_duration(
+        &self,
+        path: &Path,
+        fade_in_secs: f64,
+        fade_out_secs: f64,
+        duration_hint_secs: Option<f64>,
+    ) -> Result<(), AudioError> {
         let volume = *self.volume.lock().map_err(|_| AudioError::StatePoisoned)?;
         let mut guard = self.active.lock().map_err(|_| AudioError::StatePoisoned)?;
         if let Some(previous) = guard.take() {
@@ -524,11 +665,13 @@ impl AudioPlayer {
         let fade_duration = Duration::try_from_secs_f64(fade)
             .unwrap_or(Duration::from_secs(3_600))
             .min(Duration::from_secs(3_600));
-        if fade > 0.0 {
-            player.append(source.fade_in(fade_duration));
+        let source: Box<dyn Source<Item = f32> + Send> = if fade > 0.0 {
+            Box::new(source.fade_in(fade_duration))
         } else {
-            player.append(source);
-        }
+            source
+        };
+        let source = TailFadeSource::new(source, fade_out_secs, duration_hint_secs);
+        player.append(source);
 
         *guard = Some(Active::Single(SingleActive {
             player,
@@ -960,6 +1103,38 @@ mod tests {
         (dir, path)
     }
 
+    struct NoDurationSource {
+        samples: std::vec::IntoIter<f32>,
+        channels: ChannelCount,
+        sample_rate: SampleRate,
+    }
+
+    impl Iterator for NoDurationSource {
+        type Item = f32;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            self.samples.next()
+        }
+    }
+
+    impl Source for NoDurationSource {
+        fn current_span_len(&self) -> Option<usize> {
+            Some(usize::from(self.channels.get()))
+        }
+
+        fn channels(&self) -> ChannelCount {
+            self.channels
+        }
+
+        fn sample_rate(&self) -> SampleRate {
+            self.sample_rate
+        }
+
+        fn total_duration(&self) -> Option<Duration> {
+            None
+        }
+    }
+
     fn wav_bytes() -> Vec<u8> {
         let sample_rate = 8_000_u32;
         let frames = 800_u32;
@@ -1187,5 +1362,57 @@ mod tests {
             open_sample > 0.2 && open_sample < 0.3,
             "open sample {open_sample}"
         );
+    }
+
+    #[test]
+    fn probe_audio_duration_reads_wav_without_output_device() {
+        let (_dir, path) = write_temp("probe.wav", &wav_bytes());
+        let duration = probe_audio_duration(&path).expect("probe wav");
+        let seconds = duration.expect("known duration");
+        assert!(seconds > 0.05 && seconds < 0.2, "duration {seconds}");
+        assert!(probe_audio_duration(&fixture_path("does-not-exist.wav")).is_err());
+    }
+
+    #[test]
+    fn tail_fade_source_fades_only_the_last_duration() {
+        let source = rodio::buffer::SamplesBuffer::new(
+            ChannelCount::new(1).expect("mono"),
+            SampleRate::new(1_000).expect("rate"),
+            vec![1.0_f32; 1_000],
+        );
+        let faded = TailFadeSource::new(Box::new(source), 0.2, None);
+        let samples: Vec<f32> = faded.collect();
+        assert_eq!(samples.len(), 1_000);
+        assert!((samples[0] - 1.0).abs() < 1e-6);
+        assert!((samples[799] - 1.0).abs() < 1e-6);
+        assert!(samples[900] > 0.4 && samples[900] < 0.6);
+        assert!(samples[999] < 0.01);
+
+        // A duration hint is used when the decoder reports no total duration (fragmented MP4).
+        let source = NoDurationSource {
+            samples: vec![1.0_f32; 1_000].into_iter(),
+            channels: ChannelCount::new(1).expect("mono"),
+            sample_rate: SampleRate::new(1_000).expect("rate"),
+        };
+        let hinted = TailFadeSource::new(Box::new(source), 0.2, Some(0.5));
+        let samples: Vec<f32> = hinted.collect();
+        assert_eq!(samples.len(), 1_000);
+        assert_eq!(samples[299], 1.0);
+        assert!(samples[400] > 0.4 && samples[400] < 0.6);
+        assert!(samples[700].abs() < 1e-6);
+        assert!(samples[999].abs() < 1e-6);
+    }
+
+    #[test]
+    fn tail_fade_source_keeps_audio_unfaded_when_disabled() {
+        let source = rodio::buffer::SamplesBuffer::new(
+            ChannelCount::new(1).expect("mono"),
+            SampleRate::new(1_000).expect("rate"),
+            vec![0.5_f32; 100],
+        );
+        let faded = TailFadeSource::new(Box::new(source), 0.0, None);
+        let samples: Vec<f32> = faded.collect();
+        assert_eq!(samples.len(), 100);
+        assert!(samples.iter().all(|sample| (*sample - 0.5).abs() < 1e-6));
     }
 }

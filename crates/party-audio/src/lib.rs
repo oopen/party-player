@@ -27,4 +27,7 @@ pub use opus::{
 pub use party_core::{TransitionDecision, TransitionEffect, TransitionStyle};
 
 #[cfg(feature = "rodio")]
-pub use playback::{AudioError, AudioPlayer, PlaybackStatus, TransitionPhase, TransitionStatus};
+pub use playback::{
+    AudioError, AudioPlayer, PlaybackStatus, TransitionPhase, TransitionStatus,
+    probe_audio_duration,
+};

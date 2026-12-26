@@ -1,6 +1,6 @@
 # Linux arm64 build (M0 Master app)
 
-**Date**: 2026-12-25 · **Host**: Fedora 45 aarch64 · **Target**: `aarch64-unknown-linux-gnu`
+**Date**: 2026-12-26 · **Host**: Fedora 45 aarch64 · **Target**: `aarch64-unknown-linux-gnu`
 
 The host ships WebKitGTK runtime libraries but not the `-devel` packages required to link Tauri,
 and passwordless `sudo` is unavailable. Builds therefore run in a rootless Podman container
@@ -29,7 +29,7 @@ Notes:
 
 - SELinux blocks a plain bind mount; use `--security-opt label=disable` (or `:Z` on the volume).
 - Node 22.23.4 (Fedora package) satisfies SvelteKit's `>=22.17` engine requirement.
-- Tauri bundles targeted: `rpm` and `deb` (no AppImage in this first build).
+- Tauri bundles targeted: `rpm` and `deb` (no AppImage yet).
 - Tauri Linux prerequisites follow the official guide: WebKitGTK 4.1, GTK 3, libsoup 3,
   librsvg, OpenSSL, `pkg-config`, a C compiler and Rust stable.
 
@@ -39,62 +39,94 @@ Copied to `dist/linux-arm64/` (git-ignored):
 
 | Artifact | Size | Notes |
 |---|---|---|
-| `party-player-master` | 38 MiB | ELF 64-bit ARM aarch64 PIE, dynamically linked |
-| `party-player-master_0.1.0_arm64.deb` | 14 MiB | Debian/Ubuntu arm64 package |
-| `party-player-master-0.1.0-1.aarch64.rpm` | 14 MiB | Fedora/RHEL aarch64 package |
+| `party-player-master` | 39.0 MiB (40,918,736 B) | ELF 64-bit ARM aarch64 PIE, dynamically linked |
+| `party-player-master_0.1.0_arm64.deb` | 14.2 MiB (14,919,936 B) | Debian/Ubuntu arm64 package |
+| `party-player-master-0.1.0-1.aarch64.rpm` | 14.2 MiB (14,925,038 B) | Fedora/RHEL aarch64 package |
 | `SHA256SUMS` | — | Checksums for all three files |
 
-At build time the Tauri release compiled `tauri 2.13.1`, `wry 0.58.2`, `tao 0.38.0`,
-`webkit2gtk 3.1.0`, `innertube-rs 0.15.0`, `rodio 0.23.0`, `cpal 0.18.2`, `symphonia 0.6.1`,
-`opus-decoder 0.1.1`, `biquad 0.6.0`, `axum 0.8.9`, `mdns-sd 0.23.1`, `opentunnel 0.7.0`,
-`party-core`, `party-node`, `party-media`, `party-audio`, `party-server`, `party-tunnel` and
-`party-toolchain` for aarch64.
+At build time the Tauri release compiled `tauri 2.13.1`, `innertube-rs 0.15.0`,
+`rsoundcloud 0.2.6`, `rodio 0.23.0`, `cpal 0.18.2`, `symphonia 0.6.1`, `opus-decoder 0.1.1`,
+`biquad 0.6.0`, `axum 0.8.9`, `mdns-sd 0.23.1`, `opentunnel 0.7.0`, `party-core`, `party-node`,
+`party-media`, `party-audio`, `party-server` and `party-tunnel` for aarch64. `party-toolchain`
+is no longer linked into the Master app.
 
-Current `SHA256SUMS` (2026-12-25, guest search + auto-play + kiosk QR slice):
+Current `SHA256SUMS` (2026-12-26, zero-option runtime + auto-play + redesign + SoundCloud):
 
 ```text
-830f2d2d1cb7f95a31464fe409cedcb042863870833a2d373b2c4db1b6f7cd80  party-player-master
-bdc14ecef72ad12b60f4a71185b89e8c1a98d9d8bf48452658664039669d7950  party-player-master_0.1.0_arm64.deb
-06734f8e63d1af1598bc2c22ef07b8771feaa485074948af5ae2c1065b7d5494  party-player-master-0.1.0-1.aarch64.rpm
+f39bc11cb4612e8d148b01183994eb05268b7c37a9d0306aadaaf946cc493a12  party-player-master
+afe4e119eb52103e11bd3a3b826c0ccbb76486193db9ba87e962185a96607047  party-player-master_0.1.0_arm64.deb
+70819424c7da5626b38f66c374042967c0fabe08617542de0483cf1ea9ba7f09  party-player-master-0.1.0-1.aarch64.rpm
 ```
 
 ## Smoke check
 
-- `timeout 8s ./dist/linux-arm64/party-player-master` on the host stayed alive until the
-  timeout (exit 124, no panic/error output): the window process starts against the host's
-  WebKitGTK 4.1 runtime.
-- Frontend verified separately with `pnpm --dir apps/master check` (0 errors, 0 warnings) and
+- `./dist/linux-arm64/party-player-master` launched on the host stayed alive for 11 s with no
+  stderr output. It auto-started the guest server on `0.0.0.0:39645`: `GET /` returned HTTP 200
+  with the embedded guest page (`<title>Party Player</title>`), and unauthenticated
+  `POST /api/search` returned HTTP 401 as expected.
+- Real OpenTunnel roundtrip on the host: `TunnelManager::new(OpenTunnelProvider::new())` opened
+  `https://6b7a8e536e09db32.e4po6jub4vpj.opentunnel.xyz` to a loopback HTTP server; `curl` of
+  the public URL reached the local server on the first attempt (`hello-tunnel`) and
+  `TunnelManager::stop()` cleaned up the route.
+- Live provider probes: `innertube_live` downloaded Opus/WebM itag 251 (5,216,064 bytes,
+  SHA-256 `f8093d5e...c0518c3b8`) and AAC/M4A itag 140 (5,186,748 bytes); `soundcloud_anon_live`
+  searched, resolved, downloaded and cached a SoundCloud HLS fMP4/AAC track
+  (3,005,996 bytes, SHA-256 `cec29597...a4da42c3b`).
+- `cargo test --workspace`: **286 passed, 0 failed, 3 ignored** (offline workspace tests).
+  `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+- Frontend: `pnpm --dir apps/master check` (0 errors, 0 warnings) and
   `pnpm --dir apps/master build` (adapter-static SPA written to `apps/master/build`).
 
 ## Scope of this build
 
-The Master console includes the fair-turn queue, lobby/moderation, skip voting, audit trail,
-managed toolchain status, in-process YouTube search via `innertube-rs`, atomic audio cache
-download and real playback through `party-audio` / `rodio` 0.23 (cpal):
+On launch the Master app starts the party automatically without any activation screen:
 
-- **Opus/WebM decoding** in pure Rust (`symphonia 0.6.1` demux + `opus-decoder 0.1.1`), with
-  automatic fallback to AAC/M4A through Symphonia; "Play audio" now prefers the best audio
-  stream (Opus, itag 251) and fades in over 1.5 s; "Fade out" stops over 1.5 s.
-- **Auto-DJ execution primitives** in `party-audio`: `TransitionAutomation` + `DeckProcessor`
-  (equal-power/raised-cosine gain envelopes, `biquad` low-shelf bass swap, low-pass filter
-  sweep, downbeat cuts), offline `render_transition_pcm`, and two-deck
-  `AudioPlayer::play_transition` driven by `party-core` `TransitionDecision`s (live rodio
-  smoke-tested; cross-deck start jitter is millisecond-scale, documented in the crate).
-- **Embedded guest web server** (`party-server`, axum): self-contained mobile guest page,
-  invite token in URL fragment → `HttpOnly` session cookie, WebSocket snapshots and guest-safe
-  actions (`join`, `submit_proposal`, `vote`), QR SVG, `_partyplayer._tcp.local.` mDNS.
-- **Guest YouTube search** via the Master (`POST /api/search` bridged to `innertube-rs`):
-  guests search and queue a result with its `source_id`; manual title fallback remains.
-- **OpenTunnel remote access** (`party-tunnel`, embedded `opentunnel 0.7.0`): explicit host
-  consent dialog, public HTTPS/WSS URL, stop button, teardown when the server stops.
-- **Read-only kiosk window** (`/kiosk` route + "Party screen" button) now shows the invite QR
-  when the guest server is running.
-- **Auto-play**: the Master polls playback status and, when a YouTube track ends, starts the
-  next turn/round automatically, resolves/downloads and plays it; a toggle disables it.
-- **Tests**: `party-server` 43 tests, `party-audio` 25 default (+ Opus fixtures), plus live Opus
-  decode of YouTube itag 251 (19.0 s, 48 kHz stereo, 912,648 frames, no panic) and rodio
-  two-deck smoke.
+- **Automatic runtime**: embedded guest web server (`party-server`, axum), QR invite with
+  LAN URL, `_partyplayer._tcp.local.` mDNS advertisement, and an OpenTunnel route
+  (`party-tunnel`, embedded `opentunnel 0.7.0`, random route name, torn down on stop/exit).
+  Tunnel failures are non-blocking and surfaced as a friendly notice while LAN joining keeps
+  working. The host can Stop party / Start party from the header or Settings.
+- **Automatic playback controller**: when the queue receives a proposal, the first round/turn
+  starts automatically; track end, host Skip, or a passed skip vote advances to the next
+  turn/round and starts audio without manual Start round / Next turn buttons. Failed
+  resolution/download/playback skips to the next track and shows a friendly notice; stale
+  downloads are discarded if the track changed.
+- **YouTube with session downloads**: search, stream resolution, and audio download/playback
+  use the in-process `innertube-rs 0.15.0` session HTTP client (the cause of the old HTTP 403
+  was downloading with a separate HTTP client). Downloads are streamed with `Range`, size-capped,
+  SHA-256 hashed, atomic, retried once with a refreshed URL on 403, trying Opus/WebM (itag 251)
+  first then AAC/M4A. Live probe downloaded both (itag 251: 5,216,064 bytes; itag 140:
+  5,186,748 bytes).
+- **Default SoundCloud without authentication**: the `SoundCloudAnonProvider` is backed by
+  [`rsoundcloud`](https://github.com/barthofu/rsoundcloud) 0.2.6 (MIT, internal v2 API, public
+  web client id discovered automatically). It searches tracks and downloads unencrypted HLS
+  streams in-process (fMP4/AAC `init.mp4` + `.m4s` concatenated into `.m4a`, or MP3 segments
+  concatenated into `.mp3`), bounded and SHA-256 verified, with local cache and duration sidecar.
+  Live probe searched, downloaded and cached "Get Lucky" (3,005,996 bytes, `.m4a`). Encrypted or
+  unavailable tracks are skipped/filtered. The official OAuth 2.1 + PKCE `SoundCloudProvider`
+  remains available in `party-media` for hosts with approved developer credentials, and is not
+  required by the app.
+- **No yt-dlp / Deno toolchain in the product**: `party-toolchain` remains an experimental
+  crate in the workspace but is not a dependency of the Master app and has no UI card.
+- **Audio**: pure-Rust Opus/WebM decode (`symphonia 0.6.1` + `opus-decoder 0.1.1`) and
+  AAC/M4A/MP3 via Symphonia/rodio 0.23; 1.5 s fade-in, automatic 2.0 s tail fade-out (with
+  duration hint for fragmented MP4/AAC where the decoder reports no total duration), skip fade,
+  pause/resume, volume; Auto-DJ transition automation/DSP primitives remain in `party-audio`.
+- **Guest page** (self-contained inline HTML/CSS/JS, mobile-first): silent invite exchange,
+  one-field nickname join, open lobby by default, search across YouTube and SoundCloud with
+  source labels, image-free result rows, one-tap Queue, manual fallback collapsed, now playing,
+  queue position, skip-vote card, member chips, reconnect and friendly errors.
+- **Host console / kiosk**: single-screen afterparty UI with QR invite, now playing hero with
+  source badge and elapsed time, up next, members and moderation, Settings sheet (playback,
+  party rules, access status/public link, moderation, diagnostics), Stop/Start party, toasts,
+  and a read-only big-screen kiosk window with QR.
+- **Lobby**: open by default (instant join/propose), approval-required and closed available in
+  Settings; host can kick an approved member (removes their turn/proposals, clears current
+  playback if theirs, logs audit event).
+- **Tests**: Rust workspace tests, `svelte-check` (0 errors/warnings), Tauri release build,
+  live YouTube and SoundCloud probes.
 
-Not part of this build yet: loudness/beat analysis feeding `BeatGrid` into Auto-DJ transitions
-(planner currently falls back to timed fades without analysis), automatic overlap crossfade
-between two queued tracks from the UI (engine exists), Android target, iOS.
+Not part of this build yet: loudness/beat analysis feeding `BeatGrid` into automatic overlap
+crossfades (Auto-DJ engine and planner exist; automatic playback uses timed fades), Android
+target, iOS. SoundCloud uses an unofficial API whose client id/endpoints may change; encrypted
+HLS variants are not decrypted.

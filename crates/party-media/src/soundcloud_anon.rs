@@ -1,0 +1,1201 @@
+//! Default no-auth SoundCloud provider backed by the `rsoundcloud` crate.
+//!
+//! [`rsoundcloud`](https://github.com/barthofu/rsoundcloud) wraps SoundCloud's internal v2 read
+//! API and discovers a public web client id automatically (no developer app, no OAuth token, no
+//! embedded secret). This makes SoundCloud work out of the box like YouTube through
+//! `innertube-rs`. The official OAuth provider in [`crate::soundcloud`] remains available as an
+//! optional fallback when developer credentials exist.
+//!
+//! Playback downloads are performed in-process with bounded size and SHA-256 verification.
+//! SoundCloud mostly serves HLS now: fMP4/AAC playlists (`init.mp4` + `.m4s`) are concatenated
+//! into one fragmented MP4 file, and MP3 HLS segments are concatenated into one MP3 file, both
+//! decodable by the existing `party-audio` pipeline. Encrypted HLS variants are skipped.
+//!
+//! Limitations: this uses an unofficial API and scraped client id that SoundCloud may change or
+//! block at any time; only public, unencrypted, streamable tracks are supported. Failures are
+//! reported as bounded provider errors without panicking.
+
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rsoundcloud::http::Query;
+use rsoundcloud::models::track::{Track, Transcoding};
+use rsoundcloud::{CollectionParams, ResourceId, SearchApi, SoundCloudClient, TracksApi};
+use sha2::{Digest, Sha256};
+use tokio::runtime::{Builder, Runtime};
+use url::Url;
+
+use crate::download::DownloadSummary;
+use crate::provider::{
+    MediaError, MediaProvider, SearchRequest, SearchResult, clamp_limit, normalize_query,
+    trimmed_non_empty,
+};
+
+/// Provider identifier stored in party proposals and search results.
+pub const PROVIDER_NAME: &str = "soundcloud";
+/// SoundCloud internal API origin used by `rsoundcloud`.
+pub const INTERNAL_API_ORIGIN: &str = "https://api-v2.soundcloud.com";
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
+(KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
+const COPY_BUFFER_BYTES: usize = 64 * 1024;
+const MAX_ERROR_CHARS: usize = 240;
+
+/// Resolved SoundCloud audio stream metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SoundCloudAnonStream {
+    /// Numeric SoundCloud track id as a string.
+    pub source_id: String,
+    /// Direct media URL: an HLS playlist URL or a progressive file URL.
+    pub url: String,
+    /// `hls` or `progressive`.
+    pub protocol: String,
+    /// MIME type reported by SoundCloud.
+    pub mime_type: String,
+    /// Quality label (`hq`, `sq`, `lq`).
+    pub quality: String,
+    /// Full track duration in whole seconds when known.
+    pub duration_secs: Option<u64>,
+}
+
+/// Result of a completed (or reused) SoundCloud audio download.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoundCloudAnonDownload {
+    /// Local file path (`.m4a` for AAC/fMP4 or `.mp3` for MP3).
+    pub path: PathBuf,
+    /// MIME type of the downloaded audio.
+    pub mime_type: String,
+    /// Byte count and SHA-256 of the file on disk.
+    pub summary: DownloadSummary,
+    /// Whether an already cached file was reused without network access.
+    pub cached: bool,
+    /// Track duration in seconds when known (from SoundCloud metadata or cache sidecar).
+    pub duration_secs: Option<f64>,
+}
+
+/// Parsed HLS media playlist with absolute HTTPS URLs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HlsPlaylist {
+    /// Optional initialization segment (`#EXT-X-MAP`).
+    pub init: Option<String>,
+    /// Media segment URLs in playlist order.
+    pub segments: Vec<String>,
+}
+
+/// Kind of unencrypted SoundCloud transcoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TranscodingKind {
+    /// HLS playlist.
+    Hls,
+    /// Single progressive media file.
+    Progressive,
+}
+
+/// No-auth SoundCloud search and playback provider.
+pub struct SoundCloudAnonProvider {
+    runtime: Runtime,
+    client: SoundCloudClient,
+}
+
+impl fmt::Debug for SoundCloudAnonProvider {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SoundCloudAnonProvider")
+            .field("provider", &PROVIDER_NAME)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SoundCloudAnonProvider {
+    /// Creates the provider and discovers a public web client id through `rsoundcloud`.
+    pub fn new() -> Result<Self, MediaError> {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|error| {
+                MediaError::ProviderUnavailable(format!(
+                    "soundcloud runtime initialization failed: {error}"
+                ))
+            })?;
+        let client = runtime
+            .block_on(SoundCloudClient::new(None, None))
+            .map_err(|error| {
+                MediaError::ProviderUnavailable(format!(
+                    "SoundCloud client initialization failed: {}",
+                    bounded_error(&error.to_string())
+                ))
+            })?;
+        Ok(Self { runtime, client })
+    }
+
+    /// Searches public SoundCloud tracks and maps them to [`SearchResult`].
+    pub fn search(&self, request: SearchRequest) -> Result<Vec<SearchResult>, MediaError> {
+        let query = normalize_query(&request.query)?;
+        let limit = clamp_limit(request.limit);
+        let fetch_limit = (limit * 2).min(20) as u32;
+        let tracks = self
+            .runtime
+            .block_on(
+                self.client
+                    .search_tracks(query, CollectionParams::new(Some(fetch_limit), Some(0))),
+            )
+            .map_err(|error| {
+                MediaError::Upstream(format!(
+                    "SoundCloud search failed: {}",
+                    bounded_error(&error.to_string())
+                ))
+            })?;
+
+        let mut results = Vec::with_capacity(limit);
+        for track in tracks {
+            if results.len() >= limit {
+                break;
+            }
+            if let Some(result) = track_to_search_result(&track) {
+                results.push(result);
+            }
+        }
+        Ok(results)
+    }
+
+    /// Resolves the best unencrypted stream URL for a SoundCloud track id.
+    pub fn resolve_stream(&self, source_id: &str) -> Result<SoundCloudAnonStream, MediaError> {
+        self.resolve_candidate(source_id).map(|(stream, _)| stream)
+    }
+
+    /// Downloads a track into `cache_dir`, reusing an existing non-empty cached file.
+    ///
+    /// The returned path extension matches the selected stream (`.m4a` for fMP4/AAC,
+    /// `.mp3` for MP3). Downloads are atomic, size-bounded and hashed with SHA-256.
+    pub fn download_audio(
+        &self,
+        source_id: &str,
+        cache_dir: &Path,
+        max_bytes: u64,
+    ) -> Result<SoundCloudAnonDownload, MediaError> {
+        if cache_dir.as_os_str().is_empty() {
+            return Err(MediaError::InvalidConfig(
+                "SoundCloud cache directory is empty".to_owned(),
+            ));
+        }
+        if max_bytes == 0 {
+            return Err(MediaError::InvalidConfig(
+                "download size limit must be greater than zero".to_owned(),
+            ));
+        }
+        let track_id = parse_source_id(source_id)?;
+        fs::create_dir_all(cache_dir).map_err(io_error)?;
+        if let Some(cached) = cached_file(cache_dir, track_id, max_bytes)? {
+            return Ok(cached);
+        }
+
+        let (stream, playlist) = self.resolve_candidate(source_id)?;
+        let extension = audio_extension_for_stream(&stream);
+        let dest = cache_dir.join(format!("soundcloud-{track_id}.{extension}"));
+        if let Some(cached) = cached_file(cache_dir, track_id, max_bytes)? {
+            return Ok(cached);
+        }
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let temp_path = cache_dir.join(format!(
+            ".soundcloud-{track_id}-{}-{nonce}.part",
+            std::process::id()
+        ));
+        let result = if stream.protocol == "hls" {
+            let playlist = playlist.ok_or_else(|| {
+                MediaError::Upstream("SoundCloud HLS playlist is missing".to_owned())
+            })?;
+            download_hls_to_temp(&playlist, &temp_path, max_bytes)
+        } else {
+            download_progressive_to_temp(&stream.url, &temp_path, max_bytes)
+        };
+        let summary = match result {
+            Ok(summary) => summary,
+            Err(error) => {
+                let _ = fs::remove_file(&temp_path);
+                return Err(error);
+            }
+        };
+        if let Err(error) = fs::rename(&temp_path, &dest) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(io_error(error));
+        }
+        let duration_secs = stream.duration_secs.map(|seconds| seconds as f64);
+        if let Some(seconds) = duration_secs {
+            let _ = fs::write(duration_sidecar(cache_dir, track_id), seconds.to_string());
+        }
+        Ok(SoundCloudAnonDownload {
+            path: dest,
+            mime_type: stream.mime_type,
+            summary,
+            cached: false,
+            duration_secs,
+        })
+    }
+
+    fn resolve_candidate(
+        &self,
+        source_id: &str,
+    ) -> Result<(SoundCloudAnonStream, Option<HlsPlaylist>), MediaError> {
+        let track_id = parse_source_id(source_id)?;
+        let track = self
+            .runtime
+            .block_on(self.client.get_track(ResourceId::Id(track_id)))
+            .map_err(|error| {
+                MediaError::Upstream(format!(
+                    "SoundCloud track lookup failed: {}",
+                    bounded_error(&error.to_string())
+                ))
+            })?;
+        if !track.track.streamable {
+            return Err(MediaError::Upstream(
+                "this SoundCloud track is not streamable".to_owned(),
+            ));
+        }
+        let candidates = ordered_transcodings(&track.track.media.transcodings);
+        if candidates.is_empty() {
+            return Err(MediaError::Upstream(
+                "this SoundCloud track has no unencrypted stream".to_owned(),
+            ));
+        }
+        let mut last_error = String::from("no supported transcoding");
+        for transcoding in candidates {
+            let Some(kind) = transcoding_kind(transcoding) else {
+                continue;
+            };
+            let relative_path = match relative_transcoding_path(&transcoding.url) {
+                Ok(path) => path,
+                Err(error) => {
+                    last_error = error.to_string();
+                    continue;
+                }
+            };
+            let mut query = Query::new();
+            let authorization = track.track.track_authorization.trim();
+            if !authorization.is_empty() {
+                query.insert("track_authorization".to_owned(), authorization.to_owned());
+            }
+            let body = match self
+                .runtime
+                .block_on(self.client.api_get(&relative_path, query))
+            {
+                Ok(body) => body,
+                Err(error) => {
+                    last_error = bounded_error(&error.to_string());
+                    continue;
+                }
+            };
+            let stream_url = match extract_stream_url(&body) {
+                Ok(url) => url,
+                Err(error) => {
+                    last_error = error.to_string();
+                    continue;
+                }
+            };
+            let playlist = if kind == TranscodingKind::Hls {
+                match fetch_manifest_and_parse(&stream_url) {
+                    Ok(playlist) => Some(playlist),
+                    Err(error) => {
+                        last_error = error.to_string();
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let duration_secs = track_duration_secs(&track.track);
+            return Ok((
+                SoundCloudAnonStream {
+                    source_id: track_id.to_string(),
+                    url: stream_url,
+                    protocol: protocol_name(kind).to_owned(),
+                    mime_type: transcoding.format.mime_type.clone(),
+                    quality: transcoding.quality.clone(),
+                    duration_secs,
+                },
+                playlist,
+            ));
+        }
+        Err(MediaError::Upstream(format!(
+            "no playable SoundCloud stream available: {last_error}"
+        )))
+    }
+}
+
+impl MediaProvider for SoundCloudAnonProvider {
+    fn name(&self) -> &'static str {
+        PROVIDER_NAME
+    }
+
+    fn search(&self, request: SearchRequest) -> Result<Vec<SearchResult>, MediaError> {
+        self.search(request)
+    }
+}
+
+fn track_to_search_result(track: &Track) -> Option<SearchResult> {
+    let source_id = track.track.id;
+    if source_id == 0 || !track.track.streamable {
+        return None;
+    }
+    let title = track.track.title.trim();
+    if title.is_empty() {
+        return None;
+    }
+    if ordered_transcodings(&track.track.media.transcodings).is_empty() {
+        return None;
+    }
+    Some(SearchResult {
+        provider: PROVIDER_NAME.to_owned(),
+        source_id: source_id.to_string(),
+        title: title.to_owned(),
+        author: trimmed_non_empty(&track.user.username).map(str::to_owned),
+        duration_secs: track_duration_secs(&track.track),
+        url: trimmed_non_empty(&track.track.permalink_url).map(str::to_owned),
+    })
+}
+
+fn track_duration_secs(track: &rsoundcloud::models::track::BaseTrack) -> Option<u64> {
+    let millis = if track.full_duration > 0 {
+        track.full_duration
+    } else {
+        track.duration
+    };
+    u64::try_from(millis).ok().map(|value| value / 1_000)
+}
+
+/// Parses a SoundCloud track id (`123`, `soundcloud:tracks:123`) into its numeric id.
+pub fn parse_source_id(raw: &str) -> Result<u64, MediaError> {
+    let trimmed = raw.trim();
+    let digits = trimmed
+        .strip_prefix("soundcloud:tracks:")
+        .unwrap_or(trimmed);
+    if digits.is_empty() || digits.len() > 20 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(MediaError::InvalidSourceId(raw.to_owned()));
+    }
+    let id = digits
+        .parse::<u64>()
+        .map_err(|_| MediaError::InvalidSourceId(raw.to_owned()))?;
+    if id == 0 {
+        return Err(MediaError::InvalidSourceId(raw.to_owned()));
+    }
+    Ok(id)
+}
+
+/// Returns the unencrypted kind of a transcoding, or `None` for unsupported/encrypted ones.
+#[must_use]
+pub fn transcoding_kind(transcoding: &Transcoding) -> Option<TranscodingKind> {
+    let mime = transcoding.format.mime_type.to_ascii_lowercase();
+    let supported_mime = mime.starts_with("audio/mp4")
+        || mime.starts_with("audio/mpeg")
+        || mime.starts_with("audio/mpegurl");
+    if !supported_mime || transcoding.url.trim().is_empty() {
+        return None;
+    }
+    match transcoding.format.protocol.to_ascii_lowercase().as_str() {
+        "hls" => Some(TranscodingKind::Hls),
+        "progressive" => Some(TranscodingKind::Progressive),
+        _ => None,
+    }
+}
+
+/// Filters out encrypted/unsupported transcodings and orders them best-first.
+///
+/// Quality (`hq` > `sq` > `lq`) dominates, then format preference (HLS fMP4/AAC, HLS MP3,
+/// progressive, HLS `mpegurl`). Callers iterate the result and fall back on broken variants.
+#[must_use]
+pub fn ordered_transcodings(transcodings: &[Transcoding]) -> Vec<&Transcoding> {
+    let mut candidates: Vec<&Transcoding> = transcodings
+        .iter()
+        .filter(|transcoding| transcoding_kind(transcoding).is_some())
+        .collect();
+    candidates.sort_by(|left, right| {
+        quality_rank(&right.quality)
+            .cmp(&quality_rank(&left.quality))
+            .then_with(|| {
+                format_rank(right)
+                    .cmp(&format_rank(left))
+                    .then_with(|| left.url.cmp(&right.url))
+            })
+    });
+    candidates
+}
+
+fn quality_rank(quality: &str) -> u8 {
+    match quality.trim().to_ascii_lowercase().as_str() {
+        "hq" => 3,
+        "sq" => 2,
+        "lq" => 1,
+        _ => 0,
+    }
+}
+
+fn format_rank(transcoding: &Transcoding) -> u8 {
+    let protocol = transcoding.format.protocol.to_ascii_lowercase();
+    let mime = transcoding.format.mime_type.to_ascii_lowercase();
+    match (protocol.as_str(), mime.as_str()) {
+        ("hls", value) if value.starts_with("audio/mp4") => 5,
+        ("hls", value) if value.starts_with("audio/mpegurl") => 4,
+        ("hls", value) if value.starts_with("audio/mpeg") => 3,
+        ("progressive", value) if value.starts_with("audio/mp4") => 2,
+        ("progressive", value) if value.starts_with("audio/mpeg") => 1,
+        _ => 0,
+    }
+}
+
+fn protocol_name(kind: TranscodingKind) -> &'static str {
+    match kind {
+        TranscodingKind::Hls => "hls",
+        TranscodingKind::Progressive => "progressive",
+    }
+}
+
+fn relative_transcoding_path(url: &str) -> Result<String, MediaError> {
+    let trimmed = url.trim();
+    if let Some(rest) = trimmed.strip_prefix(INTERNAL_API_ORIGIN)
+        && rest.starts_with('/')
+    {
+        return Ok(rest.to_owned());
+    }
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        return Ok(trimmed.to_owned());
+    }
+    Err(MediaError::Upstream(
+        "SoundCloud returned an unexpected transcoding URL".to_owned(),
+    ))
+}
+
+fn extract_stream_url(body: &str) -> Result<String, MediaError> {
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|_| MediaError::Parse("invalid SoundCloud stream response".to_owned()))?;
+    let url = value
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| MediaError::Upstream("SoundCloud stream response has no URL".to_owned()))?;
+    validate_https_url(url)?;
+    Ok(url.to_owned())
+}
+
+/// Validates an absolute HTTPS media URL (no credentials, no whitespace/control characters).
+pub fn validate_https_url(raw: &str) -> Result<Url, MediaError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(MediaError::Parse(
+            "SoundCloud stream URL is empty or contains whitespace".to_owned(),
+        ));
+    }
+    let url = Url::parse(trimmed)
+        .map_err(|_| MediaError::Parse("invalid SoundCloud stream URL".to_owned()))?;
+    if url.scheme() != "https" || url.host_str().is_none() {
+        return Err(MediaError::Parse(
+            "SoundCloud stream URL must use HTTPS with a host".to_owned(),
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(MediaError::Parse(
+            "SoundCloud stream URL must not contain credentials".to_owned(),
+        ));
+    }
+    Ok(url)
+}
+
+/// Parses an HLS media playlist, rejecting encrypted streams and unsupported features.
+///
+/// Relative segment/init URLs are resolved against `base_url`. Every resolved URL must be HTTPS.
+pub fn parse_hls_playlist(manifest: &str, base_url: &str) -> Result<HlsPlaylist, MediaError> {
+    let base = validate_https_url(base_url)?;
+    let mut init = None;
+    let mut segments = Vec::new();
+    for raw_line in manifest.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("#EXT-X-STREAM-INF") || line.starts_with("#EXT-X-I-FRAME-STREAM-INF") {
+            return Err(MediaError::Upstream(
+                "SoundCloud HLS master playlists are not supported".to_owned(),
+            ));
+        }
+        if line.starts_with("#EXT-X-BYTERANGE") {
+            return Err(MediaError::Upstream(
+                "SoundCloud HLS byte-range playlists are not supported".to_owned(),
+            ));
+        }
+        if line.starts_with("#EXT-X-SESSION-KEY") {
+            return Err(MediaError::Upstream(
+                "encrypted SoundCloud streams are not supported".to_owned(),
+            ));
+        }
+        if let Some(attributes) = line.strip_prefix("#EXT-X-KEY:") {
+            let method = attribute_value(attributes, "METHOD").unwrap_or_default();
+            if !method.eq_ignore_ascii_case("NONE") {
+                return Err(MediaError::Upstream(
+                    "encrypted SoundCloud streams are not supported".to_owned(),
+                ));
+            }
+            continue;
+        }
+        if let Some(attributes) = line.strip_prefix("#EXT-X-MAP:") {
+            let uri = attribute_value(attributes, "URI")
+                .ok_or_else(|| MediaError::Parse("SoundCloud HLS map has no URI".to_owned()))?;
+            let resolved = resolve_https_reference(&base, &uri)?;
+            init = Some(resolved);
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        let resolved = resolve_https_reference(&base, line)?;
+        segments.push(resolved);
+    }
+    if segments.is_empty() {
+        return Err(MediaError::Parse(
+            "SoundCloud HLS playlist contains no media segments".to_owned(),
+        ));
+    }
+    Ok(HlsPlaylist { init, segments })
+}
+
+fn resolve_https_reference(base: &Url, reference: &str) -> Result<String, MediaError> {
+    let joined = base
+        .join(reference.trim())
+        .map_err(|_| MediaError::Parse("invalid SoundCloud HLS segment URL".to_owned()))?;
+    validate_https_url(joined.as_str())?;
+    Ok(joined.to_string())
+}
+
+fn attribute_value(attributes: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=");
+    let start = attributes.find(&needle)? + needle.len();
+    let rest = &attributes[start..];
+    if let Some(quoted) = rest.strip_prefix('"') {
+        let end = quoted.find('"')?;
+        Some(quoted[..end].to_owned())
+    } else {
+        let end = rest.find(',').unwrap_or(rest.len());
+        Some(rest[..end].trim().to_owned())
+    }
+}
+
+fn audio_extension_for_stream(stream: &SoundCloudAnonStream) -> &'static str {
+    let mime = stream.mime_type.to_ascii_lowercase();
+    if mime.starts_with("audio/mp4") {
+        "m4a"
+    } else {
+        "mp3"
+    }
+}
+
+fn duration_sidecar(cache_dir: &Path, track_id: u64) -> PathBuf {
+    cache_dir.join(format!("soundcloud-{track_id}.duration"))
+}
+
+fn cached_file(
+    cache_dir: &Path,
+    track_id: u64,
+    max_bytes: u64,
+) -> Result<Option<SoundCloudAnonDownload>, MediaError> {
+    let duration_secs = fs::read_to_string(duration_sidecar(cache_dir, track_id))
+        .ok()
+        .and_then(|text| text.trim().parse::<f64>().ok())
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0);
+    for (extension, mime_type) in [("m4a", "audio/mp4"), ("mp3", "audio/mpeg")] {
+        let path = cache_dir.join(format!("soundcloud-{track_id}.{extension}"));
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
+        if metadata.len() == 0 || metadata.len() > max_bytes {
+            continue;
+        }
+        let summary = hash_file(&path)?;
+        return Ok(Some(SoundCloudAnonDownload {
+            path,
+            mime_type: mime_type.to_owned(),
+            summary,
+            cached: true,
+            duration_secs,
+        }));
+    }
+    Ok(None)
+}
+
+fn hash_file(path: &Path) -> Result<DownloadSummary, MediaError> {
+    let mut file = File::open(path).map_err(io_error)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; COPY_BUFFER_BYTES];
+    let mut total: u64 = 0;
+    loop {
+        let read = file.read(&mut buffer).map_err(io_error)?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        hasher.update(&buffer[..read]);
+    }
+    Ok(DownloadSummary {
+        bytes: total,
+        sha256: hex::encode(hasher.finalize()),
+    })
+}
+
+fn build_http_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(300)))
+        .build();
+    config.into()
+}
+
+fn fetch_manifest_and_parse(url: &str) -> Result<HlsPlaylist, MediaError> {
+    validate_https_url(url)?;
+    let agent = build_http_agent();
+    let mut response = agent
+        .get(url)
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .call()
+        .map_err(|error| {
+            MediaError::Transport(format!(
+                "SoundCloud playlist download failed: {}",
+                bounded_error(&error.to_string())
+            ))
+        })?;
+    let mut text = String::new();
+    response
+        .body_mut()
+        .as_reader()
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|error| {
+            MediaError::Transport(format!("SoundCloud playlist read failed: {error}"))
+        })?;
+    if text.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(MediaError::Upstream(
+            "SoundCloud playlist exceeds the maximum size".to_owned(),
+        ));
+    }
+    parse_hls_playlist(&text, url)
+}
+
+fn download_hls_to_temp(
+    playlist: &HlsPlaylist,
+    temp_path: &Path,
+    max_bytes: u64,
+) -> Result<DownloadSummary, MediaError> {
+    let agent = build_http_agent();
+    let mut file = File::create(temp_path).map_err(io_error)?;
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    if let Some(init) = playlist.init.as_deref() {
+        stream_https_to_file(&agent, init, &mut file, &mut hasher, &mut total, max_bytes)?;
+    }
+    for segment in &playlist.segments {
+        stream_https_to_file(
+            &agent,
+            segment,
+            &mut file,
+            &mut hasher,
+            &mut total,
+            max_bytes,
+        )?;
+    }
+    if total == 0 {
+        return Err(MediaError::Upstream(
+            "SoundCloud download returned empty audio".to_owned(),
+        ));
+    }
+    file.sync_all().map_err(io_error)?;
+    Ok(DownloadSummary {
+        bytes: total,
+        sha256: hex::encode(hasher.finalize()),
+    })
+}
+
+fn download_progressive_to_temp(
+    url: &str,
+    temp_path: &Path,
+    max_bytes: u64,
+) -> Result<DownloadSummary, MediaError> {
+    validate_https_url(url)?;
+    let agent = build_http_agent();
+    let mut file = File::create(temp_path).map_err(io_error)?;
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    stream_https_to_file(&agent, url, &mut file, &mut hasher, &mut total, max_bytes)?;
+    if total == 0 {
+        return Err(MediaError::Upstream(
+            "SoundCloud download returned empty audio".to_owned(),
+        ));
+    }
+    file.sync_all().map_err(io_error)?;
+    Ok(DownloadSummary {
+        bytes: total,
+        sha256: hex::encode(hasher.finalize()),
+    })
+}
+
+fn stream_https_to_file(
+    agent: &ureq::Agent,
+    url: &str,
+    file: &mut File,
+    hasher: &mut Sha256,
+    total: &mut u64,
+    max_bytes: u64,
+) -> Result<(), MediaError> {
+    validate_https_url(url)?;
+    let mut response = agent
+        .get(url)
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .call()
+        .map_err(|error| {
+            MediaError::Transport(format!(
+                "SoundCloud media download failed: {}",
+                bounded_error(&error.to_string())
+            ))
+        })?;
+    let mut reader = response.body_mut().as_reader();
+    copy_bounded(&mut reader, file, hasher, total, max_bytes)
+}
+
+fn copy_bounded<R: Read>(
+    reader: &mut R,
+    file: &mut File,
+    hasher: &mut Sha256,
+    total: &mut u64,
+    max_bytes: u64,
+) -> Result<(), MediaError> {
+    let mut buffer = [0_u8; COPY_BUFFER_BYTES];
+    loop {
+        let read = reader.read(&mut buffer).map_err(|error| {
+            MediaError::Transport(format!("SoundCloud media read failed: {error}"))
+        })?;
+        if read == 0 {
+            break;
+        }
+        *total = total.saturating_add(read as u64);
+        if *total > max_bytes {
+            return Err(MediaError::Upstream(format!(
+                "download exceeds the maximum size of {max_bytes} bytes"
+            )));
+        }
+        hasher.update(&buffer[..read]);
+        file.write_all(&buffer[..read]).map_err(io_error)?;
+    }
+    Ok(())
+}
+
+fn bounded_error(message: &str) -> String {
+    let sanitized: String = message
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim();
+    if trimmed.chars().count() <= MAX_ERROR_CHARS {
+        return trimmed.to_owned();
+    }
+    let mut bounded: String = trimmed.chars().take(MAX_ERROR_CHARS - 3).collect();
+    bounded.push_str("...");
+    bounded
+}
+
+fn io_error(error: std::io::Error) -> MediaError {
+    MediaError::Transport(format!("SoundCloud download I/O error: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{TimeZone, Utc};
+    use rsoundcloud::models::track::{BaseTrack, Media, TranscodingFormat};
+    use rsoundcloud::models::user::BasicUser;
+
+    use super::*;
+
+    fn transcoding(protocol: &str, mime: &str, quality: &str, url: &str) -> Transcoding {
+        Transcoding {
+            url: url.to_owned(),
+            preset: "test".to_owned(),
+            duration: 1_000,
+            snipped: false,
+            format: TranscodingFormat {
+                protocol: protocol.to_owned(),
+                mime_type: mime.to_owned(),
+            },
+            quality: quality.to_owned(),
+            is_legacy_transcoding: false,
+        }
+    }
+
+    fn track(id: u64, title: &str, author: &str, streamable: bool) -> Track {
+        let now = Utc.timestamp_opt(0, 0).single().expect("epoch");
+        Track {
+            user: BasicUser {
+                avatar_url: String::new(),
+                first_name: String::new(),
+                followers_count: 0,
+                full_name: String::new(),
+                id: 1,
+                kind: "user".to_owned(),
+                last_modified: now,
+                last_name: String::new(),
+                permalink: "artist".to_owned(),
+                permalink_url: "https://soundcloud.com/artist".to_owned(),
+                uri: String::new(),
+                urn: String::new(),
+                username: author.to_owned(),
+                verified: false,
+                city: None,
+                country_code: None,
+                badges: rsoundcloud::models::user::Badges {
+                    pro: false,
+                    pro_unlimited: false,
+                    verified: false,
+                },
+                station_urn: None,
+                station_permalink: None,
+            },
+            track: BaseTrack {
+                artwork_url: None,
+                created_at: now,
+                description: None,
+                duration: 120_000,
+                embeddable_by: "all".to_owned(),
+                genre: None,
+                id,
+                kind: "track".to_owned(),
+                label_name: None,
+                last_modified: now,
+                license: None,
+                likes_count: None,
+                permalink: "track".to_owned(),
+                permalink_url: format!("https://soundcloud.com/artist/{id}"),
+                public: true,
+                purchase_title: None,
+                purchase_url: None,
+                release_date: None,
+                reposts_count: None,
+                secret_token: None,
+                sharing: "public".to_owned(),
+                tag_list: String::new(),
+                title: title.to_owned(),
+                uri: format!("https://api.soundcloud.com/tracks/{id}"),
+                user_id: 1,
+                display_date: String::new(),
+                caption: None,
+                commentable: false,
+                comment_count: None,
+                downloadable: false,
+                download_count: None,
+                full_duration: 180_500,
+                has_downloads_left: false,
+                playback_count: None,
+                state: "finished".to_owned(),
+                streamable,
+                urn: format!("soundcloud:tracks:{id}"),
+                visuals: None,
+                waveform_url: String::new(),
+                media: Media {
+                    transcodings: vec![transcoding(
+                        "hls",
+                        "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "sq",
+                        "https://api-v2.soundcloud.com/media/x/hls",
+                    )],
+                },
+                station_urn: None,
+                station_permalink: None,
+                track_authorization: "token".to_owned(),
+                monetization_model: "NOT_APPLICABLE".to_owned(),
+                policy: "ALLOW".to_owned(),
+                publisher_metadata: None,
+            },
+        }
+    }
+
+    #[test]
+    fn parses_numeric_and_urn_source_ids() {
+        assert_eq!(parse_source_id("123456").unwrap(), 123_456);
+        assert_eq!(
+            parse_source_id(" soundcloud:tracks:987654321 ").unwrap(),
+            987_654_321
+        );
+        for bad in [
+            "",
+            "0",
+            "-1",
+            "abc",
+            "12x",
+            "soundcloud:tracks:",
+            &"9".repeat(21),
+        ] {
+            assert!(matches!(
+                parse_source_id(bad),
+                Err(MediaError::InvalidSourceId(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn maps_track_to_search_result_and_skips_unplayable() {
+        let mapped = track_to_search_result(&track(42, "  My Track  ", "Artist", true)).unwrap();
+        assert_eq!(mapped.provider, "soundcloud");
+        assert_eq!(mapped.source_id, "42");
+        assert_eq!(mapped.title, "My Track");
+        assert_eq!(mapped.author.as_deref(), Some("Artist"));
+        assert_eq!(mapped.duration_secs, Some(180));
+        assert_eq!(
+            mapped.url.as_deref(),
+            Some("https://soundcloud.com/artist/42")
+        );
+
+        assert!(track_to_search_result(&track(42, "x", "Artist", false)).is_none());
+        assert!(track_to_search_result(&track(0, "x", "Artist", true)).is_none());
+        assert!(track_to_search_result(&track(42, "   ", "Artist", true)).is_none());
+        let mut encrypted = track(42, "x", "Artist", true);
+        encrypted.track.media.transcodings[0].format.protocol = "cbc-encrypted-hls".to_owned();
+        assert!(track_to_search_result(&encrypted).is_none());
+    }
+
+    #[test]
+    fn orders_transcodings_by_quality_then_format_and_skips_encrypted() {
+        let candidates = [
+            transcoding(
+                "hls",
+                "audio/mp4; codecs=\"mp4a.40.2\"",
+                "lq",
+                "https://api-v2.soundcloud.com/a",
+            ),
+            transcoding("hls", "audio/mpeg", "sq", "https://api-v2.soundcloud.com/b"),
+            transcoding(
+                "progressive",
+                "audio/mpeg",
+                "sq",
+                "https://api-v2.soundcloud.com/c",
+            ),
+            transcoding(
+                "hls",
+                "audio/mp4; codecs=\"mp4a.40.2\"",
+                "hq",
+                "https://api-v2.soundcloud.com/d",
+            ),
+            transcoding(
+                "ctr-encrypted-hls",
+                "audio/mp4",
+                "hq",
+                "https://api-v2.soundcloud.com/e",
+            ),
+        ];
+        let ordered: Vec<&str> = ordered_transcodings(&candidates)
+            .into_iter()
+            .map(|item| item.url.as_str())
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "https://api-v2.soundcloud.com/d",
+                "https://api-v2.soundcloud.com/b",
+                "https://api-v2.soundcloud.com/c",
+                "https://api-v2.soundcloud.com/a",
+            ]
+        );
+    }
+
+    #[test]
+    fn recognizes_protocols_and_rejects_encrypted_or_unsupported() {
+        assert_eq!(
+            transcoding_kind(&transcoding("hls", "audio/mp4", "sq", "https://x/a")),
+            Some(TranscodingKind::Hls)
+        );
+        assert_eq!(
+            transcoding_kind(&transcoding(
+                "progressive",
+                "audio/mpeg",
+                "sq",
+                "https://x/a"
+            )),
+            Some(TranscodingKind::Progressive)
+        );
+        assert!(
+            transcoding_kind(&transcoding(
+                "cbc-encrypted-hls",
+                "audio/mp4",
+                "sq",
+                "https://x/a"
+            ))
+            .is_none()
+        );
+        assert!(transcoding_kind(&transcoding("hls", "video/mp4", "sq", "https://x/a")).is_none());
+        assert!(transcoding_kind(&transcoding("hls", "audio/mp4", "sq", "  ")).is_none());
+    }
+
+    #[test]
+    fn resolves_only_internal_transcoding_paths_and_https_stream_urls() {
+        assert_eq!(
+            relative_transcoding_path("https://api-v2.soundcloud.com/media/abc/hls").unwrap(),
+            "/media/abc/hls"
+        );
+        assert_eq!(
+            relative_transcoding_path("/media/abc/hls").unwrap(),
+            "/media/abc/hls"
+        );
+        assert!(relative_transcoding_path("https://evil.example/hls").is_err());
+        assert!(relative_transcoding_path("//evil.example/hls").is_err());
+
+        assert_eq!(
+            extract_stream_url("{\"url\":\"https://playback.example/playlist.m3u8\"}").unwrap(),
+            "https://playback.example/playlist.m3u8"
+        );
+        assert!(extract_stream_url("{\"url\":\"http://playback.example/a\"}").is_err());
+        assert!(extract_stream_url("{\"url\":\"https://user:pass@playback.example/a\"}").is_err());
+        assert!(extract_stream_url("{\"url\":\"https://playback.example/a\\nb\"}").is_err());
+        assert!(extract_stream_url("{}").is_err());
+        assert!(extract_stream_url("not json").is_err());
+    }
+
+    #[test]
+    fn parses_fmp4_hls_playlist_with_init_and_relative_urls() {
+        let manifest = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:10.0,\nseg0.m4s\n#EXTINF:10.0,\nhttps://cdn.example/seg1.m4s\n#EXT-X-ENDLIST\n";
+        let playlist =
+            parse_hls_playlist(manifest, "https://cdn.example/path/playlist.m3u8").unwrap();
+        assert_eq!(
+            playlist.init.as_deref(),
+            Some("https://cdn.example/path/init.mp4")
+        );
+        assert_eq!(
+            playlist.segments,
+            vec![
+                "https://cdn.example/path/seg0.m4s",
+                "https://cdn.example/seg1.m4s"
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_mp3_hls_playlist_without_init() {
+        let manifest = "#EXTM3U\n#EXT-X-VERSION:6\n#EXTINF:1.9,\nhttps://cdn.example/a.mp3\n#EXTINF:2.9,\nhttps://cdn.example/b.mp3\n";
+        let playlist = parse_hls_playlist(manifest, "https://cdn.example/playlist.m3u8").unwrap();
+        assert!(playlist.init.is_none());
+        assert_eq!(playlist.segments.len(), 2);
+    }
+
+    #[test]
+    fn hls_parser_rejects_encryption_master_playlists_byteranges_and_insecure_urls() {
+        let base = "https://cdn.example/playlist.m3u8";
+        for manifest in [
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\nhttps://cdn.example/a.m4s\n",
+            "#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES\nhttps://cdn.example/a.m4s\n",
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000\nhttps://cdn.example/v.m3u8\n",
+            "#EXTM3U\n#EXT-X-BYTERANGE:100@0\nhttps://cdn.example/a.m4s\n",
+            "#EXTM3U\nhttp://cdn.example/a.m4s\n",
+            "#EXTM3U\n#EXT-X-ENDLIST\n",
+        ] {
+            assert!(
+                parse_hls_playlist(manifest, base).is_err(),
+                "manifest should be rejected: {manifest}"
+            );
+        }
+        let method_none = parse_hls_playlist(
+            "#EXTM3U\n#EXT-X-KEY:METHOD=NONE\nhttps://cdn.example/a.mp3\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(method_none.segments.len(), 1);
+    }
+
+    #[test]
+    fn copy_bounded_enforces_cap_and_writes_hash() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("out.part");
+
+        let mut file = File::create(&path).expect("create");
+        let mut hasher = Sha256::new();
+        let mut total = 0;
+        let mut body = std::io::Cursor::new(b"0123456789".to_vec());
+        copy_bounded(&mut body, &mut file, &mut hasher, &mut total, 100).expect("copy");
+        assert_eq!(total, 10);
+        assert_eq!(
+            hex::encode(hasher.finalize()),
+            "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882"
+        );
+
+        let mut file = File::create(&path).expect("create");
+        let mut hasher = Sha256::new();
+        let mut total = 0;
+        let mut body = std::io::Cursor::new(b"0123456789".to_vec());
+        let error = copy_bounded(&mut body, &mut file, &mut hasher, &mut total, 4).unwrap_err();
+        assert!(matches!(error, MediaError::Upstream(_)));
+        assert!(total > 4);
+    }
+
+    #[test]
+    fn cached_file_reads_duration_sidecar_and_ignores_invalid_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(cached_file(dir.path(), 42, 1_000).unwrap().is_none());
+
+        let audio_path = dir.path().join("soundcloud-42.m4a");
+        fs::write(&audio_path, b"audio-bytes").expect("write audio");
+        fs::write(duration_sidecar(dir.path(), 42), " 123.5 \n").expect("write sidecar");
+        let cached = cached_file(dir.path(), 42, 1_000)
+            .expect("cached lookup")
+            .expect("cached download");
+        assert!(cached.cached);
+        assert_eq!(cached.path, audio_path);
+        assert_eq!(cached.mime_type, "audio/mp4");
+        assert_eq!(cached.summary.bytes, 11);
+        assert_eq!(cached.duration_secs, Some(123.5));
+
+        // Oversized cached files are ignored.
+        assert!(cached_file(dir.path(), 42, 5).unwrap().is_none());
+
+        // Invalid sidecar values are ignored without failing the lookup.
+        fs::write(duration_sidecar(dir.path(), 42), "not-a-number").expect("write sidecar");
+        let cached = cached_file(dir.path(), 42, 1_000)
+            .expect("cached lookup")
+            .expect("cached download");
+        assert_eq!(cached.duration_secs, None);
+    }
+
+    #[test]
+    fn validates_https_urls_and_error_bounds() {
+        assert!(validate_https_url("https://cdn.example/a.m4s").is_ok());
+        assert!(validate_https_url("http://cdn.example/a.m4s").is_err());
+        assert!(validate_https_url("https://").is_err());
+        assert!(validate_https_url("https://cdn.example/a b").is_err());
+        assert!(validate_https_url("not a url").is_err());
+        assert_eq!(bounded_error("  hello\nworld  "), "hello world");
+        let long = bounded_error(&"x".repeat(500));
+        assert_eq!(long.chars().count(), MAX_ERROR_CHARS);
+        assert!(long.ends_with("..."));
+    }
+
+    #[test]
+    fn audio_extension_prefers_mp4_then_mp3() {
+        let mut stream = SoundCloudAnonStream {
+            source_id: "1".to_owned(),
+            url: "https://cdn.example/a".to_owned(),
+            protocol: "hls".to_owned(),
+            mime_type: "audio/mp4; codecs=\"mp4a.40.2\"".to_owned(),
+            quality: "sq".to_owned(),
+            duration_secs: Some(1),
+        };
+        assert_eq!(audio_extension_for_stream(&stream), "m4a");
+        stream.mime_type = "audio/mpeg".to_owned();
+        assert_eq!(audio_extension_for_stream(&stream), "mp3");
+        stream.mime_type = "audio/mpegurl".to_owned();
+        assert_eq!(audio_extension_for_stream(&stream), "mp3");
+    }
+}

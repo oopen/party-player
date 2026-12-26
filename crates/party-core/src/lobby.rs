@@ -77,6 +77,10 @@ pub enum LobbyError {
     /// No pending request exists for the participant.
     #[error("no pending request for participant: {0}")]
     NotPending(ParticipantId),
+
+    /// The participant is not an approved member.
+    #[error("participant is not an approved member: {0}")]
+    NotMember(ParticipantId),
 }
 
 /// Admission lobby state.
@@ -178,6 +182,19 @@ impl Lobby {
         self.approved
             .insert(request.participant.clone(), request.clone());
         Ok(request)
+    }
+
+    /// Removes an approved member from the lobby and returns their join request.
+    ///
+    /// Pending requests are left untouched. Returns [`LobbyError::NotMember`] if the participant
+    /// is not an approved member (including when they only have a pending request).
+    pub fn remove_approved(
+        &mut self,
+        participant: &ParticipantId,
+    ) -> Result<JoinRequest, LobbyError> {
+        self.approved
+            .remove(participant)
+            .ok_or_else(|| LobbyError::NotMember(participant.clone()))
     }
 
     /// Rejects and removes a pending request, returning it.
@@ -369,5 +386,44 @@ mod tests {
             lobby.request_join(pid("d"), emoji_name).unwrap(),
             JoinOutcome::Admitted
         );
+    }
+
+    #[test]
+    fn remove_approved_member_returns_request_and_rejects_non_members() {
+        let mut lobby = Lobby::new(JoinPolicy::ApprovalRequired);
+        lobby.request_join(pid("pending"), "Pending").unwrap();
+        lobby.set_policy(JoinPolicy::Open);
+        lobby.request_join(pid("alice"), "Alice").unwrap();
+        assert!(lobby.is_approved(&pid("alice")));
+        assert!(lobby.is_pending(&pid("pending")));
+
+        let removed = lobby.remove_approved(&pid("alice")).unwrap();
+        assert_eq!(removed.participant, pid("alice"));
+        assert_eq!(removed.display_name, "Alice");
+        assert!(!lobby.is_approved(&pid("alice")));
+        assert_eq!(lobby.approved_count(), 0);
+        // Pending requests are untouched.
+        assert!(lobby.is_pending(&pid("pending")));
+        assert_eq!(lobby.pending_count(), 1);
+
+        assert_eq!(
+            lobby.remove_approved(&pid("alice")).unwrap_err(),
+            LobbyError::NotMember(pid("alice"))
+        );
+        assert_eq!(
+            lobby.remove_approved(&pid("pending")).unwrap_err(),
+            LobbyError::NotMember(pid("pending"))
+        );
+        assert_eq!(
+            lobby.remove_approved(&pid("ghost")).unwrap_err(),
+            LobbyError::NotMember(pid("ghost"))
+        );
+
+        // A removed member may request to join again.
+        assert_eq!(
+            lobby.request_join(pid("alice"), "Alice").unwrap(),
+            JoinOutcome::Admitted
+        );
+        assert!(lobby.is_approved(&pid("alice")));
     }
 }

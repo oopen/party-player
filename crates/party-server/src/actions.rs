@@ -53,6 +53,8 @@ struct ProposalRequest {
     title: Option<String>,
     #[serde(default)]
     source_id: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -165,15 +167,29 @@ fn handle_submit_proposal(state: &AppState, session_id: &SessionId, text: &str) 
         {
             return ActionOutcome::Error("invalid source id".to_owned());
         }
-        Some(source_id)
+        let requested_provider = request
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|provider| !provider.is_empty());
+        let provider = match requested_provider {
+            Some(provider) => match provider.to_ascii_lowercase().as_str() {
+                "youtube" => "youtube",
+                "soundcloud" => "soundcloud",
+                _ => return ActionOutcome::Error("unsupported media provider".to_owned()),
+            },
+            None if source_id.bytes().all(|byte| byte.is_ascii_digit()) => "soundcloud",
+            None => "youtube",
+        };
+        Some((provider, source_id))
     };
     let mut party = match lock_party(state) {
         Ok(party) => party,
         Err(outcome) => return outcome,
     };
     let result = match external_source {
-        Some(source_id) => {
-            party.submit_external_proposal(&participant, title, "youtube", source_id)
+        Some((provider, source_id)) => {
+            party.submit_external_proposal(&participant, title, provider, source_id)
         }
         None => party.submit_proposal(&participant, title),
     };

@@ -2,40 +2,51 @@
 
 A local-first, democratic party music player. A **Master** desktop app (Tauri + Svelte)
 plays music through the speakers and serves a lightweight **guest web app** over the
-local network or through an optional OpenTunnel route. Guests join by scanning a QR code,
-search music, propose tracks, and vote to skip only the currently playing track.
+local network and an automatic OpenTunnel route. Guests join by scanning a QR code,
+search YouTube or SoundCloud, propose tracks, and vote to skip only the currently playing track.
 
-> Status: **Linux arm64 Master app builds and runs (Tauri 2 + SvelteKit 3 console).** Includes
-> fair queue, lobby, skip votes, audit, innertube-rs search (Master + guest web), cached
-> Opus/WebM (pure-Rust decode) and AAC/M4A playback via rodio/cpal with fades, Auto-DJ
-> transition automation, auto-play of the next YouTube turn, embedded guest web server with QR
-> invite/sessions/mDNS, opt-in OpenTunnel remote access and a read-only kiosk window with QR.
-> M0: W1 passed, G1/G5 partial evidence, G2–G4/G6–G7 pending. Vertical slices exist for
-> `party-core`, `party-node`, `party-media`, `party-audio`, `party-server`, `party-tunnel` and
-> `party-toolchain`. See [`docs/architecture.md`](docs/architecture.md),
+> Status: **Linux arm64 Master app builds and runs (Tauri 2 + SvelteKit 3).**
+> On launch the app starts everything automatically: embedded guest web server, QR invite,
+> mDNS advertisement, OpenTunnel remote access and the playback controller. The queue drives
+> itself: a guest proposal starts the first turn, track end/skip advances to the next turn or
+> round, and failed tracks are skipped without blocking the party.
+>
+> - **YouTube:** search, stream resolution and audio download/playback via `innertube-rs` and its
+>   session HTTP client (no yt-dlp, no Deno, no external binary). Opus/WebM is decoded in pure
+>   Rust; AAC/M4A is the fallback.
+> - **SoundCloud:** default zero-auth provider backed by
+>   [`rsoundcloud`](https://github.com/barthofu/rsoundcloud) (search + HLS fMP4/AAC or MP3
+>   downloads); the official OAuth 2.1 + PKCE provider remains available for hosts with
+>   approved developer credentials.
+> - **Audio:** 1.5 s fade-in, tail fade-out 2.0 s, pause/resume, volume, skip with fade.
+> - **Guest page:** mobile-first self-contained page with instant join (open lobby default),
+>   multi-provider search, queue, skip vote, now playing and queue status.
+> - **Host console / kiosk:** single-screen afterparty UI with QR invite, now playing, up next,
+>   members/moderation, settings sheet, diagnostics and a read-only big-screen kiosk.
+> - **Tests:** Rust workspace tests (offline) plus ignored live probes for YouTube and
+>   SoundCloud; `svelte-check`; Tauri release builds.
+>
+> M0: W1 passed, G1/G5 partial evidence, G2–G4/G6–G7 pending. See
+> [`docs/architecture.md`](docs/architecture.md),
 > [`docs/build-linux-arm64.md`](docs/build-linux-arm64.md),
 > [`docs/research/innertube-rs-spike.md`](docs/research/innertube-rs-spike.md) and `specs/`.
 
 ## Repository layout
 
 ```text
-crates/party-core/    Domain: fair-turn scheduler, skip voting, lobby, audit, Auto-DJ Director (I/O-free)
-apps/master/          Target: Tauri desktop master app (Host UI + embedded guest SPA + kiosk)
-packages/ui/          Target: shared Svelte components (shadcn-svelte / Bits UI / Tailwind v4)
-packages/protocol/    Target: generated TypeScript contracts + guest client
-crates/party-node/    Target: composition root (headless-capable), recovery, preflight
-crates/party-toolchain/ Managed yt-dlp, Deno, FFmpeg toolchain (pinned manifest, SHA-256, rollback)
-crates/party-media/   Target: search providers, cache, loudness, BeatGrid, prefetch
-crates/party-audio/   Target: dual-deck playback engine, fades, DSP effects, output devices
-crates/party-protocol/ Target: versioned wire schema + generated bindings
-crates/party-server/  Target: axum guest server, sessions, CSP, rate limits, mDNS
-crates/party-sim/     Target: deterministic party simulator and transition tests
+apps/master/          Tauri 2 + SvelteKit 3 Master app (host console, kiosk, embedded guest server UI bridge)
+crates/party-core/    Pure domain: fair-turn scheduler, skip voting, lobby, audit, Auto-DJ Director
+crates/party-node/    Orchestration service: PartyService, snapshots, auto-advance, moderation
+crates/party-media/   Providers: innertube-rs (YouTube), rsoundcloud (SoundCloud default), optional official
+                      SoundCloud OAuth, optional Invidious/yt-dlp experimental providers, bounded downloads
+crates/party-audio/   Pure-Rust Opus/WebM + AAC/M4A playback, fades, Auto-DJ automation/DSP, duration probe
+crates/party-server/  Embedded axum guest server: mobile guest page, sessions, WebSocket, QR, mDNS, search API
+crates/party-tunnel/  Embedded OpenTunnel 0.7.0 lifecycle manager behind a tunnel abstraction
+crates/party-toolchain/ Experimental yt-dlp/Deno/FFmpeg toolchain manager (not bundled in the app)
+dist/linux-arm64/     Built Linux arm64 binaries and packages (see docs/build-linux-arm64.md)
 specs/                Spec Kit specifications (English)
-docs/                 Architecture, ADRs, M0 gates
+docs/                 Architecture, ADRs, build notes, research and M0 gates
 ```
-
-Only `crates/party-core` and `crates/party-toolchain` exist so far; the other paths are created
-by their own Spec Kit specifications on separate feature branches.
 
 ## Working agreements
 
@@ -47,28 +58,25 @@ by their own Spec Kit specifications on separate feature branches.
 ## Commands
 
 ```bash
-# Rust workspace (toolchain: Rust 1.100.1, edition 2024)
+# Rust workspace
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# JavaScript workspace (Node >= 22.17, pnpm 12.30.1)
-pnpm install
-pnpm test
-pnpm -r --if-present test   # runs tests in apps/* and packages/* once they exist
+# Live provider probes (network required, ignored by default)
+cargo test -p party-media --test innertube_live -- --ignored --nocapture
+cargo test -p party-media --test soundcloud_anon_live -- --ignored --nocapture
+
+# Frontend checks
+pnpm --dir apps/master check
+pnpm --dir apps/master build
 
 # Master app (Linux arm64): Tauri bundles via rootless Podman (see docs/build-linux-arm64.md)
 scripts/build-linux-arm64.sh
-
-# Managed media toolchain (dev spike on Linux aarch64)
-cargo run -p party-toolchain --bin party-toolchain -- \
-  --root .party-player/toolchain --manifest manifests/dev-linux-aarch64.json install yt-dlp
-cargo run -p party-toolchain --bin party-toolchain -- \
-  --root .party-player/toolchain run yt-dlp yt-dlp --version
 ```
 
-M0 verified versions (2026-12-25): Rust 1.100.1, Cargo 1.100.1, Node 26.15.1, pnpm 12.30.1.
-`serde` 1.0.230, `serde_json` 1.0.157, `thiserror` 2.0.24, `proptest` 1.12.0. The full stack
-snapshot is recorded in [`docs/architecture.md`](docs/architecture.md).
+M0 verified versions (2026-12-26): Rust 1.100+, Node 22+, pnpm 12.30.1. Provider pins:
+`innertube-rs = 0.15.0`, `rsoundcloud = 0.2.6`, `opentunnel = 0.7.0`. The full stack snapshot is
+recorded in [`docs/architecture.md`](docs/architecture.md).
 
 See [`docs/architecture.md`](docs/architecture.md) for the system design.
