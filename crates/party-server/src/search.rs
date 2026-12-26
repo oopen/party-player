@@ -32,21 +32,82 @@ pub struct GuestSearchItem {
     pub author: Option<String>,
     /// Duration in whole seconds when known.
     pub duration_secs: Option<u64>,
+    /// Same-origin thumbnail proxy URL (or upstream URL) when known.
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
 }
 
 fn default_provider() -> String {
     "youtube".to_owned()
 }
 
-/// Host-provided search backend used by `POST /api/search`.
+/// One page of guest search results plus the opaque cursor for the next page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GuestSearchPage {
+    /// Results for this page.
+    pub results: Vec<GuestSearchItem>,
+    /// Opaque next-page cursor, `None` when there are no more pages.
+    pub next_cursor: Option<String>,
+}
+
+/// A thumbnail returned by a host-provided thumbnail proxy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestThumbnail {
+    /// Image MIME type (for example `image/jpeg`).
+    pub content_type: String,
+    /// Bounded image bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// Host-provided thumbnail backend used by `GET /api/thumbnail/{provider}/{source_id}`.
+pub trait GuestThumbnailProvider: Send + Sync {
+    /// Resolves and downloads a thumbnail, returning `Ok(None)` when unavailable.
+    fn thumbnail(&self, provider: &str, source_id: &str) -> Result<Option<GuestThumbnail>, String>;
+}
+
+/// Host-provided search backend used by `POST /api/search` and `/api/suggest`.
 ///
-/// Implementations may block on network I/O: the server calls [`GuestSearchProvider::search`]
-/// from a blocking worker thread so its own runtime is never blocked.
+/// Implementations may block on network I/O: the server calls provider methods from a blocking
+/// worker thread so its own runtime is never blocked.
 pub trait GuestSearchProvider: Send + Sync {
     /// Searches for `query` and returns at most `limit` results.
     ///
     /// Errors are reported to guests as a bounded, sanitized message with HTTP status 502.
     fn search(&self, query: &str, limit: usize) -> Result<Vec<GuestSearchItem>, String>;
+
+    /// Searches one page, defaulting to the legacy single-page [`Self::search`] behavior.
+    fn search_page(
+        &self,
+        query: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<GuestSearchPage, String> {
+        let _ = cursor;
+        Ok(GuestSearchPage {
+            results: self.search(query, limit)?,
+            next_cursor: None,
+        })
+    }
+
+    /// Returns autocomplete suggestions for a partially typed query.
+    fn suggestions(&self, _query: &str, _limit: usize) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+}
+
+/// Validates a source id used in thumbnail URLs and provider calls.
+pub(crate) fn validate_source_id(raw: &str) -> Result<&str, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err("invalid source id");
+    }
+    if !trimmed
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':'))
+    {
+        return Err("invalid source id");
+    }
+    Ok(trimmed)
 }
 
 /// Validates and trims a raw guest search query.

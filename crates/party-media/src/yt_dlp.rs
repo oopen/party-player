@@ -240,6 +240,7 @@ fn parse_json_lines(stdout: &str, limit: usize) -> Vec<SearchResult> {
             author: author.map(str::to_owned),
             duration_secs,
             url: url.map(str::to_owned),
+            thumbnail_url: None,
         });
     }
     results

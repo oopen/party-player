@@ -29,6 +29,7 @@
 //! one sample clock without changing the automation model.
 
 use std::fs::File;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender, TryRecvError};
@@ -84,6 +85,124 @@ impl AudioError {
             path: path.display().to_string(),
             message: message.to_string(),
         }
+    }
+}
+
+/// Readable, seekable, thread-safe reader trait used for streaming audio sources.
+pub trait ReadSeek: Read + Seek + Send + Sync {}
+impl<T: Read + Seek + Send + Sync> ReadSeek for T {}
+
+/// Boxed reader used to open a streaming audio source (reopened when seeking).
+pub type StreamReader = Box<dyn ReadSeek + 'static>;
+
+/// Reopenable streaming input for a track that is still being downloaded into a growing file.
+///
+/// `open` is called once per decoder open (initial playback and seeks) and must return a fresh
+/// independent reader positioned at byte 0. The optional extension is used as a container hint
+/// (`webm`, `m4a`, `mp3`, ...) and `byte_len` is forwarded when the total size is known.
+#[derive(Clone)]
+pub struct StreamingInput {
+    path: PathBuf,
+    extension: Option<String>,
+    byte_len: Option<u64>,
+    open: Arc<dyn Fn() -> StreamReader + Send + Sync>,
+}
+
+impl std::fmt::Debug for StreamingInput {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StreamingInput")
+            .field("path", &self.path)
+            .field("extension", &self.extension)
+            .field("byte_len", &self.byte_len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StreamingInput {
+    /// Creates a streaming input backed by `open`.
+    #[must_use]
+    pub fn new(
+        path: impl Into<PathBuf>,
+        extension: Option<String>,
+        byte_len: Option<u64>,
+        open: impl Fn() -> StreamReader + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            path: path.into(),
+            extension,
+            byte_len,
+            open: Arc::new(open),
+        }
+    }
+
+    /// Display/temporary path associated with this stream.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Optional container hint extension (for example `webm` or `m4a`).
+    #[must_use]
+    pub fn extension(&self) -> Option<&str> {
+        self.extension.as_deref()
+    }
+
+    /// Optional total byte length when known.
+    #[must_use]
+    pub fn byte_len(&self) -> Option<u64> {
+        self.byte_len
+    }
+
+    /// Opens a fresh reader at byte 0.
+    #[must_use]
+    pub fn open_reader(&self) -> StreamReader {
+        (self.open)()
+    }
+}
+
+#[derive(Clone)]
+struct RawSourceSpec {
+    path: PathBuf,
+    extension: Option<String>,
+    byte_len: Option<u64>,
+    stream: Option<StreamingInput>,
+}
+
+impl RawSourceSpec {
+    fn from_path(path: &Path) -> Self {
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(str::to_ascii_lowercase);
+        Self {
+            path: path.to_path_buf(),
+            extension,
+            byte_len: None,
+            stream: None,
+        }
+    }
+
+    fn from_stream(stream: &StreamingInput) -> Self {
+        Self {
+            path: stream.path().to_path_buf(),
+            extension: stream
+                .extension()
+                .map(|value| value.trim_start_matches('.').to_ascii_lowercase()),
+            byte_len: stream.byte_len(),
+            stream: Some(stream.clone()),
+        }
+    }
+}
+
+fn open_opus_decoder(spec: &RawSourceSpec) -> Result<OpusFileDecoder, OpusDecodeError> {
+    match &spec.stream {
+        Some(stream) => OpusFileDecoder::open_reader(
+            stream.open_reader(),
+            spec.extension.as_deref(),
+            spec.byte_len,
+        ),
+        None => OpusFileDecoder::open(&spec.path),
     }
 }
 
@@ -152,7 +271,7 @@ pub struct TransitionStatus {
 /// sample rate and channel count to the output device. Seeking reopens the file and decodes forward
 /// to the requested position so it is sample-exact at the cost of time proportional to the target.
 struct OpusSource {
-    path: PathBuf,
+    spec: RawSourceSpec,
     decoder: OpusFileDecoder,
     channels: ChannelCount,
     sample_rate: SampleRate,
@@ -163,8 +282,8 @@ struct OpusSource {
 }
 
 impl OpusSource {
-    fn open(path: &Path) -> Result<Self, OpusDecodeError> {
-        let decoder = OpusFileDecoder::open(path)?;
+    fn open(spec: &RawSourceSpec) -> Result<Self, OpusDecodeError> {
+        let decoder = open_opus_decoder(spec)?;
         let channels = ChannelCount::new(decoder.channels())
             .ok_or_else(|| OpusDecodeError::Corrupt("Opus stream has zero channels".to_owned()))?;
         let sample_rate = SampleRate::new(OPUS_SAMPLE_RATE_HZ).ok_or_else(|| {
@@ -172,7 +291,7 @@ impl OpusSource {
         })?;
         let total_duration = decoder.total_duration();
         let mut source = Self {
-            path: path.to_path_buf(),
+            spec: spec.clone(),
             decoder,
             channels,
             sample_rate,
@@ -212,7 +331,7 @@ impl OpusSource {
             .round()
             .max(0.0) as u64;
         let mut fresh =
-            OpusFileDecoder::open(&self.path).map_err(|error| SeekError::Other(Arc::new(error)))?;
+            open_opus_decoder(&self.spec).map_err(|error| SeekError::Other(Arc::new(error)))?;
         let mut remaining = target_frames;
         let mut chunk_pos = 0_usize;
         let mut chunk_len = 0_usize;
@@ -587,18 +706,49 @@ fn normalize_waveform_peaks(peaks: &mut [f32]) {
 /// (AAC/M4A, MP3, FLAC, WAV, Ogg Vorbis) falls back to rodio's built-in decoder. Non-Opus Ogg
 /// files transparently fall back so existing Vorbis playback keeps working.
 fn open_raw_source(path: &Path) -> Result<Box<dyn Source<Item = f32> + Send>, AudioError> {
+    open_source_spec(&RawSourceSpec::from_path(path))
+}
+
+fn open_source_spec(
+    spec: &RawSourceSpec,
+) -> Result<Box<dyn Source<Item = f32> + Send>, AudioError> {
+    let path = spec.path.as_path();
+    let extension = spec.extension.clone().unwrap_or_default();
+    let opus_extension = matches!(extension.as_str(), "webm" | "mkv" | "opus");
+
+    if let Some(stream) = &spec.stream {
+        if opus_extension {
+            match OpusSource::open(spec) {
+                Ok(source) => return Ok(Box::new(source)),
+                Err(error) if error.is_not_opus() => {
+                    // Non-Opus stream with an Opus-looking extension: fall back to rodio below.
+                }
+                Err(error) => return Err(AudioError::decode(path, error)),
+            }
+        }
+        let reader = stream.open_reader();
+        // Streaming non-Opus sources must stay non-seekable: Symphonia's MP4 reader would
+        // otherwise require a known byte length and scan every top-level atom (blocking until
+        // download completion) before playback. The non-seekable path reads fragmented MP4
+        // segments and MP3 frames incrementally, waiting on the growing-file reader as needed.
+        let mut builder = rodio::decoder::DecoderBuilder::new()
+            .with_data(reader)
+            .with_seekable(false);
+        if let Some(hint) = spec.extension.as_deref() {
+            builder = builder.with_hint(hint);
+        }
+        let decoder = builder
+            .build()
+            .map_err(|error| AudioError::decode(path, error))?;
+        return Ok(Box::new(decoder));
+    }
+
     // Preserve `AudioError::Io` for missing/unreadable files before dispatching by container.
     std::fs::metadata(path)?;
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    let opus_extension = matches!(extension.as_str(), "webm" | "mkv" | "opus");
     let has_magic = opus::has_opus_container_magic(path);
 
     if has_magic || opus_extension {
-        match OpusSource::open(path) {
+        match OpusSource::open(spec) {
             Ok(source) => return Ok(Box::new(source)),
             Err(error) if error.is_not_opus() && !opus_extension => {
                 // For example an Ogg Vorbis file: let rodio handle it.
@@ -1033,7 +1183,7 @@ struct SingleActive {
     player: Player,
     /// Mixer handle of the shared persistent sink, reused when seeking.
     mixer: Mixer,
-    path: PathBuf,
+    spec: RawSourceSpec,
     tracker: PlaybackTracker,
     sample_rate: u32,
     base_secs: f64,
@@ -1202,12 +1352,49 @@ impl AudioPlayer {
         fade_out_secs: f64,
         duration_hint_secs: Option<f64>,
     ) -> Result<(), AudioError> {
+        self.play_spec_with_fades_and_duration(
+            RawSourceSpec::from_path(path),
+            fade_in_secs,
+            fade_out_secs,
+            duration_hint_secs,
+        )
+    }
+
+    /// Plays a reader-backed streaming source (for example a growing download file) with the
+    /// same fades, duration handling and shared output sink as [`Self::play_file_with_fades`].
+    ///
+    /// The reader is reopened through [`StreamingInput`] when seeking. Because opening the
+    /// source may block until enough bytes are available, call this from a blocking worker
+    /// thread rather than the UI thread.
+    pub fn play_stream_with_fades_and_duration(
+        &self,
+        stream: StreamingInput,
+        fade_in_secs: f64,
+        fade_out_secs: f64,
+        duration_hint_secs: Option<f64>,
+    ) -> Result<(), AudioError> {
+        let spec = RawSourceSpec::from_stream(&stream);
+        self.play_spec_with_fades_and_duration(
+            spec,
+            fade_in_secs,
+            fade_out_secs,
+            duration_hint_secs,
+        )
+    }
+
+    fn play_spec_with_fades_and_duration(
+        &self,
+        spec: RawSourceSpec,
+        fade_in_secs: f64,
+        fade_out_secs: f64,
+        duration_hint_secs: Option<f64>,
+    ) -> Result<(), AudioError> {
         let volume = *self.volume.lock().map_err(|_| AudioError::StatePoisoned)?;
         let mut guard = self.active.lock().map_err(|_| AudioError::StatePoisoned)?;
 
         // Open/decode before touching the shared sink or current playback so corrupt files and
         // missing files fail with the existing error taxonomy without opening an output stream.
-        let raw = open_raw_source(path)?;
+        let raw = open_source_spec(&spec)?;
         let duration_secs = effective_duration_secs(raw.total_duration(), duration_hint_secs);
         if let Some(previous) = guard.take() {
             previous.stop_immediate();
@@ -1223,7 +1410,7 @@ impl AudioPlayer {
         *guard = Some(Active::Single(SingleActive {
             player,
             mixer,
-            path: path.to_path_buf(),
+            spec,
             tracker,
             sample_rate,
             base_secs: 0.0,
@@ -1233,6 +1420,17 @@ impl AudioPlayer {
             duration_hint_secs,
         }));
         Ok(())
+    }
+
+    /// Updates the active single-track source from a temporary streaming path to its final
+    /// completed file path, so status and future seeks use the stable cache file.
+    pub fn relink_stream_path(&self, old_path: &Path, new_path: &Path) {
+        if let Ok(mut guard) = self.active.lock()
+            && let Some(Active::Single(active)) = guard.as_mut()
+            && active.spec.path == old_path
+        {
+            active.spec = RawSourceSpec::from_path(new_path);
+        }
     }
 
     /// Starts an Auto-DJ transition between two local files using the Director's decision.
@@ -1355,11 +1553,11 @@ impl AudioPlayer {
         let requested_secs = position_secs.max(0.0);
         let volume = *self.volume.lock().map_err(|_| AudioError::StatePoisoned)?;
         let mut guard = self.active.lock().map_err(|_| AudioError::StatePoisoned)?;
-        let (mixer, path, fade_in_secs, fade_out_secs, duration_hint_secs, was_paused) =
+        let (mixer, spec, fade_in_secs, fade_out_secs, duration_hint_secs, was_paused) =
             match guard.as_ref() {
                 Some(Active::Single(active)) => (
                     active.mixer.clone(),
-                    active.path.clone(),
+                    active.spec.clone(),
                     active.fade_in_secs,
                     active.fade_out_secs,
                     active.duration_hint_secs,
@@ -1374,8 +1572,9 @@ impl AudioPlayer {
                     return Err(AudioError::SeekFailed("no active track to seek".to_owned()));
                 }
             };
+        let path = spec.path.clone();
 
-        let mut raw = open_raw_source(&path)?;
+        let mut raw = open_source_spec(&spec)?;
         let duration_secs = effective_duration_secs(raw.total_duration(), duration_hint_secs);
         let target_secs =
             duration_secs.map_or(requested_secs, |duration| requested_secs.min(duration));
@@ -1410,7 +1609,7 @@ impl AudioPlayer {
         *guard = Some(Active::Single(SingleActive {
             player,
             mixer,
-            path,
+            spec,
             tracker,
             sample_rate,
             base_secs: target_secs,
@@ -1533,7 +1732,7 @@ impl AudioPlayer {
                 PlaybackStatus {
                     playing: !finished,
                     paused: active.player.is_paused(),
-                    path: Some(active.path.display().to_string()),
+                    path: Some(active.spec.path.display().to_string()),
                     position_secs: Some(position_secs.max(0.0)),
                     duration_secs: active.duration_secs,
                     volume,
@@ -1896,11 +2095,266 @@ mod tests {
         }
     }
 
+    fn streaming_input_from_growing_file(
+        growing: &party_media::GrowingFile,
+        path: &Path,
+        extension: &str,
+        byte_len: Option<u64>,
+    ) -> StreamingInput {
+        let source = growing.clone();
+        StreamingInput::new(
+            path.to_path_buf(),
+            Some(extension.to_owned()),
+            byte_len,
+            move || -> StreamReader { Box::new(source.reader()) },
+        )
+    }
+
+    #[test]
+    #[ignore = "requires outbound network access to SoundCloud"]
+    fn live_streaming_soundcloud_fmp4_decodes_growing_file() {
+        use party_media::{
+            MAX_AUDIO_BYTES, SearchRequest, SoundCloudAnonProvider, SoundCloudDownloadStart,
+        };
+        let provider = SoundCloudAnonProvider::new().expect("soundcloud init");
+        let results = provider
+            .search(SearchRequest::new("daft punk", 5))
+            .expect("search");
+        let mut decoded_ok = false;
+        for result in results.iter().take(3) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let job =
+                match provider.start_download_audio(&result.source_id, dir.path(), MAX_AUDIO_BYTES)
+                {
+                    Ok(SoundCloudDownloadStart::Streaming(job)) => job,
+                    Ok(SoundCloudDownloadStart::Cached(_)) => continue,
+                    Err(error) => {
+                        println!("start failed for {}: {error}", result.title);
+                        continue;
+                    }
+                };
+            let growing = job.growing_file().clone();
+            let temp_path = job.temp_path().to_path_buf();
+            let extension = if job.mime_type().starts_with("audio/mp4") {
+                "m4a"
+            } else {
+                "mp3"
+            };
+            let gate = Arc::new(AtomicBool::new(false));
+            let job_gate = Arc::clone(&gate);
+            let handle = thread::spawn(move || {
+                job.run(|progress| {
+                    if progress.bytes > 0 && !job_gate.swap(true, Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(500));
+                    }
+                    true
+                })
+            });
+            let stream = streaming_input_from_growing_file(
+                &growing,
+                &temp_path,
+                extension,
+                growing.total_bytes(),
+            );
+            let spec = RawSourceSpec::from_stream(&stream);
+            let opened = open_source_spec(&spec);
+            match opened {
+                Ok(mut source) => {
+                    let mut samples = 0_usize;
+                    let mut peak = 0.0_f32;
+                    let mut completed_when_sampling = true;
+                    while samples < 24_000 {
+                        match source.next() {
+                            Some(sample) => {
+                                if samples == 0 {
+                                    completed_when_sampling = growing.is_completed();
+                                }
+                                peak = peak.max(sample.abs());
+                                samples += 1;
+                            }
+                            None => break,
+                        }
+                    }
+                    println!(
+                        "soundcloud stream {}: {samples} samples peak={peak:.3} completed_when_sampling={completed_when_sampling}",
+                        result.title
+                    );
+                    let outcome = handle.join().expect("join job");
+                    assert!(samples > 0, "stream should yield decoded samples");
+                    assert!(peak > 0.001, "decoded stream should contain audio");
+                    if outcome.is_ok() {
+                        assert!(
+                            !completed_when_sampling,
+                            "first decoded sample arrived before download completion"
+                        );
+                        decoded_ok = true;
+                        break;
+                    }
+                }
+                Err(error) => {
+                    println!("open stream failed for {}: {error}", result.title);
+                    let _ = handle.join();
+                }
+            }
+        }
+        assert!(
+            decoded_ok,
+            "at least one SoundCloud stream should decode progressively"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires outbound network access to YouTube"]
+    fn live_streaming_youtube_webm_opus_decodes_growing_file() {
+        use party_media::{InnertubeProvider, MAX_AUDIO_BYTES};
+        let provider = Arc::new(InnertubeProvider::new().expect("innertube init"));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("video.webm");
+        let job = provider
+            .start_streaming_download("A2VpR8HahKc", Some("webm"), &dest, MAX_AUDIO_BYTES)
+            .expect("start youtube streaming");
+        let growing = job.growing_file().clone();
+        let temp_path = job.temp_path().to_path_buf();
+        let byte_len = growing.total_bytes();
+        let gate = Arc::new(AtomicBool::new(false));
+        let job_gate = Arc::clone(&gate);
+        let handle = thread::spawn(move || {
+            job.run(|progress| {
+                if progress.bytes > 0 && !job_gate.swap(true, Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(500));
+                }
+                true
+            })
+        });
+        let stream = streaming_input_from_growing_file(&growing, &temp_path, "webm", byte_len);
+        let spec = RawSourceSpec::from_stream(&stream);
+        let mut source = open_source_spec(&spec).expect("open growing webm");
+        let mut samples = 0_usize;
+        let mut peak = 0.0_f32;
+        let mut completed_when_sampling = true;
+        while samples < 24_000 {
+            match source.next() {
+                Some(sample) => {
+                    if samples == 0 {
+                        completed_when_sampling = growing.is_completed();
+                    }
+                    peak = peak.max(sample.abs());
+                    samples += 1;
+                }
+                None => break,
+            }
+        }
+        let downloaded = handle.join().expect("join job").expect("download");
+        assert!(samples > 0, "stream should yield decoded samples");
+        assert!(peak > 0.001, "decoded stream should contain audio");
+        assert!(
+            !completed_when_sampling,
+            "first decoded sample arrived before download completion"
+        );
+        assert!(downloaded.summary.bytes > 100_000);
+        assert!(dest.is_file());
+        println!(
+            "youtube stream decoded {samples} samples peak={peak:.3} while download finished ({} bytes)",
+            downloaded.summary.bytes
+        );
+    }
+
+    #[test]
+    fn streaming_input_opens_reader_backed_webm_opus() {
+        let bytes = std::fs::read(fixture_path("opus_stereo_tone.webm")).expect("fixture");
+        let len = bytes.len() as u64;
+        let source_bytes = bytes.clone();
+        let stream = StreamingInput::new(
+            "growing.webm",
+            Some("webm".to_owned()),
+            Some(len),
+            move || {
+                let data = source_bytes.clone();
+                Box::new(std::io::Cursor::new(data))
+            },
+        );
+        let spec = RawSourceSpec::from_stream(&stream);
+        let mut source = open_source_spec(&spec).expect("open streaming webm");
+        let mut samples = 0_usize;
+        while samples < 4_800 {
+            assert!(
+                source.next().is_some(),
+                "stream should yield 100 ms of audio"
+            );
+            samples += 1;
+        }
+    }
+
+    #[test]
+    fn streaming_input_opens_reader_backed_wav_without_byte_len() {
+        let bytes = wav_bytes();
+        let source_bytes = bytes.clone();
+        let stream = StreamingInput::new("growing.wav", Some("wav".to_owned()), None, move || {
+            let data = source_bytes.clone();
+            Box::new(std::io::Cursor::new(data))
+        });
+        let spec = RawSourceSpec::from_stream(&stream);
+        let mut source = open_source_spec(&spec).expect("open streaming wav");
+        assert!(source.next().is_some(), "wav should decode");
+    }
+
+    #[test]
+    fn relink_stream_path_updates_active_spec_and_clears_streaming_source() {
+        let bytes = wav_bytes();
+        let source_bytes = bytes.clone();
+        let stream = StreamingInput::new(
+            "temp.part",
+            Some("wav".to_owned()),
+            Some(bytes.len() as u64),
+            move || {
+                let data = source_bytes.clone();
+                Box::new(std::io::Cursor::new(data))
+            },
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let final_path = dir.path().join("final.wav");
+        std::fs::write(&final_path, &bytes).expect("write final");
+        let (mixer, _mixer_source) = rodio::mixer::mixer(
+            ChannelCount::new(2).expect("stereo"),
+            SampleRate::new(48_000).expect("rate"),
+        );
+        let player = AudioPlayer::new();
+        let spec = RawSourceSpec::from_stream(&stream);
+        let raw = open_source_spec(&spec).expect("open stream");
+        let (buffered, tracker) =
+            spawn_buffered_faded_source(raw, 0.0, 0.0, None, 0.0).expect("buffer");
+        let sample_rate = buffered.sample_rate().get();
+        let rodio_player = Player::connect_new(&mixer);
+        rodio_player.append(buffered);
+        {
+            let mut guard = player.active.lock().expect("active");
+            *guard = Some(Active::Single(SingleActive {
+                player: rodio_player,
+                mixer,
+                spec,
+                tracker,
+                sample_rate,
+                base_secs: 0.0,
+                duration_secs: Some(0.1),
+                fade_in_secs: 0.0,
+                fade_out_secs: 0.0,
+                duration_hint_secs: None,
+            }));
+        }
+        player.relink_stream_path(Path::new("temp.part"), &final_path);
+        let guard = player.active.lock().expect("active");
+        let Some(Active::Single(active)) = guard.as_ref() else {
+            panic!("single active expected");
+        };
+        assert_eq!(active.spec.path, final_path);
+        assert!(active.spec.stream.is_none());
+    }
+
     #[test]
     fn opus_source_matches_bulk_decoder_and_seeks() {
         let path = fixture_path("opus_stereo_tone.webm");
         let bulk = crate::decode_opus_file(&path).expect("bulk decode");
-        let mut source = OpusSource::open(&path).expect("opus source");
+        let mut source = OpusSource::open(&RawSourceSpec::from_path(&path)).expect("opus source");
         assert_eq!(source.channels().get(), 2);
         assert_eq!(source.sample_rate().get(), 48_000);
         let mut collected = Vec::new();
@@ -2342,7 +2796,7 @@ mod tests {
             *guard = Some(Active::Single(SingleActive {
                 player: rodio_player,
                 mixer,
-                path: wav_path.clone(),
+                spec: RawSourceSpec::from_path(&wav_path),
                 tracker,
                 sample_rate,
                 base_secs: 0.0,

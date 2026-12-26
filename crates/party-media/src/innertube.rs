@@ -14,7 +14,8 @@
 
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use innertube_rs::endpoints::player::resolve_stream_url_full;
 use innertube_rs::models::search::SearchVideoItem;
@@ -27,9 +28,11 @@ use tokio::runtime::{Builder, Runtime};
 
 use crate::download::DownloadSummary;
 use crate::provider::{
-    MediaError, MediaProvider, SearchRequest, SearchResult, clamp_limit, normalize_query,
-    trimmed_non_empty,
+    MediaError, MediaProvider, SearchPage, SearchRequest, SearchResult, clamp_limit,
+    normalize_query, trimmed_non_empty,
 };
+use crate::soundcloud_anon::DownloadProgress;
+use crate::streaming::{GrowingFile, GrowingFileWriter};
 
 const PROVIDER_NAME: &str = "innertube";
 const STREAM_ACCEPT: &str = "*/*";
@@ -71,6 +74,222 @@ pub struct DownloadedAudio {
     pub summary: DownloadSummary,
 }
 
+/// Prepared YouTube download whose growing file can be decoded while it is still running.
+pub struct InnertubeDownloadJob {
+    provider: Arc<InnertubeProvider>,
+    stream: InnertubeAudioStream,
+    video_id: String,
+    container: Option<String>,
+    growing: GrowingFile,
+    temp_path: PathBuf,
+    dest: PathBuf,
+    max_bytes: u64,
+}
+
+impl std::fmt::Debug for InnertubeDownloadJob {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InnertubeDownloadJob")
+            .field("stream", &self.stream)
+            .field("temp_path", &self.temp_path)
+            .field("dest", &self.dest)
+            .finish_non_exhaustive()
+    }
+}
+
+impl InnertubeDownloadJob {
+    /// Growing temporary file that receives bytes as the job downloads them.
+    #[must_use]
+    pub fn growing_file(&self) -> &GrowingFile {
+        &self.growing
+    }
+
+    /// Temporary path of the growing file (renamed into the cache on success).
+    #[must_use]
+    pub fn temp_path(&self) -> &Path {
+        &self.temp_path
+    }
+
+    /// Resolved stream metadata used for this download.
+    #[must_use]
+    pub fn stream(&self) -> &InnertubeAudioStream {
+        &self.stream
+    }
+
+    /// Runs the streaming download and publishes the completed file atomically at `dest`.
+    ///
+    /// `on_progress` receives cumulative byte counts. Returning `false` cancels the transfer,
+    /// removes the temporary file and returns [`MediaError::Cancelled`].
+    pub fn run<F>(mut self, mut on_progress: F) -> Result<DownloadedAudio, MediaError>
+    where
+        F: FnMut(DownloadProgress) -> bool,
+    {
+        let mut writer = match self.growing.writer() {
+            Ok(writer) => writer,
+            Err(error) => {
+                let _ = fs::remove_file(&self.temp_path);
+                return Err(io_error(error));
+            }
+        };
+        let provider = Arc::clone(&self.provider);
+        let mut diagnostics: Vec<String> = Vec::new();
+        let mut outcome: Option<Result<DownloadSummary, MediaError>> = None;
+
+        // Default client: retry with a fresh URL on 403, with a short backoff.
+        for refresh in 0..3_u8 {
+            if refresh > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            let format = match provider.resolve_format(&self.video_id, self.container.as_deref()) {
+                Ok(format) => format,
+                Err(error) => {
+                    diagnostics.push(format!("web:resolve_failed({})", short_error(&error)));
+                    break;
+                }
+            };
+            let stream = match stream_from_format(format) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    diagnostics.push(format!("web:bad_stream({})", short_error(&error)));
+                    break;
+                }
+            };
+            let user_agent = provider.client_user_agent(None);
+            if let Some(length) = stream.content_length {
+                self.growing.set_total(length);
+            }
+            match provider.runtime.block_on(fetch_stream_to_growing(
+                &provider,
+                &stream,
+                &user_agent,
+                &mut writer,
+                self.max_bytes,
+                &mut on_progress,
+            )) {
+                Ok(summary) => {
+                    self.stream = stream;
+                    outcome = Some(Ok(summary));
+                    break;
+                }
+                Err(StreamFetchError::Forbidden(detail)) => {
+                    diagnostics.push(format!(
+                        "web/itag{}=403{}{}",
+                        stream.itag,
+                        if refresh == 0 { "" } else { "-retry" },
+                        detail_suffix(&detail)
+                    ));
+                }
+                Err(StreamFetchError::Fatal(error)) => {
+                    outcome = Some(Err(error));
+                    break;
+                }
+            }
+        }
+
+        // Fallback InnerTube clients with their matching media User-Agent and audio formats.
+        if outcome.is_none() {
+            'clients: for client in FALLBACK_CLIENTS {
+                let user_agent = provider.client_user_agent(Some(client));
+                for refresh in 0..2_u8 {
+                    let streams = match provider.resolve_streams_with_client(
+                        &self.video_id,
+                        client,
+                        self.container.as_deref(),
+                    ) {
+                        Ok(streams) if !streams.is_empty() => streams,
+                        Ok(_) => {
+                            if refresh == 0 {
+                                diagnostics.push(format!("{client}:no_audio_format"));
+                            }
+                            break;
+                        }
+                        Err(error) => {
+                            if refresh == 0 {
+                                diagnostics.push(format!(
+                                    "{client}:resolve_failed({})",
+                                    short_error(&error)
+                                ));
+                            }
+                            break;
+                        }
+                    };
+                    let mut tried_any = false;
+                    for stream in streams.into_iter().take(MAX_FORMATS_PER_CLIENT) {
+                        tried_any = true;
+                        if let Some(length) = stream.content_length {
+                            self.growing.set_total(length);
+                        }
+                        match provider.runtime.block_on(fetch_stream_to_growing(
+                            &provider,
+                            &stream,
+                            &user_agent,
+                            &mut writer,
+                            self.max_bytes,
+                            &mut on_progress,
+                        )) {
+                            Ok(summary) => {
+                                self.stream = stream;
+                                outcome = Some(Ok(summary));
+                                break 'clients;
+                            }
+                            Err(StreamFetchError::Forbidden(detail)) => {
+                                diagnostics.push(format!(
+                                    "{client}/itag{}=403{}{}",
+                                    stream.itag,
+                                    if refresh == 0 { "" } else { "-retry" },
+                                    detail_suffix(&detail)
+                                ));
+                            }
+                            Err(StreamFetchError::Fatal(error)) => {
+                                outcome = Some(Err(error));
+                                break 'clients;
+                            }
+                        }
+                    }
+                    if !tried_any {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let summary = match outcome {
+            Some(Ok(summary)) => summary,
+            Some(Err(error)) => {
+                writer.fail(error.to_string());
+                let _ = fs::remove_file(&self.temp_path);
+                return Err(error);
+            }
+            None => {
+                let summary = bounded_diagnostics(&diagnostics);
+                let error = if summary.contains("403") {
+                    MediaError::Transport(format!(
+                        "download failed: http status: 403 across all candidates ({summary})"
+                    ))
+                } else {
+                    MediaError::Upstream(format!("no playable YouTube audio stream ({summary})"))
+                };
+                writer.fail(error.to_string());
+                let _ = fs::remove_file(&self.temp_path);
+                return Err(error);
+            }
+        };
+        if let Err(error) = fs::rename(&self.temp_path, &self.dest) {
+            writer.fail(error.to_string());
+            let _ = fs::remove_file(&self.temp_path);
+            return Err(io_error(error));
+        }
+        if let Err(error) = writer.finish() {
+            let _ = fs::remove_file(&self.dest);
+            return Err(io_error(error));
+        }
+        Ok(DownloadedAudio {
+            stream: self.stream,
+            summary,
+        })
+    }
+}
+
 /// Pure-Rust YouTube search and audio-stream provider backed by `innertube-rs`.
 pub struct InnertubeProvider {
     runtime: Runtime,
@@ -106,26 +325,94 @@ impl InnertubeProvider {
 
     /// Searches YouTube and maps video results into the provider-agnostic [`SearchResult`] shape.
     pub fn search_videos(&self, request: SearchRequest) -> Result<Vec<SearchResult>, MediaError> {
+        self.search_page(request, None).map(|page| page.results)
+    }
+
+    /// Searches one page of YouTube video results using an opaque continuation cursor.
+    ///
+    /// The cursor encodes the offset within the current InnerTube page and its continuation token
+    /// so pages are lossless even when the caller requests fewer items than InnerTube returns.
+    pub fn search_page(
+        &self,
+        request: SearchRequest,
+        cursor: Option<&str>,
+    ) -> Result<SearchPage, MediaError> {
         let query = normalize_query(&request.query)?;
         let limit = clamp_limit(request.limit);
+        let (offset, continuation) = parse_search_cursor(cursor)?;
 
         let results = self
             .runtime
-            .block_on(self.client.search(&query, None))
+            .block_on(self.client.search(&query, continuation.as_deref()))
             .map_err(|error| MediaError::Upstream(format!("innertube search failed: {error}")))?;
 
-        let mut mapped = Vec::with_capacity(limit.min(20));
-        for item in results.items {
-            if mapped.len() >= limit {
+        let all: Vec<SearchResult> = results
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                SearchResultItem::Video(video) => video_item_to_result(video),
+                _ => None,
+            })
+            .collect();
+        let start = offset.min(all.len());
+        let end = start.saturating_add(limit).min(all.len());
+        let page_items = all[start..end].to_vec();
+        let next_cursor = if end < all.len() {
+            Some(format!(
+                "{end}|{}",
+                results.continuation_token.as_deref().unwrap_or("")
+            ))
+        } else {
+            results
+                .continuation_token
+                .as_deref()
+                .map(|token| format!("0|{token}"))
+        };
+        Ok(SearchPage {
+            results: page_items,
+            next_cursor,
+        })
+    }
+
+    /// Returns up to 8 YouTube Music search suggestions for a partially typed query.
+    pub fn search_suggestions(&self, raw_query: &str) -> Result<Vec<String>, MediaError> {
+        let query = normalize_query(raw_query)?;
+        let result = self
+            .runtime
+            .block_on(self.client.get_search_suggestions(&query, true))
+            .map_err(|error| {
+                MediaError::Upstream(format!("innertube suggestions failed: {error}"))
+            })?;
+        let mut suggestions = Vec::new();
+        for suggestion in result.suggestions {
+            let trimmed = suggestion.trim();
+            if trimmed.is_empty() || suggestions.iter().any(|item| item == trimmed) {
+                continue;
+            }
+            suggestions.push(trimmed.to_owned());
+            if suggestions.len() >= 8 {
                 break;
             }
-            if let SearchResultItem::Video(video) = item
-                && let Some(result) = video_item_to_result(&video)
-            {
-                mapped.push(result);
+        }
+        if suggestions.is_empty() {
+            for item in result.items {
+                let trimmed = item.text.trim();
+                if trimmed.is_empty() || suggestions.iter().any(|existing| existing == trimmed) {
+                    continue;
+                }
+                suggestions.push(trimmed.to_owned());
+                if suggestions.len() >= 8 {
+                    break;
+                }
             }
         }
-        Ok(mapped)
+        Ok(suggestions)
+    }
+
+    /// Returns the upstream MP4/WebM thumbnail URL for a video id.
+    pub fn thumbnail_url(&self, video_id: &str) -> Result<String, MediaError> {
+        let video_id = normalize_video_id(video_id)?;
+        Ok(format!("https://i.ytimg.com/vi/{video_id}/mqdefault.jpg"))
     }
 
     /// Resolves the highest-quality audio-only stream URL for a YouTube video id.
@@ -280,6 +567,47 @@ impl InnertubeProvider {
                 "no playable YouTube audio stream ({summary})"
             )))
         }
+    }
+
+    /// Resolves a primary audio stream and prepares a progressive download job.
+    ///
+    /// The returned [`InnertubeDownloadJob`] owns a [`GrowingFile`] whose bytes can be decoded
+    /// while [`InnertubeDownloadJob::run`] downloads in another thread. The caller must keep the
+    /// provider alive (the job holds an `Arc` to it) and fall back to
+    /// [`Self::download_audio_to_file`] if progressive startup fails.
+    pub fn start_streaming_download(
+        self: &Arc<Self>,
+        video_id: &str,
+        container: Option<&str>,
+        dest: &Path,
+        max_bytes: u64,
+    ) -> Result<InnertubeDownloadJob, MediaError> {
+        let video_id = normalize_video_id(video_id)?;
+        validate_download_destination(dest, max_bytes)?;
+        let parent = dest.parent().ok_or_else(|| {
+            MediaError::InvalidConfig(format!(
+                "download destination has no parent: {}",
+                dest.display()
+            ))
+        })?;
+        fs::create_dir_all(parent).map_err(io_error)?;
+        let format = self.resolve_format(&video_id, container)?;
+        let stream = stream_from_format(format)?;
+        let temp_path = temp_download_path(parent, 0);
+        let growing = GrowingFile::create(&temp_path).map_err(io_error)?;
+        if let Some(length) = stream.content_length {
+            growing.set_total(length);
+        }
+        Ok(InnertubeDownloadJob {
+            provider: Arc::clone(self),
+            stream,
+            video_id,
+            container: container.map(str::to_owned),
+            growing,
+            temp_path,
+            dest: dest.to_path_buf(),
+            max_bytes,
+        })
     }
 
     fn resolve_format(
@@ -522,6 +850,128 @@ impl InnertubeProvider {
     }
 }
 
+async fn fetch_stream_to_growing(
+    provider: &InnertubeProvider,
+    stream: &InnertubeAudioStream,
+    user_agent: &str,
+    writer: &mut GrowingFileWriter,
+    max_bytes: u64,
+    on_progress: &mut dyn FnMut(DownloadProgress) -> bool,
+) -> Result<DownloadSummary, StreamFetchError> {
+    if stream
+        .content_length
+        .is_some_and(|length| length > max_bytes)
+    {
+        return Err(StreamFetchError::Fatal(MediaError::Upstream(format!(
+            "download exceeds the maximum size of {max_bytes} bytes"
+        ))));
+    }
+    let range_end = match stream.content_length {
+        Some(length) if length > 0 => length - 1,
+        _ => max_bytes.saturating_sub(1),
+    };
+    let header_range = format!("bytes=0-{range_end}");
+    let query_range_url = format!("{}&range=0-{range_end}", stream.url);
+    let mut last_detail = String::new();
+    for style in 0..2_u8 {
+        let request = if style == 0 {
+            provider
+                .client
+                .session
+                .http_client
+                .get(&stream.url)
+                .header("User-Agent", user_agent)
+                .header("Accept", STREAM_ACCEPT)
+                .header("Range", &header_range)
+        } else {
+            provider
+                .client
+                .session
+                .http_client
+                .get(&query_range_url)
+                .header("Accept", STREAM_ACCEPT)
+                .header("Origin", "https://www.youtube.com")
+                .header("Referer", "https://www.youtube.com")
+                .header("DNT", "?1")
+        };
+        let mut response = request.send().await.map_err(|error| {
+            StreamFetchError::Fatal(MediaError::Transport(format!(
+                "download failed: {}",
+                error.without_url()
+            )))
+        })?;
+        let status = response.status();
+        if status.as_u16() == 403 {
+            let body = response.text().await.unwrap_or_default();
+            last_detail = snippet(&body);
+            if style == 0 {
+                continue;
+            }
+            return Err(StreamFetchError::Forbidden(last_detail));
+        }
+        if !status.is_success() {
+            return Err(StreamFetchError::Fatal(MediaError::Transport(format!(
+                "download failed: http status: {}",
+                status.as_u16()
+            ))));
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > max_bytes)
+        {
+            return Err(StreamFetchError::Fatal(MediaError::Upstream(format!(
+                "download exceeds the maximum size of {max_bytes} bytes"
+            ))));
+        }
+        let mut hasher = Sha256::new();
+        let mut total: u64 = 0;
+        if !on_progress(DownloadProgress {
+            bytes: 0,
+            segments_completed: 0,
+            segments_total: 0,
+        }) {
+            return Err(StreamFetchError::Fatal(MediaError::Cancelled));
+        }
+        while let Some(chunk) = response.chunk().await.map_err(|error| {
+            StreamFetchError::Fatal(MediaError::Transport(format!(
+                "download read failed: {}",
+                error.without_url()
+            )))
+        })? {
+            total = total.saturating_add(chunk.len() as u64);
+            if total > max_bytes {
+                return Err(StreamFetchError::Fatal(MediaError::Upstream(format!(
+                    "download exceeds the maximum size of {max_bytes} bytes"
+                ))));
+            }
+            hasher.update(&chunk);
+            writer
+                .write_all(&chunk)
+                .map_err(|error| StreamFetchError::Fatal(io_error(error)))?;
+            if !on_progress(DownloadProgress {
+                bytes: total,
+                segments_completed: 0,
+                segments_total: 0,
+            }) {
+                return Err(StreamFetchError::Fatal(MediaError::Cancelled));
+            }
+        }
+        if total == 0 {
+            return Err(StreamFetchError::Fatal(MediaError::Upstream(
+                "download returned an empty audio stream".to_owned(),
+            )));
+        }
+        writer
+            .flush()
+            .map_err(|error| StreamFetchError::Fatal(io_error(error)))?;
+        return Ok(DownloadSummary {
+            bytes: total,
+            sha256: hex::encode(hasher.finalize()),
+        });
+    }
+    Err(StreamFetchError::Forbidden(last_detail))
+}
+
 enum StreamFetchError {
     Forbidden(String),
     Fatal(MediaError),
@@ -667,6 +1117,12 @@ fn video_item_to_result(video: &SearchVideoItem) -> Option<SearchResult> {
     if source_id.is_empty() || title.is_empty() {
         return None;
     }
+    let thumbnail_url = video
+        .thumbnails
+        .iter()
+        .filter(|thumbnail| !thumbnail.url.trim().is_empty())
+        .max_by_key(|thumbnail| thumbnail.width)
+        .map(|thumbnail| thumbnail.url.trim().to_owned());
     Some(SearchResult {
         provider: PROVIDER_NAME.to_owned(),
         source_id: source_id.to_owned(),
@@ -674,7 +1130,26 @@ fn video_item_to_result(video: &SearchVideoItem) -> Option<SearchResult> {
         author: trimmed_non_empty(&video.author).map(str::to_owned),
         duration_secs: video.duration.as_deref().and_then(parse_duration_label),
         url: Some(format!("https://www.youtube.com/watch?v={source_id}")),
+        thumbnail_url,
     })
+}
+
+fn parse_search_cursor(cursor: Option<&str>) -> Result<(usize, Option<String>), MediaError> {
+    let Some(cursor) = cursor.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok((0, None));
+    };
+    let Some((offset, token)) = cursor.split_once('|') else {
+        return Err(MediaError::InvalidQuery("invalid search cursor".to_owned()));
+    };
+    let offset = offset
+        .parse::<usize>()
+        .map_err(|_| MediaError::InvalidQuery("invalid search cursor".to_owned()))?;
+    let continuation = if token.is_empty() {
+        None
+    } else {
+        Some(token.to_owned())
+    };
+    Ok((offset, continuation))
 }
 
 /// Validates a YouTube video id for direct lookup: non-empty, bounded and URL-safe.
@@ -756,6 +1231,36 @@ mod tests {
     fn skips_empty_ids_or_titles() {
         assert!(video_item_to_result(&video("", "Title", "Author", None)).is_none());
         assert!(video_item_to_result(&video("id", "   ", "Author", None)).is_none());
+    }
+
+    #[test]
+    fn maps_largest_thumbnail_and_parses_search_cursor() {
+        let mut item = video("id", "Title", "Author", None);
+        item.thumbnails = vec![
+            innertube_rs::Thumbnail {
+                url: "https://i.ytimg.com/vi/id/default.jpg".to_owned(),
+                width: 120,
+                height: 90,
+            },
+            innertube_rs::Thumbnail {
+                url: "https://i.ytimg.com/vi/id/hqdefault.jpg".to_owned(),
+                width: 480,
+                height: 360,
+            },
+        ];
+        let result = video_item_to_result(&item).unwrap();
+        assert_eq!(
+            result.thumbnail_url.as_deref(),
+            Some("https://i.ytimg.com/vi/id/hqdefault.jpg")
+        );
+        assert_eq!(parse_search_cursor(None).unwrap(), (0, None));
+        assert_eq!(
+            parse_search_cursor(Some(" 8|abc ")).unwrap(),
+            (8, Some("abc".to_owned()))
+        );
+        assert_eq!(parse_search_cursor(Some("3|")).unwrap(), (3, None));
+        assert!(parse_search_cursor(Some("bad")).is_err());
+        assert!(parse_search_cursor(Some("x|abc")).is_err());
     }
 
     #[test]

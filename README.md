@@ -11,26 +11,40 @@ search YouTube or SoundCloud, propose tracks, and vote to skip only the currentl
 > itself: a guest proposal starts the first turn, track end/skip advances to the next turn or
 > round, and failed tracks are skipped without blocking the party.
 >
-> - **YouTube:** search, stream resolution and audio download/playback via `innertube-rs` and its
->   session HTTP client (no yt-dlp, no Deno, no external binary). On HTTP 403 downloads refresh
->   the URL with backoff, try the legacy range-query request style, then fall back across
->   alternate InnerTube clients (VISIONOS, ANDROID_VR, iOS) and audio formats. Opus/WebM is
->   decoded in pure Rust; AAC/M4A is the fallback.
+> - **YouTube:** search with thumbnails, suggestions and pagination, stream resolution and audio
+>   download/playback via `innertube-rs` and its session HTTP client (no yt-dlp, no Deno, no
+>   external binary). On HTTP 403 downloads refresh the URL with backoff, try the legacy
+>   range-query request style, then fall back across alternate InnerTube clients (VISIONOS,
+>   ANDROID_VR, iOS) and audio formats. Opus/WebM is decoded in pure Rust; AAC/M4A is the
+>   fallback.
 > - **SoundCloud:** default zero-auth provider backed by
 >   [`rsoundcloud`](https://github.com/barthofu/rsoundcloud) (search + HLS fMP4/AAC or MP3
 >   downloads with segment progress, cooperative cancellation and cleanup); the official
 >   OAuth 2.1 + PKCE provider remains available for hosts with approved developer credentials.
-> - **Queue & prefetch:** the next queued track is prefetched while the current one plays;
->   preparing state and download progress are exposed to the UI; orphaned `.part` files are
->   cleaned on startup.
-> - **Audio:** 1.5 s fade-in, tail fade-out 2.0 s, pause/resume, volume, skip with fade.
-> - **Guest page:** mobile-first self-contained page with instant join (open lobby default),
->   multi-provider search, queue, skip vote, now playing and queue status. Only real search
->   results can be queued (no unplayable manual titles).
-> - **Host console / kiosk:** single-screen afterparty UI with QR invite, now playing, up next,
->   members/moderation, settings sheet, diagnostics and a read-only big-screen kiosk.
-> - **Tests:** Rust workspace tests (offline) plus ignored live probes for YouTube and
->   SoundCloud; `svelte-check`; Tauri release builds.
+> - **Dynamic fair queue:** guests (and the Host as a normal participant with moderation
+>   powers) are ranked by completed tracks played, then least-recently played; only normal
+>   track completion increments the played count (skips and failures do not). The queue
+>   re-ranks on every add/remove/completion.
+> - **Prefetch & progressive playback:** the next ranked track is prefetched while the current
+>   one plays, and playback can start from a growing download file before the download
+>   completes when the container supports streaming (Opus/WebM, fragmented MP4/AAC, MP3),
+>   with automatic fallback to the complete-file path. Orphaned `.part` files are cleaned on
+>   startup and the audio cache is pruned to 2 GiB.
+> - **Audio reliability:** one persistent `MixerDeviceSink`, producer-thread buffered PCM
+>   decoding with prebuffering, larger output buffer and XRUN diagnostics; no decode work on
+>   the audio callback. 1.5 s fade-in, tail fade-out 2.0 s, pause/resume, volume, real
+>   progress, seek, waveform peaks and duration reporting.
+> - **Guest page & TV screen:** mobile-first self-contained guest app with instant join, search
+>   suggestions/infinite scroll and thumbnails, queue, skip vote and real progress; a public
+>   read-only `/screen` page for TVs plus the kiosk window.
+> - **Invite UX:** the OpenTunnel public invite link/QR is shown by default when active, with
+>   one click to switch to the LAN QR/link (and copy the TV screen link). Host console has a
+>   music search sheet with suggestions, thumbnails, infinite scroll and Add to queue.
+> - **Host console / kiosk:** single-screen afterparty UI with public/LAN QR invite, now
+>   playing thumbnail, waveform/progress seek, prominent Skip and Open skip vote, fair queue
+>   with played counts, members/moderation, settings sheet and diagnostics.
+> - **Tests:** Rust workspace tests (offline) plus ignored live probes for YouTube, SoundCloud
+>   and progressive streaming; `svelte-check`; Tauri release builds.
 >
 > M0: W1 passed, G1/G5 partial evidence, G2–G4/G6–G7 pending. See
 > [`docs/architecture.md`](docs/architecture.md),
@@ -72,12 +86,14 @@ cargo test --workspace
 # Live provider probes (network required, ignored by default)
 cargo test -p party-media --test innertube_live -- --ignored --nocapture
 cargo test -p party-media --test soundcloud_anon_live -- --ignored --nocapture
+cargo test -p party-media --test streaming_live -- --ignored --nocapture
 
 # Frontend checks
 pnpm --dir apps/master check
 pnpm --dir apps/master build
 
-# Master app (Linux arm64): Tauri bundles via rootless Podman (see docs/build-linux-arm64.md)
+# Master app (Linux arm64): fast debug binary / release bundles via rootless Podman
+scripts/dev-linux-arm64.sh
 scripts/build-linux-arm64.sh
 ```
 

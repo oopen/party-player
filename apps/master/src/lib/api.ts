@@ -18,6 +18,8 @@ export interface MemberView {
 	participant: string;
 	display_name: string;
 	pending_count: number;
+	played_count?: number;
+	is_host?: boolean;
 }
 
 export interface PendingProposalView {
@@ -26,6 +28,9 @@ export interface PendingProposalView {
 	proposal_id: string;
 	title: string;
 	submitted_seq: number;
+	provider?: string;
+	source_id?: string;
+	played_count?: number;
 }
 
 export interface RoundView {
@@ -41,6 +46,7 @@ export interface PlaybackView {
 	title: string;
 	provider: string;
 	source_id: string;
+	played_count?: number;
 }
 
 export interface SkipView {
@@ -75,6 +81,7 @@ export interface PlaybackStatus {
 	paused: boolean;
 	path: string | null;
 	position_secs: number | null;
+	duration_secs?: number | null;
 	/** Output volume, normalized `0.0..=1.0`. */
 	volume: number;
 	/** True while the current track is being resolved/downloaded before playback starts. */
@@ -83,12 +90,35 @@ export interface PlaybackStatus {
 	prepare_progress?: number | null;
 	/** Bytes downloaded so far while preparing. */
 	prepare_bytes?: number;
+	/** Audio output underrun/overrun counter since startup. */
+	xruns?: number;
+}
+
+export interface MusicSearchResult {
+	provider: string;
+	source_id: string;
+	title: string;
+	author: string | null;
+	duration_secs: number | null;
+	thumbnail_url: string | null;
+}
+
+export interface MusicSearchPage {
+	results: MusicSearchResult[];
+	next_cursor: string | null;
+}
+
+export interface Waveform {
+	playback_id: string | null;
+	peaks: number[];
+	ready: boolean;
 }
 
 export interface GuestServerInfo {
 	base_url: string;
 	local_url: string;
 	invite_url: string;
+	screen_url?: string;
 	qr_svg: string;
 	port: number;
 	mdns_service_name: string | null;
@@ -108,6 +138,8 @@ export interface RuntimeStatus {
 	guest_running: boolean;
 	info: GuestServerInfo | null;
 	tunnel: TunnelStatus;
+	public_invite_url?: string | null;
+	public_qr_svg?: string | null;
 	error: string | null;
 }
 
@@ -134,8 +166,18 @@ export const stopParty = () => invoke<RuntimeStatus>('stop_party');
 export const pausePlayback = () => invoke<PlaybackStatus>('pause_playback');
 export const resumePlayback = () => invoke<PlaybackStatus>('resume_playback');
 export const skipCurrent = () => invoke<PartySnapshot>('skip_current');
+export const openSkipVote = () => invoke<PartySnapshot>('open_skip_vote');
 export const setPlaybackVolume = (volume: number) =>
 	invoke<PlaybackStatus>('set_playback_volume', { volume });
+export const seekPlayback = (positionSecs: number) =>
+	invoke<PlaybackStatus>('seek_playback', { positionSecs });
+export const getCurrentWaveform = () => invoke<Waveform>('get_current_waveform');
+export const hostAddTrack = (provider: string, sourceId: string, title: string) =>
+	invoke<PartySnapshot>('host_add_track', { provider, sourceId, title });
+export const searchMusicPage = (query: string, cursor: string | null = null, limit = 8) =>
+	invoke<MusicSearchPage>('search_music_page', { query, cursor, limit });
+export const searchMusicSuggestions = (query: string) =>
+	invoke<string[]>('search_music_suggestions', { query });
 export const setJoinPolicy = (policy: JoinPolicy) =>
 	invoke<PartySnapshot>('set_join_policy', { policy });
 export const kickParticipant = (participant: string) =>

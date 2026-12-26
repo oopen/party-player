@@ -94,6 +94,7 @@ not json at all
                 author: Some("Channel One".to_owned()),
                 duration_secs: Some(213),
                 url: Some("https://www.youtube.com/watch?v=abc123".to_owned()),
+                thumbnail_url: None,
             },
             SearchResult {
                 provider: "yt-dlp".to_owned(),
@@ -102,6 +103,7 @@ not json at all
                 author: Some("Uploader Two".to_owned()),
                 duration_secs: Some(95),
                 url: None,
+                thumbnail_url: None,
             },
             SearchResult {
                 provider: "yt-dlp".to_owned(),
@@ -110,6 +112,7 @@ not json at all
                 author: Some("Channel Three".to_owned()),
                 duration_secs: None,
                 url: None,
+                thumbnail_url: None,
             },
         ]
     );

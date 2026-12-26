@@ -76,7 +76,9 @@ use tokio::sync::{broadcast, watch};
 
 pub use error::ServerError;
 pub use qr::qr_svg;
-pub use search::{GuestSearchItem, GuestSearchProvider};
+pub use search::{
+    GuestSearchItem, GuestSearchPage, GuestSearchProvider, GuestThumbnail, GuestThumbnailProvider,
+};
 pub use state::SharedParty;
 
 use http::build_router;
@@ -118,6 +120,23 @@ impl Default for GuestServerConfig {
     }
 }
 
+/// Guest-safe playback view shared by the Master with `/screen` and the guest page.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GuestPlaybackView {
+    /// Whether audio is currently playing.
+    pub playing: bool,
+    /// Whether audio is paused.
+    pub paused: bool,
+    /// Whether the current track is still being prepared/downloaded.
+    pub preparing: bool,
+    /// Playback position in seconds when known.
+    pub position_secs: Option<f64>,
+    /// Track duration in seconds when known.
+    pub duration_secs: Option<f64>,
+    /// Download progress fraction `0.0..=1.0` while preparing.
+    pub prepare_progress: Option<f64>,
+}
+
 /// Information about a running guest server, intended for the Master UI.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestServerInfo {
@@ -128,6 +147,9 @@ pub struct GuestServerInfo {
     pub local_url: String,
     /// Invitation URL with the secret token in the fragment: `<base_url>/join#<token>`.
     pub invite_url: String,
+    /// Read-only TV party screen URL with the invite token in the fragment:
+    /// `<base_url>/screen#<token>`.
+    pub screen_url: String,
     /// Self-contained SVG markup encoding `invite_url` as a QR code.
     pub qr_svg: String,
     /// Bound TCP port.
@@ -150,6 +172,7 @@ pub struct GuestServerHandle {
     info: GuestServerInfo,
     party: SharedParty,
     updates: broadcast::Sender<PartySnapshot>,
+    playback: Arc<Mutex<GuestPlaybackView>>,
     shutdown: watch::Sender<bool>,
     server_thread: Option<std::thread::JoinHandle<()>>,
     mdns: Option<mdns::MdnsRegistration>,
@@ -173,6 +196,13 @@ impl GuestServerHandle {
             Err(_) => return,
         };
         let _ = self.updates.send(snapshot);
+    }
+
+    /// Updates the guest-safe playback view served by `GET /api/playback`.
+    pub fn set_playback(&self, view: GuestPlaybackView) {
+        if let Ok(mut guard) = self.playback.lock() {
+            *guard = view;
+        }
     }
 
     /// Stops the HTTP/WebSocket server, closes guest WebSockets and unregisters mDNS.
@@ -236,6 +266,16 @@ impl GuestServer {
         config: GuestServerConfig,
         search: Option<Arc<dyn GuestSearchProvider>>,
     ) -> Result<GuestServerHandle, ServerError> {
+        Self::start_with_services(party, config, search, None)
+    }
+
+    /// Starts the server with optional host-provided search and thumbnail backends.
+    pub fn start_with_services(
+        party: Arc<Mutex<PartyService>>,
+        config: GuestServerConfig,
+        search: Option<Arc<dyn GuestSearchProvider>>,
+        thumbnails: Option<Arc<dyn search::GuestThumbnailProvider>>,
+    ) -> Result<GuestServerHandle, ServerError> {
         let advertised_host = config
             .advertised_host
             .as_deref()
@@ -267,19 +307,23 @@ impl GuestServer {
         let token = generate_invite_token()?;
         let short_id = generate_short_id()?;
         let invite_url = format!("{base_url}/join#{token}");
+        let screen_url = format!("{base_url}/screen#{token}");
         let qr_svg = qr_svg(&invite_url)?;
         let invite_token = InviteToken::new(token);
 
         let (updates, _) = broadcast::channel::<PartySnapshot>(state::SNAPSHOT_CHANNEL_CAPACITY);
         let (shutdown, _) = watch::channel(false);
+        let playback = Arc::new(Mutex::new(GuestPlaybackView::default()));
 
         let state = AppState {
             party: Arc::clone(&party),
             sessions: SessionStore::new(),
             invite_token,
             updates: updates.clone(),
+            playback: Arc::clone(&playback),
             shutdown: shutdown.clone(),
             search,
+            thumbnails,
             search_gate: search::SearchGate::new(),
         };
         let app = build_router(state.clone());
@@ -317,6 +361,7 @@ impl GuestServer {
                 base_url,
                 local_url,
                 invite_url,
+                screen_url,
                 qr_svg,
                 port,
                 mdns_service_name,
@@ -325,6 +370,7 @@ impl GuestServer {
             },
             party,
             updates,
+            playback,
             shutdown,
             server_thread: Some(server_thread),
             mdns,

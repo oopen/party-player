@@ -456,6 +456,7 @@ fn parse_search(body: &str, limit: usize) -> Result<Vec<SearchResult>, MediaErro
             author: author.map(str::to_owned),
             duration_secs,
             url: None,
+            thumbnail_url: None,
         });
     }
     Ok(results)

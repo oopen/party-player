@@ -30,7 +30,7 @@
 >
 	{#each toasts.items as toast (toast.id)}
 		<div
-			class="pointer-events-auto flex w-full items-start gap-3 rounded-2xl border bg-[#15111f]/95 p-3.5 pr-2.5 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.9)] backdrop-blur-xl {TONE_STYLES[
+			class="pointer-events-auto flex w-full items-start gap-3 rounded-2xl border bg-[#15111f]/95 p-3.5 pr-2.5 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.9)] {TONE_STYLES[
 				toast.tone
 			].wrap}"
 			role={toast.tone === 'error' ? 'alert' : 'status'}

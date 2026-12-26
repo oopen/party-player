@@ -34,7 +34,7 @@
 <div class="fixed inset-0 z-[70] flex items-center justify-center p-4">
 	<button
 		type="button"
-		class="absolute inset-0 cursor-default bg-black/70 backdrop-blur-sm"
+		class="absolute inset-0 cursor-default bg-black/70"
 		onclick={oncancel}
 		aria-label="Cancel"
 	></button>

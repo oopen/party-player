@@ -201,7 +201,7 @@
 	<div class="fixed inset-0 z-50">
 		<button
 			type="button"
-			class="absolute inset-0 h-full w-full cursor-default bg-black/65 backdrop-blur-[3px]"
+			class="absolute inset-0 h-full w-full cursor-default bg-black/65"
 			onclick={onclose}
 			aria-label="Close settings"
 			tabindex="-1"
@@ -226,7 +226,7 @@
 				class="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-fuchsia-400/60 to-transparent"
 			></div>
 			<div
-				class="pointer-events-none absolute -top-28 -left-16 h-56 w-56 rounded-full bg-violet-600/15 blur-3xl"
+				class="pointer-events-none absolute -top-28 -left-16 h-56 w-56 rounded-full bg-violet-600/15 hidden"
 			></div>
 
 			<header class="relative flex items-center justify-between gap-3 px-6 pt-6 pb-5 sm:px-7">
@@ -606,22 +606,28 @@
 									<div class="min-w-0 flex-1">
 										<p class="truncate text-sm font-semibold text-white/90">
 											{member.display_name}
+											{#if member.is_host}
+												<span class="ml-1.5 rounded-full border border-fuchsia-300/25 bg-fuchsia-500/10 px-1.5 py-0.5 text-[10px] font-bold tracking-wider text-fuchsia-100 uppercase">Host</span>
+											{/if}
 										</p>
 										<p class="text-[11px] text-white/40">
+											{member.played_count ?? 0} played ·
 											{member.pending_count === 0
-												? 'No tracks queued'
+												? 'no tracks queued'
 												: `${member.pending_count} ${member.pending_count === 1 ? 'track' : 'tracks'} queued`}
 										</p>
 									</div>
-									<button
-										type="button"
-										class={buttonClass('danger', 'sm')}
-										onclick={() => (confirmKick = member)}
-										aria-label="Remove {member.display_name}"
-									>
-										<UserMinus class="h-3.5 w-3.5" />
-										Remove
-									</button>
+									{#if !member.is_host}
+										<button
+											type="button"
+											class={buttonClass('danger', 'sm')}
+											onclick={() => (confirmKick = member)}
+											aria-label="Remove {member.display_name}"
+										>
+											<UserMinus class="h-3.5 w-3.5" />
+											Remove
+										</button>
+									{/if}
 								</li>
 							{/each}
 						</ul>
