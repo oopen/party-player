@@ -1,13 +1,17 @@
 //! Real audio output backend using `rodio` 0.23 (cpal).
 //!
-//! This module is compiled only when the `rodio` feature is enabled. [`AudioPlayer`] owns a
-//! single output device lazily and supports:
+//! This module is compiled only when the `rodio` feature is enabled. [`AudioPlayer`] owns one
+//! lazily-opened persistent output sink/mixer shared by all tracks and transitions, and supports:
 //!
 //! - single-track playback of any file rodio decodes (AAC/M4A, MP3, FLAC, WAV, Ogg Vorbis) plus
 //!   WebM/Matroska and Ogg Opus through the pure-Rust decoder in [`crate::opus`];
+//! - producer-thread decoding into a bounded PCM channel with prebuffering and producer-side
+//!   fade/gain DSP, so the cpal callback never decodes or blocks;
+//! - real seeking, duration reporting and XRUN diagnostics on [`PlaybackStatus`];
 //! - Auto-DJ transition playback between two local files driven by a
-//!   `party_core::autodj::TransitionDecision` (two rodio [`Player`]s on the same device mixer, with
-//!   sample-clock gain envelopes and biquad automation supplied by [`crate::automation`]).
+//!   `party_core::autodj::TransitionDecision` (two rodio [`Player`]s on the same shared mixer, with
+//!   sample-clock gain envelopes and biquad automation supplied by [`crate::automation`]);
+//! - streaming waveform peak extraction through [`compute_waveform`].
 //!
 //! ## Transition timing model and limits
 //!
@@ -25,17 +29,19 @@
 //! one sample clock without changing the automation model.
 
 use std::fs::File;
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use rodio::cpal::traits::HostTrait;
+use rodio::mixer::Mixer;
 use rodio::source::SeekError;
 use rodio::{
-    ChannelCount, Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, SampleRate, Source,
+    ChannelCount, Decoder, DeviceSinkBuilder, DeviceTrait, MixerDeviceSink, Player, SampleRate,
+    Source,
 };
 use thiserror::Error;
 
@@ -57,6 +63,11 @@ pub enum AudioError {
         /// Decoder error message.
         message: String,
     },
+
+    /// The requested seek could not be performed (nothing playing, a transition is active,
+    /// the position is invalid or the decoder does not support seeking).
+    #[error("seek failed: {0}")]
+    SeekFailed(String),
 
     /// Filesystem error opening the file.
     #[error("I/O error: {0}")]
@@ -87,8 +98,12 @@ pub struct PlaybackStatus {
     pub path: Option<String>,
     /// Playback position in seconds, if available.
     pub position_secs: Option<f64>,
+    /// Total duration of the active track in seconds, when known from the decoder or a hint.
+    pub duration_secs: Option<f64>,
     /// Current output volume (`0.0..=1.0`).
     pub volume: f32,
+    /// Number of cpal XRUN (buffer underrun/overrun) errors reported by the shared stream.
+    pub xruns: u64,
 }
 
 /// Current phase of a playing Auto-DJ transition.
@@ -279,12 +294,18 @@ impl Source for OpusSource {
     }
 }
 
-/// Wraps a source and linearly fades out the last `fade_out_secs` of its known duration.
+/// Wraps a source and applies a linear fade-in at the start and a linear fade-out over the
+/// last `fade_out_secs` of its known duration.
+///
+/// `start_secs` offsets the envelope clock when playback restarts at a seek position: the
+/// tail fade stays aligned to the real track end and a seek inside the fade-in window resumes
+/// partway through the ramp instead of fading in from silence again.
 struct TailFadeSource {
     inner: Box<dyn Source<Item = f32> + Send>,
     channels: usize,
     sample_rate: u32,
     total_frames: Option<u64>,
+    fade_in_frames: u64,
     fade_out_frames: u64,
     elapsed_frames: u64,
     sample_in_frame: usize,
@@ -292,50 +313,64 @@ struct TailFadeSource {
 }
 
 impl TailFadeSource {
+    #[cfg(test)]
     fn new(
         inner: Box<dyn Source<Item = f32> + Send>,
         fade_out_secs: f64,
         duration_hint_secs: Option<f64>,
     ) -> Self {
+        Self::with_fades(inner, 0.0, fade_out_secs, duration_hint_secs, 0.0)
+    }
+
+    fn with_fades(
+        inner: Box<dyn Source<Item = f32> + Send>,
+        fade_in_secs: f64,
+        fade_out_secs: f64,
+        duration_hint_secs: Option<f64>,
+        start_secs: f64,
+    ) -> Self {
         let channels = usize::from(inner.channels().get()).max(1);
         let sample_rate = inner.sample_rate().get();
-        let fade_out = if fade_out_secs.is_finite() && fade_out_secs > 0.0 {
-            fade_out_secs
-        } else {
-            0.0
-        };
-        let duration_secs = inner
-            .total_duration()
-            .map(|duration| duration.as_secs_f64())
-            .or_else(|| duration_hint_secs.filter(|seconds| seconds.is_finite() && *seconds > 0.0));
+        let fade_in = sanitized_fade_secs(fade_in_secs).unwrap_or(0.0);
+        let fade_out = sanitized_fade_secs(fade_out_secs).unwrap_or(0.0);
+        let duration_secs = effective_duration_secs(inner.total_duration(), duration_hint_secs);
         let total_frames =
             duration_secs.map(|seconds| (seconds * f64::from(sample_rate)).round() as u64);
+        let fade_in_frames = (fade_in * f64::from(sample_rate)).round() as u64;
         let fade_out_frames = (fade_out * f64::from(sample_rate)).round() as u64;
+        let start_frame = if start_secs.is_finite() && start_secs > 0.0 {
+            (start_secs * f64::from(sample_rate)).round() as u64
+        } else {
+            0
+        };
         Self {
             inner,
             channels,
             sample_rate,
             total_frames,
+            fade_in_frames,
             fade_out_frames,
-            elapsed_frames: 0,
+            elapsed_frames: start_frame,
             sample_in_frame: 0,
             current_gain: 1.0,
         }
     }
 
     fn gain_at_frame(&self, frame: u64) -> f32 {
-        if self.fade_out_frames == 0 {
-            return 1.0;
+        let mut gain = 1.0_f32;
+        if self.fade_in_frames > 0 && frame < self.fade_in_frames {
+            gain *= (frame as f32 / self.fade_in_frames as f32).clamp(0.0, 1.0);
         }
-        let Some(total) = self.total_frames else {
-            return 1.0;
-        };
-        let fade_start = total.saturating_sub(self.fade_out_frames);
-        if frame < fade_start {
-            return 1.0;
+        if self.fade_out_frames > 0
+            && let Some(total) = self.total_frames
+        {
+            let fade_start = total.saturating_sub(self.fade_out_frames);
+            if frame >= fade_start {
+                let remaining = total.saturating_sub(frame);
+                gain *= (remaining as f32 / self.fade_out_frames as f32).clamp(0.0, 1.0);
+            }
         }
-        let remaining = total.saturating_sub(frame);
-        (remaining as f32 / self.fade_out_frames as f32).clamp(0.0, 1.0)
+        gain.clamp(0.0, 1.0)
     }
 }
 
@@ -397,6 +432,155 @@ pub fn probe_audio_duration(path: &Path) -> Result<Option<f64>, AudioError> {
         .map(|duration| duration.as_secs_f64()))
 }
 
+fn effective_duration_secs(total: Option<Duration>, hint: Option<f64>) -> Option<f64> {
+    total
+        .map(|duration| duration.as_secs_f64())
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+        .or_else(|| hint.filter(|seconds| seconds.is_finite() && *seconds > 0.0))
+}
+
+/// Minimum number of waveform buckets accepted by [`compute_waveform`].
+const MIN_WAVEFORM_BINS: usize = 16;
+/// Maximum number of waveform buckets accepted by [`compute_waveform`].
+const MAX_WAVEFORM_BINS: usize = 512;
+
+/// Computes normalized waveform peaks (`0.0..=1.0`) for `path` across `bins` buckets.
+///
+/// Decodes through the same pure-Rust Opus or rodio/Symphonia path as playback, streaming
+/// frames without loading the whole file into memory. `bins` is clamped to `16..=512`; the
+/// returned vector always has that clamped length and is normalized so its loudest bucket is
+/// `1.0` (all zeros for silence or an empty file).
+pub fn compute_waveform(path: &Path, bins: usize) -> Result<Vec<f32>, AudioError> {
+    let mut source = open_raw_source(path)?;
+    Ok(compute_waveform_from_source(&mut *source, bins))
+}
+
+/// Streaming waveform helper over any rodio [`Source`] (useful for tests and future decoders).
+///
+/// Returns `bins` normalized peak buckets clamped to `16..=512`. Uses the source's declared
+/// `total_duration` for uniform bucketing when available; otherwise falls back to a
+/// deterministic single-pass coalescing reducer that keeps only O(bins) memory.
+pub fn compute_waveform_from_source<S>(source: &mut S, bins: usize) -> Vec<f32>
+where
+    S: Source<Item = f32> + ?Sized,
+{
+    let bins = bins.clamp(MIN_WAVEFORM_BINS, MAX_WAVEFORM_BINS);
+    let channels = usize::from(source.channels().get()).max(1);
+    let sample_rate = source.sample_rate().get().max(1);
+    let total_frames = source
+        .total_duration()
+        .map(|duration| (duration.as_secs_f64() * f64::from(sample_rate)).round())
+        .filter(|frames| frames.is_finite() && *frames >= 1.0)
+        .map(|frames| frames as u64);
+
+    let mut peaks = match total_frames {
+        Some(total_frames) => collect_waveform_uniform(source, channels, bins, total_frames),
+        None => collect_waveform_unknown_length(source, channels, bins),
+    };
+    normalize_waveform_peaks(&mut peaks);
+    peaks
+}
+
+fn next_frame_peak<S>(source: &mut S, channels: usize) -> Option<f32>
+where
+    S: Source<Item = f32> + ?Sized,
+{
+    let mut peak = 0.0_f32;
+    for _ in 0..channels {
+        let sample = source.next()?;
+        let value = sample.abs();
+        if value.is_finite() {
+            peak = peak.max(value);
+        }
+    }
+    Some(peak)
+}
+
+fn collect_waveform_uniform<S>(
+    source: &mut S,
+    channels: usize,
+    bins: usize,
+    total_frames: u64,
+) -> Vec<f32>
+where
+    S: Source<Item = f32> + ?Sized,
+{
+    let mut peaks = vec![0.0_f32; bins];
+    let bins_u64 = bins as u64;
+    let mut frame_index = 0_u64;
+    while let Some(peak) = next_frame_peak(source, channels) {
+        let bucket = ((u128::from(frame_index) * u128::from(bins_u64)) / u128::from(total_frames))
+            .min(u128::from(bins_u64.saturating_sub(1))) as usize;
+        if let Some(slot) = peaks.get_mut(bucket)
+            && peak > *slot
+        {
+            *slot = peak;
+        }
+        frame_index = frame_index.saturating_add(1);
+    }
+    peaks
+}
+
+fn collect_waveform_unknown_length<S>(source: &mut S, channels: usize, bins: usize) -> Vec<f32>
+where
+    S: Source<Item = f32> + ?Sized,
+{
+    // Keep at most 2*bins chronological buckets; whenever the list fills up, merge adjacent
+    // pairs by maximum. This preserves order, stays O(bins) in memory and is deterministic.
+    let mut peaks: Vec<f32> = Vec::with_capacity(bins * 2);
+    while let Some(peak) = next_frame_peak(source, channels) {
+        peaks.push(peak);
+        if peaks.len() >= bins * 2 {
+            let (pairs, remainder) = peaks.as_chunks::<2>();
+            let mut merged = Vec::with_capacity(bins);
+            for pair in pairs {
+                merged.push(pair[0].max(pair[1]));
+            }
+            if let Some(last) = remainder.first() {
+                merged.push(*last);
+            }
+            peaks = merged;
+        }
+    }
+    if peaks.is_empty() {
+        return vec![0.0_f32; bins];
+    }
+    if peaks.len() == bins {
+        return peaks;
+    }
+    let len = peaks.len();
+    let mut folded = vec![0.0_f32; bins];
+    if len > bins {
+        for (index, peak) in peaks.iter().enumerate() {
+            let bucket = (index * bins / len).min(bins - 1);
+            if let Some(slot) = folded.get_mut(bucket)
+                && *peak > *slot
+            {
+                *slot = *peak;
+            }
+        }
+    } else {
+        for (bucket, slot) in folded.iter_mut().enumerate() {
+            let index = (bucket * len / bins).min(len - 1);
+            if let Some(peak) = peaks.get(index) {
+                *slot = *peak;
+            }
+        }
+    }
+    folded
+}
+
+fn normalize_waveform_peaks(peaks: &mut [f32]) {
+    let max_peak = peaks.iter().fold(0.0_f32, |max, peak| max.max(*peak));
+    if max_peak > 0.0 && max_peak.is_finite() {
+        for peak in peaks.iter_mut() {
+            *peak = (*peak / max_peak).clamp(0.0, 1.0);
+        }
+    } else {
+        peaks.fill(0.0);
+    }
+}
+
 /// Opens a local file as a rodio-compatible PCM f32 source.
 ///
 /// WebM/Matroska/Ogg Opus streams are decoded by the pure-Rust Opus pipeline; everything else
@@ -423,9 +607,324 @@ fn open_raw_source(path: &Path) -> Result<Box<dyn Source<Item = f32> + Send>, Au
         }
     }
 
-    let file = BufReader::new(File::open(path)?);
+    // `TryFrom<File>` records the byte length and marks the stream seekable, which enables
+    // rodio/Symphonia `try_seek` and reliable duration reporting for non-Opus formats.
+    let file = File::open(path)?;
     let decoder = Decoder::try_from(file).map_err(|error| AudioError::decode(path, error))?;
     Ok(Box::new(decoder))
+}
+
+/// Frames decoded per chunk by the producer thread (~85 ms at 48 kHz).
+const DECODE_CHUNK_FRAMES: usize = 4096;
+/// Chunks pre-decoded before playback starts (~0.5 s at 48 kHz); also the bounded channel
+/// capacity so the producer fills the window and then blocks until the audio callback consumes.
+const DECODE_PREBUFFER_CHUNKS: usize = 6;
+
+/// Shared playback counters updated by a [`BufferedSource`] on the output callback thread.
+///
+/// Frame counting is done inside the source (one relaxed store per frame) so the reported
+/// position stays accurate even when playback restarts at a seek offset where
+/// `Player::get_pos()` would restart from zero.
+#[derive(Clone, Default)]
+struct PlaybackTracker {
+    frames_played: Arc<AtomicU64>,
+    starved_frames: Arc<AtomicU64>,
+}
+
+impl PlaybackTracker {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn position_secs(&self, base_secs: f64, sample_rate: u32) -> f64 {
+        if sample_rate == 0 {
+            return base_secs;
+        }
+        let frames = self.frames_played.load(Ordering::Relaxed);
+        base_secs + frames as f64 / f64::from(sample_rate)
+    }
+
+    fn starved_frames(&self) -> u64 {
+        self.starved_frames.load(Ordering::Relaxed)
+    }
+}
+
+/// Streaming PCM source whose decoding runs on a dedicated producer thread.
+///
+/// The producer decodes chunks of [`DECODE_CHUNK_FRAMES`] frames (applying fades or transition
+/// automation upstream of the buffer), prebuffers [`DECODE_PREBUFFER_CHUNKS`] chunks before the
+/// source is handed to rodio, and then streams through a bounded `sync_channel`. The audio
+/// callback only calls `try_recv()` and indexes into the current chunk: it never blocks and
+/// never allocates. If the channel is temporarily empty, silence is emitted and the internal
+/// starved-frame counter is incremented. Dropping the source disconnects the channel and the
+/// producer exits on its next send.
+struct BufferedSource {
+    rx: mpsc::Receiver<Vec<f32>>,
+    recycle_tx: SyncSender<Vec<f32>>,
+    current: Vec<f32>,
+    pos: usize,
+    channels: ChannelCount,
+    sample_rate: SampleRate,
+    total_duration: Option<Duration>,
+    finished: bool,
+    sample_in_frame: usize,
+    tracker: PlaybackTracker,
+}
+
+impl BufferedSource {
+    fn spawn(
+        source: Box<dyn Source<Item = f32> + Send>,
+    ) -> Result<(Self, PlaybackTracker), AudioError> {
+        let channels = source.channels();
+        let sample_rate = source.sample_rate();
+        let total_duration = source.total_duration();
+        let channel_count = usize::from(channels.get()).max(1);
+        let chunk_samples = DECODE_CHUNK_FRAMES
+            .saturating_mul(channel_count)
+            .max(channel_count);
+        let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(DECODE_PREBUFFER_CHUNKS);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<f32>>(2);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+        let tracker = PlaybackTracker::new();
+        thread::Builder::new()
+            .name("party-audio-decode".to_owned())
+            .spawn(move || {
+                run_decode_producer(
+                    source,
+                    channel_count,
+                    chunk_samples,
+                    tx,
+                    ready_tx,
+                    recycle_rx,
+                );
+            })
+            .map_err(AudioError::Io)?;
+        // Wait until the producer has prebuffered its initial window (or hit EOF) so the
+        // output starts with audio ready instead of immediate callback starvation.
+        let _ = ready_rx.recv();
+        let buffered = Self {
+            rx,
+            recycle_tx,
+            current: Vec::new(),
+            pos: 0,
+            channels,
+            sample_rate,
+            total_duration,
+            finished: false,
+            sample_in_frame: 0,
+            tracker: tracker.clone(),
+        };
+        Ok((buffered, tracker))
+    }
+
+    fn record_sample(&mut self, sample: f32, starved: bool) -> f32 {
+        let channels = usize::from(self.channels.get()).max(1);
+        self.sample_in_frame += 1;
+        if self.sample_in_frame >= channels {
+            self.sample_in_frame = 0;
+            self.tracker.frames_played.fetch_add(1, Ordering::Relaxed);
+            if starved {
+                self.tracker.starved_frames.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        sample
+    }
+}
+
+fn run_decode_producer(
+    mut source: Box<dyn Source<Item = f32> + Send>,
+    channels: usize,
+    chunk_samples: usize,
+    tx: SyncSender<Vec<f32>>,
+    ready_tx: SyncSender<()>,
+    recycle_rx: mpsc::Receiver<Vec<f32>>,
+) {
+    let channels = channels.max(1);
+    let chunk_samples = chunk_samples.max(channels);
+    let mut chunks_sent = 0_usize;
+    let mut ready_sent = false;
+    loop {
+        let mut buffer = recycle_rx.try_recv().unwrap_or_default();
+        buffer.clear();
+        if buffer.capacity() < chunk_samples {
+            buffer.reserve(chunk_samples);
+        }
+        let mut eof = false;
+        while buffer.len() < chunk_samples {
+            match source.next() {
+                Some(sample) => buffer.push(sample),
+                None => {
+                    eof = true;
+                    break;
+                }
+            }
+        }
+        if eof {
+            let aligned = buffer.len() - (buffer.len() % channels);
+            buffer.truncate(aligned);
+        }
+        if buffer.is_empty() {
+            if !ready_sent {
+                let _ = ready_tx.try_send(());
+            }
+            return;
+        }
+        if tx.send(buffer).is_err() {
+            // Receiver (player/source) was dropped: exit cleanly.
+            return;
+        }
+        chunks_sent = chunks_sent.saturating_add(1);
+        if !ready_sent && chunks_sent >= DECODE_PREBUFFER_CHUNKS {
+            let _ = ready_tx.try_send(());
+            ready_sent = true;
+        }
+        if eof {
+            if !ready_sent {
+                let _ = ready_tx.try_send(());
+            }
+            return;
+        }
+    }
+}
+
+impl Iterator for BufferedSource {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if self.finished {
+            return None;
+        }
+        loop {
+            if let Some(sample) = self.current.get(self.pos).copied() {
+                self.pos += 1;
+                return Some(self.record_sample(sample, false));
+            }
+            match self.rx.try_recv() {
+                Ok(next) => {
+                    if next.is_empty() {
+                        continue;
+                    }
+                    let old = std::mem::replace(&mut self.current, next);
+                    if old.capacity() > 0 {
+                        let _ = self.recycle_tx.try_send(old);
+                    }
+                    self.pos = 0;
+                }
+                Err(TryRecvError::Empty) => {
+                    return Some(self.record_sample(0.0, true));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.finished = true;
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+impl Source for BufferedSource {
+    fn current_span_len(&self) -> Option<usize> {
+        if self.finished { Some(0) } else { None }
+    }
+
+    fn channels(&self) -> ChannelCount {
+        self.channels
+    }
+
+    fn sample_rate(&self) -> SampleRate {
+        self.sample_rate
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.total_duration
+    }
+
+    fn try_seek(&mut self, _pos: Duration) -> Result<(), SeekError> {
+        Err(SeekError::NotSupported {
+            underlying_source: std::any::type_name::<Self>(),
+        })
+    }
+}
+
+fn spawn_buffered_faded_source(
+    raw: Box<dyn Source<Item = f32> + Send>,
+    fade_in_secs: f64,
+    fade_out_secs: f64,
+    duration_hint_secs: Option<f64>,
+    start_secs: f64,
+) -> Result<(BufferedSource, PlaybackTracker), AudioError> {
+    let faded = TailFadeSource::with_fades(
+        raw,
+        fade_in_secs,
+        fade_out_secs,
+        duration_hint_secs,
+        start_secs,
+    );
+    BufferedSource::spawn(Box::new(faded))
+}
+
+/// Builds the cpal stream error callback: XRUN errors are counted atomically and logged only
+/// on the first and every 100th occurrence so a glitching device cannot flood stderr.
+fn make_error_callback(
+    xruns: Arc<AtomicU64>,
+) -> impl FnMut(rodio::cpal::Error) + Send + Clone + 'static {
+    move |error: rodio::cpal::Error| {
+        if error.kind() == rodio::cpal::ErrorKind::Xrun {
+            let count = xruns.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+            if count == 1 || count % 100 == 0 {
+                eprintln!("audio stream XRUN (underrun/overrun) #{count}: {error}");
+            }
+        } else {
+            eprintln!("audio stream error: {error}");
+        }
+    }
+}
+
+fn open_configured_sink(xruns: &Arc<AtomicU64>) -> Result<MixerDeviceSink, String> {
+    let device = rodio::cpal::default_host()
+        .default_output_device()
+        .ok_or_else(|| "no default output device".to_owned())?;
+    let supported = device
+        .default_output_config()
+        .map_err(|error| format!("default output config: {error}"))?;
+    let sample_rate = supported.sample_rate();
+    // Target ~100 ms of buffering, bounded to 1024 frames at low rates and 9600 at high rates.
+    let buffer_frames = ((u64::from(sample_rate) * 100) / 1000).clamp(1024, 9600) as u32;
+    let builder = DeviceSinkBuilder::from_device(device)
+        .map_err(|error| format!("default sink config: {error}"))?
+        .with_buffer_size(rodio::cpal::BufferSize::Fixed(buffer_frames))
+        .with_error_callback(make_error_callback(Arc::clone(xruns)));
+    let mut sink = builder
+        .open_stream()
+        .map_err(|error| format!("configured sink ({buffer_frames} frames): {error}"))?;
+    sink.log_on_drop(false);
+    Ok(sink)
+}
+
+fn open_output_sink(xruns: Arc<AtomicU64>) -> Result<MixerDeviceSink, AudioError> {
+    let primary_error = match open_configured_sink(&xruns) {
+        Ok(sink) => return Ok(sink),
+        Err(error) => error,
+    };
+    // Fall back to rodio's default device configuration (50 ms fixed buffer, then alternative
+    // supported configs) while keeping the custom error callback so XRUNs stay counted.
+    if let Ok(builder) = DeviceSinkBuilder::from_default_device()
+        .map(|builder| builder.with_error_callback(make_error_callback(Arc::clone(&xruns))))
+        && let Ok(mut sink) = builder.open_sink_or_fallback()
+    {
+        sink.log_on_drop(false);
+        return Ok(sink);
+    }
+    // Last resort: rodio's own multi-device fallback path.
+    match DeviceSinkBuilder::open_default_sink() {
+        Ok(mut sink) => {
+            sink.log_on_drop(false);
+            Ok(sink)
+        }
+        Err(error) => Err(AudioError::OutputUnavailable(format!(
+            "{primary_error}; fallback: {error}"
+        ))),
+    }
 }
 
 /// Applies [`DeckProcessor`] automation to a decoded source, one frame at a time.
@@ -532,8 +1031,16 @@ impl Source for TransitionDeckSource {
 
 struct SingleActive {
     player: Player,
-    _sink: MixerDeviceSink,
+    /// Mixer handle of the shared persistent sink, reused when seeking.
+    mixer: Mixer,
     path: PathBuf,
+    tracker: PlaybackTracker,
+    sample_rate: u32,
+    base_secs: f64,
+    duration_secs: Option<f64>,
+    fade_in_secs: f64,
+    fade_out_secs: f64,
+    duration_hint_secs: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -558,9 +1065,12 @@ impl TransitionFlags {
 struct TransitionActive {
     outgoing_player: Arc<Player>,
     incoming_player: Arc<Player>,
-    _sink: MixerDeviceSink,
     outgoing_path: PathBuf,
     incoming_path: PathBuf,
+    outgoing_duration_secs: Option<f64>,
+    incoming_duration_secs: Option<f64>,
+    outgoing_tracker: PlaybackTracker,
+    incoming_tracker: PlaybackTracker,
     automation: TransitionAutomation,
     flags: TransitionFlags,
     cancel_tx: Sender<()>,
@@ -592,11 +1102,19 @@ impl Active {
     }
 }
 
-/// Dual-deck audio player with fades, Opus/WebM decoding, Auto-DJ transitions and pause/resume.
+/// Single-deck/multi-deck audio player with fades, Opus/WebM decoding, Auto-DJ transitions,
+/// real seeking and pause/resume.
+///
+/// All playback shares one lazily-opened persistent output sink/mixer owned by this handle (and
+/// any clones of it), so starting or stopping tracks never reopens the hardware stream. Decoding
+/// and per-sample gain/automation DSP run on producer threads feeding bounded PCM channels;
+/// the cpal callback only mixes already-decoded chunks.
 #[derive(Clone)]
 pub struct AudioPlayer {
     active: Arc<Mutex<Option<Active>>>,
     volume: Arc<Mutex<f32>>,
+    sink: Arc<Mutex<Option<MixerDeviceSink>>>,
+    xruns: Arc<AtomicU64>,
 }
 
 impl Default for AudioPlayer {
@@ -612,6 +1130,45 @@ impl AudioPlayer {
         Self {
             active: Arc::new(Mutex::new(None)),
             volume: Arc::new(Mutex::new(1.0)),
+            sink: Arc::new(Mutex::new(None)),
+            xruns: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Returns the shared persistent mixer, opening the output sink on first use.
+    fn shared_mixer(&self) -> Result<Mixer, AudioError> {
+        let mut guard = self.sink.lock().map_err(|_| AudioError::StatePoisoned)?;
+        if guard.is_none() {
+            let sink = open_output_sink(Arc::clone(&self.xruns))?;
+            *guard = Some(sink);
+        }
+        guard
+            .as_ref()
+            .map(|sink| sink.mixer().clone())
+            .ok_or_else(|| AudioError::OutputUnavailable("output sink unavailable".to_owned()))
+    }
+
+    /// Number of cpal XRUN (buffer underrun/overrun) errors reported by the shared output
+    /// stream's error callback since the sink was opened.
+    #[must_use]
+    pub fn xrun_count(&self) -> u64 {
+        self.xruns.load(Ordering::Relaxed)
+    }
+
+    /// Number of frames of silence emitted because a decode producer had not delivered PCM in
+    /// time for the active track or transition (internal starvation counter).
+    #[must_use]
+    pub fn starved_frame_count(&self) -> u64 {
+        let Ok(guard) = self.active.lock() else {
+            return 0;
+        };
+        match guard.as_ref() {
+            Some(Active::Single(active)) => active.tracker.starved_frames(),
+            Some(Active::Transition(active)) => active
+                .outgoing_tracker
+                .starved_frames()
+                .saturating_add(active.incoming_tracker.starved_frames()),
+            None => 0,
         }
     }
 
@@ -647,37 +1204,33 @@ impl AudioPlayer {
     ) -> Result<(), AudioError> {
         let volume = *self.volume.lock().map_err(|_| AudioError::StatePoisoned)?;
         let mut guard = self.active.lock().map_err(|_| AudioError::StatePoisoned)?;
+
+        // Open/decode before touching the shared sink or current playback so corrupt files and
+        // missing files fail with the existing error taxonomy without opening an output stream.
+        let raw = open_raw_source(path)?;
+        let duration_secs = effective_duration_secs(raw.total_duration(), duration_hint_secs);
         if let Some(previous) = guard.take() {
             previous.stop_immediate();
         }
-
-        let source = open_raw_source(path)?;
-        let mut sink = DeviceSinkBuilder::open_default_sink()
-            .map_err(|error| AudioError::OutputUnavailable(error.to_string()))?;
-        sink.log_on_drop(false);
-        let player = Player::connect_new(sink.mixer());
-
+        let mixer = self.shared_mixer()?;
+        let (buffered, tracker) =
+            spawn_buffered_faded_source(raw, fade_in_secs, fade_out_secs, duration_hint_secs, 0.0)?;
+        let sample_rate = buffered.sample_rate().get();
+        let player = Player::connect_new(&mixer);
         player.set_volume(volume);
-        let fade = if fade_in_secs.is_finite() && fade_in_secs > 0.0 {
-            fade_in_secs
-        } else {
-            0.0
-        };
-        let fade_duration = Duration::try_from_secs_f64(fade)
-            .unwrap_or(Duration::from_secs(3_600))
-            .min(Duration::from_secs(3_600));
-        let source: Box<dyn Source<Item = f32> + Send> = if fade > 0.0 {
-            Box::new(source.fade_in(fade_duration))
-        } else {
-            source
-        };
-        let source = TailFadeSource::new(source, fade_out_secs, duration_hint_secs);
-        player.append(source);
+        player.append(buffered);
 
         *guard = Some(Active::Single(SingleActive {
             player,
-            _sink: sink,
+            mixer,
             path: path.to_path_buf(),
+            tracker,
+            sample_rate,
+            base_secs: 0.0,
+            duration_secs,
+            fade_in_secs,
+            fade_out_secs,
+            duration_hint_secs,
         }));
         Ok(())
     }
@@ -702,15 +1255,16 @@ impl AudioPlayer {
     ) -> Result<(), AudioError> {
         let volume = *self.volume.lock().map_err(|_| AudioError::StatePoisoned)?;
         let mut guard = self.active.lock().map_err(|_| AudioError::StatePoisoned)?;
-        if let Some(previous) = guard.take() {
-            previous.stop_immediate();
-        }
 
         let automation = TransitionAutomation::new(decision)
             .with_outgoing_fade_in(DEFAULT_OUTGOING_FADE_IN_SECS);
 
+        // Validate/decode both decks and apply the incoming cue before touching the sink or the
+        // current playback.
         let outgoing_raw = open_raw_source(outgoing_path)?;
+        let outgoing_duration_secs = effective_duration_secs(outgoing_raw.total_duration(), None);
         let mut incoming_raw = open_raw_source(incoming_path)?;
+        let incoming_duration_secs = effective_duration_secs(incoming_raw.total_duration(), None);
         let incoming_start = automation.incoming_start_secs();
         if incoming_start > 0.0 {
             let cue = Duration::try_from_secs_f64(incoming_start).map_err(|error| {
@@ -724,22 +1278,29 @@ impl AudioPlayer {
             })?;
         }
 
+        // Wrap both decks with automation (gain envelopes, crossfade, bass swap/filter sweep)
+        // and move decoding/DSP onto producer threads feeding bounded PCM channels.
         let outgoing_source = TransitionDeckSource::new(outgoing_raw, Deck::Outgoing, &automation);
         let incoming_source = TransitionDeckSource::new(incoming_raw, Deck::Incoming, &automation);
+        let (outgoing_buffered, outgoing_tracker) =
+            BufferedSource::spawn(Box::new(outgoing_source))?;
+        let (incoming_buffered, incoming_tracker) =
+            BufferedSource::spawn(Box::new(incoming_source))?;
 
-        let mut sink = DeviceSinkBuilder::open_default_sink()
-            .map_err(|error| AudioError::OutputUnavailable(error.to_string()))?;
-        sink.log_on_drop(false);
-        let outgoing_player = Arc::new(Player::connect_new(sink.mixer()));
-        let incoming_player = Arc::new(Player::connect_new(sink.mixer()));
+        if let Some(previous) = guard.take() {
+            previous.stop_immediate();
+        }
+        let mixer = self.shared_mixer()?;
+        let outgoing_player = Arc::new(Player::connect_new(&mixer));
+        let incoming_player = Arc::new(Player::connect_new(&mixer));
         outgoing_player.set_volume(volume);
         incoming_player.set_volume(volume);
 
         // Queue the incoming source paused so it is decoded/ready before its scheduled start.
         incoming_player.pause();
-        incoming_player.append(incoming_source);
+        incoming_player.append(incoming_buffered);
         // Appending the outgoing source starts the transition on the output callback thread.
-        outgoing_player.append(outgoing_source);
+        outgoing_player.append(outgoing_buffered);
 
         let flags = TransitionFlags::new();
         let (cancel_tx, cancel_rx) = mpsc::channel::<()>();
@@ -760,13 +1321,103 @@ impl AudioPlayer {
         *guard = Some(Active::Transition(TransitionActive {
             outgoing_player,
             incoming_player,
-            _sink: sink,
             outgoing_path: outgoing_path.to_path_buf(),
             incoming_path: incoming_path.to_path_buf(),
+            outgoing_duration_secs,
+            incoming_duration_secs,
+            outgoing_tracker,
+            incoming_tracker,
             automation,
             flags,
             cancel_tx,
             _scheduler: scheduler,
+        }));
+        Ok(())
+    }
+
+    /// Seeks the active single-track playback to `position_secs` (clamped to the track
+    /// duration when known).
+    ///
+    /// The raw decoder is reopened and seeked (pure-Rust Opus decoding uses
+    /// [`OpusSource::seek_to`] via `try_seek`; other formats use rodio's `try_seek`), then a new
+    /// buffered player is started on the same shared mixer at that position. Paused state, path,
+    /// fade-in/tail-fade settings (with the tail fade aligned to the real track end), duration
+    /// hint and volume are preserved. Seeking is not supported during an Auto-DJ transition and
+    /// returns [`AudioError::SeekFailed`]; it also returns that error when nothing is playing or
+    /// the position is non-finite. If opening/seeking the file fails, the current playback is
+    /// left untouched.
+    pub fn seek(&self, position_secs: f64) -> Result<(), AudioError> {
+        if !position_secs.is_finite() {
+            return Err(AudioError::SeekFailed(format!(
+                "invalid seek position: {position_secs}"
+            )));
+        }
+        let requested_secs = position_secs.max(0.0);
+        let volume = *self.volume.lock().map_err(|_| AudioError::StatePoisoned)?;
+        let mut guard = self.active.lock().map_err(|_| AudioError::StatePoisoned)?;
+        let (mixer, path, fade_in_secs, fade_out_secs, duration_hint_secs, was_paused) =
+            match guard.as_ref() {
+                Some(Active::Single(active)) => (
+                    active.mixer.clone(),
+                    active.path.clone(),
+                    active.fade_in_secs,
+                    active.fade_out_secs,
+                    active.duration_hint_secs,
+                    active.player.is_paused(),
+                ),
+                Some(Active::Transition(_)) => {
+                    return Err(AudioError::SeekFailed(
+                        "seek is not supported during an Auto-DJ transition".to_owned(),
+                    ));
+                }
+                None => {
+                    return Err(AudioError::SeekFailed("no active track to seek".to_owned()));
+                }
+            };
+
+        let mut raw = open_raw_source(&path)?;
+        let duration_secs = effective_duration_secs(raw.total_duration(), duration_hint_secs);
+        let target_secs =
+            duration_secs.map_or(requested_secs, |duration| requested_secs.min(duration));
+        if target_secs > 0.0 {
+            let target = Duration::try_from_secs_f64(target_secs).map_err(|error| {
+                AudioError::SeekFailed(format!("invalid seek position {target_secs:.3}s: {error}"))
+            })?;
+            raw.try_seek(target).map_err(|error| {
+                AudioError::SeekFailed(format!(
+                    "cannot seek {} to {target_secs:.3}s: {error}",
+                    path.display()
+                ))
+            })?;
+        }
+        let (buffered, tracker) = spawn_buffered_faded_source(
+            raw,
+            fade_in_secs,
+            fade_out_secs,
+            duration_hint_secs,
+            target_secs,
+        )?;
+        let sample_rate = buffered.sample_rate().get();
+        if let Some(previous) = guard.take() {
+            previous.stop_immediate();
+        }
+        let player = Player::connect_new(&mixer);
+        player.set_volume(volume);
+        if was_paused {
+            player.pause();
+        }
+        player.append(buffered);
+        *guard = Some(Active::Single(SingleActive {
+            player,
+            mixer,
+            path,
+            tracker,
+            sample_rate,
+            base_secs: target_secs,
+            duration_secs,
+            fade_in_secs,
+            fade_out_secs,
+            duration_hint_secs,
         }));
         Ok(())
     }
@@ -858,24 +1509,35 @@ impl AudioPlayer {
     #[must_use]
     pub fn status(&self) -> PlaybackStatus {
         let volume = self.volume.lock().map(|value| *value).unwrap_or(1.0);
+        let xruns = self.xrun_count();
         let Ok(guard) = self.active.lock() else {
             return PlaybackStatus {
                 playing: false,
                 paused: false,
                 path: None,
                 position_secs: None,
+                duration_secs: None,
                 volume,
+                xruns,
             };
         };
         match guard.as_ref() {
             Some(Active::Single(active)) => {
                 let finished = active.player.empty();
+                let position_secs = active
+                    .tracker
+                    .position_secs(active.base_secs, active.sample_rate);
+                let position_secs = active
+                    .duration_secs
+                    .map_or(position_secs, |duration| position_secs.min(duration));
                 PlaybackStatus {
                     playing: !finished,
                     paused: active.player.is_paused(),
                     path: Some(active.path.display().to_string()),
-                    position_secs: Some(active.player.get_pos().as_secs_f64()),
+                    position_secs: Some(position_secs.max(0.0)),
+                    duration_secs: active.duration_secs,
                     volume,
+                    xruns,
                 }
             }
             Some(Active::Transition(active)) => {
@@ -885,10 +1547,11 @@ impl AudioPlayer {
                 let incoming_started = active.flags.incoming_started.load(Ordering::SeqCst);
                 let incoming_active = incoming_started && !active.incoming_player.empty();
                 let playing = !finished && (outgoing_active || incoming_active);
-                let (path, position_secs) = if outgoing_active {
+                let (path, position_secs, duration_secs) = if outgoing_active {
                     (
                         Some(active.outgoing_path.display().to_string()),
                         Some(active.outgoing_player.get_pos().as_secs_f64()),
+                        active.outgoing_duration_secs,
                     )
                 } else if incoming_started {
                     (
@@ -897,16 +1560,23 @@ impl AudioPlayer {
                             active.automation.incoming_start_secs()
                                 + active.incoming_player.get_pos().as_secs_f64(),
                         ),
+                        active.incoming_duration_secs,
                     )
                 } else {
-                    (Some(active.outgoing_path.display().to_string()), None)
+                    (
+                        Some(active.outgoing_path.display().to_string()),
+                        None,
+                        active.outgoing_duration_secs,
+                    )
                 };
                 PlaybackStatus {
                     playing,
                     paused,
                     path,
                     position_secs,
+                    duration_secs,
                     volume,
+                    xruns,
                 }
             }
             None => PlaybackStatus {
@@ -914,7 +1584,9 @@ impl AudioPlayer {
                 paused: false,
                 path: None,
                 position_secs: None,
+                duration_secs: None,
                 volume,
+                xruns,
             },
         }
     }
@@ -1138,8 +1810,11 @@ mod tests {
     }
 
     fn wav_bytes() -> Vec<u8> {
+        wav_bytes_with(800, 8_000.0, 0.1)
+    }
+
+    fn wav_bytes_with(frames: u32, amplitude: f32, phase_step: f32) -> Vec<u8> {
         let sample_rate = 8_000_u32;
-        let frames = 800_u32;
         let data_len = frames * 2;
         let riff_len = 36 + data_len;
         let mut bytes = Vec::with_capacity(44 + data_len as usize);
@@ -1157,10 +1832,68 @@ mod tests {
         bytes.extend_from_slice(b"data");
         bytes.extend_from_slice(&data_len.to_le_bytes());
         for frame in 0..frames {
-            let sample = ((frame as f32 * 0.1).sin() * 8_000.0) as i16;
+            let sample = ((frame as f32 * phase_step).sin() * amplitude) as i16;
             bytes.extend_from_slice(&sample.to_le_bytes());
         }
         bytes
+    }
+
+    struct FlagDropSource {
+        remaining: usize,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Iterator for FlagDropSource {
+        type Item = f32;
+
+        fn next(&mut self) -> Option<f32> {
+            if self.remaining == 0 {
+                return None;
+            }
+            self.remaining -= 1;
+            Some(0.25)
+        }
+    }
+
+    impl Source for FlagDropSource {
+        fn current_span_len(&self) -> Option<usize> {
+            None
+        }
+
+        fn channels(&self) -> ChannelCount {
+            ChannelCount::new(1).expect("mono")
+        }
+
+        fn sample_rate(&self) -> SampleRate {
+            SampleRate::new(1_000).expect("rate")
+        }
+
+        fn total_duration(&self) -> Option<Duration> {
+            None
+        }
+    }
+
+    impl Drop for FlagDropSource {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn transition_decision() -> TransitionDecision {
+        TransitionDecision {
+            style: TransitionStyle::CrossfadeBarAligned,
+            outgoing_start_secs: 0.1,
+            outgoing_end_secs: 0.3,
+            incoming_play_at_secs: 0.1,
+            incoming_start_secs: 0.0,
+            overlap_secs: 0.2,
+            fade_in_secs: 0.2,
+            fade_out_secs: 0.2,
+            crossfade_bars: Some(1),
+            effects: Vec::new(),
+            score: 0,
+            reasons: Vec::new(),
+        }
     }
 
     #[test]
@@ -1416,5 +2149,453 @@ mod tests {
         let samples: Vec<f32> = faded.collect();
         assert_eq!(samples.len(), 100);
         assert!(samples.iter().all(|sample| (*sample - 0.5).abs() < 1e-6));
+    }
+
+    #[test]
+    fn tail_fade_source_tracks_seek_offset_and_partial_fade_in() {
+        // The caller seeks the raw source to 0.9 s; the wrapper receives the remaining 100
+        // frames and keeps the tail envelope aligned to the 1.0 s track end (duration hint,
+        // since the test source does not know its full length).
+        let source = NoDurationSource {
+            samples: vec![1.0_f32; 100].into_iter(),
+            channels: ChannelCount::new(1).expect("mono"),
+            sample_rate: SampleRate::new(1_000).expect("rate"),
+        };
+        let faded = TailFadeSource::with_fades(Box::new(source), 0.0, 0.2, Some(1.0), 0.9);
+        let samples: Vec<f32> = faded.collect();
+        assert_eq!(samples.len(), 100);
+        assert!((samples[0] - 0.5).abs() < 0.01, "first {}", samples[0]);
+        assert!(samples[99].abs() < 0.02, "last {}", samples[99]);
+
+        // Seeking into the fade-in window resumes partway through the ramp, not from silence.
+        let source = NoDurationSource {
+            samples: vec![1.0_f32; 900].into_iter(),
+            channels: ChannelCount::new(1).expect("mono"),
+            sample_rate: SampleRate::new(1_000).expect("rate"),
+        };
+        let faded = TailFadeSource::with_fades(Box::new(source), 0.2, 0.0, Some(1.0), 0.1);
+        let samples: Vec<f32> = faded.collect();
+        assert_eq!(samples.len(), 900);
+        assert!((samples[0] - 0.5).abs() < 0.01, "first {}", samples[0]);
+        assert!((samples[100] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn xrun_callback_counts_only_xruns_and_initial_status_exposes_new_fields() {
+        let xruns = Arc::new(AtomicU64::new(0));
+        let mut callback = make_error_callback(Arc::clone(&xruns));
+        callback(rodio::cpal::Error::new(rodio::cpal::ErrorKind::Xrun));
+        callback(rodio::cpal::Error::new(rodio::cpal::ErrorKind::Xrun));
+        callback(rodio::cpal::Error::new(
+            rodio::cpal::ErrorKind::DeviceChanged,
+        ));
+        assert_eq!(xruns.load(Ordering::Relaxed), 2);
+
+        let player = AudioPlayer::new();
+        assert_eq!(player.xrun_count(), 0);
+        let status = player.status();
+        assert!(!status.playing);
+        assert_eq!(status.duration_secs, None);
+        assert_eq!(status.xruns, 0);
+        let error = player.seek(1.0).expect_err("seek with no track must fail");
+        assert!(matches!(error, AudioError::SeekFailed(_)), "got {error}");
+        assert!(matches!(
+            player.seek(f64::NAN),
+            Err(AudioError::SeekFailed(_))
+        ));
+        assert_eq!(player.xrun_count(), 0, "errors must not open the sink");
+    }
+
+    #[test]
+    fn buffered_source_streams_counts_starvation_and_ends_on_disconnect() {
+        let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(1);
+        let (recycle_tx, _recycle_rx) = mpsc::sync_channel::<Vec<f32>>(1);
+        let tracker = PlaybackTracker::new();
+        let mut source = BufferedSource {
+            rx,
+            recycle_tx,
+            current: Vec::new(),
+            pos: 0,
+            channels: ChannelCount::new(2).expect("stereo"),
+            sample_rate: SampleRate::new(1_000).expect("rate"),
+            total_duration: None,
+            finished: false,
+            sample_in_frame: 0,
+            tracker: tracker.clone(),
+        };
+        // Empty channel: the callback gets immediate silence without blocking.
+        assert_eq!(source.next(), Some(0.0));
+        assert_eq!(source.next(), Some(0.0));
+        assert_eq!(tracker.starved_frames(), 1);
+        assert!((tracker.position_secs(0.5, 1_000) - 0.501).abs() < 1e-9);
+
+        tx.send(vec![0.5, -0.5, 0.25, -0.25]).expect("send chunk");
+        for expected in [0.5, -0.5, 0.25, -0.25] {
+            assert_eq!(source.next(), Some(expected));
+        }
+        assert_eq!(tracker.starved_frames(), 1);
+        assert!((tracker.position_secs(0.5, 1_000) - 0.503).abs() < 1e-9);
+        assert_eq!(source.current_span_len(), None);
+
+        drop(tx);
+        assert_eq!(source.next(), None);
+        assert_eq!(source.next(), None);
+        assert_eq!(source.current_span_len(), Some(0));
+    }
+
+    #[test]
+    fn buffered_source_prebuffers_and_stops_producer_when_dropped() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let source = FlagDropSource {
+            remaining: 200_000,
+            dropped: Arc::clone(&dropped),
+        };
+        let (mut buffered, tracker) =
+            BufferedSource::spawn(Box::new(source)).expect("spawn producer");
+        assert!(
+            tracker.position_secs(0.0, 1_000) < 0.01,
+            "prebuffering must not count as played frames"
+        );
+        assert_eq!(buffered.next(), Some(0.25));
+
+        // Drop while the producer is blocked on the full bounded channel.
+        drop(buffered);
+        let mut stopped = false;
+        for _ in 0..200 {
+            if dropped.load(Ordering::SeqCst) {
+                stopped = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(stopped, "decode producer must exit and drop its source");
+    }
+
+    #[test]
+    fn rodio_player_position_advances_for_buffered_source() {
+        let source = NoDurationSource {
+            samples: vec![1.0_f32; 4_000].into_iter(),
+            channels: ChannelCount::new(1).expect("mono"),
+            sample_rate: SampleRate::new(1_000).expect("rate"),
+        };
+        let (buffered, tracker) =
+            BufferedSource::spawn(Box::new(source)).expect("spawn buffered source");
+        let (player, mut queue_rx) = Player::new();
+        player.append(buffered);
+        for _ in 0..2_000 {
+            assert_eq!(queue_rx.next(), Some(1.0));
+        }
+        let player_pos = player.get_pos().as_secs_f64();
+        assert!(
+            player_pos > 1.5,
+            "rodio Player::get_pos should advance for BufferedSource, got {player_pos}"
+        );
+        let tracker_pos = tracker.position_secs(0.0, 1_000);
+        assert!(
+            (tracker_pos - 2.0).abs() < 0.01,
+            "tracker should count pulled frames, got {tracker_pos}"
+        );
+        player.stop();
+        for _ in 0..16 {
+            let _ = queue_rx.next();
+        }
+        assert!(player.empty());
+    }
+
+    #[test]
+    fn seek_components_reseek_wav_and_audio_player_seek_reuses_dummy_mixer() {
+        let (_dir, wav_path) = write_temp("seek.wav", &wav_bytes());
+
+        // Raw WAV decode seek lands in the second half and produces fewer samples.
+        let mut raw = open_raw_source(&wav_path).expect("open wav");
+        raw.try_seek(Duration::from_millis(50)).expect("wav seek");
+        let after_seek: Vec<f32> = raw.collect();
+        assert!(
+            (390..=410).contains(&after_seek.len()),
+            "expected ~400 samples after seeking halfway, got {}",
+            after_seek.len()
+        );
+        let expected_first = ((400.0_f32 * 0.1).sin() * 8_000.0) / 32_768.0;
+        let first = after_seek.first().copied().unwrap_or(0.0);
+        assert!(
+            (first - expected_first).abs() < 0.02,
+            "first sample after seek {first} != expected {expected_first}"
+        );
+
+        // End-to-end AudioPlayer::seek against an in-memory dummy mixer (no output device).
+        let (mixer, mut mixer_source) = rodio::mixer::mixer(
+            ChannelCount::new(2).expect("stereo"),
+            SampleRate::new(48_000).expect("rate"),
+        );
+        let player = AudioPlayer::new();
+        player.set_volume(0.4).expect("set volume");
+        let raw = open_raw_source(&wav_path).expect("open wav");
+        let duration_secs = effective_duration_secs(raw.total_duration(), Some(0.2));
+        let (buffered, tracker) =
+            spawn_buffered_faded_source(raw, 0.1, 0.02, Some(0.2), 0.0).expect("buffer source");
+        let sample_rate = buffered.sample_rate().get();
+        let rodio_player = Player::connect_new(&mixer);
+        rodio_player.set_volume(0.4);
+        rodio_player.append(buffered);
+        {
+            let mut guard = player.active.lock().expect("active lock");
+            *guard = Some(Active::Single(SingleActive {
+                player: rodio_player,
+                mixer,
+                path: wav_path.clone(),
+                tracker,
+                sample_rate,
+                base_secs: 0.0,
+                duration_secs,
+                fade_in_secs: 0.1,
+                fade_out_secs: 0.02,
+                duration_hint_secs: Some(0.2),
+            }));
+        }
+        let initial = player.status();
+        assert!(initial.playing);
+        let initial_duration = initial.duration_secs.expect("wav duration");
+        assert!(
+            (initial_duration - 0.1).abs() < 0.005,
+            "duration {initial_duration}"
+        );
+        assert_eq!(initial.xruns, 0);
+
+        player.seek(0.05).expect("seek mid-track");
+        let status = player.status();
+        assert!(status.playing);
+        assert!(!status.paused);
+        assert_eq!(status.path, initial.path);
+        assert_eq!(status.duration_secs, initial.duration_secs);
+        assert!(
+            (status.position_secs.unwrap_or(0.0) - 0.05).abs() < 0.002,
+            "position right after seek: {status:?}"
+        );
+        {
+            let guard = player.active.lock().expect("active lock");
+            let Some(Active::Single(active)) = guard.as_ref() else {
+                panic!("expected single active playback");
+            };
+            assert!((active.player.volume() - 0.4).abs() < 1e-6);
+            assert_eq!(active.fade_in_secs, 0.1);
+            assert_eq!(active.fade_out_secs, 0.02);
+            assert_eq!(active.duration_hint_secs, Some(0.2));
+            assert!((active.base_secs - 0.05).abs() < 1e-9);
+        }
+
+        // Pull a slice of mixer output (200 source frames through the channel/rate adapter),
+        // leaving part of the seeked tail still queued.
+        let mut peak = 0.0_f32;
+        for _ in 0..400 {
+            if let Some(sample) = mixer_source.next() {
+                peak = peak.max(sample.abs());
+            }
+        }
+        assert!(
+            peak > 0.01,
+            "expected audible samples after seek, peak {peak}"
+        );
+        let advanced = player.status();
+        assert!(
+            advanced.playing,
+            "seeked track should still be playing: {advanced:?}"
+        );
+        let position = advanced.position_secs.unwrap_or(0.0);
+        assert!(
+            position > 0.06 && position < initial_duration,
+            "position should advance after seek: {position}"
+        );
+
+        player.pause();
+        assert!(player.status().paused);
+        player.seek(0.02).expect("seek while paused");
+        let paused_status = player.status();
+        assert!(paused_status.paused, "seek must preserve paused state");
+        assert_eq!(paused_status.path, initial.path);
+        assert!(
+            (paused_status.position_secs.unwrap_or(0.0) - 0.02).abs() < 0.002,
+            "paused seek position: {paused_status:?}"
+        );
+        {
+            let guard = player.active.lock().expect("active lock");
+            let Some(Active::Single(active)) = guard.as_ref() else {
+                panic!("expected single active playback");
+            };
+            assert!((active.player.volume() - 0.4).abs() < 1e-6);
+            assert!(active.player.is_paused());
+        }
+        assert!(matches!(
+            player.seek(f64::NAN),
+            Err(AudioError::SeekFailed(_))
+        ));
+        player
+            .seek(-5.0)
+            .expect("negative position clamps to start");
+        assert!(player.status().paused);
+        player
+            .seek(99.0)
+            .expect("past-end position clamps to duration");
+        let end_status = player.status();
+        assert!(
+            (end_status.position_secs.unwrap_or(0.0) - initial_duration).abs() < 0.002,
+            "clamped seek position: {end_status:?}"
+        );
+        player.stop_immediate();
+        assert_eq!(player.xrun_count(), 0);
+    }
+
+    #[test]
+    fn seek_during_transition_returns_clear_error() {
+        let (mixer, _mixer_source) = rodio::mixer::mixer(
+            ChannelCount::new(2).expect("stereo"),
+            SampleRate::new(48_000).expect("rate"),
+        );
+        let decision = transition_decision();
+        let automation = TransitionAutomation::new(&decision);
+        let flags = TransitionFlags::new();
+        let (cancel_tx, cancel_rx) = mpsc::channel::<()>();
+        let scheduler = thread::spawn(move || {
+            let _ = cancel_rx.recv();
+        });
+        let player = AudioPlayer::new();
+        {
+            let mut guard = player.active.lock().expect("active lock");
+            *guard = Some(Active::Transition(TransitionActive {
+                outgoing_player: Arc::new(Player::connect_new(&mixer)),
+                incoming_player: Arc::new(Player::connect_new(&mixer)),
+                outgoing_path: PathBuf::from("outgoing.webm"),
+                incoming_path: PathBuf::from("incoming.webm"),
+                outgoing_duration_secs: Some(2.5),
+                incoming_duration_secs: Some(3.0),
+                outgoing_tracker: PlaybackTracker::new(),
+                incoming_tracker: PlaybackTracker::new(),
+                automation,
+                flags,
+                cancel_tx,
+                _scheduler: scheduler,
+            }));
+        }
+        let status = player.status();
+        assert_eq!(status.duration_secs, Some(2.5));
+        assert_eq!(status.xruns, 0);
+        let error = player
+            .seek(1.0)
+            .expect_err("seek during transition must fail");
+        match error {
+            AudioError::SeekFailed(message) => {
+                assert!(message.contains("transition"), "message: {message}");
+            }
+            other => panic!("expected SeekFailed, got {other}"),
+        }
+        player.stop_immediate();
+        assert!(!player.status().playing);
+    }
+
+    #[test]
+    fn waveform_from_wav_is_normalized_clamped_and_deterministic() {
+        let (_dir, path) = write_temp("wave.wav", &wav_bytes());
+        let first = compute_waveform(&path, 32).expect("waveform wav");
+        let second = compute_waveform(&path, 32).expect("waveform wav repeat");
+        assert_eq!(first, second, "waveform must be deterministic");
+        assert_eq!(first.len(), 32);
+        assert!(first.iter().all(|peak| peak.is_finite()));
+        assert!(first.iter().all(|peak| (0.0..=1.0).contains(peak)));
+        let max_peak = first.iter().copied().fold(0.0_f32, f32::max);
+        assert!((max_peak - 1.0).abs() < 1e-6, "max peak {max_peak}");
+        assert!(first.iter().any(|peak| *peak > 0.1));
+
+        let clamped_low = compute_waveform(&path, 1).expect("low bins clamp");
+        assert_eq!(clamped_low.len(), 16);
+        let clamped_high = compute_waveform(&path, 10_000).expect("high bins clamp");
+        assert_eq!(clamped_high.len(), 512);
+
+        let (_silent_dir, silent_path) = write_temp("silent.wav", &wav_bytes_with(100, 0.0, 0.1));
+        let silent = compute_waveform(&silent_path, 24).expect("silent waveform");
+        assert_eq!(silent.len(), 24);
+        assert!(silent.iter().all(|peak| *peak == 0.0));
+
+        let (_short_dir, short_path) = write_temp("short.wav", &wav_bytes_with(4, 8_000.0, 0.5));
+        let short = compute_waveform(&short_path, 64).expect("short waveform");
+        assert_eq!(short.len(), 64);
+        assert!(short.iter().all(|peak| (0.0..=1.0).contains(peak)));
+        assert!(short.iter().any(|peak| *peak > 0.0));
+        assert!(
+            compute_waveform(&fixture_path("missing.wav"), 32).is_err(),
+            "missing file must error"
+        );
+    }
+
+    #[test]
+    fn waveform_from_source_handles_empty_short_and_unknown_duration() {
+        let mut empty = rodio::buffer::SamplesBuffer::new(
+            ChannelCount::new(1).expect("mono"),
+            SampleRate::new(1_000).expect("rate"),
+            Vec::<f32>::new(),
+        );
+        let peaks = compute_waveform_from_source(&mut empty, 32);
+        assert_eq!(peaks.len(), 32);
+        assert!(peaks.iter().all(|peak| *peak == 0.0));
+
+        let mut short = rodio::buffer::SamplesBuffer::new(
+            ChannelCount::new(1).expect("mono"),
+            SampleRate::new(1_000).expect("rate"),
+            vec![0.5_f32, -1.0, 0.25],
+        );
+        let peaks = compute_waveform_from_source(&mut short, 64);
+        assert_eq!(peaks.len(), 64);
+        assert!(peaks.iter().all(|peak| (0.0..=1.0).contains(peak)));
+        let max_peak = peaks.iter().copied().fold(0.0_f32, f32::max);
+        assert!((max_peak - 1.0).abs() < 1e-6);
+
+        let samples: Vec<f32> = (0..10_000)
+            .map(|index| ((index as f32) * 0.05).sin() * if index < 5_000 { 0.25 } else { 0.75 })
+            .collect();
+        let mut first_source = NoDurationSource {
+            samples: samples.clone().into_iter(),
+            channels: ChannelCount::new(1).expect("mono"),
+            sample_rate: SampleRate::new(1_000).expect("rate"),
+        };
+        let first = compute_waveform_from_source(&mut first_source, 40);
+        let mut second_source = NoDurationSource {
+            samples: samples.into_iter(),
+            channels: ChannelCount::new(1).expect("mono"),
+            sample_rate: SampleRate::new(1_000).expect("rate"),
+        };
+        let second = compute_waveform_from_source(&mut second_source, 40);
+        assert_eq!(
+            first, second,
+            "unknown-duration waveform must be deterministic"
+        );
+        assert_eq!(first.len(), 40);
+        assert!(first.iter().all(|peak| (0.0..=1.0).contains(peak)));
+        let max_peak = first.iter().copied().fold(0.0_f32, f32::max);
+        assert!((max_peak - 1.0).abs() < 1e-6);
+        assert!(first.iter().filter(|peak| **peak > 0.1).count() >= 10);
+    }
+
+    #[test]
+    fn waveform_from_opus_fixture_is_normalized_and_deterministic() {
+        for fixture in ["opus_stereo_tone.webm", "opus_mono_tone.opus"] {
+            let path = fixture_path(fixture);
+            let first = compute_waveform(&path, 48).expect("opus waveform");
+            let second = compute_waveform(&path, 48).expect("opus waveform repeat");
+            assert_eq!(first, second, "{fixture} waveform must be deterministic");
+            assert_eq!(first.len(), 48);
+            assert!(
+                first
+                    .iter()
+                    .all(|peak| peak.is_finite() && (0.0..=1.0).contains(peak)),
+                "{fixture} peaks out of range: {first:?}"
+            );
+            let max_peak = first.iter().copied().fold(0.0_f32, f32::max);
+            assert!(
+                (max_peak - 1.0).abs() < 1e-6,
+                "{fixture} max peak {max_peak}"
+            );
+            assert!(
+                first.iter().any(|peak| *peak > 0.1),
+                "{fixture} should contain audible peaks"
+            );
+        }
     }
 }
