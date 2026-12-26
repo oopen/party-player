@@ -1,1384 +1,1445 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import {
-		AlertCircle,
 		Check,
 		Copy,
 		Disc3,
 		Globe,
 		ListMusic,
+		LoaderCircle,
 		Monitor,
-		Music2,
+		Pause,
 		Play,
+		PlugZap,
+		Power,
 		QrCode,
 		Radio,
 		RefreshCw,
-		RotateCcw,
-		ScrollText,
-		Search,
-		ShieldAlert,
+		Settings,
 		SkipForward,
 		Sparkles,
 		Square,
-		Timer,
+		TriangleExclamationPoint,
 		Users,
-		UserPlus,
-		Volume2,
 		Vote,
-		Wrench,
+		Wifi,
 		X
 	} from '@lucide/svelte';
 	import {
 		approveJoin,
-		auditSummary,
-		castVote,
 		errorMessage,
 		formatDuration,
 		getAppInfo,
-		getGuestServerStatus,
 		getPlaybackStatus,
+		getRuntimeStatus,
 		getSnapshot,
-		getToolchainStatus,
-		hostSkipCurrent,
-		nextTurn,
+		kickParticipant,
 		openKioskWindow,
-		openSkipMotion,
-		playCurrent,
-		queueYouTubeResult,
+		pausePlayback,
+		publicInviteUrl,
 		rejectJoin,
-		requestJoin,
-		searchYouTube,
-		startGuestServer,
-		startNextRound,
-		startTunnel,
-		stopGuestServer,
-		stopPlayback,
-		stopTunnel,
+		resumePlayback,
 		setJoinPolicy,
-		submitProposal,
+		setPlaybackVolume,
+		skipCurrent,
+		startParty,
+		stopParty,
+		subscribePartyEvents,
 		type AppInfo,
-		type GuestServerStatus,
 		type JoinPolicy,
 		type PartySnapshot,
 		type PlaybackStatus,
-		type SkipVoteChoice,
-		type ToolchainStatus,
-		type YouTubeSearchResult
+		type RuntimeStatus
 	} from '../lib/api';
-	import {
-		BADGE,
-		CARD,
-		CARD_BODY,
-		CARD_HEADER,
-		INPUT,
-		LABEL,
-		buttonClass
-	} from '../lib/ui';
+	import { EYEBROW, ICON_TILE, artworkGradient, buttonClass, clamp01, initials } from '../lib/ui';
+	import { toasts } from '../lib/toast.svelte';
+	import Avatar from '../lib/components/Avatar.svelte';
+	import SettingsSheet from '../lib/components/SettingsSheet.svelte';
+	import Toasts from '../lib/components/Toasts.svelte';
+	import VolumeControl from '../lib/components/VolumeControl.svelte';
+
+	type AudioState = 'playing' | 'paused' | 'loading' | 'idle';
+
+	const POLICY_LABEL: Record<JoinPolicy, string> = {
+		open: 'Open',
+		approval_required: 'Approval required',
+		closed: 'Closed'
+	};
+
+	// -----------------------------------------------------------------------
+	// State
+	// -----------------------------------------------------------------------
 
 	let snapshot = $state<PartySnapshot | null>(null);
-	let toolchain = $state<ToolchainStatus | null>(null);
-	let appInfo = $state<AppInfo | null>(null);
-	let error = $state<string | null>(null);
-	let busy = $state(false);
-	let booted = $state(false);
-	let joinName = $state('');
-	let proposalParticipant = $state('');
-	let proposalTitle = $state('');
-	let elapsedSecs = $state(60);
-	let ytQuery = $state('');
-	let ytResults = $state<YouTubeSearchResult[]>([]);
-	let ytSearching = $state(false);
-	let ytSearchedQuery = $state('');
+	let runtime = $state<RuntimeStatus | null>(null);
 	let playback = $state<PlaybackStatus | null>(null);
+	let appInfo = $state<AppInfo | null>(null);
+	let booted = $state(false);
+	let booting = $state(true);
+	let bootError = $state<string | null>(null);
+
 	let audioBusy = $state(false);
-	let guest = $state<GuestServerStatus | null>(null);
-	let guestBusy = $state(false);
-	let autoPlay = $state(true);
-	let autoAdvancing = $state(false);
-	let suppressAutoAdvance = false;
+	let skipBusy = $state(false);
+	let actionBusy = $state(false);
+	let runtimeBusy = $state(false);
+	let settingsOpen = $state(false);
+	let settingsBtnEl = $state<HTMLButtonElement | null>(null);
 
-	const joinPolicies: { value: JoinPolicy; label: string; hint: string }[] = [
-		{ value: 'open', label: 'Open', hint: 'Guests join instantly' },
-		{ value: 'approval_required', label: 'Approval', hint: 'Host approves each guest' },
-		{ value: 'closed', label: 'Closed', hint: 'No new guests' }
-	];
+	let volume = $state(1);
+	let volumeDirty = $state(false);
+	let volumeTimer: ReturnType<typeof setTimeout> | undefined;
+	let volumeCommitSeq = 0;
 
+	let awaitingAudio = $state(false);
+	let awaitTimer: ReturnType<typeof setTimeout> | undefined;
+	let lastTrackId: string | null = null;
+
+	let clockNow = $state(Date.now());
+	let anchorPos = $state<number | null>(null);
+	let anchorAt = $state(0);
+	let anchorRunning = $state(false);
+
+	let polling = false;
+	let disposed = false;
+	let unlistenEvents: (() => void) | null = null;
+
+	// -----------------------------------------------------------------------
+	// Derived view data
+	// -----------------------------------------------------------------------
+
+	const partyName = $derived(snapshot?.party_name?.trim() || 'Party Player');
+	const current = $derived(snapshot?.current_playback ?? null);
+	const skip = $derived(snapshot?.skip ?? null);
 	const members = $derived(snapshot?.members ?? []);
 	const pendingJoins = $derived(snapshot?.pending_joins ?? []);
 	const pendingProposals = $derived(snapshot?.pending_proposals ?? []);
-	const auditEntries = $derived([...(snapshot?.audit ?? [])].reverse());
-	const nameById = $derived(new Map(members.map((member) => [member.participant, member.display_name])));
-	const roundActive = $derived(snapshot?.current_round != null);
-	const current = $derived(snapshot?.current_playback ?? null);
-	const skip = $derived(snapshot?.skip ?? null);
-	const threshold = $derived(skip ? Math.floor(skip.eligible_voters / 2) + 1 : 0);
-	const yesPct = $derived(
-		skip && skip.eligible_voters > 0
-			? Math.min(100, (skip.yes_votes / skip.eligible_voters) * 100)
-			: 0
-	);
-	const roundOrderNames = $derived(
-		(snapshot?.current_round?.eligible_order ?? []).map((id) => nameById.get(id) ?? id)
-	);
-	const publicInviteUrl = $derived.by(() => {
-		const info = guest?.info;
-		const tunnelUrl = guest?.tunnel.public_url;
-		if (!info || !tunnelUrl) return null;
-		const token = info.invite_url.includes('#') ? info.invite_url.split('#')[1] : '';
-		return `${tunnelUrl}/join${token ? `#${token}` : ''}`;
+	const joinPolicy = $derived<JoinPolicy>(snapshot?.join_policy ?? 'open');
+	const guestInfo = $derived(runtime?.guest_running ? runtime.info : null);
+	const publicUrl = $derived(publicInviteUrl(runtime?.info, runtime?.tunnel));
+	const partyActive = $derived(Boolean(runtime?.active));
+
+	const liveState = $derived.by<'live' | 'starting' | 'offline' | 'unknown'>(() => {
+		if (!runtime) return 'unknown';
+		if (runtime.active && runtime.guest_running) return 'live';
+		if (runtime.active) return 'starting';
+		return 'offline';
 	});
 
+	const audioState = $derived.by<AudioState>(() => {
+		if (!current) return 'idle';
+		if (playback?.playing) return playback.paused ? 'paused' : 'playing';
+		if (audioBusy || skipBusy || awaitingAudio) return 'loading';
+		return 'idle';
+	});
+
+	const elapsed = $derived.by<number | null>(() => {
+		if (anchorPos == null) return playback?.position_secs ?? null;
+		if (!anchorRunning) return anchorPos;
+		return anchorPos + Math.max(0, (clockNow - anchorAt) / 1000);
+	});
+
+	const queueContext = $derived.by(() => {
+		const round = snapshot?.current_round?.number ?? null;
+		const nextName = pendingProposals[0]?.display_name ?? null;
+		if (round != null) {
+			return nextName ? `Round ${round} · next: ${nextName}` : `Round ${round} · queue empty`;
+		}
+		if (nextName) return `Starting soon · next: ${nextName}`;
+		return 'Waiting for the first track';
+	});
+
+	const yesPct = $derived(
+		skip && skip.eligible_voters > 0
+			? Math.min(100, Math.round((skip.yes_votes / skip.eligible_voters) * 100))
+			: 0
+	);
+
+	const showSkipPill = $derived(
+		Boolean(skip && (skip.open || skip.outcome === 'passed' || skip.outcome === 'rejected'))
+	);
+
+	const nameById = $derived(
+		new Map(members.map((member) => [member.participant, member.display_name]))
+	);
+	const roundOrder = $derived(
+		(snapshot?.current_round?.eligible_order ?? []).map((id) => ({
+			id,
+			name: nameById.get(id) ?? 'Guest'
+		}))
+	);
+
+	const skipLabel = $derived.by(() => {
+		if (!skip) return '';
+		if (skip.open) return 'Skip vote open';
+		if (skip.outcome === 'passed') return 'Skip vote passed';
+		if (skip.outcome === 'rejected') return 'Skip vote rejected';
+		return 'Skip vote expired';
+	});
+
+	const skipTone = $derived.by<'open' | 'passed' | 'rejected'>(() => {
+		if (!skip || skip.open) return 'open';
+		return skip.outcome === 'passed' ? 'passed' : 'rejected';
+	});
+
+	// -----------------------------------------------------------------------
+	// Lifecycle
+	// -----------------------------------------------------------------------
+
 	$effect(() => {
-		const list = snapshot?.members ?? [];
-		if (!list.some((member) => member.participant === proposalParticipant)) {
-			proposalParticipant = list[0]?.participant ?? '';
+		const id = current?.playback_id ?? null;
+		if (!id) {
+			awaitingAudio = false;
+			lastTrackId = null;
+			return;
+		}
+		if (id === lastTrackId) return;
+		lastTrackId = id;
+		if (awaitTimer) {
+			clearTimeout(awaitTimer);
+			awaitTimer = undefined;
+		}
+		if (!playback?.playing) {
+			awaitingAudio = true;
+			awaitTimer = setTimeout(() => {
+				awaitingAudio = false;
+				awaitTimer = undefined;
+			}, 6000);
+		} else {
+			awaitingAudio = false;
 		}
 	});
 
 	onMount(() => {
-		void bootstrap();
-		const timer = setInterval(() => void pollPlayback(), 1200);
-		return () => clearInterval(timer);
+		disposed = false;
+		void connect();
+		const pollTimer = setInterval(() => void pollPlayback(), 1000);
+		const tickTimer = setInterval(() => {
+			clockNow = Date.now();
+		}, 250);
+		return () => {
+			disposed = true;
+			clearInterval(pollTimer);
+			clearInterval(tickTimer);
+			if (awaitTimer) clearTimeout(awaitTimer);
+			if (volumeTimer) clearTimeout(volumeTimer);
+			unlistenEvents?.();
+			unlistenEvents = null;
+		};
 	});
 
-	async function pollPlayback() {
-		if (audioBusy || autoAdvancing) return;
-		try {
-			const status = await getPlaybackStatus();
-			const wasPlaying = playback?.playing ?? false;
-			playback = status;
-			if (status.playing) {
-				suppressAutoAdvance = false;
-				return;
+	async function connect() {
+		if (!unlistenEvents) {
+			try {
+				const stop = await subscribePartyEvents({
+					onState: (next) => {
+						if (!disposed) snapshot = next;
+					},
+					onPlayback: (next) => {
+						if (!disposed) applyPlayback(next);
+					},
+					onRuntime: (next) => {
+						if (!disposed) runtime = next;
+					},
+					onNotice: (notice) => {
+						if (disposed) return;
+						if (notice.level === 'error') toasts.push('error', notice.message);
+						else toasts.push('info', notice.message);
+					}
+				});
+				if (disposed) {
+					stop();
+					return;
+				}
+				unlistenEvents = stop;
+			} catch {
+				// Event bridge unavailable — bootstrap below reports a friendly error.
 			}
-			if (wasPlaying && autoPlay && !suppressAutoAdvance && !busy) {
-				suppressAutoAdvance = true;
-				await autoAdvance();
-			}
-		} catch {
-			// Transient IPC/status error: retry on next tick.
 		}
+		if (disposed) return;
+		await bootstrap();
 	}
 
 	async function bootstrap() {
+		booting = true;
 		try {
-			const [snap, tc, info, audio, guestStatus] = await Promise.all([
+			const [snap, audio, rt] = await Promise.all([
 				getSnapshot(),
-				getToolchainStatus(),
-				getAppInfo(),
 				getPlaybackStatus(),
-				getGuestServerStatus()
+				getRuntimeStatus()
 			]);
 			snapshot = snap;
-			toolchain = tc;
-			appInfo = info;
-			playback = audio;
-			guest = guestStatus;
+			applyPlayback(audio);
+			runtime = rt;
+			bootError = null;
+			void getAppInfo()
+				.then((info) => {
+					if (!disposed) appInfo = info;
+				})
+				.catch(() => {
+					// App info is optional diagnostics metadata.
+				});
 		} catch (err) {
-			error = errorMessage(err);
+			bootError = errorMessage(err);
 		} finally {
 			booted = true;
+			booting = false;
 		}
 	}
 
-	async function copyText(value: string) {
-		error = null;
+	async function pollPlayback() {
+		if (!booted || bootError || polling || audioBusy || skipBusy || document.hidden) return;
+		polling = true;
 		try {
-			await navigator.clipboard.writeText(value);
+			const status = await getPlaybackStatus();
+			if (!disposed && !bootError) applyPlayback(status);
 		} catch {
-			error = 'Clipboard unavailable — select and copy the link manually.';
-		}
-	}
-
-	function copyInviteLink() {
-		const url = guest?.info?.invite_url;
-		if (url) void copyText(url);
-	}
-
-	async function startGuestAction() {
-		if (guestBusy) return;
-		guestBusy = true;
-		error = null;
-		try {
-			guest = await startGuestServer();
-		} catch (err) {
-			error = errorMessage(err);
+			// Transient IPC error — retry on the next tick.
 		} finally {
-			guestBusy = false;
+			polling = false;
 		}
 	}
 
-	async function stopGuestAction() {
-		if (guestBusy) return;
-		guestBusy = true;
-		error = null;
-		try {
-			guest = await stopGuestServer();
-		} catch (err) {
-			error = errorMessage(err);
-		} finally {
-			guestBusy = false;
-		}
+	function applyPlayback(status: PlaybackStatus, options: { keepVolume?: boolean } = {}) {
+		playback = status;
+		if (!volumeDirty && !options.keepVolume) volume = clamp01(status.volume);
+		anchorPos =
+			typeof status.position_secs === 'number' && Number.isFinite(status.position_secs)
+				? status.position_secs
+				: null;
+		anchorAt = Date.now();
+		anchorRunning = Boolean(status.playing && !status.paused);
+		if (status.playing) awaitingAudio = false;
 	}
 
-	async function startTunnelAction() {
-		if (guestBusy || !guest?.running) return;
-		const consent = window.confirm(
-			'Expose the guest web page to the Internet through OpenTunnel?\n\n' +
-				'Anyone with the invite link and token can reach the embedded server while the tunnel is active. ' +
-				'The route is closed when you stop it or close the party.'
-		);
-		if (!consent) return;
-		guestBusy = true;
-		error = null;
-		try {
-			guest = await startTunnel();
-		} catch (err) {
-			error = errorMessage(err);
-			try {
-				guest = await getGuestServerStatus();
-			} catch {
-				// Keep the original tunnel error visible.
-			}
-		} finally {
-			guestBusy = false;
-		}
-	}
+	// -----------------------------------------------------------------------
+	// Actions
+	// -----------------------------------------------------------------------
 
-	async function stopTunnelAction() {
-		if (guestBusy) return;
-		guestBusy = true;
-		error = null;
-		try {
-			guest = await stopTunnel();
-		} catch (err) {
-			error = errorMessage(err);
-		} finally {
-			guestBusy = false;
-		}
-	}
-
-	async function refreshPlayback() {
-		try {
-			playback = await getPlaybackStatus();
-		} catch (err) {
-			error = errorMessage(err);
-		}
-	}
-
-	async function playAudio() {
-		if (audioBusy) return;
+	async function togglePlayback() {
+		if (audioBusy || !playback?.playing) return;
+		const resuming = playback.paused;
 		audioBusy = true;
-		error = null;
 		try {
-			playback = await playCurrent();
-			suppressAutoAdvance = false;
+			const status = resuming ? await resumePlayback() : await pausePlayback();
+			applyPlayback(status);
 		} catch (err) {
-			error = errorMessage(err);
+			toasts.error(resuming ? "Couldn't resume the music" : "Couldn't pause the music", err);
 		} finally {
 			audioBusy = false;
+		}
+	}
+
+	async function skipAction() {
+		if (skipBusy || !current) return;
+		skipBusy = true;
+		try {
+			snapshot = await skipCurrent();
+			toasts.info('Skipping this track', 'Fading out and moving on to the next one.');
+			void pollPlayback();
+		} catch (err) {
+			toasts.error("Couldn't skip this track", err);
+		} finally {
+			skipBusy = false;
+		}
+	}
+
+	function onVolumeInput(next: number) {
+		volume = clamp01(next);
+		volumeDirty = true;
+		if (volumeTimer) clearTimeout(volumeTimer);
+		volumeTimer = setTimeout(() => {
+			volumeTimer = undefined;
+			void commitVolume();
+		}, 160);
+	}
+
+	async function commitVolume() {
+		if (volumeTimer) {
+			clearTimeout(volumeTimer);
+			volumeTimer = undefined;
+		}
+		const seq = ++volumeCommitSeq;
+		volumeDirty = true;
+		const target = Math.round(clamp01(volume) * 100) / 100;
+		try {
+			const status = await setPlaybackVolume(target);
+			applyPlayback(status, { keepVolume: true });
+			if (seq === volumeCommitSeq && Math.abs(volume - target) < 0.006) {
+				volumeDirty = false;
+				volume = clamp01(status.volume);
+			}
+		} catch (err) {
+			if (seq === volumeCommitSeq) volumeDirty = false;
+			toasts.error("Couldn't change the volume", err);
+		}
+	}
+
+	async function startPartyAction() {
+		if (runtimeBusy) return;
+		runtimeBusy = true;
+		try {
+			runtime = await startParty();
+			toasts.success('Party started');
+		} catch (err) {
+			toasts.error("Couldn't start the party", err);
+		} finally {
+			runtimeBusy = false;
+		}
+	}
+
+	async function stopPartyAction() {
+		if (runtimeBusy) return;
+		runtimeBusy = true;
+		try {
+			runtime = await stopParty();
+			toasts.info('Party stopped');
+		} catch (err) {
+			toasts.error("Couldn't stop the party", err);
+		} finally {
+			runtimeBusy = false;
+		}
+	}
+
+	async function restartPartyAction() {
+		if (runtimeBusy) return;
+		runtimeBusy = true;
+		try {
+			await stopParty();
+			runtime = await startParty();
+			toasts.success('Party restarted');
+		} catch (err) {
+			toasts.error("Couldn't restart the party", err);
+			try {
+				runtime = await getRuntimeStatus();
+			} catch {
+				// Keep the previous runtime view; the next event will refresh it.
+			}
+		} finally {
+			runtimeBusy = false;
 		}
 	}
 
 	async function openKiosk() {
-		error = null;
 		try {
 			await openKioskWindow();
 		} catch (err) {
-			error = errorMessage(err);
+			toasts.error("Couldn't open the party screen", err);
 		}
 	}
 
-	async function stopAudio() {
-		suppressAutoAdvance = true;
-		error = null;
-		try {
-			playback = await stopPlayback(1.5);
-		} catch (err) {
-			error = errorMessage(err);
-		}
-	}
-
-	async function startNextAudio() {
-		suppressAutoAdvance = true;
-		audioBusy = true;
-		error = null;
-		try {
-			playback = await playCurrent();
-			suppressAutoAdvance = false;
-		} catch (err) {
-			error = errorMessage(err);
-		} finally {
-			audioBusy = false;
-		}
-	}
-
-	async function advanceTurn() {
-		suppressAutoAdvance = true;
-		const before = snapshot?.current_playback?.playback_id ?? null;
-		await perform(() => nextTurn());
-		const current = snapshot?.current_playback;
-		if (autoPlay && current && current.playback_id !== before && current.provider === 'youtube') {
-			await startNextAudio();
-		} else {
-			await refreshPlayback();
-		}
-	}
-
-	async function forceSkipCurrent() {
-		suppressAutoAdvance = true;
-		await perform(() => hostSkipCurrent());
-		await refreshPlayback();
-	}
-
-	async function autoAdvance() {
-		if (autoAdvancing) return;
-		autoAdvancing = true;
-		try {
-			let snap = snapshot;
-			if (!snap) return;
-			const previousId = snap.current_playback?.playback_id ?? null;
-			if (!snap.current_round) {
-				if (snap.pending_proposals.length === 0) return;
-				snap = await startNextRound();
-				snapshot = snap;
-			}
-			let nextSnap = await nextTurn();
-			let newId = nextSnap.current_playback?.playback_id ?? null;
-			if (newId === previousId && nextSnap.pending_proposals.length > 0) {
-				nextSnap = await startNextRound();
-				nextSnap = await nextTurn();
-				newId = nextSnap.current_playback?.playback_id ?? null;
-			}
-			snapshot = nextSnap;
-			const currentPlayback = nextSnap.current_playback;
-			if (
-				currentPlayback &&
-				newId &&
-				newId !== previousId &&
-				currentPlayback.provider === 'youtube'
-			) {
-				audioBusy = true;
-				error = null;
-				try {
-					playback = await playCurrent();
-					suppressAutoAdvance = false;
-				} catch (err) {
-					error = errorMessage(err);
-				} finally {
-					audioBusy = false;
-				}
-			} else {
-				playback = await getPlaybackStatus();
-			}
-		} catch (err) {
-			error = errorMessage(err);
-		} finally {
-			autoAdvancing = false;
-			if (!playback?.playing) suppressAutoAdvance = true;
-		}
-	}
-
-	async function perform(action: () => Promise<PartySnapshot>, onSuccess?: () => void) {
-		if (busy) return;
-		busy = true;
-		error = null;
+	async function runSnapshotAction(friendlyTitle: string, action: () => Promise<PartySnapshot>) {
+		if (actionBusy) return;
+		actionBusy = true;
 		try {
 			snapshot = await action();
-			onSuccess?.();
 		} catch (err) {
-			error = errorMessage(err);
+			toasts.error(friendlyTitle, err);
 		} finally {
-			busy = false;
+			actionBusy = false;
 		}
 	}
 
-	async function refreshToolchain() {
-		error = null;
+	function approveGuest(participant: string) {
+		void runSnapshotAction("Couldn't approve that guest", () => approveJoin(participant));
+	}
+
+	function rejectGuest(participant: string) {
+		void runSnapshotAction("Couldn't decline that request", () => rejectJoin(participant));
+	}
+
+	function changePolicy(policy: JoinPolicy) {
+		void runSnapshotAction("Couldn't update who can join", () => setJoinPolicy(policy));
+	}
+
+	async function kickGuest(participant: string): Promise<void> {
+		if (actionBusy) return;
+		actionBusy = true;
 		try {
-			toolchain = await getToolchainStatus();
+			snapshot = await kickParticipant(participant);
+			toasts.info('Guest removed from the party');
 		} catch (err) {
-			error = errorMessage(err);
-		}
-	}
-
-	function handleJoin(event: SubmitEvent) {
-		event.preventDefault();
-		const name = joinName.trim();
-		if (!name) return;
-		void perform(
-			() => requestJoin(name),
-			() => {
-				joinName = '';
-			}
-		);
-	}
-
-	function handleProposal(event: SubmitEvent) {
-		event.preventDefault();
-		const title = proposalTitle.trim();
-		if (!title || !proposalParticipant) return;
-		void perform(
-			() => submitProposal(proposalParticipant, title),
-			() => {
-				proposalTitle = '';
-			}
-		);
-	}
-
-	async function handleYouTubeSearch(event: SubmitEvent) {
-		event.preventDefault();
-		const query = ytQuery.trim();
-		if (!query || ytSearching) return;
-		ytSearching = true;
-		error = null;
-		try {
-			ytResults = await searchYouTube(query, 8);
-			ytSearchedQuery = query;
-		} catch (err) {
-			error = errorMessage(err);
+			toasts.error("Couldn't remove that guest", err);
 		} finally {
-			ytSearching = false;
+			actionBusy = false;
 		}
 	}
 
-	function queueSearchResult(result: YouTubeSearchResult) {
-		if (busy || !proposalParticipant) return;
-		void perform(() =>
-			queueYouTubeResult(proposalParticipant, result.source_id, result.title)
-		);
+	function openSettings() {
+		settingsOpen = true;
 	}
 
-	function openSkip() {
-		const elapsed = Number(elapsedSecs);
-		if (!Number.isFinite(elapsed) || elapsed < 0) {
-			error = 'Elapsed time must be a non-negative number of seconds.';
-			return;
+	function closeSettings() {
+		settingsOpen = false;
+		void tick().then(() => settingsBtnEl?.focus());
+	}
+
+	async function copyText(value: string, label: string) {
+		try {
+			await writeClipboard(value);
+			toasts.success(`${label} copied`);
+		} catch {
+			toasts.push('error', "Couldn't copy the link", 'Select and copy it manually instead.');
 		}
-		void perform(() => openSkipMotion(elapsed));
 	}
 
-	function vote(voter: string, choice: SkipVoteChoice) {
-		void perform(() => castVote(voter, choice));
-	}
-
-	function policyClass(value: JoinPolicy): string {
-		return snapshot?.join_policy === value
-			? 'bg-white text-slate-950 shadow-lg shadow-black/30'
-			: 'text-slate-300 hover:bg-white/10 hover:text-white';
-	}
-
-	function outcomeClass(outcome: string): string {
-		switch (outcome) {
-			case 'passed':
-				return 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200';
-			case 'rejected':
-				return 'border-rose-400/40 bg-rose-500/15 text-rose-200';
-			case 'expired':
-				return 'border-amber-400/40 bg-amber-500/15 text-amber-200';
-			default:
-				return 'border-violet-400/40 bg-violet-500/15 text-violet-200';
+	async function writeClipboard(value: string) {
+		if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+			try {
+				await navigator.clipboard.writeText(value);
+				return;
+			} catch {
+				// Fall through to the legacy path below.
+			}
+		}
+		const area = document.createElement('textarea');
+		area.value = value;
+		area.setAttribute('readonly', '');
+		area.style.position = 'fixed';
+		area.style.top = '-1000px';
+		area.style.opacity = '0';
+		document.body.appendChild(area);
+		area.select();
+		area.setSelectionRange(0, value.length);
+		try {
+			const ok = document.execCommand('copy');
+			if (!ok) throw new Error('copy rejected');
+		} finally {
+			document.body.removeChild(area);
 		}
 	}
 </script>
 
 <svelte:head>
-	<title>Party Player — Master Console</title>
+	<title>{snapshot?.party_name ? `${snapshot.party_name} · Party Player` : 'Party Player'}</title>
 	<meta
 		name="description"
-		content="Party Player Master console: fair queue, voting, lobby and Auto-DJ on Linux arm64."
+		content="Party Player host console — invite guests with a QR code, watch the queue and keep the music flowing."
 	/>
 </svelte:head>
 
-<div class="relative min-h-screen overflow-x-hidden">
+<div class="relative min-h-screen overflow-x-clip">
 	<div
-		class="pointer-events-none absolute -top-40 left-1/2 h-96 w-[900px] -translate-x-1/2 rounded-full bg-violet-600/20 blur-3xl"
-	></div>
-
-	<main class="relative mx-auto max-w-[1560px] px-4 py-5 sm:px-6 lg:px-8 lg:py-7">
-		<header class="mb-6 flex flex-wrap items-center justify-between gap-4">
-			<div class="flex items-center gap-3.5">
-				<div
-					class="flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-violet-500 via-fuchsia-500 to-orange-400 shadow-xl shadow-fuchsia-500/25"
-				>
-					<Disc3 class="h-6 w-6 text-white" strokeWidth={2.2} />
+		class="mx-auto flex min-h-screen w-full max-w-[1680px] flex-col px-4 pb-8 sm:px-6 lg:px-8 xl:px-10"
+	>
+		<!-- Header -->
+		<header class="flex flex-wrap items-center gap-x-4 gap-y-3 py-5 lg:py-6">
+			<div class="flex min-w-0 flex-1 items-center gap-3.5">
+				<div class="brand-mark">
+					<Disc3 class="h-[22px] w-[22px]" strokeWidth={2.2} />
 				</div>
-				<div>
-					<div class="flex items-center gap-2.5">
-						<h1 class="text-xl font-bold tracking-tight text-white sm:text-2xl">Party Player</h1>
-						<span class="hidden rounded-full border border-fuchsia-400/30 bg-fuchsia-500/10 px-2 py-0.5 text-[10px] font-bold tracking-[0.16em] text-fuchsia-200 uppercase sm:inline-flex">Master</span>
-					</div>
-					<p class="mt-0.5 text-sm text-slate-400">
-						{snapshot?.party_name ?? 'Loading party…'} · Democratic queue console
+				<div class="min-w-0 leading-tight">
+					<p class="text-[10.5px] font-bold tracking-[0.22em] text-white/40 uppercase">
+						Party Player
 					</p>
+					<h1 class="mt-1 truncate text-xl font-extrabold tracking-tight text-white sm:text-[22px]">
+						{#if snapshot}
+							{partyName}
+						{:else}
+							<span class="skeleton inline-block h-6 w-40 rounded-full align-middle"></span>
+						{/if}
+					</h1>
 				</div>
 			</div>
 
-			<div class="flex flex-wrap items-center gap-2">
-				<span class="{BADGE} border-emerald-400/25 bg-emerald-500/10 text-emerald-200">
-					<span class="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
-					Local party live
-				</span>
-				{#if appInfo}
-					<span class={BADGE}>{appInfo.target}</span>
-					<span class={BADGE}>v{appInfo.version}</span>
+			<div class="flex flex-wrap items-center justify-end gap-2">
+				{#if runtime}
+					{#if liveState === 'live'}
+						<span
+							class="inline-flex h-9 items-center gap-2 rounded-full border border-emerald-400/25 bg-emerald-500/10 px-3.5 text-[13px] font-semibold text-emerald-100"
+							title="The party is live"
+						>
+							<span class="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+							Live
+						</span>
+					{:else if liveState === 'starting'}
+						<span
+							class="inline-flex h-9 items-center gap-2 rounded-full border border-amber-300/25 bg-amber-400/10 px-3.5 text-[13px] font-semibold text-amber-100"
+							title="Opening the guest server"
+						>
+							<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+							Starting…
+						</span>
+					{:else}
+						<span
+							class="inline-flex h-9 items-center gap-2 rounded-full border border-white/[0.08] bg-white/[0.04] px-3.5 text-[13px] font-semibold text-white/50"
+							title="The party is stopped"
+						>
+							<span class="h-1.5 w-1.5 rounded-full bg-white/30"></span>
+							Offline
+						</span>
+					{/if}
+
+					{#if runtime.tunnel.active}
+						<button
+							type="button"
+							class={buttonClass('sky', 'sm')}
+							onclick={() => {
+								if (publicUrl) void copyText(publicUrl, 'Public invite link');
+							}}
+							title={publicUrl
+								? 'Reachable from the Internet — copy the public invite link'
+								: 'Reachable from the Internet'}
+							aria-label="Internet — copy public invite link"
+						>
+							<Globe class="h-4 w-4" />
+							Internet
+							{#if publicUrl}
+								<Copy class="h-3 w-3 opacity-60" />
+							{/if}
+						</button>
+					{:else}
+						<span
+							class="inline-flex h-9 items-center gap-2 rounded-full border border-white/[0.08] bg-white/[0.04] px-3.5 text-[13px] font-semibold text-white/55"
+							title="Guests on this Wi-Fi can join"
+						>
+							<Wifi class="h-3.5 w-3.5" />
+							Local only
+						</span>
+					{/if}
+				{:else if !booted}
+					<span class="skeleton h-9 w-20 rounded-full"></span>
+					<span class="skeleton h-9 w-28 rounded-full"></span>
 				{/if}
+
 				<button
+					type="button"
 					class={buttonClass('secondary', 'sm')}
 					onclick={() => void openKiosk()}
 					title="Open the read-only party screen in a second window"
 				>
-					<Monitor class="h-3.5 w-3.5" />
-					Party screen
+					<Monitor class="h-4 w-4" />
+					<span class="hidden sm:inline">Party screen</span>
 				</button>
+
 				<button
-					class={buttonClass('secondary', 'sm')}
-					disabled={busy}
-					onclick={() => void perform(() => getSnapshot())}
-					title="Refresh party snapshot"
+					bind:this={settingsBtnEl}
+					type="button"
+					class={buttonClass('secondary', 'icon')}
+					onclick={openSettings}
+					aria-label="Settings"
+					aria-haspopup="dialog"
+					aria-expanded={settingsOpen}
+					title="Settings"
 				>
-					<RefreshCw class="h-3.5 w-3.5" />
-					Refresh
+					<Settings class="h-[18px] w-[18px]" />
 				</button>
+
+				{#if runtime?.active}
+					<button
+						type="button"
+						class={buttonClass('danger', 'sm')}
+						onclick={() => void stopPartyAction()}
+						disabled={runtimeBusy}
+						title="Stop the party and close guest access"
+					>
+						{#if runtimeBusy}
+							<LoaderCircle class="h-4 w-4 animate-spin" />
+						{:else}
+							<Square class="h-3.5 w-3.5 fill-current" />
+						{/if}
+						Stop party
+					</button>
+				{:else}
+					<button
+						type="button"
+						class={buttonClass('primary', 'sm')}
+						onclick={() => void startPartyAction()}
+						disabled={runtimeBusy || !booted}
+						title="Start the party and open guest access"
+					>
+						{#if runtimeBusy}
+							<LoaderCircle class="h-4 w-4 animate-spin" />
+						{:else}
+							<Power class="h-4 w-4" />
+						{/if}
+						Start party
+					</button>
+				{/if}
 			</div>
 		</header>
 
-		{#if error}
+		{#if !booted}
+			<!-- Loading skeleton -->
 			<div
-				role="alert"
-				class="rise-in mb-5 flex items-start gap-3 rounded-2xl border border-rose-400/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-100"
+				class="grid flex-1 grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1.6fr)_minmax(330px,1fr)] lg:gap-6"
+				aria-busy="true"
+				aria-label="Loading party"
 			>
-				<AlertCircle class="mt-0.5 h-4 w-4 shrink-0" />
-				<div class="flex-1">
-					<p class="font-semibold">Action failed</p>
-					<p class="mt-0.5 text-rose-200/90">{error}</p>
-				</div>
-				<button
-					class="rounded-lg p-1 text-rose-200/70 transition hover:bg-white/10 hover:text-white"
-					onclick={() => (error = null)}
-					aria-label="Dismiss error"
-				>
-					<X class="h-4 w-4" />
-				</button>
+				<div class="skeleton h-[440px] rounded-[32px] lg:col-start-1 lg:row-start-1"></div>
+				<div class="skeleton h-[440px] rounded-[32px] lg:col-start-2 lg:row-start-1"></div>
+				<div class="skeleton h-[300px] rounded-[32px] lg:col-start-1 lg:row-start-2"></div>
+				<div class="skeleton h-[300px] rounded-[32px] lg:col-start-2 lg:row-start-2"></div>
 			</div>
-		{/if}
-
-		{#if !booted && !error}
-			<div class="grid gap-5 lg:grid-cols-3">
-				{#each { length: 3 } as _}
-					<div class="h-72 animate-pulse rounded-2xl border border-white/5 bg-white/[0.03]"></div>
-				{/each}
+		{:else if bootError && !snapshot}
+			<!-- Boot error -->
+			<div class="flex flex-1 items-center justify-center py-10">
+				<div class="panel w-full max-w-lg rounded-[32px] p-8 text-center sm:p-10">
+					<div
+						class="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl border border-rose-400/20 bg-rose-500/10 text-rose-200"
+					>
+						<PlugZap class="h-6 w-6" />
+					</div>
+					<h2 class="mt-5 text-2xl font-extrabold tracking-tight text-white">
+						The party service isn't answering
+					</h2>
+					<p class="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-white/55">
+						Party Player couldn't reach its local service. Give it a second and try again.
+					</p>
+					<button
+						type="button"
+						class={buttonClass('primary', 'lg', 'mt-6')}
+						onclick={() => void connect()}
+						disabled={booting}
+					>
+						{#if booting}
+							<LoaderCircle class="h-4 w-4 animate-spin" />
+						{:else}
+							<RefreshCw class="h-4 w-4" />
+						{/if}
+						Try again
+					</button>
+				</div>
 			</div>
 		{:else}
-			<div class="grid items-start gap-5 xl:grid-cols-[350px_minmax(0,1fr)_360px]">
-				<!-- LEFT: guest server, lobby, members, proposals -->
-				<div class="space-y-5">
-					<section class={CARD}>
-						<div class={CARD_HEADER}>
-							<div class="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-300">
-								<QrCode class="h-4.5 w-4.5" />
-							</div>
-							<div class="flex-1">
-								<h2 class="text-sm font-bold text-white">Guest web &amp; invite</h2>
-								<p class="text-xs text-slate-400">Scan to join · no app install</p>
-							</div>
-							{#if guest?.running}
+			<!-- Main grid -->
+			<div
+				class="grid flex-1 grid-cols-1 items-stretch gap-5 lg:grid-cols-[minmax(0,1.6fr)_minmax(330px,1fr)] lg:gap-6"
+			>
+				<!-- HERO: Now playing -->
+				<section
+					aria-label="Now playing"
+					class="panel isolate flex h-full min-h-[440px] flex-col overflow-hidden rounded-[32px] p-5 sm:p-7 lg:col-start-1 lg:row-start-1 lg:p-8"
+				>
+					<div
+						class="pointer-events-none absolute -top-44 -right-28 -z-10 h-[460px] w-[460px] rounded-full bg-fuchsia-500/[0.14] blur-[110px]"
+					></div>
+					<div
+						class="pointer-events-none absolute -bottom-52 -left-24 -z-10 h-[420px] w-[420px] rounded-full bg-violet-600/[0.16] blur-[110px]"
+					></div>
+
+					<div class="flex flex-wrap items-center justify-between gap-2.5">
+						<div class="flex flex-wrap items-center gap-2">
+							<span
+								class="inline-flex h-8 items-center gap-2 rounded-full border border-fuchsia-300/20 bg-fuchsia-500/10 px-3 text-[11px] font-bold tracking-[0.16em] text-fuchsia-100 uppercase"
+							>
+								<Radio class="h-3.5 w-3.5" />
+								Now playing
+							</span>
+							{#if current}
 								<span
-									class="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-bold tracking-wider text-emerald-200 uppercase"
+									class="inline-flex h-8 items-center rounded-full border border-white/[0.08] bg-white/[0.04] px-3 text-xs font-semibold text-white/60"
 								>
-									<span class="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
-									Live
+									Round {current.round}
 								</span>
 							{/if}
 						</div>
-						<div class="{CARD_BODY} space-y-4">
-							{#if guest?.running && guest.info}
-								<div class="flex flex-col items-center gap-3">
-									<div
-										class="w-full max-w-[236px] rounded-2xl bg-white p-3 shadow-xl shadow-black/30 [&>svg]:h-auto [&>svg]:w-full"
+
+						{#if showSkipPill && skip}
+							<div
+								class="flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-semibold {skipTone ===
+								'passed'
+									? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-100'
+									: skipTone === 'rejected'
+										? 'border-rose-400/25 bg-rose-500/10 text-rose-100'
+										: 'border-violet-300/25 bg-violet-500/10 text-violet-100'}"
+								title="{skip.yes_votes} yes · {skip.no_votes} no · {skip.votes_cast} of {skip.eligible_voters} voted"
+							>
+								<Vote class="h-3.5 w-3.5" />
+								<span>{skipLabel}</span>
+								<span class="text-white/35">·</span>
+								<span class="tabular-nums">{skip.yes_votes}/{skip.eligible_voters} yes</span>
+								{#if skip.open}
+									<span
+										class="ml-0.5 hidden h-1.5 w-12 overflow-hidden rounded-full bg-white/10 sm:inline-block"
 									>
-										{@html guest.info.qr_svg}
-									</div>
-									<p class="text-center text-xs text-slate-400">
-										Scan with a phone camera to open the guest page on this Wi-Fi.
-									</p>
-									<div class="w-full space-y-2">
+										<span
+											class="block h-full rounded-full bg-emerald-400 transition-[width] duration-500"
+											style="width: {yesPct}%"
+										></span>
+									</span>
+								{/if}
+							</div>
+						{/if}
+					</div>
+
+					{#if current}
+						<div
+							class="mt-7 flex flex-1 flex-col gap-7 sm:flex-row sm:items-center sm:gap-8 lg:mt-8"
+						>
+							<!-- Artwork -->
+							<div
+								class="relative mx-auto w-40 shrink-0 sm:mx-0 sm:w-44 lg:w-52 xl:w-56"
+								aria-hidden="true"
+							>
+								<div
+									class="glow-breathe pointer-events-none absolute -inset-4 -z-10 rounded-[40px] opacity-70 blur-2xl"
+									style="background-image: {artworkGradient(current.participant || current.title)}"
+								></div>
+								<div
+									class="relative aspect-square overflow-hidden rounded-[30px] shadow-[0_30px_60px_-25px_rgba(0,0,0,0.85)] ring-1 ring-white/15"
+									style="background-image: {artworkGradient(current.participant || current.title)}"
+								>
+									<div
+										class="absolute inset-0 bg-[radial-gradient(120%_90%_at_18%_10%,rgba(255,255,255,0.38),transparent_55%)]"
+									></div>
+									<div
+										class="absolute inset-0 bg-[radial-gradient(90%_70%_at_85%_95%,rgba(0,0,0,0.35),transparent_60%)]"
+									></div>
+									<span
+										class="absolute inset-0 flex items-center justify-center text-[5.5rem] leading-none font-black tracking-tighter text-white/95 uppercase drop-shadow-[0_6px_20px_rgba(0,0,0,0.35)] select-none"
+									>
+										{initials(current.display_name ?? current.participant)}
+									</span>
+									{#if audioState === 'playing'}
 										<div
-											class="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-slate-950/50 px-3 py-2"
+											class="absolute right-4 bottom-4 flex h-7 items-end gap-1"
+											aria-hidden="true"
 										>
-											<span class="truncate font-mono text-[11px] text-slate-300">
-												{guest.info.base_url}
-											</span>
-											<button
-												class="rounded-lg p-1.5 text-slate-400 transition hover:bg-white/10 hover:text-white"
-												onclick={copyInviteLink}
-												title="Copy invite link (includes the secret fragment token)"
-												aria-label="Copy invite link"
-											>
-												<Copy class="h-3.5 w-3.5" />
-											</button>
+											{#each [0, 1, 2, 3] as bar (bar)}
+												<span
+													class="eq-bar h-full w-1 rounded-full bg-white/90"
+													style="animation-delay: {bar * 0.16}s"
+												></span>
+											{/each}
 										</div>
-										{#if guest.info.mdns_host}
-											<p class="text-[11px] text-slate-400">
-												mDNS: <span class="font-mono text-slate-300">{guest.info.mdns_host}</span>
-											</p>
-										{/if}
-										{#if guest.info.mdns_error}
-											<p class="text-[11px] text-amber-200/80">{guest.info.mdns_error}</p>
-										{/if}
-										<button
-											class={buttonClass('secondary', 'sm', 'w-full')}
-											onclick={copyInviteLink}
+									{:else}
+										<div
+											class="absolute right-4 bottom-4 flex h-7 w-7 items-center justify-center rounded-full bg-black/25 text-white/80 backdrop-blur-sm"
 										>
-											<Copy class="h-3.5 w-3.5" />
-											Copy invite link
-										</button>
-										<button
-											class={buttonClass('danger', 'sm', 'w-full')}
-											disabled={guestBusy}
-											onclick={() => void stopGuestAction()}
+											<Disc3 class="h-4 w-4 {audioState === 'loading' ? 'spin-slow' : ''}" />
+										</div>
+									{/if}
+								</div>
+							</div>
+
+							<!-- Track details + controls -->
+							<div class="min-w-0 flex-1">
+								<h2
+									class="line-clamp-3 text-[clamp(2rem,3.7vw,4.25rem)] leading-[1.02] font-extrabold tracking-[-0.035em] text-balance [overflow-wrap:anywhere] text-white"
+									title={current.title}
+								>
+									{current.title}
+								</h2>
+								<div
+									class="mt-4 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-sm text-white/55"
+								>
+									<Avatar name={current.display_name ?? current.participant ?? 'Guest'} size="sm" />
+									<span>
+										Proposed by
+										<span class="font-semibold text-white/90">
+											{current.display_name ?? 'a guest'}
+										</span>
+									</span>
+								</div>
+
+								<!-- Progress -->
+								<div class="mt-6">
+									<div
+										class="relative h-1.5 overflow-hidden rounded-full bg-white/[0.09]"
+										role="progressbar"
+										aria-label="Track progress"
+										aria-valuetext={elapsed != null
+											? `${formatDuration(elapsed)} elapsed`
+											: 'Elapsed time unavailable'}
+									>
+										{#if audioState === 'playing'}
+											<div class="progress-indeterminate"></div>
+										{:else if audioState === 'paused'}
+											<div
+												class="bg-accent-gradient absolute inset-y-0 left-0 w-1/3 rounded-full opacity-45"
+											></div>
+										{/if}
+									</div>
+									<div class="mt-2.5 flex items-center justify-between gap-3 text-xs">
+										<span class="font-mono text-[12px] text-white/70 tabular-nums">
+											{elapsed != null ? formatDuration(elapsed) : '0:00'}
+										</span>
+										<span
+											class="inline-flex items-center gap-1.5 font-semibold {audioState ===
+											'playing'
+												? 'text-emerald-200'
+												: audioState === 'paused'
+													? 'text-amber-200'
+													: audioState === 'loading'
+														? 'text-fuchsia-200'
+														: 'text-white/40'}"
 										>
-											Stop guest server
-										</button>
+											{#if audioState === 'playing'}
+												<span class="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+												Playing
+											{:else if audioState === 'paused'}
+												<span class="h-1.5 w-1.5 rounded-full bg-amber-300"></span>
+												Paused
+											{:else if audioState === 'loading'}
+												<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+												Starting audio…
+											{:else}
+												<span class="h-1.5 w-1.5 rounded-full bg-white/25"></span>
+												Audio idle
+											{/if}
+										</span>
 									</div>
 								</div>
 
-								<div class="rounded-xl border border-white/[0.07] bg-slate-950/40 p-3">
-									<div class="flex items-center justify-between gap-2">
-										<span class="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-200">
-											<Globe class="h-3.5 w-3.5 text-sky-300" />
-											Remote access
+								<!-- Controls -->
+								<div class="mt-6 flex flex-wrap items-center gap-x-3 gap-y-4">
+									{#if audioState === 'playing' || audioState === 'paused'}
+										<button
+											type="button"
+											class="bg-accent-gradient flex h-14 w-14 shrink-0 items-center justify-center rounded-full text-white shadow-[0_16px_40px_-12px_rgba(217,70,239,0.8)] transition duration-150 hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0b0912] focus-visible:outline-none active:scale-95 disabled:opacity-50"
+											onclick={() => void togglePlayback()}
+											disabled={audioBusy}
+											aria-label={audioState === 'paused' ? 'Resume playback' : 'Pause playback'}
+											title={audioState === 'paused' ? 'Resume' : 'Pause'}
+										>
+											{#if audioBusy}
+												<LoaderCircle class="h-6 w-6 animate-spin" />
+											{:else if audioState === 'paused'}
+												<Play class="h-6 w-6 translate-x-[1px] fill-current" />
+											{:else}
+												<Pause class="h-6 w-6 fill-current" />
+											{/if}
+										</button>
+									{:else if audioState === 'loading'}
+										<span
+											class="flex h-14 w-14 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.05] text-fuchsia-200"
+											title="Audio starts automatically — nothing to press"
+										>
+											<LoaderCircle class="h-6 w-6 animate-spin" />
 										</span>
-										{#if guest.tunnel.active}
-											<span
-												class="rounded-full border border-amber-400/30 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold tracking-wider text-amber-200 uppercase"
-											>
-												Internet
-											</span>
-										{:else}
-											<span class="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
-												Off
-											</span>
-										{/if}
-									</div>
+									{:else}
+										<span
+											class="flex h-14 w-14 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/25"
+											title="Audio starts automatically — nothing to press"
+										>
+											<Play class="h-6 w-6 translate-x-[1px] fill-current" />
+										</span>
+									{/if}
 
-									{#if guest.tunnel.active && guest.tunnel.public_url}
-										<p class="mt-2 text-[11px] leading-relaxed text-amber-100">
-											This party is reachable from the Internet through OpenTunnel while active. Share the
-											public invite link only with trusted guests.
+									<button
+										type="button"
+										class={buttonClass('secondary', 'lg')}
+										onclick={() => void skipAction()}
+										disabled={skipBusy || audioBusy}
+										title="Fade out and move on to the next track"
+									>
+										{#if skipBusy}
+											<LoaderCircle class="h-4 w-4 animate-spin" />
+										{:else}
+											<SkipForward class="h-4 w-4" />
+										{/if}
+										Skip
+									</button>
+
+									<div class="ml-auto flex min-w-[190px] flex-1 items-center sm:max-w-[260px]">
+										<VolumeControl
+											value={volume}
+											oninput={onVolumeInput}
+											oncommit={() => void commitVolume()}
+											label="Playback volume"
+										/>
+									</div>
+								</div>
+							</div>
+						</div>
+					{:else}
+						<!-- Empty hero states -->
+						<div
+							class="flex flex-1 flex-col items-center justify-center px-2 py-10 text-center sm:py-14"
+						>
+							{#if runtime && !runtime.active}
+								<div class="relative flex h-24 w-24 items-center justify-center">
+									<div
+										class="bg-accent-gradient absolute inset-0 rounded-[32px] opacity-25 blur-2xl"
+									></div>
+									<div
+										class="relative flex h-20 w-20 items-center justify-center rounded-[26px] border border-white/10 bg-white/[0.05] text-white/70"
+									>
+										<Power class="h-8 w-8" />
+									</div>
+								</div>
+								<p class="{EYEBROW} mt-6">Party stopped</p>
+								<h2
+									class="mt-2 max-w-xl text-3xl font-extrabold tracking-tight text-balance text-white sm:text-4xl"
+								>
+									The party is taking a quick break
+								</h2>
+								<p class="mt-3 max-w-md text-sm leading-relaxed text-white/55">
+									Start the party to open the guest invite, bring the music back and let everyone
+									queue again.
+								</p>
+								<button
+									type="button"
+									class={buttonClass('primary', 'lg', 'mt-6')}
+									onclick={() => void startPartyAction()}
+									disabled={runtimeBusy}
+								>
+									{#if runtimeBusy}
+										<LoaderCircle class="h-4 w-4 animate-spin" />
+									{:else}
+										<Power class="h-4 w-4" />
+									{/if}
+									Start party
+								</button>
+							{:else if pendingProposals.length > 0}
+								<div class="relative flex h-24 w-24 items-center justify-center">
+									<div class="absolute inset-0 rounded-full bg-fuchsia-500/25 blur-2xl"></div>
+									<div
+										class="relative flex h-20 w-20 items-center justify-center rounded-full border border-white/10 bg-white/[0.05]"
+									>
+										<LoaderCircle class="h-8 w-8 animate-spin text-fuchsia-200" />
+									</div>
+								</div>
+								<p class="{EYEBROW} mt-6">Smart mix</p>
+								<h2
+									class="mt-2 max-w-xl text-3xl font-extrabold tracking-tight text-balance text-white sm:text-4xl"
+								>
+									Cueing up the next track…
+								</h2>
+								<p class="mt-3 max-w-md text-sm leading-relaxed text-white/55">
+									<span class="font-semibold text-white/85">{pendingProposals[0].title}</span> by
+									{pendingProposals[0].display_name} starts automatically in a moment.
+								</p>
+							{:else}
+								<div class="relative">
+									<div
+										class="bg-accent-gradient glow-breathe absolute -inset-6 -z-10 rounded-full opacity-30 blur-3xl"
+									></div>
+									<div
+										class="float-soft relative flex h-24 w-24 items-center justify-center rounded-[30px] border border-white/10 bg-white/[0.05] text-white/85 shadow-2xl"
+									>
+										<QrCode class="h-10 w-10" />
+									</div>
+								</div>
+								<p class="{EYEBROW} mt-7">Waiting for the first track</p>
+								<h2
+									class="mt-2 max-w-2xl text-[clamp(2rem,3.3vw,3.5rem)] leading-[1.03] font-extrabold tracking-[-0.03em] text-balance text-white"
+								>
+									Scan the QR to propose the first track
+								</h2>
+								<p class="mt-4 max-w-md text-sm leading-relaxed text-white/55">
+									Guests join from their phone, search YouTube and drop a song in the queue.
+									Playback starts all by itself.
+								</p>
+								<div
+									class="mt-6 inline-flex items-center gap-2 rounded-full border border-white/[0.08] bg-white/[0.04] px-4 py-2 text-xs font-medium text-white/55"
+								>
+									<Sparkles class="h-3.5 w-3.5 text-fuchsia-200" />
+									One scan · no app · no sign-up
+								</div>
+							{/if}
+						</div>
+					{/if}
+				</section>
+
+				<!-- INVITE -->
+				<section
+					aria-label="Invite guests"
+					class="panel flex h-full flex-col overflow-hidden rounded-[32px] p-5 sm:p-6 lg:col-start-2 lg:row-start-1"
+				>
+					<div class="flex items-start justify-between gap-3">
+						<div>
+							<p class={EYEBROW}>Invite</p>
+							<h2 class="mt-1 text-xl font-extrabold tracking-tight text-white">Scan to join</h2>
+						</div>
+						{#if guestInfo}
+							<span
+								class="inline-flex h-7 items-center gap-1.5 rounded-full border border-emerald-400/25 bg-emerald-500/10 px-2.5 text-[11px] font-bold tracking-wider text-emerald-100 uppercase"
+							>
+								<span class="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+								Open
+							</span>
+						{:else if runtime?.active}
+							<span
+								class="inline-flex h-7 items-center gap-1.5 rounded-full border border-amber-300/25 bg-amber-400/10 px-2.5 text-[11px] font-bold tracking-wider text-amber-100 uppercase"
+							>
+								<LoaderCircle class="h-3 w-3 animate-spin" />
+								Opening
+							</span>
+						{/if}
+					</div>
+
+					{#if guestInfo}
+						<div class="relative mx-auto mt-4 w-full max-w-[244px]">
+							<div
+								class="pointer-events-none absolute -inset-5 -z-10 rounded-[40px] bg-gradient-to-br from-violet-500/30 via-fuchsia-500/15 to-orange-400/25 blur-2xl"
+							></div>
+							<div
+								class="qr-frame rounded-[24px] bg-white p-3 shadow-[0_24px_50px_-20px_rgba(0,0,0,0.8)] ring-1 ring-white/25"
+							>
+								{@html guestInfo.qr_svg}
+							</div>
+						</div>
+						<p class="mt-3 text-center text-[13px] text-white/50">
+							Point a phone camera at the code — it opens right in the browser.
+						</p>
+
+						<div class="mt-4 space-y-2">
+							<div
+								class="flex items-center gap-2 rounded-2xl border border-white/[0.07] bg-black/25 py-1.5 pr-1.5 pl-4"
+							>
+								<div class="min-w-0 flex-1">
+									<p class="text-[10px] font-semibold tracking-[0.16em] text-white/35 uppercase">
+										On this Wi-Fi
+									</p>
+									<p class="truncate font-mono text-[12.5px] text-white/80">
+										{guestInfo.base_url}
+									</p>
+								</div>
+								<button
+									type="button"
+									class={buttonClass('secondary', 'iconSm')}
+									onclick={() => void copyText(guestInfo.invite_url, 'Invite link')}
+									aria-label="Copy invite link"
+									title="Copy invite link"
+								>
+									<Copy class="h-3.5 w-3.5" />
+								</button>
+							</div>
+
+							{#if guestInfo.mdns_host}
+								<p class="flex items-center gap-2 px-1 text-xs text-white/45">
+									<Wifi class="h-3.5 w-3.5 shrink-0 text-white/35" />
+									Also at
+									<span class="truncate font-mono text-white/70">{guestInfo.mdns_host}</span>
+								</p>
+							{/if}
+							{#if guestInfo.mdns_error}
+								<p class="flex items-start gap-2 px-1 text-xs leading-relaxed text-amber-200/70">
+									<TriangleExclamationPoint class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+									{guestInfo.mdns_error}
+								</p>
+							{/if}
+
+							<button
+								type="button"
+								class={buttonClass('primary', 'md', 'w-full')}
+								onclick={() => void copyText(guestInfo.invite_url, 'Invite link')}
+							>
+								<Copy class="h-4 w-4" />
+								Copy invite link
+							</button>
+
+							{#if publicUrl}
+								<div class="rounded-2xl border border-sky-400/20 bg-sky-500/[0.07] p-2.5">
+									<div class="flex items-center gap-2 px-1 text-xs font-semibold text-sky-100">
+										<Globe class="h-3.5 w-3.5" />
+										Reachable from the Internet
+									</div>
+									<div class="mt-2 flex items-center gap-2 rounded-xl bg-black/20 py-1 pr-1 pl-3">
+										<p class="min-w-0 flex-1 truncate font-mono text-[11.5px] text-sky-50/80">
+											{publicUrl}
 										</p>
-										{#if publicInviteUrl}
-											<div class="mt-2 flex gap-2">
-												<input
-													class="{INPUT} font-mono text-[10px]"
-													readonly
-													value={publicInviteUrl}
-													aria-label="Public invite URL"
-												/>
+										<button
+											type="button"
+											class={buttonClass('sky', 'iconSm')}
+											onclick={() => void copyText(publicUrl, 'Public invite link')}
+											aria-label="Copy public invite link"
+											title="Copy public invite link"
+										>
+											<Copy class="h-3.5 w-3.5" />
+										</button>
+									</div>
+								</div>
+							{/if}
+						</div>
+					{:else if runtime?.active}
+						<div class="flex flex-1 flex-col items-center justify-center gap-4 py-10 text-center">
+							<div class="relative flex h-40 w-40 items-center justify-center">
+								<div class="skeleton absolute inset-0 rounded-[26px] opacity-60"></div>
+								<LoaderCircle class="relative h-8 w-8 animate-spin text-fuchsia-200" />
+							</div>
+							<div>
+								<p class="text-sm font-semibold text-white/85">Opening the guest server…</p>
+								<p class="mt-1 max-w-[240px] text-xs leading-relaxed text-white/45">
+									The invite code appears here as soon as it's ready.
+								</p>
+							</div>
+							{#if runtime.error}
+								<p
+									class="max-w-[280px] rounded-2xl border border-rose-400/20 bg-rose-500/[0.08] px-3 py-2 text-xs leading-relaxed text-rose-100/85"
+								>
+									{runtime.error}
+								</p>
+							{/if}
+						</div>
+					{:else}
+						<div class="flex flex-1 flex-col items-center justify-center gap-4 py-10 text-center">
+							<div
+								class="flex h-20 w-20 items-center justify-center rounded-[26px] border border-white/10 bg-white/[0.04] text-white/35"
+							>
+								<QrCode class="h-9 w-9" />
+							</div>
+							<div>
+								<p class="text-sm font-semibold text-white/80">Invite opens with the party</p>
+								<p class="mt-1 max-w-[250px] text-xs leading-relaxed text-white/45">
+									Start the party and the QR code appears here, ready to scan.
+								</p>
+							</div>
+							<button
+								type="button"
+								class={buttonClass('primary', 'md')}
+								onclick={() => void startPartyAction()}
+								disabled={runtimeBusy}
+							>
+								{#if runtimeBusy}
+									<LoaderCircle class="h-4 w-4 animate-spin" />
+								{:else}
+									<Power class="h-4 w-4" />
+								{/if}
+								Start party
+							</button>
+						</div>
+					{/if}
+				</section>
+
+				<!-- UP NEXT -->
+				<section
+					aria-label="Up next"
+					class="panel flex h-full flex-col rounded-[32px] p-5 sm:p-6 lg:col-start-1 lg:row-start-2 lg:p-7"
+				>
+					<div class="flex items-start justify-between gap-3">
+						<div class="flex min-w-0 items-center gap-3">
+							<span class="{ICON_TILE} text-sky-200">
+								<ListMusic class="h-5 w-5" />
+							</span>
+							<div class="min-w-0">
+								<h2 class="text-lg font-extrabold tracking-tight text-white">Up next</h2>
+								<p class="mt-0.5 truncate text-[13px] text-white/50">{queueContext}</p>
+							</div>
+						</div>
+						<span
+							class="inline-flex h-8 shrink-0 items-center rounded-full border border-white/[0.08] bg-white/[0.04] px-3 text-xs font-semibold text-white/60"
+						>
+							{pendingProposals.length} in queue
+						</span>
+					</div>
+
+					{#if pendingProposals.length === 0}
+						<div
+							class="mt-5 flex flex-1 flex-col items-center justify-center rounded-2xl border border-dashed border-white/10 px-4 py-8 text-center"
+						>
+							<span
+								class="flex h-11 w-11 items-center justify-center rounded-2xl bg-white/[0.04] text-white/35"
+							>
+								<ListMusic class="h-5 w-5" />
+							</span>
+							<p class="mt-3 text-sm font-semibold text-white/80">The queue is empty</p>
+							<p class="mt-1 max-w-xs text-xs leading-relaxed text-white/45">
+								Scan the QR code to add a track. It starts automatically once it's first in line.
+							</p>
+						</div>
+					{:else}
+						<ol class="mt-5 -mr-1 max-h-[356px] space-y-2 overflow-y-auto pr-1">
+							{#each pendingProposals as proposal, index (proposal.proposal_id)}
+								<li
+									class="rise-in flex items-center gap-3.5 rounded-2xl border border-transparent bg-white/[0.035] px-3 py-2.5 transition duration-150 hover:border-white/[0.07] hover:bg-white/[0.055]"
+								>
+									<span
+										class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl font-mono text-[13px] font-bold {index ===
+										0
+											? 'bg-accent-gradient text-white shadow-[0_8px_20px_-8px_rgba(217,70,239,0.7)]'
+											: 'bg-white/[0.05] text-white/45'}"
+									>
+										{String(index + 1).padStart(2, '0')}
+									</span>
+									<div class="min-w-0 flex-1">
+										<p
+											class="truncate text-[15px] font-semibold text-white/95"
+											title={proposal.title}
+										>
+											{proposal.title}
+										</p>
+										<div class="mt-1 flex items-center gap-2 text-xs text-white/45">
+											<Avatar name={proposal.display_name} size="xs" />
+											<span class="truncate">{proposal.display_name}</span>
+											{#if index === 0}
+												<span class="inline-flex shrink-0 items-center gap-1 text-fuchsia-200/90">
+													<span class="h-1 w-1 rounded-full bg-fuchsia-300"></span>
+													up next
+												</span>
+											{/if}
+										</div>
+									</div>
+								</li>
+							{/each}
+						</ol>
+					{/if}
+				</section>
+
+				<!-- GUESTS -->
+				<section
+					aria-label="Guests"
+					class="panel flex h-full flex-col rounded-[32px] p-5 sm:p-6 lg:col-start-2 lg:row-start-2 lg:p-7"
+				>
+					<div class="flex items-start justify-between gap-3">
+						<div class="flex min-w-0 items-center gap-3">
+							<span class="{ICON_TILE} text-violet-200">
+								<Users class="h-5 w-5" />
+							</span>
+							<div class="min-w-0">
+								<h2 class="text-lg font-extrabold tracking-tight text-white">In the room</h2>
+								<p class="mt-0.5 truncate text-[13px] text-white/50">
+									{#if members.length === 0}
+										No one yet
+									{:else}
+										{members.length} {members.length === 1 ? 'guest' : 'guests'} here
+									{/if}
+									· Joining: {POLICY_LABEL[joinPolicy].toLowerCase()}
+								</p>
+							</div>
+						</div>
+						{#if members.length > 0}
+							<div class="flex shrink-0 -space-x-2" aria-hidden="true">
+								{#each members.slice(0, 4) as member (member.participant)}
+									<Avatar name={member.display_name} size="sm" class="ring-2 ring-[#100c18]" />
+								{/each}
+								{#if members.length > 4}
+									<span
+										class="inline-flex h-7 w-7 items-center justify-center rounded-full bg-white/[0.08] text-[10px] font-bold text-white/65 ring-2 ring-[#100c18]"
+									>
+										+{members.length - 4}
+									</span>
+								{/if}
+							</div>
+						{/if}
+					</div>
+
+					{#if pendingJoins.length > 0}
+						<div class="mt-5 rounded-2xl border border-amber-300/20 bg-amber-400/[0.07] p-3">
+							<div class="flex items-center justify-between gap-2 px-1">
+								<p class="text-[11px] font-bold tracking-[0.14em] text-amber-100/85 uppercase">
+									Wants to join · {pendingJoins.length}
+								</p>
+								{#if joinPolicy !== 'approval_required'}
+									<span class="text-[11px] text-amber-100/55">Joining automatically…</span>
+								{/if}
+							</div>
+							<ul class="mt-2 space-y-1.5">
+								{#each pendingJoins as request (request.participant)}
+									<li class="rise-in flex items-center gap-2.5 rounded-xl bg-black/20 px-2.5 py-2">
+										<Avatar name={request.display_name} size="sm" />
+										<span class="min-w-0 flex-1 truncate text-sm font-semibold text-amber-50">
+											{request.display_name}
+										</span>
+										{#if joinPolicy === 'approval_required'}
+											<div class="flex shrink-0 items-center gap-1.5">
 												<button
-													class={buttonClass('secondary', 'sm', 'shrink-0 px-2')}
-													onclick={() => void copyText(publicInviteUrl)}
-													title="Copy public invite link"
+													type="button"
+													class={buttonClass('success', 'xs')}
+													onclick={() => approveGuest(request.participant)}
+													disabled={actionBusy}
+													aria-label="Approve {request.display_name}"
 												>
-													<Copy class="h-3.5 w-3.5" />
+													<Check class="h-3.5 w-3.5" />
+													Approve
+												</button>
+												<button
+													type="button"
+													class={buttonClass('danger', 'xs')}
+													onclick={() => rejectGuest(request.participant)}
+													disabled={actionBusy}
+													aria-label="Reject {request.display_name}"
+												>
+													<X class="h-3.5 w-3.5" />
+													Reject
 												</button>
 											</div>
 										{/if}
-										<button
-											class={buttonClass('danger', 'sm', 'mt-2 w-full')}
-											disabled={guestBusy}
-											onclick={() => void stopTunnelAction()}
-										>
-											Stop remote access
-										</button>
-									{:else}
-										<button
-											class={buttonClass('secondary', 'sm', 'mt-2 w-full')}
-											disabled={guestBusy}
-											onclick={() => void startTunnelAction()}
-										>
-											<Globe class="h-3.5 w-3.5" />
-											Expose via OpenTunnel
-										</button>
-										<p class="mt-2 text-[11px] leading-relaxed text-slate-500">
-											Requires explicit consent. A public HTTPS/WSS URL is created and closed when you stop
-											it or stop the guest server.
-										</p>
-									{/if}
-									{#if guest.tunnel.error}
-										<p class="mt-2 text-[11px] text-rose-200">{guest.tunnel.error}</p>
-									{/if}
-								</div>
-							{:else}
-								<p class="text-xs leading-relaxed text-slate-400">
-									Start the embedded guest server so phones can join by scanning a QR code. LAN and mDNS
-									work by default; remote access through OpenTunnel is opt-in.
+									</li>
+								{/each}
+							</ul>
+						</div>
+					{/if}
+
+					<div class="mt-5 flex-1">
+						{#if members.length === 0}
+							<div
+								class="flex h-full min-h-[128px] flex-col items-center justify-center rounded-2xl border border-dashed border-white/10 px-4 py-6 text-center"
+							>
+								<p class="text-sm font-semibold text-white/80">No guests yet</p>
+								<p class="mt-1 max-w-xs text-xs leading-relaxed text-white/45">
+									Scan the QR code and they'll show up here the moment they join.
 								</p>
-								<button
-									class={buttonClass('primary', 'md', 'w-full')}
-									disabled={guestBusy}
-									onclick={() => void startGuestAction()}
-								>
-									<QrCode class="h-4 w-4" />
-									Start guest server
-								</button>
-							{/if}
-						</div>
-					</section>
-
-					<section class={CARD}>
-						<div class={CARD_HEADER}>
-							<div class="flex h-9 w-9 items-center justify-center rounded-xl bg-violet-500/15 text-violet-300">
-								<Users class="h-4.5 w-4.5" />
-							</div>
-							<div>
-								<h2 class="text-sm font-bold text-white">Lobby &amp; members</h2>
-								<p class="text-xs text-slate-400">Admission policy and guest requests</p>
-							</div>
-						</div>
-						<div class="{CARD_BODY} space-y-4">
-							<div>
-								<span class={LABEL}>Who can join?</span>
-								<div class="grid grid-cols-3 gap-1 rounded-xl border border-white/10 bg-slate-950/50 p-1">
-									{#each joinPolicies as policy}
-										<button
-											class="rounded-lg px-2 py-1.5 text-xs font-semibold transition {policyClass(policy.value)}"
-											disabled={busy}
-											title={policy.hint}
-											onclick={() => void perform(() => setJoinPolicy(policy.value))}
-										>
-											{policy.label}
-										</button>
-									{/each}
-								</div>
-							</div>
-
-							<form onsubmit={handleJoin} class="space-y-2">
-								<label class={LABEL} for="join-name">Guest join request</label>
-								<div class="flex gap-2">
-									<input
-										id="join-name"
-										class={INPUT}
-										placeholder="Guest display name"
-										maxlength="32"
-										autocomplete="off"
-										bind:value={joinName}
-									/>
-									<button
-										type="submit"
-										class={buttonClass('primary', 'md', 'shrink-0')}
-										disabled={busy || !joinName.trim()}
-									>
-										<UserPlus class="h-4 w-4" />
-										Join
-									</button>
-								</div>
-								<p class="text-[11px] leading-relaxed text-slate-500">
-									Simulates a guest web join request until the embedded guest server is wired in.
-								</p>
-							</form>
-
-							{#if pendingJoins.length > 0}
-								<div>
-									<span class={LABEL}>Pending approval · {pendingJoins.length}</span>
-									<ul class="space-y-2">
-										{#each pendingJoins as request (request.participant)}
-											<li
-												class="rise-in flex items-center justify-between gap-2 rounded-xl border border-amber-400/20 bg-amber-500/[0.07] px-3 py-2"
-											>
-												<div class="min-w-0">
-													<p class="truncate text-sm font-semibold text-amber-50">{request.display_name}</p>
-													<p class="font-mono text-[10px] text-amber-200/60">{request.participant}</p>
-												</div>
-												<div class="flex shrink-0 gap-1">
-													<button
-														class={buttonClass('success', 'sm', 'px-2')}
-														disabled={busy}
-														onclick={() => void perform(() => approveJoin(request.participant))}
-														title="Approve guest"
-													>
-														<Check class="h-3.5 w-3.5" />
-													</button>
-													<button
-														class={buttonClass('danger', 'sm', 'px-2')}
-														disabled={busy}
-														onclick={() => void perform(() => rejectJoin(request.participant))}
-														title="Reject guest"
-													>
-														<X class="h-3.5 w-3.5" />
-													</button>
-												</div>
-											</li>
-										{/each}
-									</ul>
-								</div>
-							{/if}
-
-							<div>
-								<span class={LABEL}>Members · {members.length}</span>
-								{#if members.length === 0}
-									<div class="rounded-xl border border-dashed border-white/10 px-3 py-4 text-center text-xs text-slate-500">
-										No approved members yet. Add a guest above.
-									</div>
-								{:else}
-									<ul class="space-y-1.5">
-										{#each members as member (member.participant)}
-											<li class="flex items-center justify-between gap-2 rounded-xl bg-white/[0.03] px-3 py-2">
-												<div class="flex min-w-0 items-center gap-2.5">
-													<span
-														class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-violet-500/70 to-fuchsia-500/70 text-[11px] font-bold text-white uppercase"
-													>
-														{member.display_name.slice(0, 1)}
-													</span>
-													<span class="truncate text-sm font-medium text-slate-100">{member.display_name}</span>
-												</div>
-												<span class="rounded-full bg-white/[0.06] px-2 py-0.5 text-[11px] font-semibold text-slate-300">
-													{member.pending_count} queued
-												</span>
-											</li>
-										{/each}
-									</ul>
-								{/if}
-							</div>
-						</div>
-					</section>
-
-					<section class={CARD}>
-						<div class={CARD_HEADER}>
-							<div class="flex h-9 w-9 items-center justify-center rounded-xl bg-fuchsia-500/15 text-fuchsia-300">
-								<Music2 class="h-4.5 w-4.5" />
-							</div>
-							<div>
-								<h2 class="text-sm font-bold text-white">Add a proposal</h2>
-								<p class="text-xs text-slate-400">Manual track entry for the console</p>
-							</div>
-						</div>
-						<div class={CARD_BODY}>
-							<form onsubmit={handleProposal} class="space-y-3">
-								<div>
-									<label class={LABEL} for="proposal-participant">Participant</label>
-									<select
-										id="proposal-participant"
-										class={INPUT}
-										bind:value={proposalParticipant}
-										disabled={members.length === 0}
-									>
-										{#each members as member (member.participant)}
-											<option value={member.participant}>{member.display_name}</option>
-										{/each}
-									</select>
-								</div>
-								<div>
-									<label class={LABEL} for="proposal-title">Track title</label>
-									<input
-										id="proposal-title"
-										class={INPUT}
-										placeholder="e.g. Daft Punk — One More Time"
-										maxlength="120"
-										autocomplete="off"
-										bind:value={proposalTitle}
-										disabled={members.length === 0}
-									/>
-								</div>
-								<button
-									type="submit"
-									class={buttonClass('primary', 'md', 'w-full')}
-									disabled={busy || members.length === 0 || !proposalTitle.trim()}
-								>
-									<Sparkles class="h-4 w-4" />
-									Add to queue
-								</button>
-								<p class="text-[11px] leading-relaxed text-slate-500">
-									Use YouTube search below (innertube-rs) or enter a manual title.
-								</p>
-							</form>
-						</div>
-					</section>
-
-					<section class={CARD}>
-						<div class={CARD_HEADER}>
-							<div class="flex h-9 w-9 items-center justify-center rounded-xl bg-rose-500/15 text-rose-300">
-								<Search class="h-4.5 w-4.5" />
-							</div>
-							<div class="flex-1">
-								<h2 class="text-sm font-bold text-white">YouTube search</h2>
-								<p class="text-xs text-slate-400">In-process via innertube-rs · no external binary</p>
-							</div>
-						</div>
-						<div class="{CARD_BODY} space-y-3">
-							<form onsubmit={handleYouTubeSearch} class="flex gap-2">
-								<label class="sr-only" for="yt-query">Search YouTube</label>
-								<input
-									id="yt-query"
-									class={INPUT}
-									placeholder="Search YouTube…"
-									maxlength="200"
-									autocomplete="off"
-									bind:value={ytQuery}
-								/>
-								<button
-									type="submit"
-									class={buttonClass('secondary', 'md', 'shrink-0')}
-									disabled={ytSearching || !ytQuery.trim()}
-								>
-									{#if ytSearching}
-										<RefreshCw class="h-4 w-4 animate-spin" />
-										Searching
-									{:else}
-										<Search class="h-4 w-4" />
-										Search
-									{/if}
-								</button>
-							</form>
-
-							{#if ytSearchedQuery && ytResults.length === 0 && !ytSearching}
-								<p class="rounded-xl border border-dashed border-white/10 px-3 py-3 text-center text-xs text-slate-500">
-									No video results for “{ytSearchedQuery}”.
-								</p>
-							{:else if ytResults.length > 0}
-								<ul class="max-h-80 space-y-2 overflow-y-auto pr-1">
-									{#each ytResults as result (result.source_id)}
-										<li class="flex items-start gap-2.5 rounded-xl border border-white/[0.06] bg-slate-950/40 px-3 py-2.5">
-											<div class="min-w-0 flex-1">
-												<p class="line-clamp-2 text-xs leading-snug font-semibold text-slate-100">
-													{result.title}
-												</p>
-												<p class="mt-1 truncate text-[11px] text-slate-500">
-													{result.author ?? 'Unknown author'} · {formatDuration(result.duration_secs)}
-												</p>
-											</div>
-											<button
-												class={buttonClass('primary', 'sm', 'shrink-0 px-2.5')}
-												disabled={busy || members.length === 0}
-												onclick={() => queueSearchResult(result)}
-												title={members.length === 0
-													? 'Approve a member first'
-													: 'Add this video to the fair queue'}
-											>
-												Queue
-											</button>
-										</li>
-									{/each}
-								</ul>
-								<p class="text-[11px] text-slate-500">
-									Results are queued by title in this console; source id resolution and playback arrive with the media layer.
-								</p>
-							{:else}
-								<p class="text-[11px] leading-relaxed text-slate-500">
-									Uses the embedded InnerTube client (search + audio stream resolution). First search boots the session and may take a few seconds.
-								</p>
-							{/if}
-						</div>
-					</section>
-				</div>
-
-				<!-- CENTER: now playing, voting, queue -->
-				<div class="space-y-5">
-					<section class="relative overflow-hidden rounded-2xl border border-white/10 bg-slate-900/70 p-5 shadow-2xl shadow-black/40 backdrop-blur-xl sm:p-6">
-						<div
-							class="pointer-events-none absolute -top-24 right-0 h-56 w-56 rounded-full bg-fuchsia-500/20 blur-3xl"
-						></div>
-						<div class="relative flex flex-wrap items-start justify-between gap-3">
-							<div class="flex items-center gap-2">
-								<span class="inline-flex items-center gap-1.5 rounded-full border border-fuchsia-400/30 bg-fuchsia-500/10 px-2.5 py-1 text-[10px] font-bold tracking-[0.16em] text-fuchsia-200 uppercase">
-									<Radio class="h-3 w-3" />
-									Now playing
-								</span>
-								{#if current}
-									<span class="text-xs text-slate-400">Round {current.round} · {current.provider}</span>
-								{/if}
-							</div>
-							<div class="flex flex-wrap items-center gap-2">
-								<button
-									class={buttonClass('secondary', 'sm')}
-									disabled={busy || roundActive || pendingProposals.length === 0}
-									onclick={() => void perform(() => startNextRound())}
-									title={roundActive ? 'Finish the current round first' : 'Start a new fairness round'}
-								>
-									<Play class="h-3.5 w-3.5" />
-									Start round
-								</button>
-								<button
-									class={buttonClass('secondary', 'sm')}
-									disabled={busy || !roundActive}
-									onclick={() => void advanceTurn()}
-									title="Grant the next turn in the active round"
-								>
-									<SkipForward class="h-3.5 w-3.5" />
-									Next turn
-								</button>
-								<button
-									class={buttonClass(autoPlay ? 'success' : 'secondary', 'sm')}
-									onclick={() => (autoPlay = !autoPlay)}
-									title="Automatically start the next YouTube turn when the current track ends"
-								>
-									<Sparkles class="h-3.5 w-3.5" />
-									Auto-play {autoPlay ? 'on' : 'off'}
-								</button>
-								{#if current}
-									<button
-										class={buttonClass('danger', 'sm')}
-										disabled={busy}
-										onclick={() => void forceSkipCurrent()}
-										title="Host override: end the current track immediately"
-									>
-										<ShieldAlert class="h-3.5 w-3.5" />
-										Force skip
-									</button>
-								{/if}
-							</div>
-						</div>
-
-						{#if current}
-							<div class="rise-in relative mt-5">
-								<p class="text-[11px] font-semibold tracking-[0.14em] text-slate-500 uppercase">Current track</p>
-								<h2 class="mt-1.5 text-2xl leading-tight font-extrabold tracking-tight text-white sm:text-3xl">
-									{current.title}
-								</h2>
-								<p class="mt-2 text-sm text-slate-400">
-									Proposed by
-									<span class="font-semibold text-slate-200">{current.display_name ?? current.participant}</span>
-								</p>
-								<p class="mt-1 font-mono text-[10px] text-slate-600">{current.playback_id}</p>
-								<div class="mt-4 flex flex-wrap items-center gap-2">
-									<button
-										class={buttonClass('primary', 'sm')}
-										disabled={audioBusy || current.provider !== 'youtube'}
-										onclick={() => void playAudio()}
-										title={current.provider === 'youtube'
-											? 'Resolve, download (cached) and play with a 1.5 s fade-in'
-											: 'Only YouTube proposals have a resolvable audio source'}
-									>
-										<Volume2 class="h-3.5 w-3.5" />
-										{audioBusy ? 'Preparing…' : playback?.playing ? 'Restart audio' : 'Play audio'}
-									</button>
-									<button
-										class={buttonClass('secondary', 'sm')}
-										disabled={!playback?.playing}
-										onclick={() => void stopAudio()}
-										title="Fade out over 1.5 s"
-									>
-										<Square class="h-3.5 w-3.5" />
-										Fade out
-									</button>
-									{#if playback?.playing}
-										<span class="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-200">
-											<span class="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
-											{playback.paused ? 'Paused' : 'Audio playing'}
-											{#if playback.position_secs != null}
-												· {formatDuration(playback.position_secs)}
-											{/if}
-										</span>
-									{:else if current.provider !== 'youtube'}
-										<span class="text-[11px] text-slate-500">
-											Manual proposal — queue a YouTube result to play audio.
-										</span>
-									{:else}
-										<span class="text-[11px] text-slate-500">Audio idle · plays via rodio, cached locally</span>
-									{/if}
-								</div>
 							</div>
 						{:else}
-							<div class="relative mt-6 flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/10 bg-slate-950/30 px-4 py-8 text-center">
-								<div class="flex h-14 w-14 items-center justify-center rounded-full bg-white/[0.04] text-slate-500">
-									<Disc3 class="h-7 w-7" />
-								</div>
-								<p class="mt-3 text-sm font-semibold text-slate-200">Nothing is playing yet</p>
-								<p class="mt-1 max-w-md text-xs leading-relaxed text-slate-500">
-									Approve a member, add at least one proposal, start a round, then grant the first turn.
-								</p>
-							</div>
-						{/if}
-
-						{#if current}
-							<div class="relative mt-6 border-t border-white/[0.07] pt-5">
-								<div class="flex flex-wrap items-center justify-between gap-3">
-									<div class="flex items-center gap-2">
-										<Vote class="h-4 w-4 text-violet-300" />
-										<h3 class="text-sm font-bold text-white">Skip vote</h3>
-										<span class="text-xs text-slate-500">current track only · strict majority</span>
-									</div>
-									{#if skip}
+							<ul class="flex flex-wrap gap-2">
+								{#each members as member (member.participant)}
+									<li
+										class="rise-in inline-flex max-w-full items-center gap-2 rounded-full border border-white/[0.06] bg-white/[0.035] py-1 pr-1.5 pl-1.5"
+									>
+										<Avatar name={member.display_name} size="sm" />
+										<span class="max-w-[140px] truncate text-[13px] font-semibold text-white/85">
+											{member.display_name}
+										</span>
 										<span
-											class="rounded-full border px-2.5 py-1 text-[11px] font-bold uppercase tracking-wider {outcomeClass(skip.outcome)}"
+											class="inline-flex h-6 min-w-6 items-center justify-center rounded-full px-1.5 text-[11px] font-bold tabular-nums {member.pending_count >
+											0
+												? 'bg-fuchsia-500/20 text-fuchsia-100'
+												: 'bg-white/[0.06] text-white/35'}"
+											title="{member.pending_count} {member.pending_count === 1
+												? 'track'
+												: 'tracks'} queued"
 										>
-											{skip.outcome}
+											{member.pending_count}
 										</span>
-									{/if}
-								</div>
-
-								{#if !skip}
-									<div class="mt-3 flex flex-wrap items-end gap-3">
-										<div class="w-32">
-											<label class={LABEL} for="elapsed">Elapsed (s)</label>
-											<input
-												id="elapsed"
-												type="number"
-												min="0"
-												step="1"
-												class={INPUT}
-												bind:value={elapsedSecs}
-											/>
-										</div>
-										<button
-											class={buttonClass('secondary', 'md')}
-											disabled={busy || members.length === 0}
-											onclick={openSkip}
-										>
-											<Timer class="h-4 w-4" />
-											Open skip motion
-										</button>
-										<p class="max-w-sm pb-2 text-[11px] leading-relaxed text-slate-500">
-											Grace window: min(30 s, 20 % of track) — with default 30 s, use elapsed ≥ 30 s.
-										</p>
-									</div>
-								{:else}
-									<div class="mt-4 space-y-3">
-										<div class="flex items-baseline justify-between text-xs text-slate-400">
-											<span>
-												<span class="text-base font-bold text-white">{skip.yes_votes}</span>
-												yes / {skip.eligible_voters} eligible
-											</span>
-											<span>{threshold} needed to pass · {skip.votes_cast} voted</span>
-										</div>
-										<div class="h-2.5 overflow-hidden rounded-full bg-white/[0.06]">
-											<div
-												class="h-full rounded-full bg-gradient-to-r from-emerald-400 to-teal-300 transition-all duration-300"
-												style="width: {yesPct}%"
-											></div>
-										</div>
-										<div class="flex flex-wrap gap-2 text-[11px] text-slate-400">
-											<span class="rounded-lg bg-white/[0.04] px-2 py-1">Yes {skip.yes_votes}</span>
-											<span class="rounded-lg bg-white/[0.04] px-2 py-1">No {skip.no_votes}</span>
-											<span class="rounded-lg bg-white/[0.04] px-2 py-1">Pending {skip.eligible_voters - skip.votes_cast}</span>
-										</div>
-
-										{#if skip.open}
-											<div class="rounded-xl border border-white/[0.07] bg-slate-950/40 p-3">
-												<p class="text-[11px] font-semibold tracking-[0.12em] text-slate-400 uppercase">
-													Simulate guest ballots
-												</p>
-												<ul class="mt-2 space-y-1.5">
-													{#each members as member (member.participant)}
-														<li class="flex items-center justify-between gap-2 rounded-lg px-1 py-1">
-															<span class="text-sm text-slate-200">{member.display_name}</span>
-															<div class="flex gap-1.5">
-																<button
-																	class={buttonClass('success', 'sm')}
-																	disabled={busy}
-																	onclick={() => vote(member.participant, 'yes')}
-																>
-																	Yes
-																</button>
-																<button
-																	class={buttonClass('danger', 'sm')}
-																	disabled={busy}
-																	onclick={() => vote(member.participant, 'no')}
-																>
-																	No
-																</button>
-															</div>
-														</li>
-													{/each}
-												</ul>
-												<p class="mt-2 text-[11px] text-slate-500">
-													In production, guests cast these ballots from their own phone browser.
-												</p>
-											</div>
-										{:else if skip.outcome === 'passed'}
-											<p class="rounded-xl border border-emerald-400/20 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-100">
-												Majority reached. The playback layer fades out on the next downbeat; use Force skip in this console to end it now.
-											</p>
-										{:else if skip.outcome === 'rejected'}
-											<p class="rounded-xl border border-rose-400/20 bg-rose-500/10 px-3 py-2 text-xs text-rose-100">
-												Motion rejected. The current track keeps playing.
-											</p>
-										{/if}
-									</div>
-								{/if}
-							</div>
+									</li>
+								{/each}
+							</ul>
 						{/if}
-					</section>
+					</div>
 
-					<section class={CARD}>
-						<div class={CARD_HEADER}>
-							<div class="flex h-9 w-9 items-center justify-center rounded-xl bg-sky-500/15 text-sky-300">
-								<ListMusic class="h-4.5 w-4.5" />
-							</div>
-							<div class="flex-1">
-								<h2 class="text-sm font-bold text-white">Fair queue</h2>
-								<p class="text-xs text-slate-400">One turn per participant per round, rotating order</p>
-							</div>
-							<span class={BADGE}>{pendingProposals.length} pending</span>
-						</div>
-						<div class="{CARD_BODY} space-y-4">
-							{#if snapshot?.current_round}
-								<div class="rounded-xl border border-white/[0.07] bg-slate-950/40 p-3">
-									<div class="flex items-center justify-between gap-2">
-										<span class="text-xs font-semibold text-slate-300">
-											Round {snapshot.current_round.number} · active
-										</span>
-										<span class="text-[11px] text-slate-500">Eligible order</span>
-									</div>
-									<div class="mt-2.5 flex flex-wrap gap-1.5">
-										{#each roundOrderNames as name, index}
-											<span
-												class="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.05] px-2.5 py-1 text-xs font-medium text-slate-200"
-											>
-												<span class="font-mono text-[10px] text-violet-300">{index + 1}</span>
-												{name}
-											</span>
-										{/each}
-									</div>
-								</div>
-							{:else}
-								<div class="rounded-xl border border-dashed border-white/10 px-3 py-3 text-xs text-slate-500">
-									No active round. Pending proposals are scheduled when you start the next round.
-								</div>
-							{/if}
-
-							<div>
-								<span class={LABEL}>Pending proposals</span>
-								{#if pendingProposals.length === 0}
-									<div class="rounded-xl border border-dashed border-white/10 px-3 py-5 text-center text-xs text-slate-500">
-										Queue is empty. Add a proposal from the left panel.
-									</div>
-								{:else}
-									<ol class="space-y-2">
-										{#each pendingProposals as proposal, index (proposal.proposal_id)}
-											<li
-												class="rise-in flex items-center gap-3 rounded-xl border border-white/[0.06] bg-white/[0.03] px-3 py-2.5"
-											>
-												<span class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-violet-500/15 font-mono text-xs font-bold text-violet-200">
-													{index + 1}
-												</span>
-												<div class="min-w-0 flex-1">
-													<p class="truncate text-sm font-semibold text-slate-100">{proposal.title}</p>
-													<p class="text-[11px] text-slate-500">
-														{proposal.display_name} · submitted #{proposal.submitted_seq}
-													</p>
-												</div>
-												<span class="rounded-full bg-white/[0.05] px-2 py-0.5 font-mono text-[10px] text-slate-400">
-													{proposal.proposal_id}
-												</span>
-											</li>
-										{/each}
-									</ol>
+					<div class="mt-5 border-t border-white/[0.06] pt-4">
+						{#if roundOrder.length > 0}
+							<p class={EYEBROW}>Round {snapshot?.current_round?.number} order</p>
+							<div class="mt-2.5 flex flex-wrap gap-2">
+								{#each roundOrder.slice(0, 6) as entry, index (entry.id)}
+									<span
+										class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium {entry.id ===
+										current?.participant
+											? 'border-fuchsia-300/35 bg-fuchsia-500/15 text-white'
+											: 'border-white/[0.07] bg-white/[0.035] text-white/55'}"
+									>
+										<span class="font-mono text-[10px] text-fuchsia-200/75">{index + 1}</span>
+										{entry.name}
+									</span>
+								{/each}
+								{#if roundOrder.length > 6}
+									<span class="text-xs text-white/35">+{roundOrder.length - 6}</span>
 								{/if}
 							</div>
-						</div>
-					</section>
-				</div>
-
-				<!-- RIGHT: audit, toolchain, about -->
-				<div class="space-y-5">
-					<section class={CARD}>
-						<div class={CARD_HEADER}>
-							<div class="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-500/15 text-amber-300">
-								<ScrollText class="h-4.5 w-4.5" />
-							</div>
-							<div class="flex-1">
-								<h2 class="text-sm font-bold text-white">Audit trail</h2>
-								<p class="text-xs text-slate-400">Append-only, sequence-numbered</p>
-							</div>
-						</div>
-						<div class="{CARD_BODY} max-h-[420px] overflow-y-auto">
-							{#if auditEntries.length === 0}
-								<p class="rounded-xl border border-dashed border-white/10 px-3 py-4 text-center text-xs text-slate-500">
-									No events yet. Actions taken in the console appear here.
-								</p>
-							{:else}
-								<ol class="space-y-2.5">
-									{#each auditEntries.slice(0, 14) as entry (entry.sequence)}
-										<li class="rise-in flex items-start gap-2.5">
-											<span class="mt-0.5 w-7 shrink-0 text-right font-mono text-[10px] text-slate-600">
-												#{entry.sequence}
-											</span>
-											<span class="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-violet-400/80"></span>
-											<div class="min-w-0">
-												<p class="text-xs leading-relaxed text-slate-200">{auditSummary(entry.event)}</p>
-												<p class="font-mono text-[10px] text-slate-600">{entry.event.type}</p>
-											</div>
-										</li>
-									{/each}
-								</ol>
-							{/if}
-						</div>
-					</section>
-
-					<section class={CARD}>
-						<div class={CARD_HEADER}>
-							<div class="flex h-9 w-9 items-center justify-center rounded-xl bg-teal-500/15 text-teal-300">
-								<Wrench class="h-4.5 w-4.5" />
-							</div>
-							<div class="flex-1">
-								<h2 class="text-sm font-bold text-white">Managed toolchain</h2>
-								<p class="text-xs text-slate-400">Desktop media tools (verified, rollback-safe)</p>
-							</div>
-							<button
-								class="rounded-lg p-1.5 text-slate-400 transition hover:bg-white/10 hover:text-white"
-								onclick={() => void refreshToolchain()}
-								title="Refresh toolchain status"
-								aria-label="Refresh toolchain status"
-							>
-								<RefreshCw class="h-3.5 w-3.5" />
-							</button>
-						</div>
-						<div class="{CARD_BODY} space-y-3">
-							{#if toolchain?.error}
-								<p class="rounded-xl border border-amber-400/20 bg-amber-500/10 px-3 py-2 text-xs text-amber-100">
-									{toolchain.error}
-								</p>
-							{/if}
-							{#if toolchain && toolchain.components.length > 0}
-								<div class="flex items-center gap-2">
-									<span class={BADGE}>{toolchain.updates_frozen ? 'Updates frozen' : 'Updates allowed'}</span>
-								</div>
-								<ul class="space-y-2">
-									{#each toolchain.components as component (component.id)}
-										<li class="rounded-xl border border-white/[0.07] bg-slate-950/40 px-3 py-2.5">
-											<div class="flex items-center justify-between gap-2">
-												<span class="text-sm font-semibold text-slate-100">{component.id}</span>
-												<span class="font-mono text-[11px] text-teal-200">{component.active_version}</span>
-											</div>
-											<p class="mt-0.5 font-mono text-[10px] text-slate-500">{component.target}</p>
-											<p class="mt-1 text-[11px] text-slate-400">
-												Binaries: {component.binaries.join(', ') || '—'}
-											</p>
-											{#if component.previous_version}
-												<p class="text-[11px] text-slate-500">Rollback available: {component.previous_version}</p>
-											{/if}
-										</li>
-									{/each}
-								</ul>
-							{:else}
-								<div class="rounded-xl border border-dashed border-white/10 px-3 py-3">
-									<p class="text-xs font-semibold text-slate-200">No toolchain installed in this data dir</p>
-									<p class="mt-1 text-[11px] leading-relaxed text-slate-500">
-										Install yt-dlp + Deno with <code class="rounded bg-white/[0.06] px-1 py-0.5 font-mono text-[10px] text-teal-200">party-toolchain install yt-dlp</code>.
-										The app reads the toolchain root from <code class="font-mono text-[10px] text-slate-400">PARTY_PLAYER_TOOLCHAIN_DIR</code> or its app-data directory.
-									</p>
-								</div>
-							{/if}
-							{#if toolchain}
-								<p class="truncate font-mono text-[10px] text-slate-600" title={toolchain.root}>{toolchain.root}</p>
-							{/if}
-						</div>
-					</section>
-
-					<section class={CARD}>
-						<div class={CARD_BODY}>
-							<div class="flex items-center gap-2 text-xs text-slate-400">
-								<RotateCcw class="h-3.5 w-3.5 text-slate-500" />
-								<span>
-									M0/MVP foundation console · party-core, party-node and party-toolchain are wired.
-									Playback, guest web server and media providers arrive in the next specs.
-								</span>
-							</div>
-						</div>
-					</section>
-				</div>
+						{:else}
+							<p class="text-xs leading-relaxed text-white/40">
+								Turns rotate fairly — one track per guest each round, and the queue always starts on
+								its own.
+							</p>
+						{/if}
+					</div>
+				</section>
 			</div>
 		{/if}
-	</main>
+	</div>
 </div>
+
+<Toasts />
+
+<SettingsSheet
+	open={settingsOpen}
+	{snapshot}
+	{runtime}
+	{appInfo}
+	{volume}
+	{actionBusy}
+	{runtimeBusy}
+	onclose={closeSettings}
+	onvolumeinput={onVolumeInput}
+	onvolumecommit={() => void commitVolume()}
+	onpolicy={changePolicy}
+	onapprove={approveGuest}
+	onreject={rejectGuest}
+	onkick={kickGuest}
+	onstart={() => void startPartyAction()}
+	onstop={() => void stopPartyAction()}
+	onrestart={() => void restartPartyAction()}
+	oncopy={(value, label) => void copyText(value, label)}
+/>
