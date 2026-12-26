@@ -1,13 +1,13 @@
-//! Live network probe for the `innertube-rs` provider (ignored by default).
+//! Live network probes for the `innertube-rs` provider (ignored by default).
 //!
 //! Run with:
 //! `cargo test -p party-media --test innertube_live -- --ignored --nocapture`
 
-use party_media::{InnertubeProvider, MAX_AUDIO_BYTES, audio_file_extension, download_to_file};
+use party_media::{InnertubeProvider, MAX_AUDIO_BYTES, audio_file_extension};
 
 #[test]
 #[ignore = "requires outbound network access to YouTube"]
-fn live_innertube_searches_and_downloads_aac_stream() {
+fn live_innertube_searches_and_downloads_audio_streams() {
     let provider = InnertubeProvider::new().expect("innertube init");
     let results = provider
         .search_videos(party_media::SearchRequest::new(
@@ -19,28 +19,36 @@ fn live_innertube_searches_and_downloads_aac_stream() {
     assert!(results.iter().all(|result| result.provider == "innertube"));
     println!("search results: {}", results.len());
 
-    let stream = provider
-        .resolve_audio_stream_in_container("A2VpR8HahKc", Some("mp4"))
-        .expect("mp4 audio stream");
-    assert!(stream.url.starts_with("https://"));
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // Preferred path: Opus/WebM through the session HTTP client.
+    let opus_path = dir.path().join("video.webm");
+    let opus = provider
+        .download_audio_to_file("A2VpR8HahKc", Some("webm"), &opus_path, MAX_AUDIO_BYTES)
+        .expect("opus download");
     println!(
-        "stream itag={} mime={} bitrate={} len={:?}",
-        stream.itag, stream.mime_type, stream.bitrate, stream.content_length
+        "opus itag={} mime={} bytes={} sha256={}",
+        opus.stream.itag, opus.stream.mime_type, opus.summary.bytes, opus.summary.sha256
     );
-    assert!(
-        stream.mime_type.starts_with("audio/mp4") || stream.mime_type.contains("mp4"),
-        "expected an AAC/MP4 stream, got {}",
-        stream.mime_type
+    assert!(opus.stream.url.starts_with("https://"));
+    assert!(opus.stream.mime_type.starts_with("audio/webm"));
+    assert!(opus.summary.bytes > 100_000);
+    assert_eq!(
+        std::fs::metadata(&opus_path).expect("metadata").len(),
+        opus.summary.bytes
     );
 
-    let dir = tempfile::tempdir().expect("tempdir");
-    let extension = audio_file_extension(&stream.mime_type, Some("mp4"));
-    let path = dir.path().join(format!("video.{extension}"));
-    let summary = download_to_file(&stream.url, &path, MAX_AUDIO_BYTES).expect("download");
+    // AAC/M4A fallback path.
+    let aac_path = dir.path().join("video.m4a");
+    let aac = provider
+        .download_audio_to_file("A2VpR8HahKc", Some("mp4"), &aac_path, MAX_AUDIO_BYTES)
+        .expect("aac download");
+    let extension = audio_file_extension(&aac.stream.mime_type, Some("mp4"));
     println!(
-        "downloaded {} bytes sha256={} ext={extension}",
-        summary.bytes, summary.sha256
+        "aac itag={} mime={} bytes={} ext={extension} sha256={}",
+        aac.stream.itag, aac.stream.mime_type, aac.summary.bytes, aac.summary.sha256
     );
-    assert!(summary.bytes > 100_000, "expected a real audio file");
-    assert!(path.is_file());
+    assert!(aac.stream.mime_type.starts_with("audio/mp4"));
+    assert!(aac.summary.bytes > 100_000);
+    assert!(aac_path.is_file());
 }

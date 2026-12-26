@@ -548,6 +548,30 @@ impl PartyService {
         Ok(outcome)
     }
 
+    /// Ends the current playback after its skip motion passed, without recording a host override.
+    ///
+    /// The vote resolution has already been audited by [`PartyService::cast_vote`]; this clears
+    /// the resolved motion and the current playback so the playback controller can advance.
+    pub fn consume_passed_skip(&mut self) -> Result<(), ServiceError> {
+        let playback = self
+            .current_playback
+            .as_ref()
+            .map(|playback| playback.playback_id.clone())
+            .ok_or(ServiceError::NoCurrentPlayback)?;
+        let Some(motion) = self.skip.as_ref() else {
+            return Err(ServiceError::NoActiveMotion);
+        };
+        if motion.playback_id() != &playback
+            || motion.is_open()
+            || motion.outcome() != VoteOutcome::Passed
+        {
+            return Err(ServiceError::NoActiveMotion);
+        }
+        self.skip = None;
+        self.current_playback = None;
+        Ok(())
+    }
+
     /// Host override: ends the current playback immediately (the UI/playback layer applies the
     /// fade-out) and expires any open skip motion.
     pub fn host_skip_current(&mut self) -> Result<(), ServiceError> {
@@ -995,6 +1019,33 @@ mod tests {
             service.host_skip_current().unwrap_err(),
             ServiceError::NoCurrentPlayback
         ));
+    }
+
+    #[test]
+    fn consume_passed_skip_clears_playback_without_host_override() {
+        let mut service = PartyService::new("Skip Party");
+        let alice = service.request_join("Alice").expect("join");
+        service
+            .submit_proposal(&alice.participant, "Track A")
+            .expect("proposal");
+        service.auto_advance().expect("turn").expect("first turn");
+        service.open_skip_motion(60.0).expect("open skip");
+        assert!(matches!(
+            service.consume_passed_skip().unwrap_err(),
+            ServiceError::NoActiveMotion
+        ));
+        assert_eq!(
+            service
+                .cast_vote(&alice.participant, SkipVoteChoice::Yes)
+                .expect("vote"),
+            VoteOutcome::Passed
+        );
+        service.consume_passed_skip().expect("consume passed skip");
+        let snapshot = service.snapshot();
+        assert!(snapshot.current_playback.is_none());
+        assert!(snapshot.skip.is_none());
+        let audit = serde_json::to_string(&snapshot.audit).unwrap();
+        assert!(!audit.contains("host_override"));
     }
 
     #[test]

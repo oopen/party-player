@@ -24,7 +24,8 @@ pub use download::{
     DownloadSummary, MAX_AUDIO_BYTES, audio_file_extension, download_to_file, validate_download_url,
 };
 pub use innertube::{
-    InnertubeAudioStream, InnertubeProvider, normalize_video_id, parse_duration_label,
+    DownloadedAudio, InnertubeAudioStream, InnertubeProvider, normalize_video_id,
+    parse_duration_label,
 };
 pub use invidious::{
     DEFAULT_TIMEOUT_SECS, HttpGet, HttpResponse, InvidiousConfig, InvidiousHealth,

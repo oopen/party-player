@@ -5,20 +5,31 @@
 //! [`MediaProvider`] contract; a small Tokio runtime owned by the provider drives the async
 //! `innertube-rs` client.
 //!
-//! Scope of this slice: search results and metadata plus highest-quality audio-only stream
-//! resolution. Downloading/caching the resolved URL and post-processing belong to the media
-//! cache layer.
+//! Search, highest-quality audio-only stream resolution and authenticated media downloads are
+//! performed with the same in-process `innertube-rs` session/HTTP client. YouTube signed stream
+//! URLs reject separate generic HTTP clients (403), so downloads always travel through the
+//! session client that obtained the URL, with one fresh-URL retry on 403.
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::Path;
 
 use innertube_rs::models::search::SearchVideoItem;
-use innertube_rs::{FormatFilter, FormatType, Innertube, QualityPreference, SearchResultItem};
+use innertube_rs::{
+    FormatFilter, FormatType, Innertube, QualityPreference, SearchResultItem, StreamingFormat,
+};
+use sha2::{Digest, Sha256};
 use tokio::runtime::{Builder, Runtime};
 
+use crate::download::DownloadSummary;
 use crate::provider::{
     MediaError, MediaProvider, SearchRequest, SearchResult, clamp_limit, normalize_query,
     trimmed_non_empty,
 };
 
 const PROVIDER_NAME: &str = "innertube";
+const STREAM_ACCEPT: &str = "*/*";
+const DOWNLOAD_RETRY_TARGET: &str = "https://www.youtube.com/";
 
 /// A resolved audio-only stream for a YouTube video.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +46,15 @@ pub struct InnertubeAudioStream {
     pub content_length: Option<u64>,
     /// Audio quality label when reported (`AUDIO_QUALITY_MEDIUM`, `HIGH`, ...).
     pub audio_quality: Option<String>,
+}
+
+/// A completed audio download tied to the resolved stream metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadedAudio {
+    /// Stream metadata (format, MIME type, length) used for the download.
+    pub stream: InnertubeAudioStream,
+    /// Byte count and SHA-256 of the downloaded file.
+    pub summary: DownloadSummary,
 }
 
 /// Pure-Rust YouTube search and audio-stream provider backed by `innertube-rs`.
@@ -112,37 +132,226 @@ impl InnertubeProvider {
         container: Option<&str>,
     ) -> Result<InnertubeAudioStream, MediaError> {
         let video_id = normalize_video_id(video_id)?;
+        let format = self.resolve_format(&video_id, container)?;
+        stream_from_format(format)
+    }
+
+    /// Resolves an audio-only stream and downloads it atomically into `dest` through the
+    /// `innertube-rs` session HTTP client.
+    ///
+    /// The body is streamed to a temporary sibling file, capped at `max_bytes`, hashed with
+    /// SHA-256 and renamed into place only after a complete transfer. If the signed stream URL
+    /// is rejected with HTTP 403, a fresh URL is resolved once and the download is retried.
+    pub fn download_audio_to_file(
+        &self,
+        video_id: &str,
+        container: Option<&str>,
+        dest: &Path,
+        max_bytes: u64,
+    ) -> Result<DownloadedAudio, MediaError> {
+        let video_id = normalize_video_id(video_id)?;
+        validate_download_destination(dest, max_bytes)?;
+        let parent = dest.parent().ok_or_else(|| {
+            MediaError::InvalidConfig(format!(
+                "download destination has no parent: {}",
+                dest.display()
+            ))
+        })?;
+        fs::create_dir_all(parent).map_err(io_error)?;
+
+        for attempt in 0..2_u8 {
+            let format = self.resolve_format(&video_id, container)?;
+            let stream = stream_from_format(format)?;
+            let temp_path = temp_download_path(parent, attempt);
+            match self.fetch_stream_to_file(&stream, &temp_path, max_bytes) {
+                Ok(summary) => {
+                    if let Err(error) = fs::rename(&temp_path, dest) {
+                        let _ = fs::remove_file(&temp_path);
+                        return Err(io_error(error));
+                    }
+                    return Ok(DownloadedAudio { stream, summary });
+                }
+                Err(StreamFetchError::Forbidden) if attempt == 0 => {
+                    let _ = fs::remove_file(&temp_path);
+                }
+                Err(StreamFetchError::Forbidden) => {
+                    let _ = fs::remove_file(&temp_path);
+                    return Err(MediaError::Transport(
+                        "download failed: http status: 403 after stream URL refresh".to_owned(),
+                    ));
+                }
+                Err(StreamFetchError::Fatal(error)) => {
+                    let _ = fs::remove_file(&temp_path);
+                    return Err(error);
+                }
+            }
+        }
+        unreachable!("the retry loop always returns")
+    }
+
+    fn resolve_format(
+        &self,
+        video_id: &str,
+        container: Option<&str>,
+    ) -> Result<StreamingFormat, MediaError> {
         let filter = FormatFilter {
             format_type: FormatType::AudioOnly,
             quality: QualityPreference::Highest,
             container: container.map(str::to_owned),
         };
-        let format = self
-            .runtime
-            .block_on(self.client.get_streaming_data(&video_id, &filter))
+        self.runtime
+            .block_on(self.client.get_streaming_data(video_id, &filter))
             .map_err(|error| {
                 MediaError::Upstream(format!("innertube stream resolution failed: {error}"))
-            })?;
-        let url = format.url.ok_or_else(|| {
-            MediaError::Upstream("innertube returned no playable stream URL".to_owned())
-        })?;
-        if !url.starts_with("https://") {
-            return Err(MediaError::Parse(
-                "innertube returned a non-HTTPS stream URL".to_owned(),
-            ));
+            })
+    }
+
+    fn fetch_stream_to_file(
+        &self,
+        stream: &InnertubeAudioStream,
+        temp_path: &Path,
+        max_bytes: u64,
+    ) -> Result<DownloadSummary, StreamFetchError> {
+        if stream
+            .content_length
+            .is_some_and(|length| length > max_bytes)
+        {
+            return Err(StreamFetchError::Fatal(MediaError::Upstream(format!(
+                "download exceeds the maximum size of {max_bytes} bytes"
+            ))));
         }
-        Ok(InnertubeAudioStream {
-            url,
-            itag: format.itag,
-            mime_type: format.mime_type,
-            bitrate: format.bitrate,
-            content_length: format
-                .content_length
-                .as_deref()
-                .and_then(|value| value.parse::<u64>().ok()),
-            audio_quality: format.audio_quality,
+        let user_agent = self.client.session.context.client.user_agent.clone();
+        let range = match stream.content_length {
+            Some(length) if length > 0 => format!("bytes=0-{}", length - 1),
+            _ => "bytes=0-".to_owned(),
+        };
+        self.runtime.block_on(async {
+            let mut request = self
+                .client
+                .session
+                .http_client
+                .get(&stream.url)
+                .header("User-Agent", user_agent)
+                .header("Accept", STREAM_ACCEPT)
+                .header("Range", range)
+                .header("Referer", DOWNLOAD_RETRY_TARGET);
+            if let Some(origin) = DOWNLOAD_RETRY_TARGET.strip_suffix('/') {
+                request = request.header("Origin", origin);
+            }
+            let mut response = request.send().await.map_err(|error| {
+                StreamFetchError::Fatal(MediaError::Transport(format!(
+                    "download failed: {}",
+                    error.without_url()
+                )))
+            })?;
+            let status = response.status();
+            if status.as_u16() == 403 {
+                return Err(StreamFetchError::Forbidden);
+            }
+            if !status.is_success() {
+                return Err(StreamFetchError::Fatal(MediaError::Transport(format!(
+                    "download failed: http status: {}",
+                    status.as_u16()
+                ))));
+            }
+            if response
+                .content_length()
+                .is_some_and(|length| length > max_bytes)
+            {
+                return Err(StreamFetchError::Fatal(MediaError::Upstream(format!(
+                    "download exceeds the maximum size of {max_bytes} bytes"
+                ))));
+            }
+
+            let mut file = File::create(temp_path)
+                .map_err(|error| StreamFetchError::Fatal(io_error(error)))?;
+            let mut hasher = Sha256::new();
+            let mut total: u64 = 0;
+            while let Some(chunk) = response.chunk().await.map_err(|error| {
+                StreamFetchError::Fatal(MediaError::Transport(format!(
+                    "download read failed: {}",
+                    error.without_url()
+                )))
+            })? {
+                total = total.saturating_add(chunk.len() as u64);
+                if total > max_bytes {
+                    return Err(StreamFetchError::Fatal(MediaError::Upstream(format!(
+                        "download exceeds the maximum size of {max_bytes} bytes"
+                    ))));
+                }
+                hasher.update(&chunk);
+                file.write_all(&chunk)
+                    .map_err(|error| StreamFetchError::Fatal(io_error(error)))?;
+            }
+            if total == 0 {
+                return Err(StreamFetchError::Fatal(MediaError::Upstream(
+                    "download returned an empty audio stream".to_owned(),
+                )));
+            }
+            file.sync_all()
+                .map_err(|error| StreamFetchError::Fatal(io_error(error)))?;
+            Ok(DownloadSummary {
+                bytes: total,
+                sha256: hex::encode(hasher.finalize()),
+            })
         })
     }
+}
+
+enum StreamFetchError {
+    Forbidden,
+    Fatal(MediaError),
+}
+
+fn stream_from_format(format: StreamingFormat) -> Result<InnertubeAudioStream, MediaError> {
+    let url = format.url.ok_or_else(|| {
+        MediaError::Upstream("innertube returned no playable stream URL".to_owned())
+    })?;
+    if !url.starts_with("https://") {
+        return Err(MediaError::Parse(
+            "innertube returned a non-HTTPS stream URL".to_owned(),
+        ));
+    }
+    Ok(InnertubeAudioStream {
+        url,
+        itag: format.itag,
+        mime_type: format.mime_type,
+        bitrate: format.bitrate,
+        content_length: format
+            .content_length
+            .as_deref()
+            .and_then(|value| value.parse::<u64>().ok()),
+        audio_quality: format.audio_quality,
+    })
+}
+
+fn validate_download_destination(dest: &Path, max_bytes: u64) -> Result<(), MediaError> {
+    if dest.as_os_str().is_empty() {
+        return Err(MediaError::InvalidConfig(
+            "download destination path is empty".to_owned(),
+        ));
+    }
+    if max_bytes == 0 {
+        return Err(MediaError::InvalidConfig(
+            "download size limit must be greater than zero".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn temp_download_path(parent: &Path, attempt: u8) -> std::path::PathBuf {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    parent.join(format!(
+        ".audio-{}-{nonce}-{attempt}.part",
+        std::process::id()
+    ))
+}
+
+fn io_error(error: std::io::Error) -> MediaError {
+    MediaError::Transport(format!("download I/O error: {error}"))
 }
 
 impl MediaProvider for InnertubeProvider {
@@ -307,5 +516,31 @@ mod tests {
         };
         assert_eq!(stream.itag, 251);
         assert_eq!(stream.content_length, Some(5_212_000));
+    }
+
+    #[test]
+    fn download_destination_and_size_limits_are_validated() {
+        assert!(matches!(
+            validate_download_destination(Path::new(""), 1024),
+            Err(MediaError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            validate_download_destination(Path::new("track.webm"), 0),
+            Err(MediaError::InvalidConfig(_))
+        ));
+        assert!(validate_download_destination(Path::new("track.webm"), 1024).is_ok());
+    }
+
+    #[test]
+    fn temp_download_paths_are_hidden_part_files_in_the_parent() {
+        let parent = Path::new("/tmp/cache");
+        let first = temp_download_path(parent, 0);
+        let second = temp_download_path(parent, 1);
+        assert_eq!(first.parent(), Some(parent));
+        assert_eq!(second.parent(), Some(parent));
+        let name = first.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with(".audio-"));
+        assert!(name.ends_with(".part"));
+        assert_ne!(first, second);
     }
 }

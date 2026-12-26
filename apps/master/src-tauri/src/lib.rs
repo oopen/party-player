@@ -1,101 +1,64 @@
-//! Tauri shell for the Party Player Master console (Linux arm64 first).
+//! Tauri shell for the Party Player Master app (Linux arm64 first).
 //!
-//! Commands are thin wrappers around `party-node::PartyService` and `party-toolchain`; domain
-//! rules stay in Rust crates so the future guest web server can reuse the same service.
+//! The app auto-starts the party runtime (embedded guest web server, mDNS, OpenTunnel, QR code)
+//! and an automatic playback controller: when the queue is non-empty the next turn is resolved,
+//! downloaded through the in-process `innertube-rs` session and played with fades; when a track
+//! ends or is skipped the next turn starts automatically without blocking on a failed track.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use party_audio::{AudioPlayer, PlaybackStatus};
-use party_core::{JoinPolicy, ParticipantId, SkipVoteChoice};
-use party_media::{
-    InnertubeProvider, MAX_AUDIO_BYTES, SearchRequest, audio_file_extension, download_to_file,
-    normalize_video_id,
-};
-use party_node::{PartyService, PartySnapshot, ServiceError};
+use party_core::{JoinPolicy, ParticipantId, VoteOutcome};
+use party_media::{InnertubeProvider, MAX_AUDIO_BYTES, SearchRequest, normalize_video_id};
+use party_node::{PartyService, PartySnapshot, PlaybackView};
 use party_server::{
     GuestSearchItem, GuestSearchProvider, GuestServer, GuestServerConfig, GuestServerHandle,
     GuestServerInfo,
 };
-use party_toolchain::{ToolchainState, current_target};
-use party_tunnel::{OpenTunnelProvider, TunnelManager, TunnelStatus};
+use party_tunnel::{OpenTunnelProvider, TunnelError, TunnelManager, TunnelStatus};
 use serde::Serialize;
-use tauri::{Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 
+type InnertubeSlot = Arc<Mutex<Option<Arc<InnertubeProvider>>>>;
+
+#[derive(Clone)]
 struct AppState {
     party: Arc<Mutex<PartyService>>,
-    innertube: Arc<Mutex<Option<InnertubeProvider>>>,
+    innertube: InnertubeSlot,
     audio: AudioPlayer,
-    guest_server: Mutex<Option<GuestServerHandle>>,
+    guest_server: Arc<Mutex<Option<GuestServerHandle>>>,
     tunnel: Arc<TunnelManager>,
+    runtime: Arc<Mutex<RuntimeState>>,
+    controller: Arc<tokio::sync::Mutex<ControllerState>>,
+    monitor: Arc<Mutex<MonitorState>>,
+    cache_dir: Arc<OnceLock<PathBuf>>,
+    app: Arc<OnceLock<tauri::AppHandle>>,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct GuestServerStatusDto {
-    running: bool,
-    info: Option<GuestServerInfo>,
-    tunnel: TunnelStatus,
+#[derive(Debug, Default)]
+struct RuntimeState {
+    active: bool,
+    error: Option<String>,
+    generation: u64,
 }
 
-fn guest_server_status(state: &AppState) -> Result<GuestServerStatusDto, String> {
-    let guard = state
-        .guest_server
-        .lock()
-        .map_err(|_| "guest server lock is poisoned".to_owned())?;
-    let info = guard.as_ref().map(|handle| handle.info().clone());
-    Ok(GuestServerStatusDto {
-        running: info.is_some(),
-        info,
-        tunnel: state.tunnel.status(),
-    })
+#[derive(Debug, Default)]
+struct ControllerState {
+    busy: bool,
+    handled_playback_id: Option<String>,
+    active_playback_id: Option<String>,
 }
 
-impl AppState {
-    fn notify_guests(&self) {
-        if let Ok(guard) = self.guest_server.lock()
-            && let Some(handle) = guard.as_ref()
-        {
-            handle.notify_state_changed();
-        }
-    }
+#[derive(Debug, Default)]
+struct MonitorState {
+    last_snapshot: Option<PartySnapshot>,
+    last_playback: Option<PlaybackStatusDto>,
+    last_runtime: Option<RuntimeStatusDto>,
 }
 
-/// Bridges the guest server's search endpoint to the Master's lazy `innertube-rs` client.
-/// The guest server already calls this from a blocking worker thread.
-struct InnertubeGuestSearch {
-    slot: Arc<Mutex<Option<InnertubeProvider>>>,
-}
-
-impl GuestSearchProvider for InnertubeGuestSearch {
-    fn search(&self, query: &str, limit: usize) -> Result<Vec<GuestSearchItem>, String> {
-        let mut guard = self
-            .slot
-            .lock()
-            .map_err(|_| "innertube provider lock is poisoned".to_owned())?;
-        if guard.is_none() {
-            *guard = Some(InnertubeProvider::new().map_err(|error| error.to_string())?);
-        }
-        let provider = guard
-            .as_ref()
-            .ok_or_else(|| "innertube provider is unavailable".to_owned())?;
-        let results = provider
-            .search_videos(SearchRequest::new(query, limit))
-            .map_err(|error| error.to_string())?;
-        Ok(results
-            .into_iter()
-            .map(|result| GuestSearchItem {
-                source_id: result.source_id,
-                title: result.title,
-                author: result.author,
-                duration_secs: result.duration_secs,
-            })
-            .collect())
-    }
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 struct PlaybackStatusDto {
     playing: bool,
     paused: bool,
@@ -114,19 +77,16 @@ fn playback_status_dto(status: PlaybackStatus) -> PlaybackStatusDto {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SearchResultDto {
-    provider: String,
-    source_id: String,
-    title: String,
-    author: Option<String>,
-    duration_secs: Option<u64>,
-    url: Option<String>,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct RuntimeStatusDto {
+    active: bool,
+    guest_running: bool,
+    info: Option<GuestServerInfo>,
+    tunnel: TunnelStatus,
+    error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
 struct AppInfoDto {
     name: String,
     version: String,
@@ -134,28 +94,135 @@ struct AppInfoDto {
 }
 
 #[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ToolchainStatusDto {
-    root: String,
-    updates_frozen: bool,
-    components: Vec<ToolchainComponentDto>,
-    error: Option<String>,
+struct NoticeDto {
+    level: &'static str,
+    message: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ToolchainComponentDto {
-    id: String,
-    active_version: String,
-    target: String,
-    dir: String,
-    previous_version: Option<String>,
-    binaries: Vec<String>,
+enum PlayOutcome {
+    Started,
+    Aborted,
+}
+
+impl AppState {
+    fn new() -> Self {
+        Self {
+            party: Arc::new(Mutex::new(PartyService::new("Friday Night Party"))),
+            innertube: Arc::new(Mutex::new(None)),
+            audio: AudioPlayer::new(),
+            guest_server: Arc::new(Mutex::new(None)),
+            tunnel: Arc::new(TunnelManager::new(OpenTunnelProvider::new())),
+            runtime: Arc::new(Mutex::new(RuntimeState::default())),
+            controller: Arc::new(tokio::sync::Mutex::new(ControllerState::default())),
+            monitor: Arc::new(Mutex::new(MonitorState::default())),
+            cache_dir: Arc::new(OnceLock::new()),
+            app: Arc::new(OnceLock::new()),
+        }
+    }
+
+    fn emit_event<T: Serialize + Clone>(&self, event: &str, payload: &T) {
+        if let Some(app) = self.app.get() {
+            let _ = app.emit(event, payload.clone());
+        }
+    }
+
+    fn emit_notice(&self, level: &'static str, message: impl Into<String>) {
+        self.emit_event(
+            "party://notice",
+            &NoticeDto {
+                level,
+                message: message.into(),
+            },
+        );
+    }
+
+    fn notify_guests(&self) {
+        if let Ok(guard) = self.guest_server.lock()
+            && let Some(handle) = guard.as_ref()
+        {
+            handle.notify_state_changed();
+        }
+    }
+
+    fn publish_snapshot(&self, snapshot: &PartySnapshot) {
+        self.notify_guests();
+        self.emit_event("party://state", snapshot);
+    }
+
+    fn publish_runtime(&self) {
+        if let Ok(status) = runtime_status(self) {
+            self.emit_event("party://runtime", &status);
+        }
+    }
+}
+
+fn runtime_status(state: &AppState) -> Result<RuntimeStatusDto, String> {
+    let runtime = state
+        .runtime
+        .lock()
+        .map_err(|_| "runtime state lock is poisoned".to_owned())?;
+    let guard = state
+        .guest_server
+        .lock()
+        .map_err(|_| "guest server lock is poisoned".to_owned())?;
+    let info = guard.as_ref().map(|handle| handle.info().clone());
+    let guest_running = info.is_some();
+    Ok(RuntimeStatusDto {
+        active: runtime.active && guest_running,
+        guest_running,
+        info,
+        tunnel: state.tunnel.status(),
+        error: runtime.error.clone(),
+    })
+}
+
+fn runtime_active(state: &AppState) -> bool {
+    state
+        .runtime
+        .lock()
+        .map(|runtime| runtime.active)
+        .unwrap_or(false)
+}
+
+/// Bridges the guest server's search endpoint to the shared lazy `innertube-rs` client.
+/// The guest server calls this from a blocking worker thread.
+struct InnertubeGuestSearch {
+    slot: InnertubeSlot,
+}
+
+impl GuestSearchProvider for InnertubeGuestSearch {
+    fn search(&self, query: &str, limit: usize) -> Result<Vec<GuestSearchItem>, String> {
+        let provider = innertube_from_slot(&self.slot)?;
+        let results = provider
+            .search_videos(SearchRequest::new(query, limit))
+            .map_err(|error| error.to_string())?;
+        Ok(results
+            .into_iter()
+            .map(|result| GuestSearchItem {
+                source_id: result.source_id,
+                title: result.title,
+                author: result.author,
+                duration_secs: result.duration_secs,
+            })
+            .collect())
+    }
+}
+
+fn innertube_from_slot(slot: &InnertubeSlot) -> Result<Arc<InnertubeProvider>, String> {
+    let mut guard = slot
+        .lock()
+        .map_err(|_| "innertube provider lock is poisoned".to_owned())?;
+    if let Some(provider) = guard.as_ref() {
+        return Ok(Arc::clone(provider));
+    }
+    let provider = Arc::new(InnertubeProvider::new().map_err(|error| error.to_string())?);
+    *guard = Some(Arc::clone(&provider));
+    Ok(provider)
 }
 
 fn with_party(
-    state: &State<'_, AppState>,
-    action: impl FnOnce(&mut PartyService) -> Result<(), ServiceError>,
+    state: &AppState,
+    action: impl FnOnce(&mut PartyService) -> Result<(), party_node::ServiceError>,
 ) -> Result<PartySnapshot, String> {
     let snapshot = {
         let mut party = state
@@ -165,12 +232,11 @@ fn with_party(
         action(&mut party).map_err(|error| error.to_string())?;
         party.snapshot()
     };
-    state.notify_guests();
+    state.publish_snapshot(&snapshot);
     Ok(snapshot)
 }
 
-#[tauri::command]
-fn get_snapshot(state: State<'_, AppState>) -> Result<PartySnapshot, String> {
+fn current_party_snapshot(state: &AppState) -> Result<PartySnapshot, String> {
     let party = state
         .party
         .lock()
@@ -178,10 +244,559 @@ fn get_snapshot(state: State<'_, AppState>) -> Result<PartySnapshot, String> {
     Ok(party.snapshot())
 }
 
+fn current_playback_id(state: &AppState) -> Option<String> {
+    current_party_snapshot(state).ok().and_then(|snapshot| {
+        snapshot
+            .current_playback
+            .map(|playback| playback.playback_id)
+    })
+}
+
+fn playback_is_current(state: &AppState, playback_id: &str) -> bool {
+    current_playback_id(state).as_deref() == Some(playback_id)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Party runtime (guest server + mDNS + QR + OpenTunnel)
+// ---------------------------------------------------------------------------------------------
+
+fn ensure_guest_server(state: &AppState) -> Result<u16, String> {
+    let mut guard = state
+        .guest_server
+        .lock()
+        .map_err(|_| "guest server lock is poisoned".to_owned())?;
+    if let Some(handle) = guard.as_ref() {
+        return Ok(handle.info().port);
+    }
+    let search: Arc<dyn GuestSearchProvider> = Arc::new(InnertubeGuestSearch {
+        slot: Arc::clone(&state.innertube),
+    });
+    let handle = GuestServer::start_with_search(
+        Arc::clone(&state.party),
+        GuestServerConfig::default(),
+        Some(search),
+    )
+    .map_err(|error| format!("failed to start guest server: {error}"))?;
+    let port = handle.info().port;
+    *guard = Some(handle);
+    Ok(port)
+}
+
+fn spawn_tunnel_start(state: AppState, port: u16, generation: u64) {
+    tauri::async_runtime::spawn(async move {
+        let tunnel = Arc::clone(&state.tunnel);
+        let joined = tauri::async_runtime::spawn_blocking(move || tunnel.start(port, None)).await;
+        let still_current = state
+            .runtime
+            .lock()
+            .map(|runtime| runtime.active && runtime.generation == generation)
+            .unwrap_or(false);
+        match joined {
+            Ok(Ok(_lease)) => {
+                if !still_current {
+                    let _ = state.tunnel.stop();
+                }
+                state.publish_runtime();
+            }
+            Ok(Err(TunnelError::AlreadyRunning)) => {
+                state.publish_runtime();
+            }
+            Ok(Err(error)) => {
+                eprintln!("tunnel unavailable: {error}");
+                state.publish_runtime();
+                if still_current {
+                    state.emit_notice(
+                        "error",
+                        "Internet access is unavailable right now — guests can still join on this Wi-Fi.",
+                    );
+                }
+            }
+            Err(error) => {
+                eprintln!("tunnel task failed: {error}");
+                state.publish_runtime();
+                if still_current {
+                    state.emit_notice(
+                        "error",
+                        "Internet access is unavailable right now — guests can still join on this Wi-Fi.",
+                    );
+                }
+            }
+        }
+    });
+}
+
+fn start_party_sync(state: &AppState) -> Result<RuntimeStatusDto, String> {
+    let generation = {
+        let mut runtime = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime state lock is poisoned".to_owned())?;
+        runtime.generation = runtime.generation.wrapping_add(1);
+        runtime.active = false;
+        runtime.error = None;
+        runtime.generation
+    };
+    let port = match ensure_guest_server(state) {
+        Ok(port) => port,
+        Err(error) => {
+            if let Ok(mut runtime) = state.runtime.lock() {
+                runtime.error = Some(error.clone());
+            }
+            state.publish_runtime();
+            return Err(error);
+        }
+    };
+    {
+        let mut runtime = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime state lock is poisoned".to_owned())?;
+        runtime.active = true;
+        runtime.error = None;
+    }
+    state.publish_runtime();
+    spawn_tunnel_start(state.clone(), port, generation);
+    runtime_status(state)
+}
+
+async fn stop_party_inner(state: &AppState) -> Result<RuntimeStatusDto, String> {
+    {
+        let mut runtime = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime state lock is poisoned".to_owned())?;
+        runtime.generation = runtime.generation.wrapping_add(1);
+        runtime.active = false;
+        runtime.error = None;
+    }
+    state.audio.stop_with_fade(0.5);
+    {
+        let mut controller = state.controller.lock().await;
+        controller.active_playback_id = None;
+        controller.handled_playback_id = None;
+    }
+    let tunnel = Arc::clone(&state.tunnel);
+    let _ = tauri::async_runtime::spawn_blocking(move || tunnel.stop()).await;
+    let handle = {
+        let mut guard = state
+            .guest_server
+            .lock()
+            .map_err(|_| "guest server lock is poisoned".to_owned())?;
+        guard.take()
+    };
+    if let Some(handle) = handle {
+        handle.shutdown();
+    }
+    state.publish_runtime();
+    runtime_status(state)
+}
+
+fn cleanup_on_exit(state: &AppState) {
+    if let Ok(mut runtime) = state.runtime.lock() {
+        runtime.generation = runtime.generation.wrapping_add(1);
+        runtime.active = false;
+    }
+    state.audio.stop_immediate();
+    let _ = state.tunnel.stop();
+    let handle = state
+        .guest_server
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    if let Some(handle) = handle {
+        handle.shutdown();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Automatic playback controller
+// ---------------------------------------------------------------------------------------------
+
+fn download_youtube_audio(state: &AppState, source_id: &str) -> Result<PathBuf, String> {
+    let video_id = normalize_video_id(source_id).map_err(|error| error.to_string())?;
+    let cache_dir = state
+        .cache_dir
+        .get()
+        .cloned()
+        .unwrap_or_else(|| std::env::temp_dir().join("party-player-audio"));
+    std::fs::create_dir_all(&cache_dir)
+        .map_err(|error| format!("cannot create audio cache dir: {error}"))?;
+    let provider = innertube_from_slot(&state.innertube)?;
+
+    let webm_path = cache_dir.join(format!("{video_id}.webm"));
+    if cached_file_usable(&webm_path) {
+        return Ok(webm_path);
+    }
+    let webm_error =
+        match provider.download_audio_to_file(&video_id, Some("webm"), &webm_path, MAX_AUDIO_BYTES)
+        {
+            Ok(_) => return Ok(webm_path),
+            Err(error) => error,
+        };
+
+    let m4a_path = cache_dir.join(format!("{video_id}.m4a"));
+    if cached_file_usable(&m4a_path) {
+        return Ok(m4a_path);
+    }
+    match provider.download_audio_to_file(&video_id, Some("mp4"), &m4a_path, MAX_AUDIO_BYTES) {
+        Ok(_) => Ok(m4a_path),
+        Err(aac_error) => Err(format!(
+            "audio download failed (opus: {webm_error}; aac fallback: {aac_error})"
+        )),
+    }
+}
+
+fn cached_file_usable(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0)
+}
+
+async fn fetch_and_play(state: &AppState, playback: &PlaybackView) -> Result<PlayOutcome, String> {
+    if playback.provider != "youtube" {
+        return Err(format!(
+            "provider '{}' has no playable audio source yet",
+            playback.provider
+        ));
+    }
+    if !runtime_active(state) {
+        return Ok(PlayOutcome::Aborted);
+    }
+    let source_id = playback.source_id.clone();
+    let download_state = state.clone();
+    let path = tauri::async_runtime::spawn_blocking(move || {
+        download_youtube_audio(&download_state, &source_id)
+    })
+    .await
+    .map_err(|error| format!("playback task failed: {error}"))??;
+
+    if !runtime_active(state) || !playback_is_current(state, &playback.playback_id) {
+        return Ok(PlayOutcome::Aborted);
+    }
+
+    let audio = state.audio.clone();
+    let play_path = path.clone();
+    let play_result = tauri::async_runtime::spawn_blocking(move || {
+        audio.play_file_with_fades(&play_path, 1.5, 2.0)
+    })
+    .await
+    .map_err(|error| format!("playback task failed: {error}"))?;
+    play_result.map_err(|error| format!("playback failed: {error}"))?;
+
+    if !runtime_active(state) || !playback_is_current(state, &playback.playback_id) {
+        state.audio.stop_with_fade(0.3);
+        return Ok(PlayOutcome::Aborted);
+    }
+    Ok(PlayOutcome::Started)
+}
+
+fn advance_party_locked(state: &AppState) -> Result<PartySnapshot, String> {
+    let snapshot = {
+        let mut party = state
+            .party
+            .lock()
+            .map_err(|_| "party state lock is poisoned".to_owned())?;
+        party.auto_advance().map_err(|error| error.to_string())?;
+        party.snapshot()
+    };
+    state.publish_snapshot(&snapshot);
+    Ok(snapshot)
+}
+
+fn skip_and_advance(state: &AppState, from_host: bool) -> Result<PartySnapshot, String> {
+    let snapshot = {
+        let mut party = state
+            .party
+            .lock()
+            .map_err(|_| "party state lock is poisoned".to_owned())?;
+        if from_host {
+            party
+                .host_skip_current()
+                .map_err(|error| error.to_string())?;
+        } else {
+            party
+                .consume_passed_skip()
+                .map_err(|error| error.to_string())?;
+        }
+        party.auto_advance().map_err(|error| error.to_string())?;
+        party.snapshot()
+    };
+    state.audio.stop_with_fade(0.8);
+    state.publish_snapshot(&snapshot);
+    Ok(snapshot)
+}
+
+async fn play_and_record(state: AppState, playback: PlaybackView) {
+    let id = playback.playback_id.clone();
+    let title = playback.title.clone();
+    let outcome = fetch_and_play(&state, &playback).await;
+    match outcome {
+        Ok(PlayOutcome::Started) => {
+            let mut controller = state.controller.lock().await;
+            controller.busy = false;
+            if controller.handled_playback_id.as_deref() == Some(id.as_str()) {
+                controller.active_playback_id = Some(id);
+            }
+        }
+        Ok(PlayOutcome::Aborted) => {
+            let mut controller = state.controller.lock().await;
+            controller.busy = false;
+            if controller.handled_playback_id.as_deref() == Some(id.as_str()) {
+                controller.handled_playback_id = None;
+            }
+        }
+        Err(error) => {
+            eprintln!("auto-play failed for playback {id}: {error}");
+            {
+                let mut controller = state.controller.lock().await;
+                controller.busy = false;
+                if controller.handled_playback_id.as_deref() == Some(id.as_str()) {
+                    controller.handled_playback_id = None;
+                }
+                if controller.active_playback_id.as_deref() == Some(id.as_str()) {
+                    controller.active_playback_id = None;
+                }
+            }
+            if runtime_active(&state) && playback_is_current(&state, &id) {
+                state.emit_notice(
+                    "error",
+                    format!("Couldn't play \"{title}\" — skipped to the next track."),
+                );
+                if let Err(error) = advance_party_locked(&state) {
+                    eprintln!("auto-advance after failure failed: {error}");
+                }
+            }
+        }
+    }
+}
+
+async fn controller_tick(state: AppState) {
+    if !runtime_active(&state) {
+        return;
+    }
+    enum Step {
+        Idle,
+        Play(PlaybackView),
+    }
+
+    let step = {
+        let mut controller = state.controller.lock().await;
+        if controller.busy {
+            return;
+        }
+        let snapshot = match current_party_snapshot(&state) {
+            Ok(snapshot) => snapshot,
+            Err(_) => return,
+        };
+
+        if let Some(current) = snapshot.current_playback.as_ref()
+            && let Some(skip) = snapshot.skip.as_ref()
+            && skip.playback_id == current.playback_id
+            && skip.outcome == VoteOutcome::Passed
+            && !skip.open
+        {
+            controller.active_playback_id = None;
+            controller.handled_playback_id = None;
+            drop(controller);
+            if let Err(error) = skip_and_advance(&state, false) {
+                eprintln!("applying passed skip vote failed: {error}");
+            }
+            return;
+        }
+
+        let mut snapshot = snapshot;
+        if snapshot.current_playback.is_none() {
+            if snapshot.pending_proposals.is_empty() {
+                return;
+            }
+            snapshot = match advance_party_locked(&state) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    eprintln!("auto-advance failed: {error}");
+                    return;
+                }
+            };
+        }
+        let Some(playback) = snapshot.current_playback.clone() else {
+            return;
+        };
+        let audio = state.audio.status();
+
+        if controller.active_playback_id.as_deref() == Some(playback.playback_id.as_str()) {
+            if audio.playing || audio.paused {
+                return;
+            }
+            // The active track finished on its own: advance to the next turn/round.
+            controller.active_playback_id = None;
+            controller.handled_playback_id = None;
+            match advance_party_locked(&state) {
+                Ok(next_snapshot) => match next_snapshot.current_playback {
+                    Some(next) => {
+                        controller.busy = true;
+                        controller.handled_playback_id = Some(next.playback_id.clone());
+                        Step::Play(next)
+                    }
+                    None => Step::Idle,
+                },
+                Err(error) => {
+                    eprintln!("auto-advance after track end failed: {error}");
+                    return;
+                }
+            }
+        } else if controller.handled_playback_id.as_deref() == Some(playback.playback_id.as_str()) {
+            // A previous start was aborted without clearing its marker; allow a retry.
+            controller.handled_playback_id = None;
+            if audio.playing {
+                return;
+            }
+            controller.busy = true;
+            controller.handled_playback_id = Some(playback.playback_id.clone());
+            Step::Play(playback)
+        } else {
+            controller.busy = true;
+            controller.handled_playback_id = Some(playback.playback_id.clone());
+            Step::Play(playback)
+        }
+    };
+
+    match step {
+        Step::Play(playback) => play_and_record(state, playback).await,
+        Step::Idle => {}
+    }
+}
+
+async fn monitor_loop(state: AppState) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if let Ok(snapshot) = current_party_snapshot(&state) {
+            let should_emit = match state.monitor.lock() {
+                Ok(mut monitor) => {
+                    if monitor.last_snapshot.as_ref() != Some(&snapshot) {
+                        monitor.last_snapshot = Some(snapshot.clone());
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Err(_) => false,
+            };
+            if should_emit {
+                state.emit_event("party://state", &snapshot);
+            }
+        }
+
+        let playback = playback_status_dto(state.audio.status());
+        let should_emit_playback = match state.monitor.lock() {
+            Ok(mut monitor) => {
+                if monitor.last_playback.as_ref() != Some(&playback) {
+                    monitor.last_playback = Some(playback.clone());
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        if should_emit_playback {
+            state.emit_event("party://playback", &playback);
+        }
+
+        if let Ok(runtime) = runtime_status(&state) {
+            let should_emit_runtime = match state.monitor.lock() {
+                Ok(mut monitor) => {
+                    if monitor.last_runtime.as_ref() != Some(&runtime) {
+                        monitor.last_runtime = Some(runtime.clone());
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Err(_) => false,
+            };
+            if should_emit_runtime {
+                state.emit_event("party://runtime", &runtime);
+            }
+        }
+    }
+}
+
+async fn controller_loop(state: AppState) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        controller_tick(state.clone()).await;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tauri commands
+// ---------------------------------------------------------------------------------------------
+
 #[tauri::command]
-fn request_join(state: State<'_, AppState>, display_name: String) -> Result<PartySnapshot, String> {
+fn get_snapshot(state: State<'_, AppState>) -> Result<PartySnapshot, String> {
+    current_party_snapshot(&state)
+}
+
+#[tauri::command]
+fn get_playback_status(state: State<'_, AppState>) -> PlaybackStatusDto {
+    playback_status_dto(state.audio.status())
+}
+
+#[tauri::command]
+fn get_runtime_status(state: State<'_, AppState>) -> Result<RuntimeStatusDto, String> {
+    runtime_status(&state)
+}
+
+#[tauri::command]
+fn start_party(state: State<'_, AppState>) -> Result<RuntimeStatusDto, String> {
+    start_party_sync(&state)
+}
+
+#[tauri::command]
+async fn stop_party(state: State<'_, AppState>) -> Result<RuntimeStatusDto, String> {
+    let state = state.inner().clone();
+    stop_party_inner(&state).await
+}
+
+#[tauri::command]
+fn pause_playback(state: State<'_, AppState>) -> PlaybackStatusDto {
+    state.audio.pause();
+    playback_status_dto(state.audio.status())
+}
+
+#[tauri::command]
+fn resume_playback(state: State<'_, AppState>) -> PlaybackStatusDto {
+    state.audio.resume();
+    playback_status_dto(state.audio.status())
+}
+
+#[tauri::command]
+async fn skip_current(state: State<'_, AppState>) -> Result<PartySnapshot, String> {
+    let state = state.inner().clone();
+    {
+        let mut controller = state.controller.lock().await;
+        controller.active_playback_id = None;
+        controller.handled_playback_id = None;
+    }
+    skip_and_advance(&state, true)
+}
+
+#[tauri::command]
+fn set_playback_volume(
+    state: State<'_, AppState>,
+    volume: f32,
+) -> Result<PlaybackStatusDto, String> {
+    state
+        .audio
+        .set_volume(volume)
+        .map_err(|error| error.to_string())?;
+    Ok(playback_status_dto(state.audio.status()))
+}
+
+#[tauri::command]
+fn set_join_policy(
+    state: State<'_, AppState>,
+    policy: JoinPolicy,
+) -> Result<PartySnapshot, String> {
     with_party(&state, |party| {
-        party.request_join(display_name)?;
+        party.set_join_policy(policy);
         Ok(())
     })
 }
@@ -203,175 +818,40 @@ fn reject_join(state: State<'_, AppState>, participant: String) -> Result<PartyS
 }
 
 #[tauri::command]
-fn set_join_policy(state: State<'_, AppState>, policy: JoinPolicy) -> Result<PartySnapshot, String> {
-    with_party(&state, |party| {
-        party.set_join_policy(policy);
-        Ok(())
-    })
-}
-
-#[tauri::command]
-fn submit_proposal(
+async fn kick_participant(
     state: State<'_, AppState>,
     participant: String,
-    title: String,
 ) -> Result<PartySnapshot, String> {
-    with_party(&state, |party| {
-        party.submit_proposal(&ParticipantId::new(participant), title)?;
-        Ok(())
-    })
-}
-
-#[tauri::command]
-fn queue_youtube_result(
-    state: State<'_, AppState>,
-    participant: String,
-    source_id: String,
-    title: String,
-) -> Result<PartySnapshot, String> {
-    with_party(&state, |party| {
-        party.submit_external_proposal(
-            &ParticipantId::new(participant),
-            title,
-            "youtube",
-            source_id,
-        )?;
-        Ok(())
-    })
-}
-
-#[tauri::command]
-fn start_next_round(state: State<'_, AppState>) -> Result<PartySnapshot, String> {
-    with_party(&state, |party| {
-        party.start_next_round()?;
-        Ok(())
-    })
-}
-
-#[tauri::command]
-fn next_turn(state: State<'_, AppState>) -> Result<PartySnapshot, String> {
-    let snapshot = with_party(&state, |party| {
-        party.next_turn()?;
-        Ok(())
-    })?;
-    state.audio.stop_with_fade(0.6);
-    Ok(snapshot)
-}
-
-#[tauri::command]
-fn open_skip_motion(state: State<'_, AppState>, elapsed_secs: f64) -> Result<PartySnapshot, String> {
-    with_party(&state, |party| {
-        party.open_skip_motion(elapsed_secs)?;
-        Ok(())
-    })
-}
-
-#[tauri::command]
-fn cast_vote(
-    state: State<'_, AppState>,
-    voter: String,
-    choice: SkipVoteChoice,
-) -> Result<PartySnapshot, String> {
-    with_party(&state, |party| {
-        party.cast_vote(&ParticipantId::new(voter), choice)?;
-        Ok(())
-    })
-}
-
-#[tauri::command]
-fn host_skip_current(state: State<'_, AppState>) -> Result<PartySnapshot, String> {
-    state.audio.stop_with_fade(0.6);
-    with_party(&state, |party| {
-        party.host_skip_current()?;
-        Ok(())
-    })
-}
-
-/// Resolves and downloads the current YouTube proposal (AAC/M4A when available) into the app
-/// cache, then plays it with a 1.5 s fade-in through `party-audio` (rodio/cpal).
-#[tauri::command]
-async fn play_current(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-) -> Result<PlaybackStatusDto, String> {
-    let playback = {
-        let party = state
+    let state = state.inner().clone();
+    let participant = ParticipantId::new(participant);
+    let previous_id = current_playback_id(&state);
+    let snapshot = {
+        let mut party = state
             .party
             .lock()
             .map_err(|_| "party state lock is poisoned".to_owned())?;
-        party.snapshot().current_playback
+        party
+            .kick_participant(&participant)
+            .map_err(|error| error.to_string())?;
+        let after_kick = party.snapshot();
+        let cleared_current = previous_id.is_some() && after_kick.current_playback.is_none();
+        if cleared_current && !after_kick.pending_proposals.is_empty() {
+            party.auto_advance().map_err(|error| error.to_string())?;
+        }
+        party.snapshot()
     };
-    let playback = playback.ok_or_else(|| "no track is currently playing".to_owned())?;
-    if playback.provider != "youtube" {
-        return Err(format!(
-            "provider '{}' has no resolvable audio source yet; queue a YouTube result",
-            playback.provider
-        ));
+    let after_id = snapshot
+        .current_playback
+        .as_ref()
+        .map(|playback| playback.playback_id.clone());
+    if previous_id != after_id || after_id.is_none() {
+        state.audio.stop_with_fade(0.8);
+        let mut controller = state.controller.lock().await;
+        controller.active_playback_id = None;
+        controller.handled_playback_id = None;
     }
-    let source_id = normalize_video_id(&playback.source_id).map_err(|error| error.to_string())?;
-    let cache_dir = app
-        .path()
-        .app_cache_dir()
-        .map_err(|error| format!("cannot resolve app cache dir: {error}"))?
-        .join("audio");
-    let innertube = Arc::clone(&state.innertube);
-    let audio = state.audio.clone();
-
-    tauri::async_runtime::spawn_blocking(move || -> Result<PlaybackStatusDto, String> {
-        let mut guard = innertube
-            .lock()
-            .map_err(|_| "innertube provider lock is poisoned".to_owned())?;
-        if guard.is_none() {
-            *guard = Some(InnertubeProvider::new().map_err(|error| error.to_string())?);
-        }
-        let provider = guard
-            .as_ref()
-            .ok_or_else(|| "innertube provider is unavailable".to_owned())?;
-        // Prefer the best audio stream (Opus/WebM, itag 251); fall back to AAC/M4A only if
-        // Opus resolution fails.
-        let stream = match provider.resolve_audio_stream(&source_id) {
-            Ok(stream) => stream,
-            Err(opus_error) => provider
-                .resolve_audio_stream_in_container(&source_id, Some("mp4"))
-                .map_err(|aac_error| {
-                    format!(
-                        "audio stream resolution failed (opus: {opus_error}; aac fallback: {aac_error})"
-                    )
-                })?,
-        };
-        let extension = audio_file_extension(&stream.mime_type, None);
-        let path = cache_dir.join(format!("{source_id}.{extension}"));
-        let needs_download = match std::fs::metadata(&path) {
-            Ok(metadata) => metadata.len() == 0,
-            Err(_) => true,
-        };
-        if needs_download {
-            download_to_file(&stream.url, &path, MAX_AUDIO_BYTES)
-                .map_err(|error| format!("audio download failed: {error}"))?;
-        }
-        audio
-            .play_file(&path, 1.5)
-            .map_err(|error| format!("playback failed: {error}"))?;
-        Ok(playback_status_dto(audio.status()))
-    })
-    .await
-    .map_err(|error| format!("playback task failed: {error}"))?
-}
-
-#[tauri::command]
-fn stop_playback(
-    state: State<'_, AppState>,
-    fade_out_secs: Option<f64>,
-) -> Result<PlaybackStatusDto, String> {
-    state
-        .audio
-        .stop_with_fade(fade_out_secs.unwrap_or(2.0));
-    Ok(playback_status_dto(state.audio.status()))
-}
-
-#[tauri::command]
-fn get_playback_status(state: State<'_, AppState>) -> Result<PlaybackStatusDto, String> {
-    Ok(playback_status_dto(state.audio.status()))
+    state.publish_snapshot(&snapshot);
+    Ok(snapshot)
 }
 
 /// Opens (or focuses) the read-only kiosk / party screen window.
@@ -393,225 +873,82 @@ fn open_kiosk_window(app: tauri::AppHandle) -> Result<(), String> {
         .map_err(|error| format!("failed to open kiosk window: {error}"))
 }
 
-fn toolchain_root(app: &tauri::AppHandle) -> PathBuf {
-    if let Some(dir) = std::env::var_os("PARTY_PLAYER_TOOLCHAIN_DIR") {
-        return PathBuf::from(dir);
-    }
-    app.path()
-        .app_data_dir()
-        .map(|dir| dir.join("toolchain"))
-        .unwrap_or_else(|_| PathBuf::from(".party-player/toolchain"))
-}
-
-#[tauri::command]
-fn get_toolchain_status(app: tauri::AppHandle) -> ToolchainStatusDto {
-    let root = toolchain_root(&app);
-    match ToolchainState::load(&root) {
-        Ok(state) => {
-            let components = state
-                .components
-                .iter()
-                .map(|(id, component)| ToolchainComponentDto {
-                    id: id.clone(),
-                    active_version: component.active.version.clone(),
-                    target: component.active.target.clone(),
-                    dir: component.active.dir.clone(),
-                    previous_version: component
-                        .previous
-                        .as_ref()
-                        .map(|previous| previous.version.clone()),
-                    binaries: component.active.binaries.keys().cloned().collect(),
-                })
-                .collect();
-            ToolchainStatusDto {
-                root: root.display().to_string(),
-                updates_frozen: state.updates_frozen,
-                components,
-                error: None,
-            }
-        }
-        Err(error) => ToolchainStatusDto {
-            root: root.display().to_string(),
-            updates_frozen: false,
-            components: Vec::new(),
-            error: Some(error.to_string()),
-        },
-    }
-}
-
 #[tauri::command]
 fn get_app_info() -> AppInfoDto {
     AppInfoDto {
         name: "Party Player".to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
-        target: current_target().to_owned(),
+        target: compile_target().to_owned(),
     }
 }
 
-/// Searches YouTube through the in-process `innertube-rs` client (no external binary).
-///
-/// The provider is initialized lazily on first use; initialization and the search run on a
-/// blocking worker thread so the UI and Tauri runtime stay responsive.
-#[tauri::command]
-async fn search_youtube(
-    state: State<'_, AppState>,
-    query: String,
-    limit: Option<usize>,
-) -> Result<Vec<SearchResultDto>, String> {
-    let slot = Arc::clone(&state.innertube);
-    let limit = limit.unwrap_or(8).clamp(1, 20);
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut guard = slot
-            .lock()
-            .map_err(|_| "innertube provider lock is poisoned".to_owned())?;
-        if guard.is_none() {
-            *guard = Some(InnertubeProvider::new().map_err(|error| error.to_string())?);
-        }
-        let provider = guard
-            .as_ref()
-            .ok_or_else(|| "innertube provider is unavailable".to_owned())?;
-        let results = provider
-            .search_videos(SearchRequest::new(query, limit))
-            .map_err(|error| error.to_string())?;
-        Ok(results
-            .into_iter()
-            .map(|result| SearchResultDto {
-                provider: result.provider,
-                source_id: result.source_id,
-                title: result.title,
-                author: result.author,
-                duration_secs: result.duration_secs,
-                url: result.url,
-            })
-            .collect())
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-/// Starts the embedded guest web server (LAN HTTP + WebSocket + QR invite + mDNS).
-#[tauri::command]
-fn start_guest_server(state: State<'_, AppState>) -> Result<GuestServerStatusDto, String> {
-    {
-        let guard = state
-            .guest_server
-            .lock()
-            .map_err(|_| "guest server lock is poisoned".to_owned())?;
-        if guard.is_some() {
-            drop(guard);
-            return guest_server_status(&state);
-        }
+fn compile_target() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        ("android", "aarch64") => "aarch64-linux-android",
+        ("android", "x86_64") => "x86_64-linux-android",
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
+        _ => "unsupported",
     }
-    // Remote exposure from a previous server run must not survive a restart.
-    let _ = state.tunnel.stop();
-    let search: Arc<dyn GuestSearchProvider> = Arc::new(InnertubeGuestSearch {
-        slot: Arc::clone(&state.innertube),
-    });
-    let handle = GuestServer::start_with_search(
-        Arc::clone(&state.party),
-        GuestServerConfig::default(),
-        Some(search),
-    )
-    .map_err(|error| format!("failed to start guest server: {error}"))?;
-    let mut guard = state
-        .guest_server
-        .lock()
-        .map_err(|_| "guest server lock is poisoned".to_owned())?;
-    *guard = Some(handle);
-    drop(guard);
-    guest_server_status(&state)
-}
-
-/// Stops the guest web server and any active OpenTunnel lease.
-#[tauri::command]
-fn stop_guest_server(state: State<'_, AppState>) -> Result<GuestServerStatusDto, String> {
-    let _ = state.tunnel.stop();
-    let handle = {
-        let mut guard = state
-            .guest_server
-            .lock()
-            .map_err(|_| "guest server lock is poisoned".to_owned())?;
-        guard.take()
-    };
-    if let Some(handle) = handle {
-        handle.shutdown();
-    }
-    guest_server_status(&state)
-}
-
-#[tauri::command]
-fn get_guest_server_status(state: State<'_, AppState>) -> Result<GuestServerStatusDto, String> {
-    guest_server_status(&state)
-}
-
-/// Starts an OpenTunnel route to the local guest server port (requires host consent in the UI).
-#[tauri::command]
-async fn start_tunnel(state: State<'_, AppState>) -> Result<GuestServerStatusDto, String> {
-    let port = {
-        let guard = state
-            .guest_server
-            .lock()
-            .map_err(|_| "guest server lock is poisoned".to_owned())?;
-        guard
-            .as_ref()
-            .map(|handle| handle.info().port)
-            .ok_or_else(|| "start the guest server before exposing it remotely".to_owned())?
-    };
-    let tunnel = Arc::clone(&state.tunnel);
-    tauri::async_runtime::spawn_blocking(move || tunnel.start(port, None))
-        .await
-        .map_err(|error| format!("tunnel task failed: {error}"))?
-        .map_err(|error| format!("OpenTunnel failed: {error}"))?;
-    guest_server_status(&state)
-}
-
-#[tauri::command]
-fn stop_tunnel(state: State<'_, AppState>) -> Result<GuestServerStatusDto, String> {
-    state
-        .tunnel
-        .stop()
-        .map_err(|error| format!("OpenTunnel stop failed: {error}"))?;
-    guest_server_status(&state)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
-        .manage(AppState {
-            party: Arc::new(Mutex::new(PartyService::new("Friday Night Party"))),
-            innertube: Arc::new(Mutex::new(None)),
-            audio: AudioPlayer::new(),
-            guest_server: Mutex::new(None),
-            tunnel: Arc::new(TunnelManager::new(OpenTunnelProvider::new())),
+        .manage(AppState::new())
+        .setup(|app| {
+            let state = app.state::<AppState>().inner().clone();
+            let _ = state.app.set(app.handle().clone());
+            let cache_dir = app
+                .path()
+                .app_cache_dir()
+                .map(|dir| dir.join("audio"))
+                .unwrap_or_else(|_| std::env::temp_dir().join("party-player-audio"));
+            let _ = state.cache_dir.set(cache_dir);
+
+            if let Err(error) = start_party_sync(&state) {
+                eprintln!("party auto-start failed: {error}");
+                state.emit_notice(
+                    "error",
+                    "Couldn't open the guest invite automatically. Use Start party to try again.",
+                );
+            }
+            tauri::async_runtime::spawn(monitor_loop(state.clone()));
+            tauri::async_runtime::spawn(controller_loop(state));
+            Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
-            request_join,
+            get_playback_status,
+            get_runtime_status,
+            start_party,
+            stop_party,
+            pause_playback,
+            resume_playback,
+            skip_current,
+            set_playback_volume,
+            set_join_policy,
+            kick_participant,
             approve_join,
             reject_join,
-            set_join_policy,
-            submit_proposal,
-            queue_youtube_result,
-            start_next_round,
-            next_turn,
-            open_skip_motion,
-            cast_vote,
-            host_skip_current,
-            play_current,
-            stop_playback,
-            get_playback_status,
             open_kiosk_window,
-            start_guest_server,
-            stop_guest_server,
-            get_guest_server_status,
-            start_tunnel,
-            stop_tunnel,
-            get_toolchain_status,
             get_app_info,
-            search_youtube,
         ]);
 
-    if let Err(error) = builder.run(tauri::generate_context!()) {
-        eprintln!("party-player-master failed to start: {error}");
-    }
+    let app = match builder.build(tauri::generate_context!()) {
+        Ok(app) => app,
+        Err(error) => {
+            eprintln!("party-player-master failed to build: {error}");
+            return;
+        }
+    };
+    app.run(|app_handle, event| {
+        if matches!(event, RunEvent::Exit)
+            && let Some(state) = app_handle.try_state::<AppState>()
+        {
+            cleanup_on_exit(state.inner());
+        }
+    });
 }
