@@ -28,6 +28,6 @@ pub use party_core::{TransitionDecision, TransitionEffect, TransitionStyle};
 
 #[cfg(feature = "rodio")]
 pub use playback::{
-    AudioError, AudioPlayer, PlaybackStatus, TransitionPhase, TransitionStatus,
-    probe_audio_duration,
+    AudioError, AudioPlayer, PlaybackStatus, TransitionPhase, TransitionStatus, compute_waveform,
+    compute_waveform_from_source, probe_audio_duration,
 };
