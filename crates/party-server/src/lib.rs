@@ -248,7 +248,7 @@ impl GuestServerHandle {
     ///
     /// Returns `Ok(true)` when at least one WebSocket for `participant` was targeted, `Ok(false)`
     /// when the participant has no open guest WebSocket, and `Err` for an empty participant id.
-    /// The ping is delivered as `{"type":"ping","from":"host","message":"👋 L'hôte te ping"}` and
+    /// The ping is delivered as `{"type":"ping","from":"host","message":"👋 The host pinged you"}` and
     /// does not play any sound on the guest device.
     pub fn ping_participant(&self, participant: &str) -> Result<bool, String> {
         let participant = participant.trim();
@@ -261,7 +261,7 @@ impl GuestServerHandle {
         let event = state::PingEvent {
             participant: participant.to_owned(),
             from: Some("host".to_owned()),
-            message: "👋 L'hôte te ping".to_owned(),
+            message: "👋 The host pinged you".to_owned(),
         };
         Ok(self.pings.send(event).is_ok())
     }

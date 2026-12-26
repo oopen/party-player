@@ -149,6 +149,13 @@ export interface AppInfo {
 	target: string;
 }
 
+export interface GuestPresence {
+	participant: string;
+	display_name: string;
+	online: boolean;
+	last_seen_secs: number | null;
+}
+
 export interface PartyNotice {
 	level: 'info' | 'error';
 	message: string;
@@ -188,6 +195,12 @@ export const rejectJoin = (participant: string) =>
 	invoke<PartySnapshot>('reject_join', { participant });
 export const openKioskWindow = () => invoke<void>('open_kiosk_window');
 export const getAppInfo = () => invoke<AppInfo>('get_app_info');
+export const makeQrSvg = (url: string) => invoke<string>('make_qr_svg', { url });
+export const getPresence = () => invoke<GuestPresence[]>('get_presence');
+export const pingParticipant = (participant: string) =>
+	invoke<boolean>('ping_participant', { participant });
+export const hostVoteSkip = (choice: 'yes' | 'no') =>
+	invoke<PartySnapshot>('host_vote_skip', { choice });
 
 // ---------------------------------------------------------------------------
 // Events

@@ -15,23 +15,29 @@
 	} from '@lucide/svelte';
 	import {
 		formatDuration,
+		getCurrentWaveform,
 		getPlaybackStatus,
+		getPresence,
 		publicInviteUrl,
 		getRuntimeStatus,
 		getSnapshot,
 		subscribePartyEvents,
+		type GuestPresence,
 		type PartySnapshot,
 		type PlaybackStatus,
 		type RuntimeStatus
 	} from '../../lib/api';
-	import { EYEBROW, artworkGradient, initials } from '../../lib/ui';
+	import { EYEBROW } from '../../lib/ui';
 	import Avatar from '../../lib/components/Avatar.svelte';
+	import TrackThumb from '../../lib/components/TrackThumb.svelte';
+	import Waveform from '../../lib/components/Waveform.svelte';
 
 	type AudioState = 'playing' | 'paused' | 'loading' | 'idle';
 
 	let snapshot = $state<PartySnapshot | null>(null);
 	let runtime = $state<RuntimeStatus | null>(null);
 	let playback = $state<PlaybackStatus | null>(null);
+	let presence = $state<GuestPresence[] | null>(null);
 	let connected = $state(false);
 	let now = $state(new Date());
 	let clockNow = $state(Date.now());
@@ -42,9 +48,14 @@
 	let awaitTimer: ReturnType<typeof setTimeout> | undefined;
 	let lastTrackId: string | null = null;
 	let refreshing = false;
+	let presenceRefreshing = false;
 	let disposed = false;
 	let unlistenEvents: (() => void) | null = null;
 	let viewportHeight = $state(typeof window !== 'undefined' ? window.innerHeight : 1080);
+	let waveformPeaks = $state<number[]>([]);
+	let waveformTrackId = $state<string | null>(null);
+	let waveformReady = $state(false);
+	let waveformBusy = false;
 
 	const partyName = $derived(snapshot?.party_name?.trim() || 'Party Player');
 	const current = $derived(snapshot?.current_playback ?? null);
@@ -60,26 +71,17 @@
 	);
 	const kioskInviteUrl = $derived(publicUrl ?? guestInfo?.invite_url ?? '');
 	const localBaseUrl = $derived(guestInfo?.local_url ?? runtime?.info?.local_url ?? '');
-	const currentThumb = $derived(
-		current && localBaseUrl
-			? `${localBaseUrl.replace(/\/+$/, '')}/api/thumbnail/${encodeURIComponent(current.provider)}/${encodeURIComponent(current.source_id)}`
-			: null
-	);
 	// Keep the big-screen layout on a single page: fewer queue rows on short displays.
 	const queueLimit = $derived(
 		viewportHeight >= 1000 ? 7 : viewportHeight >= 860 ? 5 : viewportHeight >= 740 ? 3 : 2
 	);
 	const visibleProposals = $derived(proposals.slice(0, queueLimit));
 
-	const nameById = $derived(
-		new Map(members.map((member) => [member.participant, member.display_name]))
+	const activeWaveformPeaks = $derived(
+		current && waveformTrackId === current.playback_id ? waveformPeaks : []
 	);
-	const roundOrder = $derived(
-		(snapshot?.current_round?.eligible_order ?? []).map((id) => ({
-			id,
-			name: nameById.get(id) ?? 'Guest'
-		}))
-	);
+	const onlineGuests = $derived((presence ?? []).filter((guest) => guest.online));
+	const onlineCount = $derived(presence !== null ? onlineGuests.length + 1 : members.length);
 
 	const clock = $derived(now.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }));
 	const dateLabel = $derived(
@@ -119,6 +121,12 @@
 			? Math.min(100, Math.max(0, (elapsed / durationSecs) * 100))
 			: 0
 	);
+	const fallbackPct = $derived.by(() => {
+		if (audioState === 'loading' && playback?.preparing && playback.prepare_progress != null) {
+			return Math.min(100, Math.max(0, playback.prepare_progress * 100));
+		}
+		return progressPct;
+	});
 
 	const queueContext = $derived.by(() => {
 		const round = snapshot?.current_round?.number ?? null;
@@ -131,8 +139,14 @@
 	});
 
 	const showSkipPill = $derived(
-		Boolean(skip && (skip.open || skip.outcome === 'passed' || skip.outcome === 'rejected'))
+		Boolean(
+			current &&
+				skip &&
+				skip.playback_id === current.playback_id &&
+				(skip.open || skip.outcome === 'passed' || skip.outcome === 'rejected')
+		)
 	);
+	const skipThreshold = $derived(skip ? Math.floor(skip.eligible_voters / 2) + 1 : 0);
 	const skipLabel = $derived.by(() => {
 		if (!skip) return '';
 		if (skip.open) return 'Skip vote open';
@@ -150,10 +164,17 @@
 		if (!id) {
 			awaitingAudio = false;
 			lastTrackId = null;
+			waveformTrackId = null;
+			waveformPeaks = [];
+			waveformReady = false;
 			return;
 		}
 		if (id === lastTrackId) return;
 		lastTrackId = id;
+		waveformTrackId = id;
+		waveformPeaks = [];
+		waveformReady = false;
+		queueMicrotask(() => void pollWaveform());
 		if (awaitTimer) {
 			clearTimeout(awaitTimer);
 			awaitTimer = undefined;
@@ -173,6 +194,7 @@
 		disposed = false;
 		void connect();
 		const pollTimer = setInterval(() => void refreshAll(), 1500);
+		const waveformTimer = setInterval(() => void pollWaveform(), 1000);
 		const tickTimer = setInterval(() => {
 			now = new Date();
 			if (anchorRunning) clockNow = now.getTime();
@@ -184,6 +206,7 @@
 		return () => {
 			disposed = true;
 			clearInterval(pollTimer);
+			clearInterval(waveformTimer);
 			clearInterval(tickTimer);
 			window.removeEventListener('resize', onResize);
 			if (awaitTimer) clearTimeout(awaitTimer);
@@ -237,6 +260,7 @@
 	async function refreshAll() {
 		if (refreshing || disposed) return;
 		refreshing = true;
+		void refreshPresence();
 		try {
 			const [snap, audio, rt] = await Promise.all([
 				getSnapshot(),
@@ -254,6 +278,50 @@
 			refreshing = false;
 		}
 	}
+
+	async function refreshPresence() {
+		if (presenceRefreshing || disposed) return;
+		presenceRefreshing = true;
+		try {
+			const next = await getPresence();
+			if (!disposed) presence = next;
+		} catch {
+			if (!disposed) presence = null;
+		} finally {
+			presenceRefreshing = false;
+		}
+	}
+
+	async function pollWaveform() {
+		if (disposed || waveformBusy) return;
+		const id = current?.playback_id ?? null;
+		if (!id) {
+			if (waveformTrackId !== null || waveformPeaks.length > 0 || waveformReady) {
+				waveformTrackId = null;
+				waveformPeaks = [];
+				waveformReady = false;
+			}
+			return;
+		}
+		if (waveformTrackId !== id) {
+			waveformTrackId = id;
+			waveformPeaks = [];
+			waveformReady = false;
+		}
+		if (waveformReady) return;
+		waveformBusy = true;
+		try {
+			const next = await getCurrentWaveform();
+			if (disposed || current?.playback_id !== id) return;
+			if (next.playback_id && next.playback_id !== id) return;
+			waveformPeaks = Array.isArray(next.peaks) ? next.peaks : [];
+			waveformReady = Boolean(next.ready);
+		} catch {
+			// Waveform extraction may still be running; the next poll retries.
+		} finally {
+			waveformBusy = false;
+		}
+	}
 </script>
 
 <svelte:head>
@@ -269,16 +337,6 @@
 </svelte:head>
 
 <div class="relative min-h-screen overflow-hidden">
-	<div
-		class="pointer-events-none fixed -top-48 -left-32 h-[620px] w-[820px] rounded-full bg-violet-600/[0.18] hidden"
-	></div>
-	<div
-		class="pointer-events-none fixed top-1/4 -right-40 h-[560px] w-[680px] rounded-full bg-fuchsia-500/[0.12] hidden"
-	></div>
-	<div
-		class="pointer-events-none fixed -bottom-56 left-1/3 h-[520px] w-[760px] rounded-full bg-orange-500/[0.08] hidden"
-	></div>
-
 	<div
 		class="relative flex min-h-screen flex-col px-5 py-5 sm:px-10 lg:px-14 lg:py-8 xl:px-16 xl:py-10"
 	>
@@ -357,22 +415,15 @@
 		</header>
 
 		<main
-			class="mt-6 grid min-h-0 flex-1 grid-cols-1 items-stretch gap-5 lg:mt-8 lg:grid-cols-[minmax(0,1.62fr)_minmax(340px,1fr)] lg:gap-6 xl:gap-8"
+			class="mt-5 grid min-h-0 flex-1 grid-cols-1 items-stretch gap-5 lg:mt-7 lg:grid-cols-[minmax(0,1.68fr)_minmax(330px,1fr)] lg:gap-6 xl:gap-8"
 		>
 			<!-- HERO -->
 			<section
 				aria-label="Now playing"
-				class="panel isolate flex min-h-[440px] flex-col overflow-hidden rounded-[36px] p-6 sm:p-8 xl:p-10 2xl:p-12"
+				class="panel isolate flex min-h-[440px] min-w-0 flex-col overflow-hidden rounded-[36px] p-6 sm:p-8 xl:p-10 2xl:p-12"
 			>
-				<div
-					class="pointer-events-none absolute -top-52 -right-36 -z-10 h-[560px] w-[560px] rounded-full bg-fuchsia-500/[0.15] hidden"
-				></div>
-				<div
-					class="pointer-events-none absolute -bottom-60 -left-32 -z-10 h-[520px] w-[520px] rounded-full bg-violet-600/[0.18] hidden"
-				></div>
-
 				<div class="flex flex-wrap items-center justify-between gap-2.5">
-					<div class="flex flex-wrap items-center gap-2.5">
+					<div class="flex flex-wrap items-center gap-2">
 						<span
 							class="inline-flex h-9 items-center gap-2 rounded-full border border-fuchsia-300/20 bg-fuchsia-500/10 px-3.5 text-[11px] font-bold tracking-[0.18em] text-fuchsia-100 uppercase lg:text-xs"
 						>
@@ -399,92 +450,47 @@
 
 					{#if showSkipPill && skip}
 						<div
-							class="flex items-center gap-2 rounded-full border px-3.5 py-2 text-sm font-semibold {skipTone ===
+							class="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-full border px-3 py-1.5 text-xs font-semibold {skipTone ===
 							'passed'
 								? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-100'
 								: skipTone === 'rejected'
 									? 'border-rose-400/25 bg-rose-500/10 text-rose-100'
 									: 'border-violet-300/25 bg-violet-500/10 text-violet-100'}"
-							title="{skip.yes_votes} yes · {skip.no_votes} no · {skip.votes_cast} of {skip.eligible_voters} voted"
+							title="{skip.yes_votes} yes · {skip.no_votes} no · {skip.votes_cast} of {skip.eligible_voters} voted · {skipThreshold} yes needed"
 						>
-							<Vote class="h-4 w-4" />
+							<Vote class="h-3.5 w-3.5 shrink-0" />
 							<span>{skipLabel}</span>
 							<span class="text-white/35">·</span>
-							<span class="tabular-nums">{skip.yes_votes}/{skip.eligible_voters} yes</span>
+							<span class="tabular-nums">{skip.yes_votes}/{skipThreshold} yes</span>
+							<span class="text-white/35">·</span>
+							<span class="tabular-nums">{skip.votes_cast}/{skip.eligible_voters} voted</span>
 						</div>
 					{/if}
 				</div>
 
 				{#if current}
 					<div
-						class="mt-7 flex flex-1 flex-col justify-center gap-8 sm:flex-row sm:items-center sm:gap-9 xl:gap-12"
+						class="mt-6 flex flex-1 flex-col items-center gap-6 sm:flex-row sm:items-center sm:gap-8 xl:mt-8 xl:gap-10 2xl:gap-12"
 					>
-						<!-- Artwork -->
-						<div
-							class="relative mx-auto w-36 shrink-0 sm:mx-0 sm:w-44 lg:w-48 xl:w-60 2xl:w-72"
-							aria-hidden="true"
-						>
-							<div
-								class="pointer-events-none absolute -inset-5 -z-10 rounded-[48px] opacity-75 hidden"
-								style="background-image: {artworkGradient(current.participant || current.title)}"
-							></div>
-							<div
-								class="relative aspect-square overflow-hidden rounded-[34px] shadow-[0_40px_80px_-30px_rgba(0,0,0,0.9)] ring-1 ring-white/15 xl:rounded-[42px]"
-								style="background-image: {artworkGradient(current.participant || current.title)}"
-							>
-								<div
-									class="absolute inset-0 bg-[radial-gradient(120%_90%_at_18%_10%,rgba(255,255,255,0.38),transparent_55%)]"
-								></div>
-								<div
-									class="absolute inset-0 bg-[radial-gradient(90%_70%_at_85%_95%,rgba(0,0,0,0.35),transparent_60%)]"
-								></div>
-								<span
-									class="absolute inset-0 flex items-center justify-center text-[5rem] leading-none font-black tracking-tighter text-white/95 uppercase drop-shadow-[0_8px_24px_rgba(0,0,0,0.35)] select-none xl:text-[8rem]"
-								>
-									{initials(current.display_name ?? current.participant)}
-								</span>
-								{#if currentThumb}
-									<img
-										src={currentThumb}
-										alt=""
-										class="absolute inset-0 h-full w-full object-cover"
-										onerror={(event) => {
-											(event.currentTarget as HTMLImageElement).style.display = 'none';
-										}}
-									/>
-								{/if}
-								{#if audioState === 'playing'}
-									<div
-										class="absolute right-5 bottom-5 flex h-9 items-end gap-1.5"
-										aria-hidden="true"
-									>
-										{#each [0, 1, 2, 3, 4] as bar (bar)}
-											<span
-												class="eq-bar h-full w-1.5 rounded-full bg-white/90"
-												style="animation-delay: {bar * 0.14}s"
-											></span>
-										{/each}
-									</div>
-								{:else}
-									<div
-										class="absolute right-5 bottom-5 flex h-9 w-9 items-center justify-center rounded-full bg-black/25 text-white/80"
-									>
-										<Disc3 class="h-5 w-5 {audioState === 'loading' ? 'spin-slow' : ''}" />
-									</div>
-								{/if}
-							</div>
-						</div>
+						<TrackThumb
+							baseUrl={localBaseUrl}
+							provider={current.provider}
+							sourceId={current.source_id}
+							label={current.title}
+							eager={true}
+							class="aspect-square w-44 rounded-[32px] text-4xl shadow-[0_36px_72px_-32px_rgba(0,0,0,0.92)] ring-1 ring-white/15 sm:w-52 lg:w-64 xl:w-72 xl:rounded-[40px] 2xl:w-80"
+						/>
 
 						<!-- Track -->
-						<div class="min-w-0 flex-1">
+						<div class="min-w-0 w-full flex-1 text-center sm:text-left">
 							<h2
-								class="line-clamp-4 text-[clamp(2.4rem,4.5vw,5.6rem)] leading-[0.98] font-black tracking-[-0.04em] text-balance [overflow-wrap:anywhere] text-white"
+								class="line-clamp-4 text-[clamp(2.1rem,4.2vw,5.4rem)] leading-[0.98] font-black tracking-[-0.04em] text-balance [overflow-wrap:anywhere] text-white"
 								title={current.title}
 							>
 								{current.title}
 							</h2>
 							<div
-								class="mt-5 flex flex-wrap items-center gap-3 text-base text-white/55 lg:text-xl"
+								class="mt-4 flex flex-wrap items-center justify-center gap-3 text-base text-white/55 sm:justify-start lg:mt-5 lg:text-lg xl:text-xl"
 							>
 								<Avatar name={current.display_name ?? current.participant ?? 'Guest'} size="lg" />
 								<span>
@@ -495,40 +501,45 @@
 								</span>
 							</div>
 
-							<!-- Progress -->
-							<div class="mt-8">
-								<div
-									class="relative h-2 overflow-hidden rounded-full bg-white/[0.09]"
-									role="progressbar"
-									aria-label="Track progress"
-									aria-valuetext={elapsed != null
-										? `${formatDuration(elapsed)} ${durationSecs ? `of ${formatDuration(durationSecs)}` : 'elapsed'}`
-										: 'Elapsed time unavailable'}
-								>
-									{#if audioState === 'loading'}
-										{#if playback?.preparing && playback.prepare_progress != null}
-											<div
-												class="bg-accent-gradient absolute inset-y-0 left-0 rounded-full transition-[width] duration-300"
-												style="width: {Math.min(100, Math.max(0, playback.prepare_progress * 100))}%"
-											></div>
-										{:else}
-											<div class="progress-indeterminate"></div>
-										{/if}
-									{:else if durationSecs}
+							<!-- Waveform / progress -->
+							<div class="mt-6 lg:mt-7">
+								{#if durationSecs && activeWaveformPeaks.length > 0}
+									<Waveform
+										peaks={activeWaveformPeaks}
+										progress={progressPct}
+										size="lg"
+										label="Track waveform"
+									/>
+								{:else}
+									<div class="flex h-16 items-center">
 										<div
-											class="bg-accent-gradient absolute inset-y-0 left-0 rounded-full transition-[width] duration-200"
-											style="width: {progressPct}%"
-										></div>
-									{/if}
-								</div>
-								<div class="mt-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-									<span class="font-mono text-xl font-bold text-white/85 tabular-nums lg:text-2xl">
-										{elapsed != null ? formatDuration(elapsed) : '0:00'} / {durationSecs
-											? formatDuration(durationSecs)
-											: '—'}
+											class="relative h-2 w-full overflow-hidden rounded-full bg-white/[0.09]"
+											role="progressbar"
+											aria-label="Track progress"
+											aria-valuemin={0}
+											aria-valuemax={100}
+											aria-valuenow={Math.round(fallbackPct)}
+											aria-valuetext={elapsed != null
+												? `${formatDuration(elapsed)} ${durationSecs ? `of ${formatDuration(durationSecs)}` : 'elapsed'}`
+												: 'Elapsed time unavailable'}
+										>
+											<div
+												class="bg-accent-gradient absolute inset-y-0 left-0 rounded-full transition-[width] duration-200"
+												style="width: {fallbackPct}%"
+											></div>
+										</div>
+									</div>
+								{/if}
+								<div class="mt-2.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
+									<span
+										class="font-mono text-lg font-bold text-white/85 tabular-nums lg:text-xl xl:text-2xl"
+									>
+										{elapsed != null ? formatDuration(elapsed) : '0:00'}
+										<span class="text-white/35">/</span>
+										{durationSecs ? formatDuration(durationSecs) : '—'}
 									</span>
 									<span
-										class="inline-flex items-center gap-2 text-base font-semibold lg:text-lg {audioState ===
+										class="inline-flex items-center gap-2 text-sm font-semibold lg:text-base {audioState ===
 										'playing'
 											? 'text-emerald-200'
 											: audioState === 'paused'
@@ -538,16 +549,10 @@
 													: 'text-white/40'}"
 									>
 										{#if audioState === 'playing'}
-											<span class="flex h-4 items-end gap-[3px]" aria-hidden="true">
-												<span class="eq-bar h-full w-[3px] rounded-full bg-emerald-300"></span>
-												<span
-													class="eq-bar h-full w-[3px] rounded-full bg-emerald-300"
-													style="animation-delay: 0.18s"
-												></span>
-												<span
-													class="eq-bar h-full w-[3px] rounded-full bg-emerald-300"
-													style="animation-delay: 0.36s"
-												></span>
+											<span class="flex h-3.5 items-end gap-[3px]" aria-hidden="true">
+												<span class="h-full w-[3px] rounded-full bg-emerald-300"></span>
+												<span class="h-2/3 w-[3px] rounded-full bg-emerald-300"></span>
+												<span class="h-4/5 w-[3px] rounded-full bg-emerald-300"></span>
 											</span>
 											Playing
 										{:else if audioState === 'paused'}
@@ -567,19 +572,14 @@
 					</div>
 				{:else}
 					<!-- Empty hero states -->
-					<div class="flex flex-1 flex-col items-center justify-center px-2 py-12 text-center">
+					<div class="flex flex-1 flex-col items-center justify-center px-2 py-10 text-center">
 						{#if runtime && !runtime.active}
-							<div class="relative flex h-28 w-28 items-center justify-center">
-								<div
-									class="bg-accent-gradient absolute inset-0 rounded-[36px] opacity-25 hidden"
-								></div>
-								<div
-									class="relative flex h-24 w-24 items-center justify-center rounded-[32px] border border-white/10 bg-white/[0.05] text-white/70"
-								>
-									<Power class="h-10 w-10" />
-								</div>
+							<div
+								class="flex h-24 w-24 items-center justify-center rounded-[32px] border border-white/10 bg-white/[0.05] text-white/70"
+							>
+								<Power class="h-10 w-10" />
 							</div>
-							<p class="{EYEBROW} mt-7 lg:text-xs">Party paused</p>
+							<p class="{EYEBROW} mt-6 lg:text-xs">Party paused</p>
 							<h2
 								class="mt-3 max-w-2xl text-4xl leading-[1.02] font-black tracking-[-0.03em] text-balance text-white sm:text-5xl xl:text-6xl"
 							>
@@ -589,15 +589,12 @@
 								The host is taking a quick break. Stay tuned!
 							</p>
 						{:else if proposals.length > 0}
-							<div class="relative flex h-28 w-28 items-center justify-center">
-								<div class="absolute inset-0 rounded-full bg-fuchsia-500/25 hidden"></div>
-								<div
-									class="relative flex h-24 w-24 items-center justify-center rounded-full border border-white/10 bg-white/[0.05]"
-								>
-									<LoaderCircle class="h-10 w-10 animate-spin text-fuchsia-200" />
-								</div>
+							<div
+								class="flex h-24 w-24 items-center justify-center rounded-[32px] border border-white/10 bg-white/[0.05]"
+							>
+								<LoaderCircle class="h-10 w-10 animate-spin text-fuchsia-200" />
 							</div>
-							<p class="{EYEBROW} mt-7 lg:text-xs">Smart mix</p>
+							<p class="{EYEBROW} mt-6 lg:text-xs">Smart mix</p>
 							<h2
 								class="mt-3 max-w-2xl text-4xl leading-[1.02] font-black tracking-[-0.03em] text-balance text-white sm:text-5xl xl:text-6xl"
 							>
@@ -608,17 +605,12 @@
 								{proposals[0].display_name} starts automatically.
 							</p>
 						{:else}
-							<div class="relative">
-								<div
-									class="bg-accent-gradient absolute -inset-8 -z-10 rounded-full opacity-30 hidden"
-								></div>
-								<div
-									class="relative flex h-28 w-28 items-center justify-center rounded-[36px] border border-white/10 bg-white/[0.05] text-white/85 shadow-2xl"
-								>
-									<QrCode class="h-12 w-12" />
-								</div>
+							<div
+								class="flex h-24 w-24 items-center justify-center rounded-[32px] border border-white/10 bg-white/[0.05] text-white/85 shadow-2xl"
+							>
+								<QrCode class="h-12 w-12" />
 							</div>
-							<p class="{EYEBROW} mt-8 lg:text-xs">Waiting for the first track</p>
+							<p class="{EYEBROW} mt-6 lg:text-xs">Waiting for the first track</p>
 							<h2
 								class="mt-3 max-w-3xl text-4xl leading-[1.02] font-black tracking-[-0.03em] text-balance text-white sm:text-5xl xl:text-6xl"
 							>
@@ -631,54 +623,53 @@
 					</div>
 				{/if}
 
-				<!-- Footer: round + stats -->
+				<!-- Footer: room presence + queue -->
 				<div
-					class="mt-8 flex flex-wrap items-center justify-between gap-x-8 gap-y-3 border-t border-white/[0.07] pt-5"
+					class="mt-6 flex flex-wrap items-center justify-between gap-x-6 gap-y-2 border-t border-white/[0.07] pt-4 lg:mt-8"
 				>
-					{#if roundOrder.length > 0}
-						<div class="flex flex-wrap items-center gap-2">
-							<span class="mr-1 text-[11px] font-bold tracking-[0.18em] text-white/35 uppercase">
-								Round order
-							</span>
-							{#each roundOrder.slice(0, 6) as entry, index (entry.id)}
-								<span
-									class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium {entry.id ===
-									current?.participant
-										? 'border-fuchsia-300/40 bg-fuchsia-500/15 text-white'
-										: 'border-white/[0.08] bg-white/[0.04] text-white/60'}"
-								>
-									<span class="font-mono text-[10px] text-fuchsia-200/80">{index + 1}</span>
-									{entry.name}
-								</span>
-							{/each}
-							{#if roundOrder.length > 6}
-								<span class="text-xs text-white/35">+{roundOrder.length - 6}</span>
-							{/if}
-						</div>
-					{:else}
-						<span class="text-xs text-white/35">{dateLabel}</span>
-					{/if}
-
-					<div class="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm text-white/50">
-						<span class="inline-flex items-center gap-2">
-							<Users class="h-4 w-4 text-violet-200/80" />
-							{members.length}
-							{members.length === 1 ? 'guest' : 'guests'} here
-						</span>
-						<span class="inline-flex items-center gap-2">
-							<ListMusic class="h-4 w-4 text-sky-200/80" />
+					<div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-white/45">
+						<span>{dateLabel}</span>
+						<span class="inline-flex items-center gap-1.5">
+							<ListMusic class="h-3.5 w-3.5 text-sky-200/75" />
 							{proposals.length} queued
+						</span>
+					</div>
+
+					<div class="flex flex-wrap items-center gap-x-3 gap-y-2 text-sm">
+						{#if onlineGuests.length > 0}
+							<div class="flex items-center -space-x-1.5" aria-hidden="true">
+								{#each onlineGuests.slice(0, 4) as guest (guest.participant)}
+									<Avatar name={guest.display_name} size="xs" class="ring-2 ring-[#0b0912]" />
+								{/each}
+								{#if onlineGuests.length > 4}
+									<span
+										class="inline-flex h-5 items-center justify-center rounded-full bg-white/10 px-1.5 text-[9px] font-bold text-white/70 ring-2 ring-[#0b0912]"
+									>
+										+{onlineGuests.length - 4}
+									</span>
+								{/if}
+							</div>
+						{/if}
+						<span class="inline-flex items-center gap-1.5 text-white/55">
+							<span class="h-2 w-2 rounded-full bg-emerald-400"></span>
+							<span class="font-semibold text-white/85 tabular-nums">{onlineCount}</span>
+							online
+						</span>
+						<span class="inline-flex items-center gap-1.5 text-white/45">
+							<Users class="h-4 w-4 text-violet-200/75" />
+							<span class="tabular-nums">{members.length}</span>
+							{members.length === 1 ? 'member' : 'members'}
 						</span>
 					</div>
 				</div>
 			</section>
 
 			<!-- SIDE -->
-			<div class="flex min-h-0 flex-col gap-5 lg:gap-6">
+			<div class="flex min-h-0 min-w-0 flex-col gap-5 lg:gap-6">
 				<!-- UP NEXT -->
 				<section
 					aria-label="Up next"
-					class="panel flex min-h-[220px] flex-1 flex-col rounded-[32px] p-5 sm:p-6 xl:p-5 2xl:p-7"
+					class="panel flex min-h-[220px] min-w-0 flex-1 flex-col rounded-[32px] p-4 sm:p-5 2xl:p-6"
 				>
 					<div class="flex items-start justify-between gap-3">
 						<div class="flex min-w-0 items-center gap-3">
@@ -701,7 +692,7 @@
 
 					{#if proposals.length === 0}
 						<div
-							class="mt-5 flex flex-1 flex-col items-center justify-center rounded-2xl border border-dashed border-white/10 px-4 py-8 text-center"
+							class="mt-4 flex flex-1 flex-col items-center justify-center rounded-2xl border border-dashed border-white/10 px-4 py-8 text-center"
 						>
 							<span
 								class="flex h-11 w-11 items-center justify-center rounded-2xl bg-white/[0.04] text-white/35"
@@ -714,33 +705,49 @@
 							</p>
 						</div>
 					{:else}
-						<ol class="mt-5 space-y-2.5">
+						<ol class="mt-4 min-h-0 flex-1 space-y-2 overflow-y-auto pr-0.5">
 							{#each visibleProposals as proposal, index (proposal.proposal_id)}
 								<li
-									class="rise-in flex items-center gap-3.5 rounded-2xl border border-transparent bg-white/[0.035] px-3.5 py-3"
+									class="flex items-center gap-3 rounded-2xl border border-white/[0.04] bg-white/[0.035] px-2.5 py-2"
 								>
 									<span
-										class="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl font-mono text-sm font-bold {index ===
-										0
-											? 'bg-accent-gradient text-white shadow-[0_8px_20px_-8px_rgba(217,70,239,0.7)]'
-											: 'bg-white/[0.05] text-white/45'}"
+										class="w-6 shrink-0 text-center font-mono text-xs font-bold {index === 0
+											? 'text-fuchsia-200'
+											: 'text-white/40'}"
 									>
 										{String(index + 1).padStart(2, '0')}
 									</span>
+									<TrackThumb
+										baseUrl={localBaseUrl}
+										provider={proposal.provider}
+										sourceId={proposal.source_id}
+										label={proposal.title}
+										class="h-12 w-12 rounded-xl text-sm ring-1 ring-white/10"
+									/>
 									<div class="min-w-0 flex-1">
 										<p
-											class="truncate text-base font-semibold text-white/95"
+											class="truncate text-sm font-semibold text-white/95"
 											title={proposal.title}
 										>
 											{proposal.title}
 										</p>
-										<div class="mt-1 flex items-center gap-2 text-xs text-white/45">
-											<Avatar name={proposal.display_name} size="xs" />
+										<div
+											class="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-white/45"
+										>
 											<span class="truncate">{proposal.display_name}</span>
 											{#if index === 0}
-												<span class="inline-flex shrink-0 items-center gap-1 text-fuchsia-200/90">
+												<span
+													class="inline-flex shrink-0 items-center gap-1 font-semibold text-fuchsia-200/90"
+												>
 													<span class="h-1 w-1 rounded-full bg-fuchsia-300"></span>
 													up next
+												</span>
+											{/if}
+											{#if proposal.played_count}
+												<span
+													class="shrink-0 rounded-full bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-semibold text-white/50 tabular-nums"
+												>
+													played {proposal.played_count}×
 												</span>
 											{/if}
 										</div>
@@ -749,7 +756,7 @@
 							{/each}
 						</ol>
 						{#if proposals.length > queueLimit}
-							<p class="mt-3 text-center text-xs text-white/40">
+							<p class="mt-2 shrink-0 text-center text-xs text-white/40">
 								+ {proposals.length - queueLimit} more in the queue
 							</p>
 						{/if}
@@ -759,14 +766,11 @@
 				<!-- JOIN -->
 				<section
 					aria-label="Join the party"
-					class="panel rounded-[32px] p-5 sm:p-6 lg:p-5 xl:p-5 2xl:p-7"
+					class="panel min-w-0 rounded-[32px] p-4 sm:p-5 2xl:p-6"
 				>
 					{#if guestInfo}
-						<div class="flex items-center gap-4 sm:gap-5 lg:gap-4 xl:gap-5 2xl:gap-6">
-							<div class="relative w-28 shrink-0 sm:w-36 lg:w-28 xl:w-40 2xl:w-48">
-								<div
-									class="pointer-events-none absolute -inset-3 -z-10 rounded-[32px] bg-gradient-to-br from-violet-500/25 via-fuchsia-500/10 to-orange-400/20 hidden"
-								></div>
+						<div class="flex items-center gap-4 sm:gap-5 xl:gap-4 2xl:gap-5">
+							<div class="w-28 shrink-0 sm:w-32 lg:w-28 xl:w-36 2xl:w-44">
 								<div class="qr-frame rounded-[22px] bg-white p-2.5 shadow-xl ring-1 ring-white/20">
 									{@html kioskQrSvg}
 								</div>
@@ -778,11 +782,11 @@
 								>
 									Scan to join
 								</h2>
-								<p class="mt-1 text-[13px] leading-snug text-white/50 2xl:mt-1.5 2xl:text-sm">
+								<p class="mt-1 text-[13px] leading-snug text-white/50 2xl:text-sm">
 									Search YouTube and queue a song — no app needed.
 								</p>
 								<p
-									class="mt-2 truncate font-mono text-[12.5px] text-white/70 2xl:mt-3 2xl:text-[13px]"
+									class="mt-2 truncate font-mono text-[12px] text-white/70 2xl:text-[13px]"
 									title={kioskInviteUrl}
 								>
 									{publicUrl ? publicUrl : guestInfo.base_url}
@@ -790,7 +794,12 @@
 								{#if guestInfo.mdns_host}
 									<p class="mt-0.5 truncate text-xs text-white/40">or {guestInfo.mdns_host}</p>
 								{/if}
-								{#if runtime?.tunnel?.active}
+								{#if publicUrl}
+									<p class="mt-2 flex items-start gap-1.5 text-xs leading-snug text-sky-200/75">
+										<Globe class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+										<span>Public invite active — works outside this network</span>
+									</p>
+								{:else if runtime?.tunnel?.active}
 									<p class="mt-2 flex items-start gap-1.5 text-xs leading-snug text-sky-200/75">
 										<Globe class="mt-0.5 h-3.5 w-3.5 shrink-0" />
 										<span>Also online — ask the host for the public link</span>
@@ -799,9 +808,9 @@
 							</div>
 						</div>
 					{:else if runtime?.active}
-						<div class="flex items-center gap-4 sm:gap-5 lg:gap-4 xl:gap-5 2xl:gap-6">
+						<div class="flex items-center gap-4 sm:gap-5 xl:gap-4 2xl:gap-5">
 							<div
-								class="skeleton flex h-28 w-28 shrink-0 items-center justify-center rounded-[22px] sm:h-36 sm:w-36 lg:h-28 lg:w-28 xl:h-40 xl:w-40 2xl:h-48 2xl:w-48"
+								class="skeleton flex aspect-square w-28 shrink-0 items-center justify-center rounded-[22px] sm:w-32 lg:w-28 xl:w-36 2xl:w-44"
 							>
 								<LoaderCircle class="h-7 w-7 animate-spin text-fuchsia-200" />
 							</div>
@@ -818,9 +827,9 @@
 							</div>
 						</div>
 					{:else}
-						<div class="flex items-center gap-4 sm:gap-5 lg:gap-4 xl:gap-5 2xl:gap-6">
+						<div class="flex items-center gap-4 sm:gap-5 xl:gap-4 2xl:gap-5">
 							<div
-								class="flex h-28 w-28 shrink-0 items-center justify-center rounded-[22px] border border-white/10 bg-white/[0.04] text-white/30 sm:h-36 sm:w-36 lg:h-28 lg:w-28 xl:h-40 xl:w-40 2xl:h-48 2xl:w-48"
+								class="flex aspect-square w-28 shrink-0 items-center justify-center rounded-[22px] border border-white/10 bg-white/[0.04] text-white/30 sm:w-32 lg:w-28 xl:w-36 2xl:w-44"
 							>
 								<QrCode class="h-10 w-10" />
 							</div>

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
 <meta name="robots" content="noindex, nofollow">
-<title>Party Player · Écran de la fête</title>
+<title>Party Player · Party screen</title>
 <style>
   :root {
     color-scheme: dark;
@@ -205,8 +205,8 @@
 <body>
 <div id="error-view" class="error-screen" hidden>
   <div>
-    <h1>Écran de la fête indisponible</h1>
-    <p id="error-message">Ce lien d'écran n'a pas de jeton d'invitation. Scanne le QR code du host ou ouvre le lien affiché dans le Master.</p>
+    <h1>Party screen unavailable</h1>
+    <p id="error-message">This screen link is missing its invite token. Scan the host's QR code or open the link shown on the Master.</p>
   </div>
 </div>
 <div id="app" class="shell" hidden>
@@ -214,9 +214,9 @@
     <div class="brand"><div class="mark" aria-hidden="true">♪</div><span id="party-name">Party Player</span></div>
     <div class="pills">
       <span id="live-pill" class="pill live">Live</span>
-      <span id="round-pill" class="pill">En attente du premier morceau</span>
+      <span id="round-pill" class="pill">Waiting for the first track</span>
       <span id="audio-pill" class="pill">Idle</span>
-      <a id="join-party-link" class="pill link" href="/join" hidden>Rejoindre la party</a>
+      <a id="join-party-link" class="pill link" href="/join" hidden>Join the party</a>
     </div>
   </header>
   <main>
@@ -224,15 +224,15 @@
       <div id="now-content" class="hero-top" hidden>
         <div id="art" class="art"><img id="art-img" alt="" hidden><span id="art-initials" class="initials"></span></div>
         <div class="track">
-          <p class="eyebrow">En lecture</p>
+          <p class="eyebrow">Playing</p>
           <h1 id="title" class="title"></h1>
           <p id="meta" class="meta"></p>
         </div>
       </div>
       <div id="now-empty" class="empty" hidden>
-        <p class="eyebrow">Écran de la fête</p>
-        <h1 class="title">En attente du premier morceau</h1>
-        <p class="meta">Scanne le QR code pour chercher une chanson et rejoindre la fête.</p>
+        <p class="eyebrow">Party screen</p>
+        <h1 class="title">Waiting for the first track</h1>
+        <p class="meta">Scan the QR code to search for a song and join the party.</p>
       </div>
       <div id="progress-wrap" hidden>
         <canvas id="waveform" class="wave" aria-hidden="true" hidden></canvas>
@@ -244,11 +244,11 @@
     <aside class="side">
       <section class="panel invite-panel">
         <div class="qr-card">
-          <div class="qr"><img id="qr-img" alt="QR code d'invitation" hidden></div>
+          <div class="qr"><img id="qr-img" alt="Invite QR code" hidden></div>
           <div class="qr-text">
             <h2>Scan to join</h2>
             <p id="join-url" class="mono"></p>
-            <p id="invite-hint" style="margin-top:6px">Afficher ce QR code ou partager le lien pour rejoindre la fête.</p>
+            <p id="invite-hint" style="margin-top:6px">Show this QR code or share the link to join the party.</p>
           </div>
         </div>
       </section>
@@ -260,7 +260,7 @@
           </div>
           <div class="queue-list-wrap">
             <ol id="queue-list"></ol>
-            <p id="queue-empty" class="empty" hidden>La file est vide. Sois le premier à proposer une chanson !</p>
+            <p id="queue-empty" class="empty" hidden>The queue is empty. Be the first to queue a song!</p>
           </div>
         </div>
       </section>
@@ -437,7 +437,7 @@
     }
   }
 
-  var AUDIO = { playing: 'En lecture', paused: 'En pause', loading: 'Préparation…', idle: 'Idle' };
+  var AUDIO = { playing: 'Playing', paused: 'Paused', loading: 'Preparing…', idle: 'Idle' };
 
   function audioState() {
     if (!state.snapshot || !state.snapshot.current_playback) return 'idle';
@@ -469,14 +469,14 @@
       dot.setAttribute('aria-hidden', 'true');
       var name = document.createElement('span');
       name.className = 'member-name';
-      name.textContent = member.display_name ? String(member.display_name) : 'Invité';
+      name.textContent = member.display_name ? String(member.display_name) : 'Guest';
       chip.appendChild(dot);
       chip.appendChild(name);
       el.membersList.appendChild(chip);
     });
     text(
       el.membersCount,
-      onlineCount + ' en ligne · ' + members.length + (members.length === 1 ? ' membre' : ' membres')
+      onlineCount + ' online · ' + members.length + (members.length === 1 ? ' member' : ' members')
     );
   }
 
@@ -498,22 +498,22 @@
     text(
       el.roundPill,
       round
-        ? ('File · ' + ((round.eligible_order && round.eligible_order.length) || queue.length) + ' en attente')
-        : 'En attente du premier morceau'
+        ? ('Queue · ' + ((round.eligible_order && round.eligible_order.length) || queue.length) + ' waiting')
+        : 'Waiting for the first track'
     );
 
     if (current) {
       el.nowContent.hidden = false;
       el.nowEmpty.hidden = true;
       text(el.title, current.title || 'Sans titre');
-      var proposer = current.display_name || 'un invité';
+      var proposer = current.display_name || 'a guest';
       el.meta.textContent = '';
       var strong = document.createElement('strong');
       strong.textContent = proposer;
-      el.meta.appendChild(document.createTextNode('Proposé par '));
+      el.meta.appendChild(document.createTextNode('Proposed by '));
       el.meta.appendChild(strong);
       var label = current.provider === 'soundcloud' ? 'SoundCloud' : current.provider === 'youtube' ? 'YouTube' : current.provider;
-      el.meta.appendChild(document.createTextNode(' · ' + (label || 'média')));
+      el.meta.appendChild(document.createTextNode(' · ' + (label || 'media')));
       setArt(current.provider, current.source_id, proposer);
       el.progressWrap.hidden = false;
     } else {
@@ -525,7 +525,7 @@
     }
 
     var nextName = queue.length && queue[0] ? queue[0].display_name : '';
-    text(el.queueContext, nextName ? ('Suivant : ' + nextName) : 'File vide');
+    text(el.queueContext, nextName ? ('Next: ' + nextName) : 'Queue empty');
 
     clearChildren(el.queueList);
     queue.slice(0, 8).forEach(function (proposal, index) {
@@ -562,8 +562,8 @@
       title.textContent = proposal.title || '';
       var meta = document.createElement('div');
       meta.className = 'qmeta';
-      meta.textContent = (proposal.display_name || 'Invité') +
-        (typeof proposal.played_count === 'number' ? (' · joué ' + proposal.played_count + ' fois') : '');
+      meta.textContent = (proposal.display_name || 'Guest') +
+        (typeof proposal.played_count === 'number' ? (' · played ' + proposal.played_count + ' times') : '');
       main.appendChild(title);
       main.appendChild(meta);
 
@@ -581,8 +581,8 @@
       text(
         el.skipText,
         skip.open
-          ? ('Vote skip ouvert · ' + skip.yes_votes + '/' + skip.eligible_voters + ' oui')
-          : ('Vote skip : ' + skip.outcome)
+          ? ('Skip vote open · ' + skip.yes_votes + '/' + skip.eligible_voters + ' yes')
+          : ('Skip vote: ' + skip.outcome)
       );
     } else {
       text(el.skipText, '');
@@ -611,7 +611,7 @@
     text(
       el.stateText,
       playbackState === 'loading' && state.playback && state.playback.preparing && state.playback.prepare_progress != null
-        ? ('Préparation… ' + Math.round(state.playback.prepare_progress * 100) + '%')
+        ? ('Preparing… ' + Math.round(state.playback.prepare_progress * 100) + '%')
         : (AUDIO[playbackState] || 'Idle')
     );
     if (!current) {
@@ -666,7 +666,7 @@
     var stateResult = results[0];
     if (stateResult.response && stateResult.response.status === 401) {
       stop();
-      showError('Cette session d\'écran a expiré. Rouvre le lien depuis le Master.');
+      showError('This party screen session has expired. Reopen the link from the Master.');
       return;
     }
     if (stateResult.data) render(stateResult.data);
@@ -698,7 +698,7 @@
       el.joinPartyLink.href = '/join#' + encodeURIComponent(state.token);
       el.joinPartyLink.hidden = false;
     } else {
-      text(el.joinUrl, 'Scanne le QR code pour rejoindre la fête.');
+      text(el.joinUrl, 'Scan the QR code to join the party.');
       el.joinPartyLink.hidden = true;
     }
     el.qrImg.onload = function () { el.qrImg.hidden = false; };
@@ -722,24 +722,24 @@
         cache: 'no-store'
       });
     } catch (e) {
-      showError('Impossible de joindre le host de la fête.');
+      showError('Couldn't reach the party host.');
       return;
     }
     if (existing.ok) {
       var snapshot = await existing.json().catch(function () { return null; });
       if (!snapshot) {
-        showError('Impossible de charger l\'état de la fête.');
+        showError('Couldn\'t load the party state.');
         return;
       }
       startScreen(snapshot);
       return;
     }
     if (existing.status !== 401) {
-      showError('Impossible de joindre le host de la fête.');
+      showError('Couldn't reach the party host.');
       return;
     }
     if (!state.token) {
-      showError('Ce lien d\'écran n\'a pas de jeton d\'invitation. Scanne le QR code du host ou copie le lien depuis le Master.');
+      showError('This screen link is missing its invite token. Scan the host\'s QR code or copy the link from the Master.');
       return;
     }
     try {
@@ -751,14 +751,14 @@
       });
       if (!res.ok) {
         if (res.status === 401) {
-          showError('Lien d\'écran invalide ou expiré. Copie un nouveau lien depuis le Master.');
+          showError('Invalid or expired screen link. Copy a fresh link from the Master.');
         } else {
-          showError('Impossible de démarrer la session de l\'écran. Réessaie dans un instant.');
+          showError('Couldn\'t start the screen session. Try again in a moment.');
         }
         return;
       }
     } catch (e) {
-      showError('Impossible de joindre le host de la fête.');
+      showError('Couldn't reach the party host.');
       return;
     }
     startScreen(null);

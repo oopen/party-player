@@ -421,23 +421,23 @@ fn guest_page_is_embedded_self_contained_and_hardened() {
         assert!(body.contains("id=\"player-bar\""));
         assert!(body.contains("id=\"player-sheet\""));
         assert!(body.contains("id=\"bottom-dock\""));
-        assert!(body.contains("Rechercher"));
-        assert!(body.contains("Salon"));
-        assert!(body.contains("Qui est là"));
-        assert!(body.contains("Hôte"));
-        assert!(body.contains("Afficher l'écran TV"));
+        assert!(body.contains("Search"));
+        assert!(body.contains("Room"));
+        assert!(body.contains("Who's here"));
+        assert!(body.contains("Host"));
+        assert!(body.contains("Show TV screen"));
         assert!(body.contains("join-screen-link"));
         assert!(body.contains("room-screen-link"));
         assert!(body.contains("/screen#"));
         assert!(body.contains("request_skip"));
-        assert!(body.contains("Oui voté"));
-        assert!(body.contains("Garder voté"));
+        assert!(body.contains("Voted skip"));
+        assert!(body.contains("Voted keep"));
         assert!(body.contains("Keep"));
         assert!(body.contains("up next"));
         assert!(body.contains("peaks"));
-        assert!(body.contains("L'hôte te ping"));
+        assert!(body.contains("The host pinged you"));
         assert!(body.contains("message.type === 'ping'"));
-        assert!(body.contains("Majorité stricte"));
+        assert!(body.contains("Strict majority"));
         assert!(body.contains("1500"));
         assert!(body.contains("1000"));
         assert!(
@@ -1609,8 +1609,8 @@ fn screen_page_is_public_read_only_and_uses_session_and_playback_apis() {
     assert!(body.contains("location.hash"));
     assert!(body.contains("Up next"));
     assert!(body.contains("Scan to join"));
-    assert!(body.contains("Rejoindre la party"));
-    assert!(body.contains("Afficher"));
+    assert!(body.contains("Join the party"));
+    assert!(body.contains("Show"));
     assert!(body.contains("/join#"));
     assert!(body.contains("peaks"));
     assert!(body.contains("drawWaveform"));
@@ -2636,7 +2636,10 @@ async fn ping_participant_forwards_only_to_matching_websocket() {
     assert_eq!(ping["type"], "ping");
     assert_eq!(ping["from"], "host");
     let message = ping["message"].as_str().expect("ping message");
-    assert!(message.contains("L'hôte te ping"), "message: {message}");
+    assert!(
+        message.contains("The host pinged you"),
+        "message: {message}"
+    );
 
     // Bob must not receive Alice's ping.
     let bob_next = timeout(Duration::from_millis(250), guests[1].stream.next()).await;
@@ -2676,6 +2679,6 @@ async fn ping_participant_forwards_only_to_matching_websocket() {
         bob_ping["message"]
             .as_str()
             .unwrap_or("")
-            .contains("L'hôte te ping")
+            .contains("The host pinged you")
     );
 }

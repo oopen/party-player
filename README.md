@@ -1,9 +1,11 @@
 # party-player
 
 A local-first, democratic party music player. A **Master** desktop app (Tauri + Svelte)
-plays music through the speakers and serves a lightweight **guest web app** over the
-local network and an automatic OpenTunnel route. Guests join by scanning a QR code,
-search YouTube or SoundCloud, propose tracks, and vote to skip only the currently playing track.
+plays music through the speakers and serves a lightweight **guest web app** and a read-only
+TV page over the local network and an automatic OpenTunnel route. Guests join by scanning a
+QR code, search YouTube or SoundCloud, propose tracks, and vote to skip only the currently
+playing track. The Master exposes Linux media controls (MPRIS2) and shares cover art, queue
+and presence across desktop, kiosk, TV and guest clients.
 
 > Status: **Linux arm64 Master app builds and runs (Tauri 2 + SvelteKit 3).**
 > On launch the app starts everything automatically: embedded guest web server, QR invite,
@@ -34,15 +36,38 @@ search YouTube or SoundCloud, propose tracks, and vote to skip only the currentl
 >   decoding with prebuffering, larger output buffer and XRUN diagnostics; no decode work on
 >   the audio callback. 1.5 s fade-in, tail fade-out 2.0 s, pause/resume, volume, real
 >   progress, seek, waveform peaks and duration reporting.
-> - **Guest page & TV screen:** mobile-first self-contained guest app with instant join, search
->   suggestions/infinite scroll and thumbnails, queue, skip vote and real progress; a public
->   read-only `/screen` page for TVs plus the kiosk window.
+> - **Guest client:** simplified 3-tab app (**Search / Queue / Room**) with a fixed
+>   now-playing + Skip bar, full-page scrollable search with sticky input, suggestions, provider
+>   filters, thumbnails and infinite scroll, skip vote details, and simplified members/presence
+>   with a TV link. Instant join with instant search; no manual track entry.
+> - **TV/party screen:** public read-only `/screen` page with robust token/session handling
+>   (`#token`, `#t=token`, reuses an existing guest session), now playing artwork, real progress,
+>   join QR/URL, queue and compact presence. Accessible from the guest join first screen via
+>   **Show TV screen**. No native Chromecast/DLNA (explicitly out of scope).
+> - **Host console / kiosk:** theme-grouped navigation (**Play, Search, Share, Room,
+>   Settings**), always-visible top search input (no hidden modal), full-height desktop Up next
+>   column, persistent mini-player, large now-playing artwork everywhere, and one SoundCloud-style
+>   waveform seek/progress bar (the old duplicate progress bar/slider is removed). Share exposes
+>   LAN + OpenTunnel screen links with QR/copy plus the kiosk window; Room consolidates pending
+>   joins, join policy and moderation; kiosk window remains available for TVs.
+> - **Skip voting:** a guest Skip click is an automatic **Yes** vote (opens/joins the motion) and
+>   Keep is **No**; absence counts as keep. Passing requires a strict majority of eligible voters
+>   (`yes > eligible/2`). Each member gets one final vote per track and there is one motion per
+>   track; the host override is retained and the host can vote Yes/Keep in Master. A passed skip
+>   cancels any active download without incrementing `played_count`; the grace window is preserved.
+> - **Presence & Room:** real online presence via guest HTTP/WS heartbeat, host pinned, a Ping
+>   action sends a lightweight toast to the guest; pending joins, join policy and moderation are
+>   consolidated in Room; TV/kiosk show compact presence.
 > - **Invite UX:** the OpenTunnel public invite link/QR is shown by default when active, with
->   one click to switch to the LAN QR/link (and copy the TV screen link). Host console has a
->   music search sheet with suggestions, thumbnails, infinite scroll and Add to queue.
-> - **Host console / kiosk:** single-screen afterparty UI with public/LAN QR invite, now
->   playing thumbnail, waveform/progress seek, prominent Skip and Open skip vote, fair queue
->   with played counts, members/moderation, settings sheet and diagnostics.
+>   one click to switch to the LAN QR/link; Share also exposes LAN + OpenTunnel TV screen links
+>   with QR/copy and the kiosk window.
+> - **Thumbnails & search:** high-resolution thumbnails everywhere with fallback and a v2
+>   on-disk cache through the validated same-origin `/api/thumbnail/{provider}/{source_id}` proxy;
+>   suggestions, provider filters and infinite scroll.
+> - **System integration:** Linux MPRIS2 via `souvlaki` (pure-Rust zbus, MIT): metadata/artwork,
+>   playback status/position/volume, and play/pause/toggle/next/previous/seek/volume handling routed
+>   through host actions; non-fatal when D-Bus is unavailable. Architecture is ready for Android
+>   later.
 > - **Tests:** Rust workspace tests (offline) plus ignored live probes for YouTube, SoundCloud
 >   and progressive streaming; `svelte-check`; Tauri release builds.
 >
@@ -54,13 +79,13 @@ search YouTube or SoundCloud, propose tracks, and vote to skip only the currentl
 ## Repository layout
 
 ```text
-apps/master/          Tauri 2 + SvelteKit 3 Master app (host console, kiosk, embedded guest server UI bridge)
-crates/party-core/    Pure domain: fair-turn scheduler, skip voting, lobby, audit, Auto-DJ Director
-crates/party-node/    Orchestration service: PartyService, snapshots, auto-advance, moderation
+apps/master/          Tauri 2 + SvelteKit 3 Master app (console, kiosk, MPRIS2 media controls, guest bridge)
+crates/party-core/    Pure domain: fair-turn scheduler, strict-majority skip voting, lobby, audit, Auto-DJ Director
+crates/party-node/    Orchestration service: PartyService, snapshots, auto-advance, presence, moderation
 crates/party-media/   Providers: innertube-rs (YouTube), rsoundcloud (SoundCloud default), optional official
                       SoundCloud OAuth, optional Invidious/yt-dlp experimental providers, bounded downloads
 crates/party-audio/   Pure-Rust Opus/WebM + AAC/M4A playback, fades, Auto-DJ automation/DSP, duration probe
-crates/party-server/  Embedded axum guest server: mobile guest page, sessions, WebSocket, QR, mDNS, search API
+crates/party-server/  Embedded axum guest server: 3-tab guest app, /screen TV page, sessions, WebSocket, QR, mDNS, search API
 crates/party-tunnel/  Embedded OpenTunnel 0.7.0 lifecycle manager behind a tunnel abstraction
 crates/party-toolchain/ Experimental yt-dlp/Deno/FFmpeg toolchain manager (not bundled in the app)
 dist/linux-arm64/     Built Linux arm64 binaries and packages (see docs/build-linux-arm64.md)

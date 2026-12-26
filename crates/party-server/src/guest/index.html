@@ -1024,10 +1024,10 @@
       </span>
       <div class="brand-text">
         <p class="brand-label">Party Player</p>
-        <h1 id="party-name">Chargement de la fête…</h1>
+        <h1 id="party-name">Loading party…</h1>
       </div>
     </div>
-    <p id="connection-status" class="status" role="status" aria-live="polite">Connexion…</p>
+    <p id="connection-status" class="status" role="status" aria-live="polite">Connecting…</p>
   </header>
 
   <div id="error-banner" class="banner" role="alert" hidden></div>
@@ -1036,22 +1036,22 @@
   <section id="setup-card" class="card center-card" aria-live="polite">
     <div class="setup-orb" aria-hidden="true"><span class="spinner"></span></div>
     <p class="eyebrow">Party Player</p>
-    <h2 id="setup-title" class="card-title">Vérification de ton invitation…</h2>
-    <p id="setup-message" class="muted">Un instant pendant qu'on te connecte à la fête.</p>
+    <h2 id="setup-title" class="card-title">Checking your invite…</h2>
+    <p id="setup-message" class="muted">One moment while we connect you to the party.</p>
   </section>
 
   <!-- Step 2: nickname join -->
   <section id="join-card" class="card join-card" hidden>
-    <p class="eyebrow">Tu es invité</p>
-    <h2 class="join-title">Rejoins la fête</h2>
-    <p class="muted">Choisis un nom pour que tout le monde sache qui a ajouté chaque morceau.</p>
+    <p class="eyebrow">You're invited</p>
+    <h2 class="join-title">Join the party</h2>
+    <p class="muted">Pick a name so everyone knows who queued each track.</p>
     <form id="join-form" class="stack" autocomplete="off" novalidate>
-      <label for="display-name" class="brand-label">Ton nom</label>
+      <label for="display-name" class="brand-label">Your name</label>
       <input id="display-name" name="display_name" type="text" maxlength="40" placeholder="ex. Alice" enterkeyhint="go" autocomplete="off" autocapitalize="words" spellcheck="false" required>
-      <button id="join-button" class="btn btn-primary btn-big" type="submit">Rejoindre la fête</button>
+      <button id="join-button" class="btn btn-primary btn-big" type="submit">Join the party</button>
     </form>
-    <a id="join-screen-link" class="btn btn-secondary btn-big secondary-link" href="/screen" target="_blank" rel="noopener">Afficher l'écran TV</a>
-    <p id="join-hint" class="hint-line">Tu entres tout de suite — sans appli, sans compte.</p>
+    <a id="join-screen-link" class="btn btn-secondary btn-big secondary-link" href="/screen" target="_blank" rel="noopener">Show TV screen</a>
+    <p id="join-hint" class="hint-line">You're in instantly — no app, no account.</p>
   </section>
 
   <!-- Waiting for host approval -->
@@ -1059,106 +1059,106 @@
     <div class="pending-orb" aria-hidden="true">
       <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h12"/><path d="M6 21h12"/><path d="M7 3v3.5a5 5 0 0 0 10 0V3"/><path d="M7 21v-3.5a5 5 0 0 1 10 0V21"/></svg>
     </div>
-    <p class="eyebrow">Presque là</p>
-    <h2 class="pending-title card-title">En attente du host</h2>
-    <p id="pending-text" class="muted">Le host a été prévenu. Tu entreras automatiquement dès qu'il t'aura approuvé.</p>
+    <p class="eyebrow">Almost there</p>
+    <h2 class="pending-title card-title">Waiting for the host</h2>
+    <p id="pending-text" class="muted">The host has been notified. You'll get in automatically once you're approved.</p>
     <div class="pending-dots" aria-hidden="true"><span></span><span></span><span></span></div>
   </section>
 
   <!-- Home (admitted guests): one primary tab visible at a time -->
   <div id="home" class="home" hidden>
-    <!-- Tab 1: Rechercher -->
+    <!-- Tab 1: Search -->
     <section id="tab-search" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-search">
       <div class="search-sticky">
         <form id="search-form" class="search-form" autocomplete="off" novalidate>
-          <label for="search-query" class="brand-label" hidden>Morceau, artiste ou vidéo</label>
+          <label for="search-query" class="brand-label" hidden>Song, artist or video</label>
           <div class="search-field">
             <span class="search-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-3.6-3.6"/></svg>
             </span>
-            <input id="search-query" name="query" type="text" maxlength="200" placeholder="Morceau, artiste ou ambiance" enterkeyhint="search" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+            <input id="search-query" name="query" type="text" maxlength="200" placeholder="Song, artist or vibe" enterkeyhint="search" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" required>
           </div>
-          <button id="search-button" class="btn btn-primary btn-search" type="submit">Chercher</button>
+          <button id="search-button" class="btn btn-primary btn-search" type="submit">Search</button>
         </form>
         <ul id="search-suggestions" class="suggestions-list" role="listbox" hidden></ul>
         <div id="provider-chips" class="filter-chips" role="group" aria-label="Filtrer par plateforme">
-          <button type="button" class="chip is-active" data-provider="all" aria-pressed="true" title="All">Tous</button>
+          <button type="button" class="chip is-active" data-provider="all" aria-pressed="true" >All</button>
           <button type="button" class="chip" data-provider="youtube" aria-pressed="false">YouTube</button>
           <button type="button" class="chip" data-provider="soundcloud" aria-pressed="false">SoundCloud</button>
         </div>
       </div>
       <p id="search-status" class="search-status" role="status" aria-live="polite"></p>
-      <ul id="search-results" class="list search-results" aria-label="Résultats de recherche"></ul>
-      <div id="search-sentinel" class="search-sentinel" hidden>Charger plus…</div>
+      <ul id="search-results" class="list search-results" aria-label="Search results"></ul>
+      <div id="search-sentinel" class="search-sentinel" hidden>Load more…</div>
       <p id="search-hint" class="hint" hidden></p>
     </section>
 
-    <!-- Tab 2: File -->
+    <!-- Tab 2: Queue -->
     <section id="tab-file" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-file" hidden>
       <section id="turn-card" class="turn-card" aria-live="polite">
         <div class="turn-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15z"/></svg>
         </div>
         <div class="turn-body">
-          <p id="turn-title" class="turn-title">Tu es dans la boucle</p>
-          <p id="turn-sub" class="turn-sub">Ajoute un morceau pour avoir ton tour.</p>
+          <p id="turn-title" class="turn-title">You're in the mix</p>
+          <p id="turn-sub" class="turn-sub">Queue a song to get your turn.</p>
         </div>
         <span id="turn-round" class="pill pill-round" hidden></span>
       </section>
 
-      <section id="skip-card" class="card skip-card" aria-label="Vote pour passer le morceau">
+      <section id="skip-card" class="card skip-card" aria-label="Skip vote">
         <div class="skip-head">
           <div>
-            <p class="eyebrow">Vote skip</p>
-            <h2 id="skip-title" class="card-title">Passer ce morceau ?</h2>
+            <p class="eyebrow">Skip vote</p>
+            <h2 id="skip-title" class="card-title">Skip this track?</h2>
           </div>
-          <span id="skip-badge" class="pill pill-muted">Aucun vote</span>
+          <span id="skip-badge" class="pill pill-muted">No vote</span>
         </div>
         <div class="skip-meter" aria-hidden="true"><span id="skip-meter-fill" class="skip-meter-fill"></span><span class="skip-threshold"></span></div>
         <div id="skip-counts" class="counts"></div>
-        <p id="skip-threshold-hint" class="threshold-hint">Majorité stricte requise : plus de 50 % des votants éligibles. Sans vote = Garder.</p>
+        <p id="skip-threshold-hint" class="threshold-hint">Strict majority required: more than 50% of eligible voters. No vote = Keep.</p>
         <div id="skip-outcome" class="outcome"></div>
         <div id="vote-row" class="vote-row">
           <button id="vote-yes" class="btn btn-yes btn-vote" type="button">Skip</button>
-          <button id="vote-no" class="btn btn-no btn-vote" type="button" aria-label="Garder ce morceau (Keep)">Garder</button>
+          <button id="vote-no" class="btn btn-no btn-vote" type="button" aria-label="Keep this track">Keep</button>
         </div>
         <p id="skip-hint" class="hint" hidden></p>
       </section>
 
-      <section id="queue-card" class="queue-section" aria-label="File d'attente">
+      <section id="queue-card" class="queue-section" aria-label="Queue">
         <div class="section-head">
           <div>
-            <p class="eyebrow">À suivre</p>
-            <h2 class="card-title">File d'attente</h2>
+            <p class="eyebrow">Up next</p>
+            <h2 class="card-title">Queue</h2>
           </div>
           <span id="queue-count" class="pill" hidden></span>
         </div>
-        <p id="queue-empty" class="empty">La file est vide. Sois le premier à proposer une chanson !</p>
+        <p id="queue-empty" class="empty">The queue is empty. Be the first to queue a song!</p>
         <ol id="queue-list" class="list queue-list"></ol>
       </section>
     </section>
 
-    <!-- Tab 3: Salon -->
+    <!-- Tab 3: Room -->
     <section id="tab-room" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-room" hidden>
-      <section id="members-card" class="card" aria-label="Membres">
+      <section id="members-card" class="card" aria-label="Members">
         <div class="section-head">
           <div>
-            <p class="eyebrow">Salon</p>
-            <h2 class="card-title">Qui est là</h2>
+            <p class="eyebrow">Room</p>
+            <h2 class="card-title">Who's here</h2>
           </div>
           <span id="members-count" class="pill" hidden></span>
         </div>
-        <p id="room-online-count" class="online-count">0 en ligne</p>
+        <p id="room-online-count" class="online-count">0 online</p>
         <ul id="members-list" class="members-list"></ul>
-        <p id="members-empty" class="empty">Aucun membre approuvé pour le moment.</p>
+        <p id="members-empty" class="empty">No approved members yet.</p>
       </section>
-      <section class="card room-links" aria-label="Écran TV et connexion">
-        <p class="eyebrow">Écran de la fête</p>
-        <h2 class="card-title">Afficher la fête sur un écran</h2>
-        <p class="muted">Ouvre l'écran TV en lecture seule sur cet appareil ou un autre écran du même Wi-Fi.</p>
-        <a id="room-screen-link" class="btn btn-primary btn-big secondary-link" href="/screen" target="_blank" rel="noopener">Afficher l'écran TV</a>
+      <section class="card room-links" aria-label="TV screen and connection">
+        <p class="eyebrow">Party screen</p>
+        <h2 class="card-title">Show the party on a screen</h2>
+        <p class="muted">Open the read-only TV screen on this device or another screen on the same Wi-Fi.</p>
+        <a id="room-screen-link" class="btn btn-primary btn-big secondary-link" href="/screen" target="_blank" rel="noopener">Show TV screen</a>
         <div class="connection-info">
-          <span class="brand-label">Connexion</span>
+          <span class="brand-label">Connection</span>
           <span id="room-connection" class="connection-value">—</span>
         </div>
       </section>
@@ -1175,11 +1175,11 @@
 <div id="bottom-dock" class="bottom-dock" hidden>
   <div class="dock-inner">
     <div id="player-bar" class="player-bar" role="region" aria-label="Lecture en cours">
-      <button id="player-open" class="player-open" type="button" aria-label="Ouvrir le lecteur et le vote">
+      <button id="player-open" class="player-open" type="button" aria-label="Open player and skip vote">
         <span id="np-art" class="bar-art is-idle" aria-hidden="true"><img id="np-art-img" alt="" hidden><span id="np-initial">♪</span></span>
         <span class="bar-body">
-          <span id="now-playing-title" class="bar-title">Aucune lecture</span>
-          <span id="now-playing-meta" class="bar-meta">En attente du premier morceau</span>
+          <span id="now-playing-title" class="bar-title">Nothing playing</span>
+          <span id="now-playing-meta" class="bar-meta">Waiting for the first track</span>
           <span id="bar-progress-wrap" class="bar-progress-wrap" hidden>
             <canvas id="bar-wave" class="bar-wave" aria-hidden="true" hidden></canvas>
             <span id="bar-progress" class="mini-progress" hidden><span id="bar-progress-fill" class="mini-progress-fill"></span></span>
@@ -1189,9 +1189,9 @@
       <button id="bar-skip" class="bar-skip" type="button" disabled>Skip</button>
     </div>
     <nav class="bottom-nav" aria-label="Navigation principale" role="tablist">
-      <button id="tab-btn-search" class="tab-btn is-active" type="button" role="tab" aria-selected="true" aria-controls="tab-search" data-tab="search">Rechercher</button>
-      <button id="tab-btn-file" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-file" data-tab="file">File <span id="nav-queue-badge" class="nav-badge" hidden></span></button>
-      <button id="tab-btn-room" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-room" data-tab="room">Salon</button>
+      <button id="tab-btn-search" class="tab-btn is-active" type="button" role="tab" aria-selected="true" aria-controls="tab-search" data-tab="search">Search</button>
+      <button id="tab-btn-file" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-file" data-tab="file">Queue <span id="nav-queue-badge" class="nav-badge" hidden></span></button>
+      <button id="tab-btn-room" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-room" data-tab="room">Room</button>
     </nav>
   </div>
 </div>
@@ -1203,12 +1203,12 @@
     <div class="sheet-handle" aria-hidden="true"></div>
     <div class="sheet-head">
       <p class="eyebrow">Lecture en cours</p>
-      <button id="sheet-close" class="sheet-close" type="button" aria-label="Fermer le lecteur">Fermer</button>
+      <button id="sheet-close" class="sheet-close" type="button" aria-label="Close player">Close</button>
     </div>
     <div class="sheet-now">
       <div id="sheet-art" class="sheet-art is-idle" aria-hidden="true"><img id="sheet-art-img" alt="" hidden><span id="sheet-initial">♪</span></div>
       <div class="sheet-info">
-        <h2 id="sheet-title" class="sheet-title">Aucune lecture</h2>
+        <h2 id="sheet-title" class="sheet-title">Nothing playing</h2>
         <p id="sheet-meta" class="track-meta"></p>
         <span id="sheet-state-pill" class="pill pill-muted">Idle</span>
       </div>
@@ -1218,21 +1218,21 @@
       <div id="sheet-progress" class="progress-bar" hidden><span id="sheet-progress-fill" class="progress-fill"></span></div>
       <div class="times"><span id="sheet-elapsed">0:00</span><span id="sheet-duration">—</span></div>
     </div>
-    <div class="sheet-skip" aria-label="Vote pour passer le morceau">
+    <div class="sheet-skip" aria-label="Skip vote">
       <div class="skip-head">
         <div>
-          <p class="eyebrow">Vote skip</p>
-          <h3 id="sheet-skip-title" class="card-title">Passer ce morceau ?</h3>
+          <p class="eyebrow">Skip vote</p>
+          <h3 id="sheet-skip-title" class="card-title">Skip this track?</h3>
         </div>
-        <span id="sheet-skip-badge" class="pill pill-muted">Aucun vote</span>
+        <span id="sheet-skip-badge" class="pill pill-muted">No vote</span>
       </div>
       <div class="skip-meter" aria-hidden="true"><span id="sheet-skip-meter-fill" class="skip-meter-fill"></span><span class="skip-threshold"></span></div>
       <div id="sheet-skip-counts" class="counts"></div>
-      <p class="threshold-hint">Majorité stricte requise : plus de 50 % des votants éligibles. Sans vote = Garder.</p>
+      <p class="threshold-hint">Strict majority required: more than 50% of eligible voters. No vote = Keep.</p>
       <div id="sheet-skip-outcome" class="outcome"></div>
       <div class="vote-row">
         <button id="sheet-skip-yes" class="btn btn-yes btn-vote" type="button">Skip</button>
-        <button id="sheet-skip-no" class="btn btn-no btn-vote" type="button" aria-label="Garder ce morceau (Keep)">Garder</button>
+        <button id="sheet-skip-no" class="btn btn-no btn-vote" type="button" aria-label="Keep this track">Keep</button>
       </div>
       <p id="sheet-skip-hint" class="hint" hidden></p>
     </div>
@@ -1481,7 +1481,7 @@
   /* ---------- Banners, views, tabs, connection pill ---------- */
 
   function showBanner(message, tone) {
-    el.errorBanner.textContent = String(message || 'Un petit souci est survenu.');
+    el.errorBanner.textContent = String(message || 'Something went wrong.');
     el.errorBanner.classList.toggle('info', tone === 'info');
     el.errorBanner.hidden = false;
     if (state.errorTimer) {
@@ -1499,8 +1499,8 @@
 
   function setConnection(connected, label) {
     el.connection.classList.toggle('live', Boolean(connected));
-    el.connection.classList.toggle('is-idle', label === 'Connexion…' || label === 'Hors ligne');
-    el.connection.textContent = label || (connected ? 'En direct' : 'Reconnexion…');
+    el.connection.classList.toggle('is-idle', label === 'Connecting…' || label === 'Offline');
+    el.connection.textContent = label || (connected ? 'Live' : 'Reconnecting…');
     updateRoomConnection();
   }
 
@@ -1589,21 +1589,21 @@
     state.joinClosed = closed;
     el.joinHint.classList.toggle('is-warn', closed || approval);
     if (closed) {
-      el.joinHint.textContent = "La liste des invités est fermée pour le moment. Demande au host de l'ouvrir.";
+      el.joinHint.textContent = "The guest list is closed right now. Ask the host to open it.";
     } else if (approval) {
-      el.joinHint.textContent = "Le host devra t'approuver avant que tu puisses ajouter des morceaux.";
+      el.joinHint.textContent = "The host needs to approve you before you can queue tracks.";
     } else {
-      el.joinHint.textContent = "Tu entres tout de suite — sans appli, sans compte.";
+      el.joinHint.textContent = "You're in instantly — no app, no account.";
     }
     el.displayName.disabled = closed;
     el.joinButton.disabled = closed || joining;
     el.joinButton.textContent = joining
-      ? 'Connexion…'
+      ? 'Connecting…'
       : closed
-        ? 'Liste fermée'
+        ? 'Guest list closed'
         : approval
-          ? 'Demander à rejoindre'
-          : 'Rejoindre la fête';
+          ? 'Ask to join'
+          : 'Join the party';
   }
 
   function clearJoinWait() {
@@ -1695,14 +1695,14 @@
       return {
         key: 'loading',
         label: p.prepare_progress != null
-          ? 'Préparation… ' + Math.round(p.prepare_progress * 100) + '%'
-          : 'Préparation…'
+          ? 'Preparing… ' + Math.round(p.prepare_progress * 100) + '%'
+          : 'Preparing…'
       };
     }
     if (p && p.playing) {
       return p.paused ? { key: 'paused', label: 'En pause' } : { key: 'playing', label: 'En lecture' };
     }
-    return { key: 'idle', label: 'En attente' };
+    return { key: 'idle', label: 'Waiting' };
   }
 
   function applyPlayback(p) {
@@ -1833,23 +1833,23 @@
       ? data.current_playback
       : null;
     if (!playback) {
-      el.nowPlayingTitle.textContent = 'Aucune lecture';
-      el.nowPlayingMeta.textContent = 'En attente du premier morceau';
-      el.sheetTitle.textContent = 'Aucune lecture';
-      el.sheetMeta.textContent = 'Ajoute un morceau pour lancer la fête.';
+      el.nowPlayingTitle.textContent = 'Nothing playing';
+      el.nowPlayingMeta.textContent = 'Waiting for the first track';
+      el.sheetTitle.textContent = 'Nothing playing';
+      el.sheetMeta.textContent = 'Queue a track to start the party.';
       paintArt(el.barArt, el.barArtImg, el.barInitial, null, '');
       paintArt(el.sheetArt, el.sheetArtImg, el.sheetInitial, null, '');
       renderProgress();
       return;
     }
-    var owner = playback.display_name ? String(playback.display_name) : 'Un invité';
+    var owner = playback.display_name ? String(playback.display_name) : 'A guest';
     var title = playback.title ? String(playback.title) : 'Sans titre';
     var provider = typeof playback.provider === 'string' ? playback.provider : '';
-    var providerLabel = provider === 'soundcloud' ? 'SoundCloud' : provider === 'youtube' ? 'YouTube' : (provider || 'média');
+    var providerLabel = provider === 'soundcloud' ? 'SoundCloud' : provider === 'youtube' ? 'YouTube' : (provider || 'media');
     el.nowPlayingTitle.textContent = title;
-    el.nowPlayingMeta.textContent = 'Proposé par ' + owner;
+    el.nowPlayingMeta.textContent = 'Proposed by ' + owner;
     el.sheetTitle.textContent = title;
-    el.sheetMeta.textContent = 'Proposé par ' + owner + ' · ' + providerLabel;
+    el.sheetMeta.textContent = 'Proposed by ' + owner + ' · ' + providerLabel;
     paintArt(el.barArt, el.barArtImg, el.barInitial, playback, owner);
     paintArt(el.sheetArt, el.sheetArtImg, el.sheetInitial, playback, owner);
     renderProgress();
@@ -1873,12 +1873,12 @@
     var yes = prefix.yes;
     var no = prefix.no;
     if (yes) {
-      yes.textContent = myVote === 'yes' ? 'Oui voté' : 'Skip';
+      yes.textContent = myVote === 'yes' ? 'Voted skip' : 'Skip';
       yes.disabled = !playback || !isMember || state.skipBusy || Boolean(myVote) || closedMotion;
       yes.classList.toggle('is-chosen', myVote === 'yes');
     }
     if (no) {
-      no.textContent = myVote === 'no' ? 'Garder voté' : 'Garder';
+      no.textContent = myVote === 'no' ? 'Voted keep' : 'Keep';
       no.disabled = !playback || !open || !isMember || state.skipBusy || Boolean(myVote);
       no.classList.toggle('is-chosen', myVote === 'no');
     }
@@ -1905,60 +1905,60 @@
     var outcomeText;
     var meterClass = 'skip-meter-fill';
     if (!playback) {
-      title = 'Aucune lecture';
-      badge = 'Aucun vote';
+      title = 'Nothing playing';
+      badge = 'No vote';
       badgeClass = 'pill pill-muted';
-      outcomeText = 'Lance un morceau pour pouvoir lancer un vote skip.';
+      outcomeText = 'Start a track to open a skip vote.';
       meterClass += ' is-expired';
     } else if (!skip) {
-      title = 'Passer ce morceau ?';
-      badge = 'Aucun vote';
+      title = 'Skip this track?';
+      badge = 'No vote';
       badgeClass = 'pill pill-muted';
-      outcomeText = 'Aucun vote en cours. Appuie sur Skip pour ouvrir un vote et voter Oui.';
+      outcomeText = 'No vote open. Press Skip to open a vote and vote Yes.';
     } else if (open) {
-      title = 'Passer ce morceau ?';
-      badge = 'Vote ouvert';
+      title = 'Skip this track?';
+      badge = 'Vote open';
       badgeClass = 'pill pill-violet';
-      outcomeText = 'Vote ouvert : majorité stricte requise (> 50 % des éligibles). Sans vote = Garder.';
+      outcomeText = 'Vote open: strict majority required (> 50% of eligible voters). No vote = Keep.';
     } else if (outcome === 'passed') {
-      title = 'Passer ce morceau ?';
-      badge = 'Adopté';
+      title = 'Skip this track?';
+      badge = 'Passed';
       badgeClass = 'pill pill-passed';
-      outcomeText = 'Vote adopté : le morceau va être passé.';
+      outcomeText = 'Vote passed: skipping this track.';
     } else if (outcome === 'rejected') {
-      title = 'Le morceau reste';
-      badge = 'Refusé';
+      title = 'Skip this track?';
+      badge = 'Rejected';
       badgeClass = 'pill pill-rejected';
-      outcomeText = 'Vote refusé : le morceau reste.';
+      outcomeText = 'Vote rejected: the track stays.';
       meterClass += ' is-rejected';
     } else if (outcome === 'expired') {
-      title = 'Vote clos';
-      badge = 'Expiré';
+      title = 'Vote closed';
+      badge = 'Expired';
       badgeClass = 'pill pill-muted';
-      outcomeText = 'Le vote a expiré quand le morceau a changé.';
+      outcomeText = 'Vote expired when the track changed.';
       meterClass += ' is-expired';
     } else {
-      title = 'Vote clos';
-      badge = 'Clôturé';
+      title = 'Vote closed';
+      badge = 'Closed';
       badgeClass = 'pill pill-muted';
-      outcomeText = 'Vote clôturé pour ce morceau. Le host peut passer le morceau manuellement.';
+      outcomeText = 'Vote closed for this track. The host can still skip manually.';
       meterClass += ' is-expired';
     }
 
-    var countsText = yes + ' oui · ' + no + ' non · ' + cast + ' votants / ' + eligible + ' éligibles';
+    var countsText = yes + ' yes · ' + no + ' no · ' + cast + ' voted / ' + eligible + ' eligible';
     var hint = '';
     if (!playback) {
       hint = '';
     } else if (!state.isMember) {
-      hint = 'Seuls les membres approuvés peuvent voter.';
+      hint = 'Only approved members can vote.';
     } else if (open && myVote === 'yes') {
-      hint = 'Tu as voté Oui — attente des autres votants.';
+      hint = 'You voted Skip — waiting for the other voters.';
     } else if (open && myVote === 'no') {
-      hint = 'Tu as voté Garder — attente des autres votants.';
+      hint = 'You voted Keep — waiting for the other voters.';
     } else if (open) {
-      hint = 'Un vote par personne. Majorité stricte : plus de 50 % des éligibles. Sans vote = Garder.';
+      hint = 'One vote per person. Strict majority: more than 50% of eligible voters. No vote = Keep.';
     } else if (closedMotion) {
-      hint = 'Vote clôturé pour ce morceau. Le host peut passer le morceau manuellement.';
+      hint = 'Vote closed for this track. The host can still skip manually.';
     }
 
     var cards = [
@@ -2017,11 +2017,11 @@
     var barDisabled = false;
     var barClass = 'bar-skip';
     if (myVote === 'yes') {
-      barLabel = 'Oui voté';
+      barLabel = 'Voted skip';
       barDisabled = true;
       barClass += ' is-yes';
     } else if (myVote === 'no') {
-      barLabel = 'Garder voté';
+      barLabel = 'Voted keep';
       barDisabled = true;
       barClass += ' is-no';
     } else if (!playback || !state.isMember) {
@@ -2032,7 +2032,7 @@
       barDisabled = true;
       barClass += ' is-busy';
     } else if (closedMotion) {
-      barLabel = 'Vote clos';
+      barLabel = 'Vote closed';
       barDisabled = true;
     }
     el.barSkip.textContent = barLabel;
@@ -2056,29 +2056,29 @@
     var title;
     var sub;
     if (myIndex === 0) {
-      title = "C'est ton tour !";
+      title = "You're next!";
       sub = playback
-        ? 'Ton morceau démarre automatiquement quand celui en cours se termine.'
-        : 'Ton morceau démarre automatiquement dans un instant.';
+        ? 'Your track starts automatically when the current one ends.'
+        : 'Your track starts automatically in a moment.';
     } else if (myIndex > 0) {
-      title = "Tu es #" + (myIndex + 1) + ' dans la file';
-      sub = myIndex + (myIndex === 1 ? ' morceau' : ' morceaux') + ' devant toi pour ce tour.';
+      title = "You're #" + (myIndex + 1) + ' in line';
+      sub = myIndex + (myIndex === 1 ? ' track' : ' tracks') + ' ahead of you this round.';
     } else if (playback) {
-      title = round != null ? 'Le tour ' + round + ' est lancé' : 'La fête bat son plein';
-      sub = "Ajoute un morceau et tu auras ton tour dans la file.";
+      title = round != null ? 'Round ' + round + ' is rolling' : 'The party is rolling';
+      sub = "Queue a song and you'll get your turn in the line.";
     } else if (queue.length > 0) {
-      title = 'Préparation du premier morceau';
-      sub = "Ajoute un morceau maintenant et tu passes juste après.";
+      title = 'Setting up the first track';
+      sub = "Queue a track now and you'll be right up.";
     } else {
-      title = 'Sois le premier à proposer';
-      sub = 'Cherche une chanson dans Rechercher — elle démarre toute seule.';
+      title = 'Be the first to queue';
+      sub = 'Search for a song in Search — it starts all by itself.';
     }
 
     el.turnTitle.textContent = title;
     el.turnSub.textContent = sub;
     el.turnCard.classList.toggle('is-next', myIndex === 0);
     if (round != null) {
-      el.turnRound.textContent = 'Tour ' + round;
+      el.turnRound.textContent = 'Round ' + round;
       setHidden(el.turnRound, false);
     } else {
       el.turnRound.textContent = '';
@@ -2089,7 +2089,7 @@
   function renderQueue(queue) {
     clearChildren(el.queueList);
     var count = queue.length;
-    el.queueCount.textContent = count + (count === 1 ? ' morceau' : ' morceaux');
+    el.queueCount.textContent = count + (count === 1 ? ' track' : ' tracks');
     setHidden(el.queueCount, count === 0);
     el.navQueueBadge.textContent = count > 0 ? String(count) : '';
     setHidden(el.navQueueBadge, count === 0);
@@ -2144,10 +2144,10 @@
       }
       var meta = document.createElement('div');
       meta.className = 'item-meta';
-      var owner = proposal.display_name ? String(proposal.display_name) : 'Invité';
+      var owner = proposal.display_name ? String(proposal.display_name) : 'Guest';
       if (isMine) owner += ' (toi)';
       var plays = typeof proposal.played_count === 'number' ? proposal.played_count : 0;
-      meta.textContent = 'Proposé par ' + owner + ' · joué ' + plays + (plays === 1 ? ' fois' : ' fois');
+      meta.textContent = 'Proposed by ' + owner + ' · played ' + plays + (plays === 1 ? ' times' : ' times');
       main.appendChild(titleRow);
       main.appendChild(meta);
 
@@ -2173,13 +2173,13 @@
     setHidden(el.membersCount, members.length === 0);
     if (members.length === 0) {
       el.membersEmpty.hidden = false;
-      el.roomOnlineCount.textContent = '0 en ligne';
+      el.roomOnlineCount.textContent = '0 online';
       return;
     }
     el.membersEmpty.hidden = true;
     members.forEach(function (member) {
       if (!member) return;
-      var name = member.display_name ? String(member.display_name) : 'Invité';
+      var name = member.display_name ? String(member.display_name) : 'Guest';
       var isMe = Boolean(state.myParticipantId && member.participant === state.myParticipantId);
       var entry = presenceById[member.participant];
       var online = entry ? Boolean(entry.online) : Boolean(member.is_host);
@@ -2196,8 +2196,8 @@
       avatar.style.backgroundImage = avatarGradient(name);
       var dot = document.createElement('span');
       dot.className = 'presence-dot';
-      dot.setAttribute('aria-label', online ? 'En ligne' : 'Hors ligne');
-      dot.title = online ? 'En ligne' : 'Hors ligne';
+      dot.setAttribute('aria-label', online ? 'Online' : 'Offline');
+      dot.title = online ? 'Online' : 'Offline';
       avatarWrap.appendChild(avatar);
       avatarWrap.appendChild(dot);
 
@@ -2215,12 +2215,12 @@
       if (member.is_host) {
         var host = document.createElement('span');
         host.className = 'host-badge';
-        host.textContent = 'Hôte';
+        host.textContent = 'Host';
         row.appendChild(host);
       }
       el.membersList.appendChild(row);
     });
-    el.roomOnlineCount.textContent = onlineCount + ' en ligne';
+    el.roomOnlineCount.textContent = onlineCount + ' online';
   }
 
   /* ---------- Search ---------- */
@@ -2350,12 +2350,12 @@
     if (!state.currentQuery || state.resultsCount === 0) return;
     var visible = visibleSearchCount();
     var hiddenCount = state.resultsCount - visible;
-    var message = visible + (visible === 1 ? ' résultat' : ' résultats');
+    var message = visible + (visible === 1 ? ' result' : ' results');
     if (hiddenCount > 0) {
-      message += ' · ' + hiddenCount + (hiddenCount === 1 ? ' masqué' : ' masqués');
+      message += ' · ' + hiddenCount + (hiddenCount === 1 ? ' hidden' : ' hidden');
     }
     if (state.nextCursor) {
-      message += ' · scroll pour plus';
+      message += ' · scroll for more';
     }
     setSearchStatus(message, false);
   }
@@ -2435,7 +2435,7 @@
       queueButton.type = 'button';
       queueButton.className = 'queue-btn';
       queueButton.textContent = 'Queue';
-      queueButton.setAttribute('aria-label', 'Ajouter ' + title + ' à la file');
+      queueButton.setAttribute('aria-label', 'Add ' + title + ' to the queue');
       queueButton.addEventListener('click', function () {
         queueResult(title, sourceId, provider, queueButton);
       });
@@ -2452,7 +2452,7 @@
 
   function updateSearchSentinel() {
     el.searchSentinel.hidden = !state.nextCursor || state.resultsCount === 0;
-    el.searchSentinel.textContent = state.searchMoreBusy ? 'Chargement…' : 'Charger plus';
+    el.searchSentinel.textContent = state.searchMoreBusy ? 'Loading…' : 'Load more';
   }
 
   async function loadSearchPage(query, cursor, append) {
@@ -2464,7 +2464,7 @@
     });
     if (!state.sessionReady) return false;
     if (response.status === 401) {
-      stopSession('Ta session est terminée. Scanne à nouveau le QR code pour rejoindre.');
+      stopSession('Your session has ended. Scan the QR code again to rejoin.');
       return false;
     }
     var data = null;
@@ -2477,7 +2477,7 @@
       if (!append) {
         var message = data && typeof data.error === 'string' && data.error
           ? data.error
-          : 'La recherche a échoué. Réessaie dans un instant.';
+          : 'Search failed. Try again in a moment.';
         setSearchStatus(message, true);
       }
       return false;
@@ -2490,7 +2490,7 @@
       updateSearchSummary();
     } else if (!append) {
       state.nextCursor = null;
-      setSearchStatus('Aucun résultat pour « ' + query + ' ». Essaie autre chose.', false);
+      setSearchStatus('No results for \"' + query + '\". Try something else.', false);
     }
     updateSearchSentinel();
     return shown > 0;
@@ -2524,13 +2524,13 @@
 
   function queueResult(title, sourceId, provider, button) {
     if (!state.isMember) {
-      showError("Tu pourras ajouter des morceaux dès que le host t'aura approuvé.");
+      showError("You can queue tracks once the host approves you.");
       return;
     }
     if (sendMessage({ type: 'submit_proposal', title: title, source_id: sourceId, provider: provider })) {
       button.disabled = true;
       button.classList.add('is-queued');
-      button.textContent = 'Ajouté';
+      button.textContent = 'Added';
       var resetButton = function () {
         button.disabled = false;
         button.classList.remove('is-queued');
@@ -2551,11 +2551,11 @@
     }
     var query = el.searchQuery.value.trim();
     if (!query) {
-      showError("Tape d'abord ce que tu veux écouter.");
+      showError("Type what you want to hear first.");
       return;
     }
     if (query.length > 200) {
-      showError('La recherche doit contenir 200 caractères maximum.');
+      showError('Search terms must be 200 characters or fewer.');
       return;
     }
     state.searchBusy = true;
@@ -2564,20 +2564,20 @@
     clearSuggestions();
     el.searchButton.disabled = true;
     el.searchButton.classList.add('is-busy');
-    el.searchButton.textContent = 'Recherche…';
-    setSearchStatus('Recherche sur YouTube et SoundCloud…', false);
+    el.searchButton.textContent = 'Searching…';
+    setSearchStatus('Searching YouTube & SoundCloud…', false);
     clearSearchResults();
     try {
       await loadSearchPage(query, null, false);
     } catch (err) {
       if (state.sessionReady) {
-        setSearchStatus('Petit souci réseau pendant la recherche. Vérifie ta connexion et réessaie.', true);
+        setSearchStatus('Network hiccup while searching. Check your connection and try again.', true);
       }
     } finally {
       state.searchBusy = false;
       el.searchButton.disabled = false;
       el.searchButton.classList.remove('is-busy');
-      el.searchButton.textContent = 'Chercher';
+      el.searchButton.textContent = 'Search';
     }
   }
 
@@ -2599,7 +2599,7 @@
       if (state.pendingSkipPlaybackId) {
         clearSkipBusy();
         renderSkip();
-        showError("Pas de réponse pour le vote skip. Réessaie dans un instant.");
+        showError("No response for the skip vote. Try again in a moment.");
       }
     }, SKIP_TIMEOUT_MS);
   }
@@ -2646,7 +2646,7 @@
         state.myVote = null;
         clearSkipBusy();
         if (wasInSession) {
-          showBanner("Tu n'es plus sur la liste des invités. Demande à rejoindre à nouveau ci-dessous.", 'info');
+          showBanner("You are no longer on the guest list. Ask to join again below.", 'info');
         }
       }
     }
@@ -2691,8 +2691,8 @@
 
     if (isPending) {
       var pendingName = displayNameFor(pending, state.myParticipantId);
-      el.pendingText.textContent = (pendingName ? 'Tu as demandé à rejoindre en tant que ' + pendingName + '. ' : '') +
-        "Le host a été prévenu. Cet écran se met à jour dès qu'il t'aura approuvé.";
+      el.pendingText.textContent = (pendingName ? 'You asked to join as ' + pendingName + '. ' : '') +
+        "The host has been notified. This screen updates the moment you're approved.";
     }
 
     updateJoinForm();
@@ -2790,7 +2790,7 @@
       });
       if (!state.sessionReady) return;
       if (response.status === 401) {
-        stopSession('Ta session est terminée. Scanne à nouveau le QR code pour rejoindre.');
+        stopSession('Your session has ended. Scan the QR code again to rejoin.');
         return;
       }
       if (!response.ok) return;
@@ -2813,7 +2813,7 @@
       });
       if (!state.sessionReady) return;
       if (response.status === 401) {
-        stopSession('Ta session est terminée. Scanne à nouveau le QR code pour rejoindre.');
+        stopSession('Your session has ended. Scan the QR code again to rejoin.');
         return;
       }
       if (!response.ok) return;
@@ -2868,12 +2868,12 @@
         /* Ignore close errors. */
       }
     }
-    setConnection(false, 'Hors ligne');
+    setConnection(false, 'Offline');
     clearSearchResults();
     clearSuggestions();
     state.currentQuery = '';
     setSearchStatus('', false);
-    setSetup('Session terminée', message || 'Scanne à nouveau le QR code pour rejoindre.', true);
+    setSetup('Session ended', message || 'Scan the QR code again to rejoin.', true);
     setView('setup');
   }
 
@@ -2888,7 +2888,7 @@
       if (result.status === 'ok') {
         applySnapshot(result.data);
       } else if (result.status === 'unauthorized') {
-        stopSession('Ta session est terminée. Scanne à nouveau le QR code pour rejoindre.');
+        stopSession('Your session has ended. Scan the QR code again to rejoin.');
       }
     });
   }
@@ -2936,7 +2936,7 @@
     var text = String(message || '').trim();
     var lower = text.toLowerCase();
     if (!text) {
-      return 'Un petit souci est survenu. Réessaie.';
+      return 'Something went wrong. Try again.';
     }
     if (lower.indexOf('grace period') >= 0) {
       return text;
@@ -2945,31 +2945,31 @@
       return text;
     }
     if (lower.indexOf('already voted') >= 0) {
-      return 'Tu as déjà voté sur ce vote.';
+      return 'You already voted on this skip vote.';
     }
     if (lower.indexOf('already joined') >= 0) {
-      return 'Tu es déjà dans la fête.';
+      return 'You're already in the party.';
     }
     if (lower.indexOf('not joined') >= 0) {
-      return "Rejoins la fête d'abord, puis réessaie.";
+      return "Join the party first, then try again.";
     }
     if (lower.indexOf('pending approval') >= 0) {
-      return "Ton inscription attend encore l'accord du host.";
+      return "Your join request is still waiting for the host's approval.";
     }
     if (lower.indexOf('not an approved member') >= 0) {
-      return "Tu dois être approuvé par le host pour faire ça.";
+      return "You need the host's approval to do that.";
     }
     if (lower.indexOf('no track is currently playing') >= 0) {
-      return "Aucun morceau n'est en cours de lecture.";
+      return "Nothing is playing right now.";
     }
     if (lower.indexOf('guest list') >= 0 && lower.indexOf('closed') >= 0) {
-      return "La liste des invités est fermée pour le moment. Demande au host de l'ouvrir.";
+      return "The guest list is closed right now. Ask the host to open it.";
     }
     if (lower.indexOf('title is required') >= 0) {
-      return "Choisis d'abord une chanson.";
+      return "Pick a song first.";
     }
     if (lower.indexOf('characters') >= 0 || lower.indexOf('too long') >= 0) {
-      return "C'est un peu long. Essaie plus court.";
+      return "That one is a little too long. Try something shorter.";
     }
     return text;
   }
@@ -3031,7 +3031,7 @@
       } else if (message.type === 'ping') {
         var pingText = typeof message.message === 'string' && message.message.trim()
           ? message.message
-          : "👋 L'hôte te ping";
+          : "👋 The host pinged you";
         showBanner(pingText, 'info');
       }
     };
@@ -3055,14 +3055,14 @@
 
   function sendMessage(payload) {
     if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
-      showError("Pas encore connecté à la fête. Attends un instant et réessaie.");
+      showError("Not connected to the party yet. Wait a moment and try again.");
       return false;
     }
     try {
       state.ws.send(JSON.stringify(payload));
       return true;
     } catch (err) {
-      showError("Impossible d'envoyer ça à la fête. Réessaie dans un instant.");
+      showError("Couldn't send that to the party. Try again in a moment.");
       return false;
     }
   }
@@ -3084,9 +3084,9 @@
   }
 
   async function exchangeToken(token) {
-    setSetup('Vérification de ton invitation…', "Un instant pendant qu'on te connecte à la fête.", false);
+    setSetup('Checking your invite…', "One moment while we connect you to the party.", false);
     setView('setup');
-    setConnection(false, 'Connexion…');
+    setConnection(false, 'Connecting…');
     state.inviteToken = token;
     updateScreenLinks();
     try {
@@ -3098,11 +3098,11 @@
       });
       if (!response.ok) {
         if (response.status === 401) {
-          setConnection(false, 'Hors ligne');
-          setSetup('Invitation invalide ou expirée', "Scanne à nouveau le QR code du host pour obtenir un lien frais.", true);
+          setConnection(false, 'Offline');
+          setSetup('Invite invalid or expired', "Scan the host's QR code again to get a fresh invite link.", true);
         } else {
-          setConnection(false, 'Hors ligne');
-          setSetup("Impossible de démarrer ta session", 'Scanne à nouveau le QR code ou demande de l’aide au host.', true);
+          setConnection(false, 'Offline');
+          setSetup("Couldn't start your session", 'Scan the QR code again or ask the host for help.', true);
         }
         return;
       }
@@ -3117,13 +3117,13 @@
       }
       beginSession();
     } catch (err) {
-      setConnection(false, 'Hors ligne');
-      setSetup("Impossible de joindre la fête", "Vérifie que tu es sur le même Wi-Fi, puis recharge cette page.", true);
+      setConnection(false, 'Offline');
+      setSetup("Can't reach the party", "Check that you're on the same Wi-Fi, then reload this page.", true);
     }
   }
 
   async function start() {
-    setConnection(false, 'Connexion…');
+    setConnection(false, 'Connecting…');
     setView('setup');
     state.inviteHash = location.hash || '';
     var token = readTokenFromHash();
@@ -3139,8 +3139,8 @@
       return;
     }
     if (existing.status === 'error') {
-      setConnection(false, 'Hors ligne');
-      setSetup("Impossible de joindre la fête", 'Vérifie ta connexion Wi-Fi et recharge cette page.', true);
+      setConnection(false, 'Offline');
+      setSetup("Can't reach the party", 'Check your Wi-Fi connection and reload this page.', true);
       return;
     }
     // No valid session cookie: exchange the invite token from the fragment if there is one.
@@ -3148,8 +3148,8 @@
       await exchangeToken(token);
       return;
     }
-    setConnection(false, 'Hors ligne');
-    setSetup('Invitation requise', "Cette page a besoin d'un lien d'invitation. Scanne le QR code affiché par le host.", true);
+    setConnection(false, 'Offline');
+    setSetup('Invite needed', "This page needs an invite link. Scan the QR code shown by the host.", true);
   }
 
   function readTokenFromHash() {
@@ -3177,24 +3177,24 @@
 
   function requestSkip() {
     if (!state.isMember) {
-      showError("Tu pourras voter dès que le host t'aura approuvé.");
+      showError("You can vote once the host approves you.");
       return;
     }
     var playback = state.snapshot && state.snapshot.current_playback;
     if (!playback) {
-      showError("Aucun morceau n'est en cours de lecture.");
+      showError("Nothing is playing right now.");
       return;
     }
     if (state.skipBusy || state.pendingSkipPlaybackId) return;
     var myVote = currentLocalVote();
     if (myVote === 'yes') return;
     if (myVote === 'no') {
-      showError('Tu as déjà voté Garder sur ce morceau.');
+      showError('You already voted Keep on this track.');
       return;
     }
     var skip = currentSkipFor(playback);
     if (skip && !skip.open) {
-      showError('Le vote est déjà clôturé pour ce morceau.');
+      showError('The vote is already closed for this track.');
       return;
     }
     if (!sendMessage({ type: 'request_skip' })) return;
@@ -3209,7 +3209,7 @@
     var skip = currentSkipFor(playback);
     if (!playback || !skip || !skip.open) return;
     if (!state.isMember) {
-      showError('Seuls les membres approuvés peuvent voter.');
+      showError('Only approved members can vote.');
       return;
     }
     if (state.skipBusy || state.pendingSkipPlaybackId || currentLocalVote()) return;
@@ -3260,12 +3260,12 @@
       return;
     }
     if (state.joinClosed) {
-      showError("La liste des invités est fermée pour le moment. Demande au host de l'ouvrir.");
+      showError("The guest list is closed right now. Ask the host to open it.");
       return;
     }
     var name = el.displayName.value.trim();
     if (!name) {
-      showError("Entre un nom d'abord pour que tout le monde sache qui ajoute quoi.");
+      showError("Enter a name first so everyone knows who queued what.");
       el.displayName.focus();
       return;
     }

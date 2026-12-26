@@ -56,6 +56,6 @@ pub use soundcloud_anon::{
 pub use streaming::{GrowingFile, GrowingFileReader, GrowingFileWriter, WaitOutcome};
 pub use thumbnail::{
     MAX_THUMBNAIL_BYTES, download_thumbnail_to_file, thumbnail_content_type,
-    validate_thumbnail_url, youtube_thumbnail_url,
+    validate_thumbnail_url, youtube_thumbnail_url, youtube_thumbnail_urls,
 };
 pub use yt_dlp::{CommandOutput, CommandRunner, ProcessRunner, YtDlpProvider};
