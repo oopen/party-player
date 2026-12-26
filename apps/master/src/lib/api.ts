@@ -1,8 +1,12 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+
+// ---------------------------------------------------------------------------
+// Contract types (nested fields snake_case, mirrored from the Tauri backend)
+// ---------------------------------------------------------------------------
 
 export type JoinPolicy = 'open' | 'approval_required' | 'closed';
 export type VoteOutcome = 'open' | 'passed' | 'rejected' | 'expired';
-export type SkipVoteChoice = 'yes' | 'no';
 
 export interface PendingJoinView {
 	participant: string;
@@ -39,14 +43,6 @@ export interface PlaybackView {
 	source_id: string;
 }
 
-export interface PlaybackStatus {
-	playing: boolean;
-	paused: boolean;
-	path: string | null;
-	position_secs: number | null;
-	volume: number;
-}
-
 export interface SkipView {
 	playback_id: string;
 	outcome: VoteOutcome;
@@ -59,7 +55,7 @@ export interface SkipView {
 
 export interface AuditEntry {
 	sequence: number;
-	event: Record<string, unknown> & { type: string };
+	event: { type: string; [key: string]: unknown };
 }
 
 export interface PartySnapshot {
@@ -74,35 +70,13 @@ export interface PartySnapshot {
 	audit: AuditEntry[];
 }
 
-export interface ToolchainComponentStatus {
-	id: string;
-	active_version: string;
-	target: string;
-	dir: string;
-	previous_version: string | null;
-	binaries: string[];
-}
-
-export interface ToolchainStatus {
-	root: string;
-	updates_frozen: boolean;
-	components: ToolchainComponentStatus[];
-	error: string | null;
-}
-
-export interface AppInfo {
-	name: string;
-	version: string;
-	target: string;
-}
-
-export interface YouTubeSearchResult {
-	provider: string;
-	source_id: string;
-	title: string;
-	author: string | null;
-	duration_secs: number | null;
-	url: string | null;
+export interface PlaybackStatus {
+	playing: boolean;
+	paused: boolean;
+	path: string | null;
+	position_secs: number | null;
+	/** Output volume, normalized `0.0..=1.0`. */
+	volume: number;
 }
 
 export interface GuestServerInfo {
@@ -123,50 +97,115 @@ export interface TunnelStatus {
 	error: string | null;
 }
 
-export interface GuestServerStatus {
-	running: boolean;
+export interface RuntimeStatus {
+	active: boolean;
+	guest_running: boolean;
 	info: GuestServerInfo | null;
 	tunnel: TunnelStatus;
+	error: string | null;
 }
 
+export interface AppInfo {
+	name: string;
+	version: string;
+	target: string;
+}
+
+export interface PartyNotice {
+	level: 'info' | 'error';
+	message: string;
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
 export const getSnapshot = () => invoke<PartySnapshot>('get_snapshot');
-export const requestJoin = (displayName: string) =>
-	invoke<PartySnapshot>('request_join', { displayName });
+export const getPlaybackStatus = () => invoke<PlaybackStatus>('get_playback_status');
+export const getRuntimeStatus = () => invoke<RuntimeStatus>('get_runtime_status');
+export const startParty = () => invoke<RuntimeStatus>('start_party');
+export const stopParty = () => invoke<RuntimeStatus>('stop_party');
+export const pausePlayback = () => invoke<PlaybackStatus>('pause_playback');
+export const resumePlayback = () => invoke<PlaybackStatus>('resume_playback');
+export const skipCurrent = () => invoke<PartySnapshot>('skip_current');
+export const setPlaybackVolume = (volume: number) =>
+	invoke<PlaybackStatus>('set_playback_volume', { volume });
+export const setJoinPolicy = (policy: JoinPolicy) =>
+	invoke<PartySnapshot>('set_join_policy', { policy });
+export const kickParticipant = (participant: string) =>
+	invoke<PartySnapshot>('kick_participant', { participant });
 export const approveJoin = (participant: string) =>
 	invoke<PartySnapshot>('approve_join', { participant });
 export const rejectJoin = (participant: string) =>
 	invoke<PartySnapshot>('reject_join', { participant });
-export const setJoinPolicy = (policy: JoinPolicy) =>
-	invoke<PartySnapshot>('set_join_policy', { policy });
-export const submitProposal = (participant: string, title: string) =>
-	invoke<PartySnapshot>('submit_proposal', { participant, title });
-export const queueYouTubeResult = (participant: string, sourceId: string, title: string) =>
-	invoke<PartySnapshot>('queue_youtube_result', { participant, sourceId, title });
-export const startNextRound = () => invoke<PartySnapshot>('start_next_round');
-export const nextTurn = () => invoke<PartySnapshot>('next_turn');
-export const openSkipMotion = (elapsedSecs: number) =>
-	invoke<PartySnapshot>('open_skip_motion', { elapsedSecs });
-export const castVote = (voter: string, choice: SkipVoteChoice) =>
-	invoke<PartySnapshot>('cast_vote', { voter, choice });
-export const hostSkipCurrent = () => invoke<PartySnapshot>('host_skip_current');
-export const getToolchainStatus = () => invoke<ToolchainStatus>('get_toolchain_status');
-export const getAppInfo = () => invoke<AppInfo>('get_app_info');
-export const searchYouTube = (query: string, limit = 8) =>
-	invoke<YouTubeSearchResult[]>('search_youtube', { query, limit });
-export const playCurrent = () => invoke<PlaybackStatus>('play_current');
-export const stopPlayback = (fadeOutSecs = 2) =>
-	invoke<PlaybackStatus>('stop_playback', { fadeOutSecs });
-export const getPlaybackStatus = () => invoke<PlaybackStatus>('get_playback_status');
 export const openKioskWindow = () => invoke<void>('open_kiosk_window');
-export const getGuestServerStatus = () => invoke<GuestServerStatus>('get_guest_server_status');
-export const startGuestServer = () => invoke<GuestServerStatus>('start_guest_server');
-export const stopGuestServer = () => invoke<GuestServerStatus>('stop_guest_server');
-export const startTunnel = () => invoke<GuestServerStatus>('start_tunnel');
-export const stopTunnel = () => invoke<GuestServerStatus>('stop_tunnel');
+export const getAppInfo = () => invoke<AppInfo>('get_app_info');
 
-export function formatDuration(seconds: number | null): string {
-	if (seconds == null) return '—';
-	const total = Math.max(0, Math.round(seconds));
+// ---------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------
+
+export const PARTY_EVENT = {
+	state: 'party://state',
+	playback: 'party://playback',
+	runtime: 'party://runtime',
+	notice: 'party://notice'
+} as const;
+
+export function onPartyState(handler: (snapshot: PartySnapshot) => void): Promise<UnlistenFn> {
+	return listen<PartySnapshot>(PARTY_EVENT.state, (event) => handler(event.payload));
+}
+
+export function onPartyPlayback(handler: (status: PlaybackStatus) => void): Promise<UnlistenFn> {
+	return listen<PlaybackStatus>(PARTY_EVENT.playback, (event) => handler(event.payload));
+}
+
+export function onPartyRuntime(handler: (runtime: RuntimeStatus) => void): Promise<UnlistenFn> {
+	return listen<RuntimeStatus>(PARTY_EVENT.runtime, (event) => handler(event.payload));
+}
+
+export function onPartyNotice(handler: (notice: PartyNotice) => void): Promise<UnlistenFn> {
+	return listen<PartyNotice>(PARTY_EVENT.notice, (event) => handler(event.payload));
+}
+
+export interface PartyEventHandlers {
+	onState?: (snapshot: PartySnapshot) => void;
+	onPlayback?: (status: PlaybackStatus) => void;
+	onRuntime?: (runtime: RuntimeStatus) => void;
+	onNotice?: (notice: PartyNotice) => void;
+}
+
+/**
+ * Subscribes to every requested `party://` event and resolves with a cleanup
+ * function that unlistens all of them. Rejects if any subscription fails.
+ */
+export async function subscribePartyEvents(handlers: PartyEventHandlers): Promise<() => void> {
+	const unlisteners = await Promise.all([
+		handlers.onState ? onPartyState(handlers.onState) : Promise.resolve(null),
+		handlers.onPlayback ? onPartyPlayback(handlers.onPlayback) : Promise.resolve(null),
+		handlers.onRuntime ? onPartyRuntime(handlers.onRuntime) : Promise.resolve(null),
+		handlers.onNotice ? onPartyNotice(handlers.onNotice) : Promise.resolve(null)
+	]);
+	const active = unlisteners.filter((unlisten): unlisten is UnlistenFn => unlisten !== null);
+	return () => {
+		for (const unlisten of active) {
+			try {
+				unlisten();
+			} catch {
+				// Listener already released.
+			}
+		}
+	};
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/** Formats seconds as `m:ss` or `h:mm:ss`; returns an em dash when unknown. */
+export function formatDuration(seconds: number | null | undefined): string {
+	if (seconds == null || !Number.isFinite(seconds)) return '—';
+	const total = Math.max(0, Math.floor(seconds));
 	const hours = Math.floor(total / 3600);
 	const minutes = Math.floor((total % 3600) / 60);
 	const secs = total % 60;
@@ -175,39 +214,90 @@ export function formatDuration(seconds: number | null): string {
 		: `${minutes}:${String(secs).padStart(2, '0')}`;
 }
 
+/** Extracts a human-readable message from an unknown thrown value. */
 export function errorMessage(error: unknown): string {
-	if (typeof error === 'string') return error;
-	if (error instanceof Error) return error.message;
-	try {
-		return JSON.stringify(error);
-	} catch {
-		return String(error);
+	if (typeof error === 'string') return error.trim() || 'Something went wrong.';
+	if (error instanceof Error) return error.message.trim() || 'Something went wrong.';
+	if (error && typeof error === 'object' && 'message' in error) {
+		const message = (error as { message?: unknown }).message;
+		if (typeof message === 'string' && message.trim()) return message.trim();
 	}
+	try {
+		const text = JSON.stringify(error);
+		if (text && text !== '{}' && text !== 'null') return text;
+	} catch {
+		// Fall through to String().
+	}
+	return 'Something went wrong.';
 }
 
+/**
+ * Builds the public invite URL for the active tunnel by combining the tunnel
+ * origin with the `/join` path and the invite token fragment.
+ */
+export function publicInviteUrl(
+	info: GuestServerInfo | null | undefined,
+	tunnel: TunnelStatus | null | undefined
+): string | null {
+	if (!info || !tunnel || !tunnel.active || !tunnel.public_url) return null;
+	const base = tunnel.public_url.replace(/\/+$/, '');
+	const hashIndex = info.invite_url.indexOf('#');
+	const fragment = hashIndex >= 0 ? info.invite_url.slice(hashIndex) : '';
+	return `${base}/join${fragment}`;
+}
+
+function text(value: unknown, fallback = ''): string {
+	if (typeof value === 'string' && value.trim()) return value.trim();
+	if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+	return fallback;
+}
+
+function humanize(value: string): string {
+	return value
+		.replaceAll('_', ' ')
+		.replaceAll('-', ' ')
+		.replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+/** Turns an audit event into a short, readable line for the diagnostics list. */
 export function auditSummary(event: AuditEntry['event']): string {
-	switch (event.type) {
+	const type = typeof event?.type === 'string' ? event.type : '';
+	switch (type) {
 		case 'join_requested':
-			return `Join requested by ${String(event.participant)}`;
+			return `Join requested by ${text(event.participant, 'a guest')}`;
 		case 'join_admitted':
-			return `Join admitted: ${String(event.participant)}`;
+			return `Guest admitted: ${text(event.participant, 'guest')}`;
 		case 'join_rejected':
-			return `Join rejected: ${String(event.participant)}`;
+			return `Join request declined: ${text(event.participant, 'guest')}`;
 		case 'proposal_submitted':
-			return `Proposal ${String(event.proposal)} submitted by ${String(event.participant)}`;
+			return `Track added to the queue by ${text(event.participant, 'a guest')}`;
 		case 'vote_opened':
-			return `Skip vote opened (${String(event.eligible_voters)} eligible)`;
-		case 'vote_cast':
-			return `Vote ${String(event.choice)} by ${String(event.voter)}`;
-		case 'vote_resolved':
-			return `Skip vote ${String(event.outcome)}`;
-		case 'motion_expired':
-			return 'Skip motion expired';
-		case 'host_override': {
-			const action = event.action as { type?: string } | undefined;
-			return `Host override: ${action?.type ?? 'action'}`;
+			return `Skip vote opened · ${text(event.eligible_voters, '?')} eligible`;
+		case 'vote_cast': {
+			const choice = text(event.choice, 'vote').toLowerCase();
+			return `Skip vote ballot cast: ${choice === 'yes' ? 'Yes' : choice === 'no' ? 'No' : humanize(choice)}`;
 		}
+		case 'vote_resolved': {
+			const outcome = text(event.outcome, 'resolved').toLowerCase();
+			return `Skip vote ${outcome}`;
+		}
+		case 'motion_expired':
+			return 'Skip vote expired';
+		case 'host_override': {
+			const action = event.action as { type?: unknown } | undefined;
+			const kind = text(action?.type, 'action');
+			if (kind === 'skip_current' || kind === 'host_skip') return 'Host skipped the current track';
+			return `Host action: ${humanize(kind)}`;
+		}
+		case 'party_started':
+			return 'Party started';
+		case 'party_stopped':
+			return 'Party stopped';
+		case 'participant_kicked':
+			return `Guest removed: ${text(event.participant, 'guest')}`;
+		case 'join_policy_changed':
+			return `Join policy set to ${humanize(text(event.policy, 'updated'))}`;
 		default:
-			return event.type.replaceAll('_', ' ');
+			return type ? humanize(type) : 'Event';
 	}
 }
