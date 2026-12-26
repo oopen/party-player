@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use party_audio::{AudioPlayer, PlaybackStatus, StreamingInput};
-use party_core::{JoinPolicy, ParticipantId, PlaybackId, SkipVoteChoice, VoteOutcome};
+use party_core::{
+    JoinPolicy, ParticipantId, PlaybackId, ProposalId, SkipVoteChoice, VoteOutcome,
+};
 use party_media::{
     DownloadProgress, GrowingFile, InnertubeDownloadJob, InnertubeProvider, MAX_AUDIO_BYTES,
     MAX_THUMBNAIL_BYTES, MediaError, SearchRequest, SoundCloudAnonDownload, SoundCloudAnonProvider,
@@ -61,8 +63,13 @@ struct AppState {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 struct WaveformState {
     playback_id: Option<String>,
+    path: Option<String>,
     peaks: Vec<f32>,
     ready: bool,
+    duration_secs: Option<f64>,
+    /// `loading`, `ready` or `unavailable` (empty before any track starts).
+    status: String,
+    error: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -116,6 +123,24 @@ struct PlaybackStatusDto {
     prepare_progress: Option<f64>,
     prepare_bytes: u64,
     xruns: u64,
+    seekable: bool,
+}
+
+fn waveform_duration_for_path(state: &AppState, path: Option<&str>) -> Option<f64> {
+    let path = path?;
+    let waveform = state.waveform.lock().ok()?;
+    // Keep the decoded duration fallback even when peaks are unavailable (for example a silent
+    // or partially undecodable stream): the measured duration is independent of peak rendering.
+    if waveform.status != "loading"
+        && waveform.path.as_deref() == Some(path)
+        && waveform
+            .duration_secs
+            .is_some_and(|duration| duration.is_finite() && duration > 0.0)
+    {
+        waveform.duration_secs
+    } else {
+        None
+    }
 }
 
 fn playback_status(state: &AppState) -> PlaybackStatusDto {
@@ -125,17 +150,19 @@ fn playback_status(state: &AppState) -> PlaybackStatusDto {
         .lock()
         .map(|guard| guard.clone())
         .unwrap_or_default();
+    let waveform_duration = waveform_duration_for_path(state, status.path.as_deref());
     PlaybackStatusDto {
         playing: status.playing,
         paused: status.paused,
         path: status.path,
         position_secs: status.position_secs,
-        duration_secs: status.duration_secs,
+        duration_secs: status.duration_secs.or(waveform_duration),
         volume: status.volume,
         preparing: loading.playback_id.is_some(),
         prepare_progress: loading.progress,
         prepare_bytes: loading.bytes,
         xruns: status.xruns,
+        seekable: status.seekable,
     }
 }
 
@@ -178,6 +205,24 @@ struct WaveformDto {
     playback_id: Option<String>,
     peaks: Vec<f32>,
     ready: bool,
+    duration_secs: Option<f64>,
+    status: String,
+    error: Option<String>,
+}
+
+fn waveform_dto(waveform: &WaveformState) -> WaveformDto {
+    WaveformDto {
+        playback_id: waveform.playback_id.clone(),
+        peaks: waveform.peaks.clone(),
+        ready: waveform.ready,
+        duration_secs: waveform.duration_secs,
+        status: if waveform.status.is_empty() {
+            "idle".to_owned()
+        } else {
+            waveform.status.clone()
+        },
+        error: waveform.error.clone(),
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -266,6 +311,10 @@ impl AppState {
                 waveform.ready
                     && waveform.playback_id.is_some()
                     && waveform.playback_id == current_id
+                    && waveform
+                        .peaks
+                        .iter()
+                        .any(|peak| peak.is_finite() && *peak > 0.0)
             })
             .map(|waveform| waveform.peaks.clone())
             .unwrap_or_default();
@@ -818,43 +867,96 @@ fn cleanup_on_exit(state: &AppState) {
 
 const MAX_AUDIO_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+const WAVEFORM_SIDECAR_VERSION: u32 = 3;
+const WAVEFORM_BINS: usize = 128;
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct WaveformSidecar {
+    version: u32,
+    file_size: u64,
+    duration_secs: f64,
+    peaks: Vec<f32>,
+}
+
 fn waveform_sidecar_path(audio_path: &std::path::Path) -> PathBuf {
     let mut name = audio_path.as_os_str().to_os_string();
-    name.push(".waveform.v2");
+    name.push(".waveform.v3");
     PathBuf::from(name)
 }
 
-fn legacy_waveform_sidecar_path(audio_path: &std::path::Path) -> PathBuf {
-    let mut name = audio_path.as_os_str().to_os_string();
-    name.push(".waveform");
-    PathBuf::from(name)
+fn legacy_waveform_sidecar_paths(audio_path: &std::path::Path) -> [PathBuf; 2] {
+    let mut v2 = audio_path.as_os_str().to_os_string();
+    v2.push(".waveform.v2");
+    let mut legacy = audio_path.as_os_str().to_os_string();
+    legacy.push(".waveform");
+    [PathBuf::from(v2), PathBuf::from(legacy)]
+}
+
+fn valid_waveform_peaks(peaks: &[f32]) -> bool {
+    (16..=512).contains(&peaks.len())
+        && peaks.iter().all(|peak| peak.is_finite())
+        && peaks.iter().any(|peak| *peak > 0.0)
 }
 
 fn load_or_compute_waveform(
     audio_path: &std::path::Path,
     duration_hint_secs: Option<f64>,
-) -> Result<Vec<f32>, String> {
+) -> Result<party_audio::WaveformAnalysis, String> {
     let sidecar = waveform_sidecar_path(audio_path);
+    let file_size = fs::metadata(audio_path)
+        .map_err(|error| format!("waveform metadata failed: {error}"))?
+        .len();
     if let Ok(text) = fs::read_to_string(&sidecar)
-        && let Ok(peaks) = serde_json::from_str::<Vec<f32>>(&text)
-        && (16..=512).contains(&peaks.len())
+        && let Ok(metadata) = serde_json::from_str::<WaveformSidecar>(&text)
+        && metadata.version == WAVEFORM_SIDECAR_VERSION
+        && metadata.file_size == file_size
+        && metadata.duration_secs.is_finite()
+        && metadata.duration_secs > 0.0
+        && valid_waveform_peaks(&metadata.peaks)
     {
-        return Ok(peaks);
+        return Ok(party_audio::WaveformAnalysis {
+            peaks: metadata.peaks,
+            duration_secs: metadata.duration_secs,
+        });
     }
-    let peaks = party_audio::compute_waveform_with_duration(audio_path, 128, duration_hint_secs)
-        .map_err(|error| error.to_string())?;
-    if let Ok(text) = serde_json::to_string(&peaks) {
-        let _ = fs::write(&sidecar, text);
+    if sidecar.exists() {
+        let _ = fs::remove_file(&sidecar);
     }
-    Ok(peaks)
+    let analysis =
+        party_audio::analyze_waveform_with_duration(audio_path, WAVEFORM_BINS, duration_hint_secs)
+            .map_err(|error| error.to_string())?;
+    if analysis.duration_secs.is_finite()
+        && analysis.duration_secs > 0.0
+        && valid_waveform_peaks(&analysis.peaks)
+    {
+        let metadata = WaveformSidecar {
+            version: WAVEFORM_SIDECAR_VERSION,
+            file_size,
+            duration_secs: analysis.duration_secs,
+            peaks: analysis.peaks.clone(),
+        };
+        if let Ok(text) = serde_json::to_string(&metadata) {
+            let _ = fs::write(&sidecar, text);
+        }
+        for legacy in legacy_waveform_sidecar_paths(audio_path) {
+            if legacy.exists() {
+                let _ = fs::remove_file(legacy);
+            }
+        }
+    }
+    Ok(analysis)
 }
 
 fn reset_waveform(state: &AppState, playback_id: &str) {
     if let Ok(mut waveform) = state.waveform.lock() {
         *waveform = WaveformState {
             playback_id: Some(playback_id.to_owned()),
+            path: None,
             peaks: Vec::new(),
             ready: false,
+            duration_secs: None,
+            status: "loading".to_owned(),
+            error: None,
         };
     }
 }
@@ -895,7 +997,9 @@ fn prune_audio_cache(cache_dir: &std::path::Path, max_bytes: u64) {
                 let _ = fs::remove_file(cache_dir.join(format!("{stem}.duration")));
             }
             let _ = fs::remove_file(waveform_sidecar_path(&path));
-            let _ = fs::remove_file(legacy_waveform_sidecar_path(&path));
+            for legacy in legacy_waveform_sidecar_paths(&path) {
+                let _ = fs::remove_file(legacy);
+            }
         }
     }
 }
@@ -1349,26 +1453,103 @@ fn spawn_waveform_task(
     if !playback_is_current(state, playback_id) {
         return;
     }
+    if let Ok(mut waveform) = state.waveform.lock()
+        && waveform.playback_id.as_deref() == Some(playback_id)
+    {
+        waveform.path = Some(path.display().to_string());
+        waveform.status = "loading".to_owned();
+        waveform.error = None;
+        waveform.ready = false;
+        waveform.duration_secs = None;
+    }
+    if state.app.get().is_some() {
+        let dto = state
+            .waveform
+            .lock()
+            .map(|guard| waveform_dto(&guard))
+            .unwrap_or(WaveformDto {
+                playback_id: Some(playback_id.to_owned()),
+                peaks: Vec::new(),
+                ready: false,
+                duration_secs: None,
+                status: "loading".to_owned(),
+                error: None,
+            });
+        state.emit_event("party://waveform", &dto);
+    }
     let waveform_state = state.clone();
     let waveform_path = path.to_path_buf();
+    let waveform_status_path = waveform_path.clone();
     let waveform_playback_id = playback_id.to_owned();
     tauri::async_runtime::spawn(async move {
         let computed = tauri::async_runtime::spawn_blocking(move || {
             load_or_compute_waveform(&waveform_path, duration_hint_secs)
         })
         .await;
-        let updated = if let Ok(Ok(peaks)) = computed
-            && let Ok(mut waveform) = waveform_state.waveform.lock()
-            && waveform.playback_id.as_deref() == Some(waveform_playback_id.as_str())
-        {
-            waveform.peaks = peaks;
-            waveform.ready = true;
-            true
-        } else {
-            false
-        };
-        if updated {
-            waveform_state.publish_guest_playback(&playback_status(&waveform_state));
+        let mut emitted_dto: Option<WaveformDto> = None;
+        match computed {
+            Ok(Ok(analysis)) => {
+                let duration = (analysis.duration_secs.is_finite() && analysis.duration_secs > 0.0)
+                    .then_some(analysis.duration_secs);
+                let peaks_ready = valid_waveform_peaks(&analysis.peaks);
+                if let Ok(mut waveform) = waveform_state.waveform.lock()
+                    && waveform.playback_id.as_deref() == Some(waveform_playback_id.as_str())
+                {
+                    waveform.peaks = analysis.peaks;
+                    waveform.duration_secs = duration;
+                    waveform.ready = peaks_ready;
+                    waveform.status = if peaks_ready { "ready" } else { "unavailable" }.to_owned();
+                    waveform.error = if peaks_ready {
+                        None
+                    } else {
+                        Some("decoded waveform is empty".to_owned())
+                    };
+                    emitted_dto = Some(waveform_dto(&waveform));
+                }
+                if let Some(duration) = duration {
+                    waveform_state
+                        .audio
+                        .set_duration_hint_if_missing(&waveform_status_path, duration);
+                }
+            }
+            Ok(Err(error)) => {
+                eprintln!(
+                    "waveform analysis failed for playback {waveform_playback_id}: {error}"
+                );
+                if let Ok(mut waveform) = waveform_state.waveform.lock()
+                    && waveform.playback_id.as_deref() == Some(waveform_playback_id.as_str())
+                {
+                    waveform.peaks.clear();
+                    waveform.ready = false;
+                    waveform.duration_secs = None;
+                    waveform.status = "unavailable".to_owned();
+                    waveform.error = Some(error);
+                    emitted_dto = Some(waveform_dto(&waveform));
+                }
+            }
+            Err(error) => {
+                let message = format!("waveform task failed: {error}");
+                eprintln!(
+                    "waveform analysis failed for playback {waveform_playback_id}: {message}"
+                );
+                if let Ok(mut waveform) = waveform_state.waveform.lock()
+                    && waveform.playback_id.as_deref() == Some(waveform_playback_id.as_str())
+                {
+                    waveform.peaks.clear();
+                    waveform.ready = false;
+                    waveform.duration_secs = None;
+                    waveform.status = "unavailable".to_owned();
+                    waveform.error = Some(message);
+                    emitted_dto = Some(waveform_dto(&waveform));
+                }
+            }
+        }
+        if let Some(dto) = emitted_dto {
+            waveform_state.emit_event("party://waveform", &dto);
+            let status = playback_status(&waveform_state);
+            waveform_state.publish_guest_playback(&status);
+            // Let the Master refresh duration/seekable fallback immediately as well.
+            waveform_state.emit_event("party://playback", &status);
         }
     });
 }
@@ -2034,16 +2215,18 @@ async fn seek_playback(
 
 #[tauri::command]
 fn get_current_waveform(state: State<'_, AppState>) -> WaveformDto {
-    let waveform = state
+    state
         .waveform
         .lock()
-        .map(|guard| guard.clone())
-        .unwrap_or_default();
-    WaveformDto {
-        playback_id: waveform.playback_id,
-        peaks: waveform.peaks,
-        ready: waveform.ready,
-    }
+        .map(|guard| waveform_dto(&guard))
+        .unwrap_or(WaveformDto {
+            playback_id: None,
+            peaks: Vec::new(),
+            ready: false,
+            duration_secs: None,
+            status: "idle".to_owned(),
+            error: None,
+        })
 }
 
 #[tauri::command]
@@ -2065,6 +2248,17 @@ fn host_add_track(
     let host = state.host_participant.clone();
     with_party(&state, |party| {
         party.submit_external_proposal(&host, title, provider, source_id)?;
+        Ok(())
+    })
+}
+
+#[tauri::command]
+fn remove_pending_proposal(
+    state: State<'_, AppState>,
+    proposal_id: String,
+) -> Result<PartySnapshot, String> {
+    with_party(&state, |party| {
+        party.remove_pending_proposal(&ProposalId::new(proposal_id))?;
         Ok(())
     })
 }
@@ -2323,6 +2517,7 @@ pub fn run() {
             get_current_waveform,
             open_skip_vote,
             host_add_track,
+            remove_pending_proposal,
             search_music_page,
             search_music_suggestions,
             make_qr_svg,
@@ -2351,4 +2546,84 @@ pub fn run() {
             cleanup_on_exit(state.inner());
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "party-player-master-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+        dir
+    }
+
+    #[test]
+    fn waveform_peak_validation_rejects_empty_zero_and_invalid_values() {
+        assert!(!valid_waveform_peaks(&[]));
+        assert!(!valid_waveform_peaks(&vec![0.0; 128]));
+        assert!(!valid_waveform_peaks(&[0.5; 8]));
+        assert!(!valid_waveform_peaks(&vec![f32::NAN; 128]));
+        assert!(valid_waveform_peaks(&vec![0.5; 128]));
+    }
+
+    #[test]
+    fn waveform_sidecar_v3_is_written_validated_and_regenerated() {
+        let dir = temp_dir("sidecar");
+        let audio = dir.join("tone.webm");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../crates/party-audio/tests/fixtures/opus_stereo_tone.webm");
+        fs::copy(&fixture, &audio).expect("copy fixture");
+
+        let first = load_or_compute_waveform(&audio, None).expect("compute waveform");
+        assert_eq!(first.peaks.len(), WAVEFORM_BINS);
+        assert!(first.duration_secs > 0.0);
+        assert!(valid_waveform_peaks(&first.peaks));
+
+        let sidecar = waveform_sidecar_path(&audio);
+        let metadata: WaveformSidecar =
+            serde_json::from_str(&fs::read_to_string(&sidecar).expect("read sidecar"))
+                .expect("parse sidecar");
+        assert_eq!(metadata.version, WAVEFORM_SIDECAR_VERSION);
+        assert_eq!(
+            metadata.file_size,
+            fs::metadata(&audio).expect("audio metadata").len()
+        );
+        assert_eq!(metadata.peaks, first.peaks);
+
+        // Stale metadata (wrong file size) is rejected and the cache is regenerated.
+        let stale = WaveformSidecar {
+            version: WAVEFORM_SIDECAR_VERSION,
+            file_size: metadata.file_size.saturating_add(1),
+            duration_secs: 1.0,
+            peaks: vec![0.5; WAVEFORM_BINS],
+        };
+        fs::write(&sidecar, serde_json::to_string(&stale).expect("serialize stale")).expect("write");
+        let second = load_or_compute_waveform(&audio, None).expect("recompute stale waveform");
+        assert_eq!(second.peaks, first.peaks);
+        assert_ne!(second.peaks, stale.peaks);
+        let refreshed: WaveformSidecar =
+            serde_json::from_str(&fs::read_to_string(&sidecar).expect("read refreshed sidecar"))
+                .expect("parse refreshed sidecar");
+        assert_eq!(refreshed.version, WAVEFORM_SIDECAR_VERSION);
+        assert_eq!(refreshed.file_size, metadata.file_size);
+
+        // All-zero/empty caches are rejected as well.
+        let zeroed = WaveformSidecar {
+            version: WAVEFORM_SIDECAR_VERSION,
+            file_size: metadata.file_size,
+            duration_secs: metadata.duration_secs,
+            peaks: vec![0.0; WAVEFORM_BINS],
+        };
+        fs::write(&sidecar, serde_json::to_string(&zeroed).expect("serialize zeroed")).expect("write");
+        let third = load_or_compute_waveform(&audio, None).expect("recompute zeroed waveform");
+        assert_eq!(third.peaks, first.peaks);
+        assert!(valid_waveform_peaks(&third.peaks));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

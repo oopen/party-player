@@ -40,8 +40,12 @@ podman exec "$CONTAINER" bash -lc '
   set -euo pipefail
   export PATH=/root/.cargo/bin:$PATH
   cd /workspace
-  if [ ! -d node_modules ] || [ ! -d apps/master/node_modules ]; then
+  # Host and container pnpm use different stores; recreate node_modules whenever this build
+  # tree was touched outside the container (marker missing) to avoid broken optional bindings.
+  if [ ! -f node_modules/.party-builder-ready ] || [ ! -d apps/master/node_modules ]; then
+    rm -rf node_modules apps/master/node_modules
     pnpm install --frozen-lockfile
+    touch node_modules/.party-builder-ready
   fi
   cd /workspace/apps/master
   pnpm tauri build

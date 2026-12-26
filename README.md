@@ -25,8 +25,9 @@ and presence across desktop, kiosk, TV and guest clients.
 >   OAuth 2.1 + PKCE provider remains available for hosts with approved developer credentials.
 > - **Dynamic fair queue:** guests (and the Host as a normal participant with moderation
 >   powers) are ranked by completed tracks played, then least-recently played; only normal
->   track completion increments the played count (skips and failures do not). The queue
->   re-ranks on every add/remove/completion.
+>   track completion increments the played count (skips and failures do not). Pending additions
+>   are unlimited by default and the queue re-ranks on every add/remove/completion. Master
+>   moderation can remove any queued track from Up next.
 > - **Prefetch & progressive playback:** the next ranked track is prefetched while the current
 >   one plays, and playback can start from a growing download file before the download
 >   completes when the container supports streaming (Opus/WebM, fragmented MP4/AAC, MP3),
@@ -35,41 +36,77 @@ and presence across desktop, kiosk, TV and guest clients.
 > - **Audio reliability:** one persistent `MixerDeviceSink`, producer-thread buffered PCM
 >   decoding with prebuffering, larger output buffer and XRUN diagnostics; no decode work on
 >   the audio callback. 1.5 s fade-in, tail fade-out 2.0 s, pause/resume, volume, real
->   progress, seek, waveform peaks and duration reporting.
+>   progress, duration reporting, and non-blocking waveform seek: preparation happens outside
+>   the active mutex with a generation token, incomplete streaming tracks report
+>   `seekable=false` until the complete file is relinked, and the UI disables seek with a
+>   tooltip during download.
+> - **Waveform:** SoundCloud-style mirrored bars with higher-contrast unplayed bars, explicit
+>   loading/ready/unavailable states, linear seek fallback, and v3 metadata sidecars
+>   (`version`, `file_size`, `duration_secs`, `peaks`) validated and regenerated when stale.
+>   Waveform analysis returns the decoded duration and feeds it back as a fallback when the
+>   container has no duration (long live WebM sessions, fragmented MP4/AAC), pushing
+>   `party://waveform` updates to Master/kiosk and duration/peaks to guest/TV playback.
+>   `vendor/opus-decoder` carries a one-line local patch for an upstream 0.1.1 debug-build shift
+>   overflow in the CELT collapse mask that broke waveform analysis on long live Opus streams.
 > - **Guest client:** simplified 3-tab app (**Search / Queue / Room**) with a fixed
->   now-playing + Skip bar, full-page scrollable search with sticky input, suggestions, provider
->   filters, thumbnails and infinite scroll, skip vote details, and simplified members/presence
->   with a TV link. Instant join with instant search; no manual track entry.
+>   now-playing + Skip bar (thumbnail backdrop in the player sheet), full-page scrollable search
+>   with sticky input, suggestions, provider filters, thumbnails and infinite scroll, skip vote
+>   details, simplified members/presence with TV link, reconnect/offline banner, safe-area
+>   insets, remembered nickname, swipe-down sheet dismissal and optional haptics. Join actions
+>   are queued until the WebSocket opens; the server returns a direct `joined` acknowledgement
+>   with the authoritative participant id and role, and `/api/me` recovery removes any
+>   display-name matching. Instant join with instant search; no manual track entry.
 > - **TV/party screen:** public read-only `/screen` page with robust token/session handling
->   (`#token`, `#t=token`, reuses an existing guest session), now playing artwork, real progress,
->   join QR/URL, queue and compact presence. Accessible from the guest join first screen via
->   **Show TV screen**. No native Chromecast/DLNA (explicitly out of scope).
-> - **Host console / kiosk:** theme-grouped navigation (**Play, Search, Share, Room,
->   Settings**), always-visible top search input (no hidden modal), full-height desktop Up next
->   column, persistent mini-player, large now-playing artwork everywhere, and one SoundCloud-style
->   waveform seek/progress bar (the old duplicate progress bar/slider is removed). Share exposes
->   LAN + OpenTunnel screen links with QR/copy plus the kiosk window; Room consolidates pending
->   joins, join policy and moderation; kiosk window remains available for TVs.
+>   (`#token`, `#t=token`, reuses an existing guest session), artwork backdrop, real progress,
+>   waveform/linear fallback, join QR/URL, queue and compact presence, plus a fullscreen toggle
+>   and auto-hidden cursor. Accessible from the guest join first screen via **Show TV screen**.
+>   No native Chromecast/DLNA (explicitly out of scope).
+> - **Host console / kiosk:** four theme-grouped workspaces (**Search, Share, Room,
+>   Settings**) with Search as home. Search results are visible at the top while a sticky-bottom
+>   **Now Playing** dock stays pinned at the bottom of the center column: current artwork as
+>   dark-overlaid background (no blur), full-height artwork (~112 px), expanded-size waveform,
+>   times, Play/Pause, **Skip** (the Master voting buttons were removed), volume and expand.
+>   Expanding opens a full Now Playing modal (large artwork, large waveform, transport, Skip and
+>   volume). The right column has full-height **Up next / History** tabs: Up next shows queue
+>   duration/fairness and a host-only remove button per track; History keeps the current session
+>   playback log newest-first with a Replay button that re-adds a track to the queue using the
+>   cached audio when available. The left sidebar holds navigation plus a sticky-bottom **Invite**
+>   card with a large borderless QR code (no displayed URL), Share/Copy link and Public/LAN
+>   toggle. Share keeps runtime Start/Restart/Stop (with confirmations), network status, LAN +
+>   OpenTunnel TV screen links with QR/copy and the kiosk window; Room consolidates pending
+>   joins, join policy and moderation. UX quick wins: keyboard shortcuts (`Space`, `S`,
+>   `Ctrl/Cmd+K`, `/`, `Esc`, `M`), aria-live announcements, local search history, add/dedupe
+>   feedback, queue duration/fairness tooltip and unified loading/empty/error states. Kiosk/TV
+>   have fullscreen and auto-hidden cursor.
 > - **Skip voting:** a guest Skip click is an automatic **Yes** vote (opens/joins the motion) and
 >   Keep is **No**; absence counts as keep. Passing requires a strict majority of eligible voters
 >   (`yes > eligible/2`). Each member gets one final vote per track and there is one motion per
->   track; the host override is retained and the host can vote Yes/Keep in Master. A passed skip
->   cancels any active download without incrementing `played_count`; the grace window is preserved.
+>   track; the host override (Skip) is retained in Master, which no longer shows a separate Vote
+>   button. A passed skip cancels any active download without incrementing `played_count`; the
+>   grace window is preserved.
 > - **Presence & Room:** real online presence via guest HTTP/WS heartbeat, host pinned, a Ping
 >   action sends a lightweight toast to the guest; pending joins, join policy and moderation are
 >   consolidated in Room; TV/kiosk show compact presence.
-> - **Invite UX:** the OpenTunnel public invite link/QR is shown by default when active, with
->   one click to switch to the LAN QR/link; Share also exposes LAN + OpenTunnel TV screen links
->   with QR/copy and the kiosk window.
+> - **Invite UX:** the OpenTunnel public invite QR is shown by default when active, with one
+>   click to switch to the LAN QR in the sticky-bottom left sidebar card (the raw link is not
+>   displayed, only Share/Copy); Share exposes LAN + OpenTunnel TV screen links with QR/copy and
+>   the kiosk window.
 > - **Thumbnails & search:** high-resolution thumbnails everywhere with fallback and a v2
->   on-disk cache through the validated same-origin `/api/thumbnail/{provider}/{source_id}` proxy;
->   suggestions, provider filters and infinite scroll.
+>   on-disk cache through the validated `/api/thumbnail/{provider}/{source_id}` proxy; that
+>   route alone carries `Cross-Origin-Resource-Policy: cross-origin` so the Tauri Master WebView
+>   can load loopback artwork while every other route keeps `same-origin`. `TrackThumb` keys
+>   load state by `src` without an effect reset race; guest/TV images keep `hidden` authoritative.
+>   Suggestions/autocomplete remain enabled, with provider filters and infinite scroll. Long
+>   provider titles are sanitized and truncated to the 120-character proposal limit with an
+>   ellipsis in both Master and guest before queueing.
 > - **System integration:** Linux MPRIS2 via `souvlaki` (pure-Rust zbus, MIT): metadata/artwork,
 >   playback status/position/volume, and play/pause/toggle/next/previous/seek/volume handling routed
 >   through host actions; non-fatal when D-Bus is unavailable. Architecture is ready for Android
 >   later.
-> - **Tests:** Rust workspace tests (offline) plus ignored live probes for YouTube, SoundCloud
->   and progressive streaming; `svelte-check`; Tauri release builds.
+> - **Tests:** Rust workspace tests (offline, including join ack/queue, CORP headers, lock-free
+>   seek concurrency, waveform duration and embedded-page JS parse checks) plus ignored live
+>   probes for YouTube, SoundCloud, progressive streaming and the No Logo Live Session waveform;
+>   `svelte-check`; Tauri release builds.
 >
 > M0: W1 passed, G1/G5 partial evidence, G2–G4/G6–G7 pending. See
 > [`docs/architecture.md`](docs/architecture.md),

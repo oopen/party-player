@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="fr">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -32,6 +32,9 @@
       radial-gradient(900px 600px at 15% 0%, rgba(139, 92, 246, .2), transparent 60%),
       radial-gradient(800px 500px at 95% 100%, rgba(251, 146, 60, .12), transparent 60%);
   }
+  body.cursor-idle, body.cursor-idle * { cursor: none !important; }
+  button.pill { font: inherit; cursor: pointer; }
+  button.pill:focus-visible { outline: 2px solid #e879f9; outline-offset: 2px; }
   .shell {
     min-height: 100vh;
     display: grid;
@@ -71,6 +74,12 @@
     border-radius: 32px;
     padding: clamp(18px, 2.3vw, 34px);
     min-width: 0;
+    background-size: cover;
+    background-position: center;
+  }
+  .hero.has-backdrop {
+    border-color: rgba(255, 255, 255, .16);
+    box-shadow: 0 28px 70px -32px rgba(0, 0, 0, .9);
   }
   .hero { display: flex; flex-direction: column; justify-content: space-between; gap: 22px; min-height: 0; }
   .hero-top { display: flex; gap: clamp(18px, 2.4vw, 36px); align-items: center; min-width: 0; }
@@ -216,11 +225,12 @@
       <span id="live-pill" class="pill live">Live</span>
       <span id="round-pill" class="pill">Waiting for the first track</span>
       <span id="audio-pill" class="pill">Idle</span>
+      <button id="fullscreen-btn" class="pill" type="button">Fullscreen</button>
       <a id="join-party-link" class="pill link" href="/join" hidden>Join the party</a>
     </div>
   </header>
   <main>
-    <section id="now-card" class="panel hero" aria-label="Lecture en cours">
+    <section id="now-card" class="panel hero" aria-label="Now playing">
       <div id="now-content" class="hero-top" hidden>
         <div id="art" class="art"><img id="art-img" alt="" hidden><span id="art-initials" class="initials"></span></div>
         <div class="track">
@@ -266,7 +276,7 @@
       </section>
       <section class="panel members">
         <div class="members-head">
-          <h2>Dans la salle</h2>
+          <h2>In the room</h2>
           <span id="members-count" class="pill badge-pill"></span>
         </div>
         <div id="members-list" class="members-list"></div>
@@ -287,7 +297,9 @@
     livePill: document.getElementById('live-pill'),
     roundPill: document.getElementById('round-pill'),
     audioPill: document.getElementById('audio-pill'),
+    fullscreenBtn: document.getElementById('fullscreen-btn'),
     joinPartyLink: document.getElementById('join-party-link'),
+    nowCard: document.getElementById('now-card'),
     nowContent: document.getElementById('now-content'),
     nowEmpty: document.getElementById('now-empty'),
     art: document.getElementById('art'),
@@ -325,7 +337,9 @@
     anchorPos: null,
     anchorAt: 0,
     anchorRunning: false,
-    lastArt: null
+    lastArt: null,
+    chromeReady: false,
+    cursorTimer: null
   };
 
   function text(node, value) {
@@ -378,9 +392,19 @@
     el.artImg.onload = function () { el.artImg.hidden = false; el.artInitials.hidden = true; };
     el.artImg.onerror = function () { el.artImg.hidden = true; el.artInitials.hidden = false; };
     if (provider && sourceId) {
-      el.artImg.src = '/api/thumbnail/' + encodeURIComponent(provider) + '/' + encodeURIComponent(sourceId);
+      var thumbUrl = '/api/thumbnail/' + encodeURIComponent(provider) + '/' + encodeURIComponent(sourceId);
+      el.artImg.src = thumbUrl;
+      if (el.nowCard) {
+        el.nowCard.style.backgroundImage =
+          'linear-gradient(135deg, rgba(11,9,18,.9) 0%, rgba(11,9,18,.66) 100%), url("' + thumbUrl + '")';
+        el.nowCard.classList.add('has-backdrop');
+      }
     } else {
       el.artImg.removeAttribute('src');
+      if (el.nowCard) {
+        el.nowCard.style.backgroundImage = '';
+        el.nowCard.classList.remove('has-backdrop');
+      }
     }
   }
 
@@ -426,7 +450,7 @@
       var barHeight = Math.max(2 * dpr, values[j] * maxBar);
       var x = j * (barWidth + gap);
       var y = centerY - barHeight / 2;
-      ctx.fillStyle = (j + 0.5) / count <= clamped ? played : 'rgba(255,255,255,0.18)';
+      ctx.fillStyle = (j + 0.5) / count <= clamped ? played : 'rgba(255,255,255,0.34)';
       ctx.beginPath();
       if (typeof ctx.roundRect === 'function') {
         ctx.roundRect(x, y, barWidth, barHeight, barWidth / 2);
@@ -505,7 +529,7 @@
     if (current) {
       el.nowContent.hidden = false;
       el.nowEmpty.hidden = true;
-      text(el.title, current.title || 'Sans titre');
+      text(el.title, current.title || 'Untitled');
       var proposer = current.display_name || 'a guest';
       el.meta.textContent = '';
       var strong = document.createElement('strong');
@@ -522,6 +546,10 @@
       el.progressWrap.hidden = true;
       el.artImg.hidden = true;
       state.lastArt = null;
+      if (el.nowCard) {
+        el.nowCard.style.backgroundImage = '';
+        el.nowCard.classList.remove('has-backdrop');
+      }
     }
 
     var nextName = queue.length && queue[0] ? queue[0].display_name : '';
@@ -631,7 +659,10 @@
     text(el.duration, duration ? formatDuration(duration) : '—');
     var pct = pos != null && duration ? Math.max(0, Math.min(100, (pos / duration) * 100)) : 0;
     var peaks = Array.isArray(p.peaks) ? p.peaks : [];
-    if (peaks.length > 0) {
+    var hasPeaks = peaks.some(function (value) {
+      return typeof value === 'number' && isFinite(value) && value > 0;
+    });
+    if (hasPeaks) {
       el.waveform.hidden = false;
       el.progressBar.hidden = true;
       drawWaveform(el.waveform, peaks, pct / 100);
@@ -689,10 +720,53 @@
     if (!state.clockTimer) state.clockTimer = setInterval(update, 15000);
   }
 
+  function setupFullscreenAndCursor() {
+    if (el.fullscreenBtn) {
+      if (typeof document.documentElement.requestFullscreen !== 'function') {
+        el.fullscreenBtn.hidden = true;
+      } else {
+        el.fullscreenBtn.addEventListener('click', function () {
+          try {
+            if (document.fullscreenElement) {
+              if (document.exitFullscreen) {
+                var exitResult = document.exitFullscreen();
+                if (exitResult && typeof exitResult.catch === 'function') exitResult.catch(function () {});
+              }
+            } else {
+              var enterResult = document.documentElement.requestFullscreen();
+              if (enterResult && typeof enterResult.catch === 'function') enterResult.catch(function () {});
+            }
+          } catch (err) {
+            /* Fullscreen can be denied by the browser or window manager. */
+          }
+        });
+        document.addEventListener('fullscreenchange', function () {
+          el.fullscreenBtn.textContent = document.fullscreenElement ? 'Exit fullscreen' : 'Fullscreen';
+        });
+      }
+    }
+    if (state.cursorTimer) clearTimeout(state.cursorTimer);
+    var wake = function () {
+      document.body.classList.remove('cursor-idle');
+      if (state.cursorTimer) clearTimeout(state.cursorTimer);
+      state.cursorTimer = setTimeout(function () {
+        document.body.classList.add('cursor-idle');
+      }, 2600);
+    };
+    ['mousemove', 'mousedown', 'touchstart', 'keydown'].forEach(function (name) {
+      document.addEventListener(name, wake, { passive: true });
+    });
+    wake();
+  }
+
   function startScreen(initialSnapshot) {
     state.active = true;
     el.app.hidden = false;
     el.errorView.hidden = true;
+    if (!state.chromeReady) {
+      state.chromeReady = true;
+      setupFullscreenAndCursor();
+    }
     if (state.token) {
       text(el.joinUrl, location.origin + '/join#' + state.token);
       el.joinPartyLink.href = '/join#' + encodeURIComponent(state.token);
@@ -722,7 +796,7 @@
         cache: 'no-store'
       });
     } catch (e) {
-      showError('Couldn't reach the party host.');
+      showError("Couldn't reach the party host.");
       return;
     }
     if (existing.ok) {
@@ -735,7 +809,7 @@
       return;
     }
     if (existing.status !== 401) {
-      showError('Couldn't reach the party host.');
+      showError("Couldn't reach the party host.");
       return;
     }
     if (!state.token) {
@@ -758,7 +832,7 @@
         return;
       }
     } catch (e) {
-      showError('Couldn't reach the party host.');
+      showError("Couldn't reach the party host.");
       return;
     }
     startScreen(null);

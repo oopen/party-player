@@ -7,7 +7,7 @@
 
 use std::sync::MutexGuard;
 
-use party_core::{SkipVoteChoice, VoteError};
+use party_core::{JoinOutcome, SkipVoteChoice, VoteError};
 use party_node::{MAX_PROPOSAL_TITLE_CHARS, PartyService, PartySnapshot, ServiceError};
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +22,12 @@ const MAX_SOURCE_ID_CHARS: usize = 256;
 pub(crate) enum ActionOutcome {
     /// A guest action changed party state; the snapshot must be broadcast to every client.
     Broadcast(Box<PartySnapshot>),
+    /// A guest action changed party state; also send a direct acknowledgement to the requester
+    /// before broadcasting the snapshot.
+    BroadcastWithAck {
+        snapshot: Box<PartySnapshot>,
+        ack: Box<ServerMessage>,
+    },
     /// Reply with a snapshot to the requesting client only.
     Direct(Box<PartySnapshot>),
     /// Reply with an error message to the requesting client only.
@@ -41,6 +47,14 @@ pub(crate) enum ServerMessage {
     Ping {
         from: Option<String>,
         message: String,
+    },
+    /// Direct join acknowledgement carrying the authoritative participant identity and role so
+    /// the client never has to match its own display name in a broadcast snapshot.
+    Joined {
+        participant: String,
+        display_name: String,
+        pending: bool,
+        role: String,
     },
 }
 
@@ -125,7 +139,35 @@ fn handle_join(state: &AppState, session_id: &SessionId, text: &str) -> ActionOu
                 .iter()
                 .any(|member| member.participant == existing);
         if still_in_party {
-            return ActionOutcome::Error("already joined".to_owned());
+            // Idempotent join: retries and double-submits return the authoritative identity
+            // instead of failing the guest.
+            let pending = snapshot
+                .pending_joins
+                .iter()
+                .any(|entry| entry.participant == existing);
+            let display_name = snapshot
+                .members
+                .iter()
+                .find(|member| member.participant == existing)
+                .map(|member| member.display_name.clone())
+                .or_else(|| {
+                    snapshot
+                        .pending_joins
+                        .iter()
+                        .find(|entry| entry.participant == existing)
+                        .map(|entry| entry.display_name.clone())
+                })
+                .unwrap_or_else(|| request.display_name.trim().to_owned());
+            let ack = ServerMessage::Joined {
+                participant: existing.as_str().to_owned(),
+                display_name,
+                pending,
+                role: if pending { "pending" } else { "member" }.to_owned(),
+            };
+            return ActionOutcome::BroadcastWithAck {
+                snapshot: Box::new(snapshot),
+                ack: Box::new(ack),
+            };
         }
         // The previous request was rejected or removed: allow this session to join again.
         state.sessions.clear_participant(&session_id.0);
@@ -136,8 +178,18 @@ fn handle_join(state: &AppState, session_id: &SessionId, text: &str) -> ActionOu
             drop(party);
             state
                 .sessions
-                .set_participant(&session_id.0, join.participant);
-            ActionOutcome::Broadcast(Box::new(snapshot))
+                .set_participant(&session_id.0, join.participant.clone());
+            let pending = join.outcome == JoinOutcome::Pending;
+            let ack = ServerMessage::Joined {
+                participant: join.participant.as_str().to_owned(),
+                display_name: join.display_name,
+                pending,
+                role: if pending { "pending" } else { "member" }.to_owned(),
+            };
+            ActionOutcome::BroadcastWithAck {
+                snapshot: Box::new(snapshot),
+                ack: Box::new(ack),
+            }
         }
         Err(err) => ActionOutcome::Error(err.to_string()),
     }

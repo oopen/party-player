@@ -6,6 +6,7 @@
 		Globe,
 		ListMusic,
 		LoaderCircle,
+		Maximize2,
 		Power,
 		QrCode,
 		Radio,
@@ -29,6 +30,7 @@
 	} from '../../lib/api';
 	import { EYEBROW } from '../../lib/ui';
 	import Avatar from '../../lib/components/Avatar.svelte';
+	import NowPlayingBackdrop from '../../lib/components/NowPlayingBackdrop.svelte';
 	import TrackThumb from '../../lib/components/TrackThumb.svelte';
 	import Waveform from '../../lib/components/Waveform.svelte';
 
@@ -55,7 +57,11 @@
 	let waveformPeaks = $state<number[]>([]);
 	let waveformTrackId = $state<string | null>(null);
 	let waveformReady = $state(false);
+	let waveformStatus = $state('idle');
 	let waveformBusy = false;
+	let cursorIdle = $state(false);
+	let isFullscreen = $state(false);
+	let cursorTimer: ReturnType<typeof setTimeout> | undefined;
 
 	const partyName = $derived(snapshot?.party_name?.trim() || 'Party Player');
 	const current = $derived(snapshot?.current_playback ?? null);
@@ -79,6 +85,20 @@
 
 	const activeWaveformPeaks = $derived(
 		current && waveformTrackId === current.playback_id ? waveformPeaks : []
+	);
+	const activeWaveformHasPeaks = $derived(
+		activeWaveformPeaks.some((value) => Number.isFinite(value) && value > 0)
+	);
+	const waveformLoading = $derived.by(
+		() =>
+			Boolean(current) && waveformTrackId === current?.playback_id && waveformStatus === 'loading'
+	);
+	const waveformUnavailable = $derived.by(
+		() =>
+			Boolean(current) &&
+			waveformTrackId === current?.playback_id &&
+			!waveformLoading &&
+			!activeWaveformHasPeaks
 	);
 	const onlineGuests = $derived((presence ?? []).filter((guest) => guest.online));
 	const onlineCount = $derived(presence !== null ? onlineGuests.length + 1 : members.length);
@@ -167,6 +187,7 @@
 			waveformTrackId = null;
 			waveformPeaks = [];
 			waveformReady = false;
+			waveformStatus = 'idle';
 			return;
 		}
 		if (id === lastTrackId) return;
@@ -174,6 +195,7 @@
 		waveformTrackId = id;
 		waveformPeaks = [];
 		waveformReady = false;
+		waveformStatus = 'loading';
 		queueMicrotask(() => void pollWaveform());
 		if (awaitTimer) {
 			clearTimeout(awaitTimer);
@@ -202,6 +224,22 @@
 		const onResize = () => {
 			viewportHeight = window.innerHeight;
 		};
+		const wakeCursor = () => {
+			cursorIdle = false;
+			if (cursorTimer) clearTimeout(cursorTimer);
+			cursorTimer = setTimeout(() => {
+				cursorIdle = true;
+			}, 2600);
+		};
+		const onFullscreenChange = () => {
+			isFullscreen = Boolean(document.fullscreenElement);
+		};
+		const cursorEvents = ['mousemove', 'mousedown', 'touchstart', 'keydown'] as const;
+		for (const name of cursorEvents) {
+			document.addEventListener(name, wakeCursor, { passive: true });
+		}
+		document.addEventListener('fullscreenchange', onFullscreenChange);
+		wakeCursor();
 		window.addEventListener('resize', onResize);
 		return () => {
 			disposed = true;
@@ -209,11 +247,28 @@
 			clearInterval(waveformTimer);
 			clearInterval(tickTimer);
 			window.removeEventListener('resize', onResize);
+			for (const name of cursorEvents) {
+				document.removeEventListener(name, wakeCursor);
+			}
+			document.removeEventListener('fullscreenchange', onFullscreenChange);
+			if (cursorTimer) clearTimeout(cursorTimer);
 			if (awaitTimer) clearTimeout(awaitTimer);
 			unlistenEvents?.();
 			unlistenEvents = null;
 		};
 	});
+
+	async function toggleFullscreen() {
+		try {
+			if (document.fullscreenElement) {
+				await document.exitFullscreen();
+			} else if (typeof document.documentElement.requestFullscreen === 'function') {
+				await document.documentElement.requestFullscreen();
+			}
+		} catch {
+			// Fullscreen may be denied by the window manager; the screen stays usable.
+		}
+	}
 
 	async function connect() {
 		try {
@@ -232,6 +287,15 @@
 						runtime = next;
 						connected = true;
 					}
+				},
+				onWaveform: (next) => {
+					if (disposed) return;
+					const id = current?.playback_id ?? null;
+					if (!id || (next.playback_id && next.playback_id !== id)) return;
+					waveformTrackId = id;
+					waveformPeaks = Array.isArray(next.peaks) ? next.peaks : [];
+					waveformStatus = next.status ?? (next.ready ? 'ready' : 'loading');
+					waveformReady = Boolean(next.ready) || waveformStatus === 'unavailable';
 				}
 			});
 			if (disposed) {
@@ -300,6 +364,7 @@
 				waveformTrackId = null;
 				waveformPeaks = [];
 				waveformReady = false;
+				waveformStatus = 'idle';
 			}
 			return;
 		}
@@ -307,6 +372,7 @@
 			waveformTrackId = id;
 			waveformPeaks = [];
 			waveformReady = false;
+			waveformStatus = 'loading';
 		}
 		if (waveformReady) return;
 		waveformBusy = true;
@@ -315,7 +381,8 @@
 			if (disposed || current?.playback_id !== id) return;
 			if (next.playback_id && next.playback_id !== id) return;
 			waveformPeaks = Array.isArray(next.peaks) ? next.peaks : [];
-			waveformReady = Boolean(next.ready);
+			waveformStatus = next.status ?? (next.ready ? 'ready' : 'loading');
+			waveformReady = Boolean(next.ready) || waveformStatus === 'unavailable';
 		} catch {
 			// Waveform extraction may still be running; the next poll retries.
 		} finally {
@@ -336,7 +403,7 @@
 	/>
 </svelte:head>
 
-<div class="relative min-h-screen overflow-hidden">
+<div class="relative min-h-screen overflow-hidden {cursorIdle ? 'cursor-none' : ''}">
 	<div
 		class="relative flex min-h-screen flex-col px-5 py-5 sm:px-10 lg:px-14 lg:py-8 xl:px-16 xl:py-10"
 	>
@@ -400,6 +467,17 @@
 					</span>
 				{/if}
 
+				<button
+					type="button"
+					class="inline-flex h-10 items-center gap-2 rounded-full border border-white/[0.08] bg-white/[0.04] px-4 text-sm font-semibold text-white/65 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
+					onclick={() => void toggleFullscreen()}
+					title="Toggle fullscreen"
+					aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+				>
+					<Maximize2 class="h-4 w-4" />
+					<span class="hidden sm:inline">{isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}</span>
+				</button>
+
 				<div
 					class="flex items-center gap-2.5 rounded-full border border-white/[0.08] bg-white/[0.04] py-1.5 pr-5 pl-4"
 					aria-label="Local time"
@@ -422,7 +500,15 @@
 				aria-label="Now playing"
 				class="panel isolate flex min-h-[440px] min-w-0 flex-col overflow-hidden rounded-[36px] p-6 sm:p-8 xl:p-10 2xl:p-12"
 			>
-				<div class="flex flex-wrap items-center justify-between gap-2.5">
+				{#if current}
+					<NowPlayingBackdrop
+						baseUrl={localBaseUrl}
+						provider={current.provider}
+						sourceId={current.source_id}
+						label={current.title}
+					/>
+				{/if}
+				<div class="relative z-10 flex flex-wrap items-center justify-between gap-2.5">
 					<div class="flex flex-wrap items-center gap-2">
 						<span
 							class="inline-flex h-9 items-center gap-2 rounded-full border border-fuchsia-300/20 bg-fuchsia-500/10 px-3.5 text-[11px] font-bold tracking-[0.18em] text-fuchsia-100 uppercase lg:text-xs"
@@ -470,7 +556,7 @@
 
 				{#if current}
 					<div
-						class="mt-6 flex flex-1 flex-col items-center gap-6 sm:flex-row sm:items-center sm:gap-8 xl:mt-8 xl:gap-10 2xl:gap-12"
+						class="relative z-10 mt-6 flex flex-1 flex-col items-center gap-6 sm:flex-row sm:items-center sm:gap-8 xl:mt-8 xl:gap-10 2xl:gap-12"
 					>
 						<TrackThumb
 							baseUrl={localBaseUrl}
@@ -503,12 +589,13 @@
 
 							<!-- Waveform / progress -->
 							<div class="mt-6 lg:mt-7">
-								{#if durationSecs && activeWaveformPeaks.length > 0}
+								{#if waveformLoading || activeWaveformHasPeaks}
 									<Waveform
-										peaks={activeWaveformPeaks}
+										peaks={activeWaveformHasPeaks ? activeWaveformPeaks : []}
 										progress={progressPct}
+										loading={waveformLoading}
 										size="lg"
-										label="Track waveform"
+										label={waveformLoading ? 'Analyzing waveform' : 'Track waveform'}
 									/>
 								{:else}
 									<div class="flex h-16 items-center">
@@ -547,6 +634,7 @@
 												: audioState === 'loading'
 													? 'text-fuchsia-200'
 													: 'text-white/40'}"
+										title={waveformUnavailable ? 'Waveform unavailable — showing linear progress' : undefined}
 									>
 										{#if audioState === 'playing'}
 											<span class="flex h-3.5 items-end gap-[3px]" aria-hidden="true">
@@ -572,7 +660,7 @@
 					</div>
 				{:else}
 					<!-- Empty hero states -->
-					<div class="flex flex-1 flex-col items-center justify-center px-2 py-10 text-center">
+					<div class="relative z-10 flex flex-1 flex-col items-center justify-center px-2 py-10 text-center">
 						{#if runtime && !runtime.active}
 							<div
 								class="flex h-24 w-24 items-center justify-center rounded-[32px] border border-white/10 bg-white/[0.05] text-white/70"
@@ -625,7 +713,7 @@
 
 				<!-- Footer: room presence + queue -->
 				<div
-					class="mt-6 flex flex-wrap items-center justify-between gap-x-6 gap-y-2 border-t border-white/[0.07] pt-4 lg:mt-8"
+					class="relative z-10 mt-6 flex flex-wrap items-center justify-between gap-x-6 gap-y-2 border-t border-white/[0.07] pt-4 lg:mt-8"
 				>
 					<div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-white/45">
 						<span>{dateLabel}</span>

@@ -64,6 +64,13 @@ pub enum AuditEvent {
         /// Proposal identifier.
         proposal: ProposalId,
     },
+    /// Host moderation removed a pending proposal from the queue.
+    ProposalRemoved {
+        /// Participant who had proposed the track.
+        participant: ParticipantId,
+        /// Proposal identifier.
+        proposal: ProposalId,
+    },
     /// A skip motion was opened for a playback.
     VoteOpened {
         /// Playback the motion is scoped to.

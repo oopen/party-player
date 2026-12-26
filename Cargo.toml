@@ -49,6 +49,10 @@ symphonia = { version = "=0.6.1", default-features = false, features = ["mkv", "
 opus-decoder = "=0.1.1"
 biquad = "=0.6.0"
 
+[patch.crates-io]
+# Local patch: upstream 0.1.1 panics in debug builds on a shift overflow in the CELT collapse mask.
+opus-decoder = { path = "vendor/opus-decoder" }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

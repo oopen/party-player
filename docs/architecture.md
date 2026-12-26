@@ -362,3 +362,61 @@ Constitution Principle VIII.
 M0 go/no-go gates and their fallbacks are tracked in [docs/m0-gates.md](m0-gates.md). A failed gate
 activates its documented fallback before dependent work proceeds. Architectural decisions are
 recorded in [ADR 0001](adr/0001-foundation-decisions.md).
+
+## 10. Current implementation notes (`003-ux-stability`)
+
+- **Master layout**: four workspaces (Search, Share, Room, Settings); Search is home. Search
+  results occupy the center column while a sticky-bottom Now Playing dock stays pinned at the
+  bottom: it uses the track thumbnail as a dark-overlaid CSS background (no blur), a full-height
+  ~112 px artwork thumbnail, the same large waveform as the expanded view, times, transport,
+  **Skip** only (Master vote buttons removed), volume popover and expand button. Expand opens an
+  accessible modal with large artwork, large waveform, transport, Skip and volume. The right
+  column has full-height **Up next / History** tabs, both scroll independently: Up next includes
+  queue duration/fairness and a host moderation remove button per queued track; History records
+  every started playback in memory newest-first (capped at 50) with a Replay button that
+  re-submits the title (truncated to 120 chars) and reuses cached audio when available. The left
+  sidebar holds navigation plus a sticky-bottom Invite card with a large borderless QR code (no
+  displayed URL), Share/Copy link and Public/LAN toggle. The default fair queue has no pending
+  cap per participant; every addition is accepted and immediately re-ranks pending proposals.
+- **Queue moderation and history**: `FairTurnScheduler` defaults to an unbounded pending queue
+  (`DEFAULT_MAX_PENDING_PER_PARTICIPANT = usize::MAX`; explicit caps remain supported by `new`).
+  `PartyService::remove_pending_proposal` removes a queued track, audits
+  `ProposalRemoved` and re-ranks without touching played counters; Tauri exposes the host-only
+  `remove_pending_proposal` command. `PartySnapshot.history` (`PlaybackHistoryEntry`) records
+  playback_id, round, participant/display name, title, provider and source_id when playback
+  starts; replay re-adds it through `host_add_track` and audio cache paths are reused.
+- **Seek concurrency**: `AudioPlayer` keeps a monotonic generation token. `seek` snapshots the
+  active single-track metadata under a short lock, opens/seeks/prebuffers outside the lock, then
+  commits only if the token and active generation still match. Streaming sources are non-seekable
+  (`PlaybackStatus.seekable = false`) until `relink_stream_path` swaps in the completed cache
+  file; transitions are non-seekable. `status()`, pause, stop and volume stay responsive while a
+  slow seek is preparing, and stale seeks cannot revive stopped playback.
+- **Waveform pipeline**: `party_audio::analyze_waveform_with_duration` returns normalized peaks
+  plus a duration measured from decoded frames. The vendored `opus-decoder` 0.1.1 copy in
+  `vendor/opus-decoder` patches an upstream debug-build shift overflow (`mask |= 1 << i` on a
+  `u8`) that panicked on long live Opus sessions (including the No Logo Live Session). The
+  Master stores waveform state
+  (`loading`/`ready`/`unavailable`, duration, error) and caches `.waveform.v3` JSON sidecars
+  containing `{version, file_size, duration_secs, peaks}`, rejecting invalid/empty/mismatched
+  entries before recomputing. Completion updates the audio duration fallback, emits
+  `party://waveform` (and a refreshed `party://playback`) and publishes peaks + duration to the
+  guest/TV playback view. UI components show a discrete placeholder while loading, never a fake
+  single bar, and a single seekable linear fallback when peaks are unavailable.
+- **Guest join identity**: the server sends a direct `joined` acknowledgement
+  (`participant`, `display_name`, `pending`, `role`) before broadcasting the snapshot and handles
+  duplicate joins idempotently. The client queues outgoing messages until the WebSocket is OPEN,
+  replays them on open, recovers identity through `/api/me` on timeout/reconnect, and never
+  matches display names in snapshots. Both embedded scripts are validated by `node --check` in the
+  server integration tests to prevent unescaped-string regressions from breaking the pages.
+- **Proposal titles**: search results can exceed the 120-character server limit (long
+  SoundCloud/YouTube titles). Both the Master and guest clients strip control characters and
+  truncate to 119 Unicode scalar values plus an ellipsis before submitting; the server keeps
+  its strict `1..=120` validation.
+- **Thumbnail embedding**: global responses keep `Cross-Origin-Resource-Policy: same-origin`
+  except `/api/thumbnail/{provider}/{source_id}` which returns `cross-origin`, allowing the Tauri
+  WebView (`tauri://localhost`) to display loopback thumbnails; `TrackThumb` and
+  `NowPlayingBackdrop` key load state by `src` without effect-reset races.
+- **Guest/TV polish**: guest reconnect/offline banner, safe-area padding, remembered nickname,
+  swipe-down/tap sheet dismissal and optional haptics; TV and kiosk fullscreen controls with
+  auto-hidden cursor. The TV page remains public read-only. Chromecast/DLNA/native casting stay
+  out of scope; Android SDK/NDK build remains blocked by the host environment.

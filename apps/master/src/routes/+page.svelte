@@ -6,8 +6,10 @@
 		Copy,
 		Disc3,
 		Globe,
+		History as HistoryIcon,
 		ListMusic,
 		LoaderCircle,
+		Maximize2,
 		Monitor,
 		Pause,
 		Play,
@@ -27,11 +29,12 @@
 		SkipForward,
 		Sparkles,
 		Square,
+		Trash2,
 		TriangleExclamationPoint,
 		UserMinus,
 		Users,
-		Vote,
 		Volume2,
+		VolumeX,
 		Wifi,
 		X,
 		type LucideIcon
@@ -48,15 +51,14 @@
 		getRuntimeStatus,
 		getSnapshot,
 		hostAddTrack,
-		hostVoteSkip,
 		kickParticipant,
 		makeQrSvg,
 		openKioskWindow,
-		openSkipVote,
 		pausePlayback,
 		pingParticipant,
 		publicInviteUrl,
 		rejectJoin,
+		removePendingProposal,
 		resumePlayback,
 		searchMusicPage,
 		searchMusicSuggestions,
@@ -69,10 +71,12 @@
 		subscribePartyEvents,
 		type AppInfo,
 		type GuestPresence,
+		type HistoryEntry,
 		type JoinPolicy,
 		type MemberView,
 		type MusicSearchResult,
 		type PartySnapshot,
+		type PendingProposalView,
 		type PlaybackStatus,
 		type RuntimeStatus,
 		type Waveform as WaveformData
@@ -81,15 +85,19 @@
 	import { toasts } from '../lib/toast.svelte';
 	import Avatar from '../lib/components/Avatar.svelte';
 	import ConfirmDialog from '../lib/components/ConfirmDialog.svelte';
+	import InviteCard from '../lib/components/InviteCard.svelte';
+	import NowPlayingBackdrop from '../lib/components/NowPlayingBackdrop.svelte';
 	import Toasts from '../lib/components/Toasts.svelte';
 	import TrackThumb from '../lib/components/TrackThumb.svelte';
 	import VolumeControl from '../lib/components/VolumeControl.svelte';
 	import Waveform from '../lib/components/Waveform.svelte';
 
 	type AudioState = 'playing' | 'paused' | 'loading' | 'idle';
-	type Workspace = 'play' | 'search' | 'share' | 'salon' | 'settings';
+	type Workspace = 'search' | 'share' | 'salon' | 'settings';
+	type RightColumnTab = 'queue' | 'history';
 	type ProviderFilter = 'all' | 'youtube' | 'soundcloud';
 	type RuntimeAction = 'start' | 'stop' | 'restart';
+	type ConfirmRuntimeAction = 'stop' | 'restart';
 
 	interface QrState {
 		url: string;
@@ -106,7 +114,6 @@
 	}
 
 	const NAV_ITEMS: { id: Workspace; label: string; icon: LucideIcon }[] = [
-		{ id: 'play', label: 'Play', icon: Play },
 		{ id: 'search', label: 'Search', icon: Search },
 		{ id: 'share', label: 'Share', icon: Share2 },
 		{ id: 'salon', label: 'Room', icon: Users },
@@ -149,13 +156,20 @@
 	let booting = $state(true);
 	let bootError = $state<string | null>(null);
 
-	let workspace = $state<Workspace>('play');
+	let workspace = $state<Workspace>('search');
+	let rightTab = $state<RightColumnTab>('queue');
+	let expandedOpen = $state(false);
+	let expandedCloseEl = $state<HTMLButtonElement | null>(null);
+	let expandedDialogEl = $state<HTMLDivElement | null>(null);
+	let expandedReturnFocus: HTMLElement | null = null;
+	let confirmRuntimeAction = $state<ConfirmRuntimeAction | null>(null);
+	let volumeMenuOpen = $state(false);
+	let liveMessage = $state('Party Player ready');
 	let audioBusy = $state(false);
 	let skipBusy = $state(false);
 	let actionBusy = $state(false);
 	let runtimeBusy = $state<RuntimeAction | null>(null);
-	let hostVoteBusy = $state<'yes' | 'no' | null>(null);
-	let skipVoteBusy = $state(false);
+	let removingProposalId = $state<string | null>(null);
 	let seekBusy = $state(false);
 	let scrubValue = $state<number | null>(null);
 	let waveform = $state<WaveformData | null>(null);
@@ -175,6 +189,9 @@
 	let suggestions = $state<string[]>([]);
 	let activeSuggestion = $state(-1);
 	let suggestionsOpen = $state(false);
+	let searchFocused = $state(false);
+	let searchHistory = $state<string[]>([]);
+	let knownDurations = $state<Record<string, number>>({});
 	let addingKey = $state<string | null>(null);
 	let addedKeys = $state<Set<string>>(new Set());
 	let suggestTimer: ReturnType<typeof setTimeout> | undefined;
@@ -199,6 +216,7 @@
 
 	// Volume, playback anchors, misc
 	let volume = $state(1);
+	let lastVolume = $state(0.7);
 	let volumeDirty = $state(false);
 	let volumeTimer: ReturnType<typeof setTimeout> | undefined;
 	let volumeCommitSeq = 0;
@@ -222,13 +240,10 @@
 
 	const partyName = $derived(snapshot?.party_name?.trim() || 'Party Player');
 	const current = $derived(snapshot?.current_playback ?? null);
-	const skip = $derived(snapshot?.skip ?? null);
-	const skipState = $derived(
-		current && skip && skip.playback_id === current.playback_id ? skip : null
-	);
 	const members = $derived(snapshot?.members ?? []);
 	const pendingJoins = $derived(snapshot?.pending_joins ?? []);
 	const pendingProposals = $derived(snapshot?.pending_proposals ?? []);
+	const history = $derived(snapshot?.history ?? []);
 	const joinPolicy = $derived<JoinPolicy>(snapshot?.join_policy ?? 'open');
 	const policyHint = $derived(
 		POLICIES.find((option) => option.value === joinPolicy)?.hint ?? POLICIES[0].hint
@@ -256,11 +271,40 @@
 		if (!publicUrl || !publicUrl.includes('/join#')) return null;
 		return publicUrl.replace('/join#', '/screen#');
 	});
-	const durationSecs = $derived(
-		typeof playback?.duration_secs === 'number' && playback.duration_secs > 0
-			? playback.duration_secs
-			: null
+	const waveformForCurrent = $derived(
+		waveform && waveform.playback_id === current?.playback_id ? waveform : null
 	);
+	const waveformStatus = $derived.by(() => {
+		if (!current) return 'idle';
+		if (!waveformForCurrent) return 'loading';
+		if (waveformForCurrent.status) return waveformForCurrent.status;
+		return waveformForCurrent.ready ? 'ready' : 'loading';
+	});
+	const waveformPeaks = $derived.by(() => {
+		const data = waveformForCurrent;
+		if (!data || !data.ready || data.status === 'unavailable') return [];
+		return data.peaks.filter((value) => Number.isFinite(value));
+	});
+	const waveformHasPeaks = $derived(
+		waveformPeaks.length > 0 && waveformPeaks.some((value) => value > 0)
+	);
+	const waveformLoading = $derived(Boolean(current) && waveformStatus === 'loading');
+	const waveformUnavailable = $derived(
+		Boolean(current) && !waveformLoading && !waveformHasPeaks
+	);
+	const durationSecs = $derived.by<number | null>(() => {
+		if (typeof playback?.duration_secs === 'number' && playback.duration_secs > 0) {
+			return playback.duration_secs;
+		}
+		if (
+			waveformForCurrent?.duration_secs != null &&
+			Number.isFinite(waveformForCurrent.duration_secs) &&
+			waveformForCurrent.duration_secs > 0
+		) {
+			return waveformForCurrent.duration_secs;
+		}
+		return null;
+	});
 	const displayPosition = $derived.by<number | null>(() => {
 		if (scrubValue != null) return scrubValue;
 		return elapsed;
@@ -270,10 +314,43 @@
 			? Math.min(100, Math.max(0, (displayPosition / durationSecs) * 100))
 			: 0
 	);
-	const waveformPeaks = $derived(
-		waveform?.ready && waveform.playback_id === current?.playback_id ? waveform.peaks : []
+	const seekable = $derived(
+		Boolean(current) &&
+			playback?.seekable !== false &&
+			durationSecs != null &&
+			!(playback?.preparing || audioBusy || skipBusy || awaitingAudio)
 	);
-	const canOpenSkipVote = $derived(Boolean(current) && !skipState?.open);
+	const seekDisabledReason = $derived.by(() => {
+		if (!current) return 'Nothing playing';
+		if (audioState === 'loading') return 'Seek available once audio starts';
+		if (playback?.seekable === false) return 'Seek available once the track finishes downloading';
+		if (durationSecs == null) return 'Duration is not known yet';
+		return 'Seek in current track';
+	});
+	const queueDurationSecs = $derived(
+		pendingProposals.reduce(
+			(total, proposal) =>
+				total + (knownDurations[`${proposal.provider}:${proposal.source_id}`] ?? 0),
+			0
+		)
+	);
+	const queueKnownDurationCount = $derived(
+		pendingProposals.filter(
+			(proposal) => knownDurations[`${proposal.provider}:${proposal.source_id}`] != null
+		).length
+	);
+	const queueDurationLabel = $derived.by(() => {
+		if (pendingProposals.length === 0) return '';
+		if (queueKnownDurationCount === pendingProposals.length && queueDurationSecs > 0) {
+			return formatDuration(queueDurationSecs);
+		}
+		if (queueKnownDurationCount > 0) {
+			return `${formatDuration(queueDurationSecs)} + ${pendingProposals.length - queueKnownDurationCount} unknown`;
+		}
+		return '';
+	});
+	const fairnessTooltip =
+		'Fair queue: every addition re-ranks the queue by completed tracks; guests with the fewest played tracks go first and skipped or failed tracks never count as played.';
 
 	const liveState = $derived.by<'live' | 'starting' | 'offline' | 'unknown'>(() => {
 		if (!runtime) return 'unknown';
@@ -304,33 +381,6 @@
 		if (!anchorRunning) return anchorPos;
 		return anchorPos + Math.max(0, (clockNow - anchorAt) / 1000);
 	});
-
-	const yesPct = $derived(
-		skipState && skipState.eligible_voters > 0
-			? Math.min(100, Math.round((skipState.yes_votes / skipState.eligible_voters) * 100))
-			: 0
-	);
-
-	const skipStatus = $derived.by(() => {
-		if (!skipState) return null;
-		if (skipState.open) return { label: 'Skip vote open', tone: 'open' as const };
-		if (skipState.outcome === 'passed')
-			return { label: 'Skip vote passed', tone: 'passed' as const };
-		if (skipState.outcome === 'rejected') {
-			return { label: 'Skip vote rejected', tone: 'rejected' as const };
-		}
-		return { label: 'Skip vote expired', tone: 'expired' as const };
-	});
-
-	const skipStatusClass = $derived(
-		skipStatus?.tone === 'passed'
-			? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-100'
-			: skipStatus?.tone === 'rejected'
-				? 'border-rose-400/25 bg-rose-500/10 text-rose-100'
-				: skipStatus?.tone === 'expired'
-					? 'border-amber-300/20 bg-amber-400/[0.08] text-amber-100'
-					: 'border-violet-300/25 bg-violet-500/10 text-violet-100'
-	);
 
 	const fairQueueHint = $derived.by(() => {
 		const round = snapshot?.current_round?.number ?? null;
@@ -422,6 +472,23 @@
 	// -----------------------------------------------------------------------
 
 	$effect(() => {
+		if (current) {
+			const proposer = current.display_name ? ` by ${current.display_name}` : '';
+			liveMessage = `Now playing: ${current.title}${proposer}`;
+		} else {
+			liveMessage = 'Nothing playing right now';
+			expandedOpen = false;
+			expandedReturnFocus = null;
+		}
+	});
+
+	$effect(() => {
+		if (expandedOpen) {
+			void tick().then(() => expandedCloseEl?.focus());
+		}
+	});
+
+	$effect(() => {
 		const id = current?.playback_id ?? null;
 		if (!id) {
 			awaitingAudio = false;
@@ -447,6 +514,7 @@
 
 	onMount(() => {
 		disposed = false;
+		loadSearchHistory();
 		void connect();
 		const pollTimer = setInterval(() => void pollPlayback(), 3000);
 		const presenceTimer = setInterval(() => void pollPresence(), 3000);
@@ -478,7 +546,7 @@
 		if (!id) return;
 		void refreshWaveform(id);
 		waveformTimer = setInterval(() => {
-			if (waveform?.ready && waveform.playback_id === id) {
+			if (waveformTerminalFor(id)) {
 				if (waveformTimer) clearInterval(waveformTimer);
 				waveformTimer = undefined;
 				return;
@@ -537,19 +605,26 @@
 			});
 	});
 
+	function waveformTerminalFor(playbackId: string): boolean {
+		return Boolean(
+			waveform &&
+				waveform.playback_id === playbackId &&
+				(waveform.ready || waveform.status === 'unavailable')
+		);
+	}
+
 	async function refreshWaveform(playbackId: string) {
 		try {
 			const next = await getCurrentWaveform();
-			if (disposed || next.playback_id !== playbackId || current?.playback_id !== playbackId) {
-				return;
-			}
+			if (disposed || current?.playback_id !== playbackId) return;
+			if (next.playback_id && next.playback_id !== playbackId) return;
 			waveform = next;
-			if (next.ready && waveformTimer) {
+			if (waveformTerminalFor(playbackId) && waveformTimer) {
 				clearInterval(waveformTimer);
 				waveformTimer = undefined;
 			}
 		} catch {
-			// Waveform is optional.
+			// Waveform is optional; keep polling until the backend reports a state.
 		}
 	}
 
@@ -570,6 +645,20 @@
 						if (disposed) return;
 						if (notice.level === 'error') toasts.push('error', notice.message);
 						else toasts.push('info', notice.message);
+					},
+					onWaveform: (next) => {
+						if (disposed) return;
+						if (!next.playback_id || next.playback_id === current?.playback_id) {
+							waveform = next;
+							if (
+								next.playback_id &&
+								(next.ready || next.status === 'unavailable') &&
+								waveformTimer
+							) {
+								clearInterval(waveformTimer);
+								waveformTimer = undefined;
+							}
+						}
 					}
 				});
 				if (disposed) {
@@ -689,34 +778,8 @@
 		}
 	}
 
-	async function openSkipVoteAction() {
-		if (skipVoteBusy || !current) return;
-		skipVoteBusy = true;
-		try {
-			snapshot = await openSkipVote();
-			toasts.info('Skip vote opened', 'Guests can now vote to skip this track.');
-		} catch (err) {
-			toasts.error("Couldn't open the skip vote", err);
-		} finally {
-			skipVoteBusy = false;
-		}
-	}
-
-	async function hostVote(choice: 'yes' | 'no') {
-		if (hostVoteBusy) return;
-		hostVoteBusy = choice;
-		try {
-			snapshot = await hostVoteSkip(choice);
-			toasts.success(choice === 'yes' ? 'Voted to skip' : 'Voted to keep');
-		} catch (err) {
-			toasts.error("Couldn't record your vote", err);
-		} finally {
-			hostVoteBusy = null;
-		}
-	}
-
 	async function seekTo(position: number) {
-		if (!current || seekBusy || audioState === 'loading') return;
+		if (!current || seekBusy || !seekable) return;
 		const target = Math.max(0, durationSecs ? Math.min(position, durationSecs) : position);
 		seekBusy = true;
 		scrubValue = target;
@@ -761,6 +824,35 @@
 			if (seq === volumeCommitSeq) volumeDirty = false;
 			toasts.error("Couldn't change the volume", err);
 		}
+	}
+
+	function toggleMute() {
+		if (volume > 0.005) {
+			lastVolume = volume;
+			volume = 0;
+		} else {
+			volume = clamp01(lastVolume || 0.7);
+		}
+		volumeDirty = true;
+		void commitVolume();
+	}
+
+	async function shareInviteAction() {
+		const url = displayedInviteUrl;
+		if (!url) return;
+		if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+			try {
+				await navigator.share({
+					title: partyName,
+					text: `Join ${partyName} on Party Player`,
+					url
+				});
+				return;
+			} catch (err) {
+				if (err instanceof DOMException && err.name === 'AbortError') return;
+			}
+		}
+		await copyText(url, usingPublicInvite ? 'Public invite link' : 'Invite link');
 	}
 
 	// -----------------------------------------------------------------------
@@ -818,6 +910,14 @@
 		} catch (err) {
 			toasts.error("Couldn't open the party screen", err);
 		}
+	}
+
+	async function confirmRuntimeActionNow() {
+		const action = confirmRuntimeAction;
+		if (!action || runtimeBusy) return;
+		confirmRuntimeAction = null;
+		if (action === 'stop') await stopPartyAction();
+		else await restartPartyAction();
 	}
 
 	// -----------------------------------------------------------------------
@@ -901,11 +1001,66 @@
 		});
 	}
 
+	function openExpandedNowPlaying() {
+		expandedReturnFocus =
+			document.activeElement instanceof HTMLElement ? document.activeElement : null;
+		expandedOpen = true;
+	}
+
+	function closeExpandedNowPlaying() {
+		if (!expandedOpen) return;
+		expandedOpen = false;
+		const target = expandedReturnFocus;
+		expandedReturnFocus = null;
+		if (target) void tick().then(() => target.focus());
+	}
+
+	function trapExpandedFocus(event: KeyboardEvent) {
+		if (!expandedDialogEl) return;
+		const focusables = Array.from(
+			expandedDialogEl.querySelectorAll<HTMLElement>(
+				'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+			)
+		).filter((element) => !element.hasAttribute('hidden'));
+		if (focusables.length === 0) {
+			event.preventDefault();
+			return;
+		}
+		const first = focusables[0];
+		const last = focusables[focusables.length - 1];
+		const active = document.activeElement;
+		if (event.shiftKey) {
+			if (active === first || !expandedDialogEl.contains(active)) {
+				event.preventDefault();
+				last.focus();
+			}
+		} else if (active === last) {
+			event.preventDefault();
+			first.focus();
+		}
+	}
+
 	function handleGlobalKeydown(event: KeyboardEvent) {
+		if (confirmRuntimeAction) {
+			if (event.key === 'Escape' && !runtimeBusy) {
+				event.preventDefault();
+				confirmRuntimeAction = null;
+			}
+			return;
+		}
 		if (confirmKick) {
 			if (event.key === 'Escape' && !kickBusy) {
 				event.preventDefault();
 				confirmKick = null;
+			}
+			return;
+		}
+		if (expandedOpen) {
+			if (event.key === 'Escape') {
+				event.preventDefault();
+				closeExpandedNowPlaying();
+			} else if (event.key === 'Tab') {
+				trapExpandedFocus(event);
 			}
 			return;
 		}
@@ -916,18 +1071,40 @@
 			focusSearch();
 			return;
 		}
-		if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey) {
-			const target = event.target as HTMLElement | null;
-			const tag = target?.tagName?.toLowerCase();
-			const editable =
-				tag === 'input' ||
-				tag === 'textarea' ||
-				tag === 'select' ||
-				Boolean(target?.isContentEditable);
-			if (!editable) {
-				event.preventDefault();
-				focusSearch();
-			}
+		if (event.key === 'Escape') {
+			closeSuggestions();
+			searchFocused = false;
+			volumeMenuOpen = false;
+			return;
+		}
+		const target = event.target as HTMLElement | null;
+		const tag = target?.tagName?.toLowerCase();
+		const editable =
+			tag === 'input' ||
+			tag === 'textarea' ||
+			tag === 'select' ||
+			Boolean(target?.isContentEditable);
+		if (editable || event.ctrlKey || event.metaKey || event.altKey || event.repeat) return;
+		if (event.key === '/') {
+			event.preventDefault();
+			focusSearch();
+			return;
+		}
+		if (event.code === 'Space' && tag !== 'button' && tag !== 'a' && tag !== 'summary') {
+			if (!current || audioBusy) return;
+			event.preventDefault();
+			void togglePlayback();
+			return;
+		}
+		if (key === 's') {
+			if (!current || skipBusy) return;
+			event.preventDefault();
+			void skipAction();
+			return;
+		}
+		if (key === 'm') {
+			event.preventDefault();
+			toggleMute();
 		}
 	}
 
@@ -1035,8 +1212,75 @@
 		}
 	}
 
+	const SEARCH_HISTORY_KEY = 'party-player.search-history';
+
+	function loadSearchHistory() {
+		try {
+			const raw = localStorage.getItem(SEARCH_HISTORY_KEY);
+			const parsed = raw ? JSON.parse(raw) : [];
+			searchHistory = Array.isArray(parsed)
+				? parsed
+						.filter(
+							(item): item is string => typeof item === 'string' && item.trim().length > 0
+						)
+						.slice(0, 6)
+				: [];
+		} catch {
+			searchHistory = [];
+		}
+	}
+
+	function rememberSearch(term: string) {
+		const clean = term.trim();
+		if (!clean) return;
+		searchHistory = [clean, ...searchHistory.filter((item) => item !== clean)].slice(0, 6);
+		try {
+			localStorage.setItem(SEARCH_HISTORY_KEY, JSON.stringify(searchHistory));
+		} catch {
+			// Search history is a convenience only.
+		}
+	}
+
+	function rememberResultDurations(items: MusicSearchResult[]) {
+		const next = { ...knownDurations };
+		let changed = false;
+		for (const item of items) {
+			if (item.duration_secs != null && item.duration_secs > 0) {
+				const key = `${item.provider}:${item.source_id}`;
+				if (next[key] !== item.duration_secs) {
+					next[key] = item.duration_secs;
+					changed = true;
+				}
+			}
+		}
+		if (changed) knownDurations = next;
+	}
+
+	function queueState(
+		provider: string,
+		sourceId: string
+	): 'playing' | 'queued' | 'added' | 'idle' {
+		const key = `${provider}:${sourceId}`;
+		if (current && current.provider === provider && current.source_id === sourceId) {
+			return 'playing';
+		}
+		if (
+			pendingProposals.some(
+				(proposal) => proposal.provider === provider && proposal.source_id === sourceId
+			)
+		) {
+			return 'queued';
+		}
+		return addedKeys.has(key) ? 'added' : 'idle';
+	}
+
+	function trackState(item: MusicSearchResult): 'playing' | 'queued' | 'added' | 'idle' {
+		return queueState(item.provider, item.source_id);
+	}
+
 	function chooseSuggestion(value: string) {
 		query = value;
+		searchFocused = false;
 		closeSuggestions();
 		submitSearch();
 	}
@@ -1047,6 +1291,7 @@
 			focusSearch();
 			return;
 		}
+		searchFocused = false;
 		closeSuggestions();
 		selectWorkspace('search');
 		void runSearch(trimmed);
@@ -1057,6 +1302,7 @@
 		if (!trimmed) return;
 		const seq = ++searchSeq;
 		submittedQuery = trimmed;
+		rememberSearch(trimmed);
 		searching = true;
 		loadingMore = false;
 		searchError = null;
@@ -1072,6 +1318,7 @@
 			results = page.results;
 			nextCursor = page.next_cursor;
 			searched = true;
+			rememberResultDurations(page.results);
 		} catch (err) {
 			if (disposed || seq !== searchSeq) return;
 			searchError = errorMessage(err);
@@ -1092,6 +1339,7 @@
 			if (disposed || seq !== searchSeq) return;
 			results = [...results, ...page.results];
 			nextCursor = page.next_cursor;
+			rememberResultDurations(page.results);
 		} catch {
 			// Keep the cursor so the next scroll or button press retries.
 		} finally {
@@ -1107,19 +1355,69 @@
 		}
 	}
 
-	async function addTrack(item: MusicSearchResult) {
-		const key = `${item.provider}:${item.source_id}`;
+	const MAX_PROPOSAL_TITLE_CHARS = 120;
+
+	function truncateProposalTitle(value: string): string {
+		const clean = value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+		const chars = Array.from(clean);
+		if (chars.length === 0) return 'Untitled';
+		if (chars.length <= MAX_PROPOSAL_TITLE_CHARS) return chars.join('');
+		return `${chars.slice(0, MAX_PROPOSAL_TITLE_CHARS - 1).join('')}…`;
+	}
+
+	async function queueTrack(
+		provider: string,
+		sourceId: string,
+		title: string,
+		options: { durationSecs?: number | null; errorTitle?: string; successTitle?: string } = {}
+	) {
+		const key = `${provider}:${sourceId}`;
 		if (addingKey) return;
+		const state = queueState(provider, sourceId);
+		if (state === 'playing' || state === 'queued') {
+			toasts.info(state === 'playing' ? 'Already playing' : 'Already in the queue', title);
+			return;
+		}
 		addingKey = key;
 		try {
-			const next = await hostAddTrack(item.provider, item.source_id, item.title);
+			const proposalTitle = truncateProposalTitle(title);
+			const next = await hostAddTrack(provider, sourceId, proposalTitle);
 			snapshot = next;
 			addedKeys = new Set([...addedKeys, key]);
-			toasts.success('Added to the queue', item.title);
+			if (options.durationSecs != null && options.durationSecs > 0) {
+				knownDurations = { ...knownDurations, [key]: options.durationSecs };
+			}
+			toasts.success(options.successTitle ?? 'Added to the queue', title);
 		} catch (err) {
-			toasts.error("Couldn't add that track", err);
+			toasts.error(options.errorTitle ?? "Couldn't add that track", err);
 		} finally {
 			addingKey = null;
+		}
+	}
+
+	function addTrack(item: MusicSearchResult) {
+		void queueTrack(item.provider, item.source_id, item.title, {
+			durationSecs: item.duration_secs
+		});
+	}
+
+	function replayHistoryEntry(entry: HistoryEntry) {
+		void queueTrack(entry.provider, entry.source_id, entry.title, {
+			errorTitle: "Couldn't replay that track",
+			successTitle: 'Re-added to the queue'
+		});
+	}
+
+	async function removePendingProposalAction(proposal: PendingProposalView) {
+		if (removingProposalId) return;
+		removingProposalId = proposal.proposal_id;
+		try {
+			snapshot = await removePendingProposal(proposal.proposal_id);
+			toasts.info('Removed from the queue', proposal.title);
+		} catch (err) {
+			toasts.error("Couldn't remove that track", err);
+		} finally {
+			removingProposalId = null;
 		}
 	}
 
@@ -1167,7 +1465,7 @@
 	<title>{snapshot?.party_name ? `${snapshot.party_name} · Party Player` : 'Party Player'}</title>
 	<meta
 		name="description"
-		content="Party Player host console — invite guests, search music, manage the room and keep the music flowing."
+		content="Party Player host console — search music, invite guests, manage the room and keep the music flowing."
 	/>
 </svelte:head>
 
@@ -1183,8 +1481,30 @@
 	/>
 {/snippet}
 
-<div class="h-screen w-full overflow-x-auto overflow-y-hidden">
+{#snippet nowWaveform(size: 'sm' | 'lg')}
+	<Waveform
+		peaks={waveformHasPeaks ? waveformPeaks : []}
+		progress={progressPct}
+		interactive={seekable}
+		disabled={!seekable || seekBusy || audioState === 'loading'}
+		loading={waveformLoading}
+		{size}
+		label={seekDisabledReason}
+		title={seekDisabledReason}
+		onseek={(ratio) => {
+			if (durationSecs) void seekTo(ratio * durationSecs);
+		}}
+	/>
+{/snippet}
+
+<div
+	class="h-screen w-full overflow-x-auto overflow-y-hidden"
+	inert={expandedOpen}
+	aria-hidden={expandedOpen ? 'true' : undefined}
+>
 	<div class="flex h-full min-w-[1040px] flex-col">
+		<p class="sr-only" aria-live="polite">{liveMessage}</p>
+
 		<!-- Top persistent bar -->
 		<header
 			class="relative z-30 flex h-16 shrink-0 items-center gap-3 border-b border-white/[0.07] bg-[#0a0812] px-4"
@@ -1208,7 +1528,7 @@
 				</div>
 			</div>
 
-			<!-- Unique always-visible search input -->
+			<!-- Unique always-visible search input with live suggestions and local history -->
 			<div class="flex min-w-0 flex-1 justify-center px-2">
 				<div bind:this={searchWrapEl} class="relative w-full max-w-[560px]">
 					<form
@@ -1233,7 +1553,8 @@
 							aria-label="Search music"
 							aria-autocomplete="list"
 							aria-controls="master-search-suggestions"
-							aria-expanded={suggestionsOpen && suggestions.length > 0}
+							aria-expanded={(suggestionsOpen && suggestions.length > 0) ||
+								(searchFocused && !query.trim() && searchHistory.length > 0)}
 							aria-activedescendant={suggestionsOpen && activeSuggestion >= 0
 								? `master-search-suggestion-${activeSuggestion}`
 								: undefined}
@@ -1243,7 +1564,14 @@
 							oninput={handleQueryInput}
 							onkeydown={onSearchKeydown}
 							onfocus={() => {
+								searchFocused = true;
 								if (suggestions.length > 0) suggestionsOpen = true;
+							}}
+							onblur={() => {
+								setTimeout(() => {
+									searchFocused = false;
+									suggestionsOpen = false;
+								}, 120);
 							}}
 						/>
 						{#if query}
@@ -1259,7 +1587,7 @@
 						{:else}
 							<kbd
 								class="pointer-events-none absolute top-1/2 right-2.5 hidden -translate-y-1/2 items-center rounded-md border border-white/10 bg-white/[0.05] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white/40 sm:inline-flex"
-								title="Focus search"
+								title="Focus search (Ctrl/Cmd+K or /)"
 							>
 								Ctrl/Cmd+K
 							</kbd>
@@ -1290,6 +1618,32 @@
 									>
 										<Search class="h-3.5 w-3.5 shrink-0 text-white/35" />
 										<span class="truncate">{suggestion}</span>
+									</button>
+								</li>
+							{/each}
+						</ul>
+					{:else if searchFocused && !query.trim() && searchHistory.length > 0}
+						<ul
+							class="absolute inset-x-0 top-full z-50 mt-2 overflow-hidden rounded-2xl border border-white/10 bg-[#15111f] p-1.5 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.9)]"
+							aria-label="Recent searches"
+						>
+							<li class="px-3 pt-1.5 pb-1 text-[10px] font-bold tracking-[0.16em] text-white/35 uppercase">
+								Recent searches
+							</li>
+							{#each searchHistory as term (term)}
+								<li>
+									<button
+										type="button"
+										class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm text-white/80 transition hover:bg-white/[0.06]"
+										onmousedown={(event) => event.preventDefault()}
+										onclick={() => {
+											query = term;
+											searchFocused = false;
+											submitSearch();
+										}}
+									>
+										<Search class="h-3.5 w-3.5 shrink-0 text-white/30" />
+										<span class="truncate">{term}</span>
 									</button>
 								</li>
 							{/each}
@@ -1365,8 +1719,10 @@
 		</header>
 
 		<div class="flex min-h-0 flex-1">
-			<!-- Left sidebar -->
-			<aside class="flex w-[228px] shrink-0 flex-col border-r border-white/[0.07] bg-[#0a0812]/60">
+			<!-- Left sidebar: scrollable navigation + sticky-bottom Invite card -->
+			<aside
+				class="flex w-[228px] shrink-0 flex-col overflow-hidden border-r border-white/[0.07] bg-[#0a0812]/60"
+			>
 				<nav class="min-h-0 flex-1 overflow-y-auto p-3" aria-label="Workspaces">
 					<p class="{EYEBROW} px-3 pt-2 pb-2">Workspace</p>
 					<ul class="space-y-1">
@@ -1416,106 +1772,20 @@
 					</ul>
 				</nav>
 
-				<!-- Compact persistent mini-player (hidden on Play, no duplicate volume slider) -->
-				{#if booted && snapshot && workspace !== 'play'}
-					<div class="shrink-0 border-t border-white/[0.07] p-3">
-						<div class="rounded-2xl border border-white/[0.07] bg-white/[0.035] p-3">
-							{#if current}
-								<div class="flex items-center gap-2.5">
-									<TrackThumb
-										baseUrl={localBaseUrl}
-										provider={current.provider}
-										sourceId={current.source_id}
-										label={current.title}
-										class="h-11 w-11 rounded-xl text-xs"
-									/>
-									<div class="min-w-0 flex-1">
-										<p
-											class="truncate text-[12.5px] font-semibold text-white/95"
-											title={current.title}
-										>
-											{current.title}
-										</p>
-										<p class="mt-0.5 truncate text-[11px] text-white/45">
-											{current.display_name ?? 'Guest'}
-										</p>
-									</div>
-								</div>
-								<div class="mt-2.5">
-									<Waveform
-										peaks={waveformPeaks}
-										progress={progressPct}
-										size="sm"
-										label="Playback progress"
-									/>
-									<div
-										class="mt-1 flex items-center justify-between font-mono text-[10px] text-white/40 tabular-nums"
-									>
-										<span>{formatDuration(elapsed ?? 0)}</span>
-										<span>{formatDuration(durationSecs)}</span>
-									</div>
-								</div>
-								<div class="mt-2.5 flex items-center gap-1.5">
-									<button
-										type="button"
-										class="bg-accent-gradient flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-white shadow-[0_10px_24px_-12px_rgba(217,70,239,0.8)] transition duration-150 hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none active:scale-95 disabled:pointer-events-none disabled:opacity-40"
-										onclick={() => void togglePlayback()}
-										disabled={audioBusy || (audioState !== 'playing' && audioState !== 'paused')}
-										aria-label={audioState === 'paused'
-											? 'Resume playback'
-											: audioState === 'playing'
-												? 'Pause playback'
-												: 'Playback unavailable'}
-										title={audioState === 'paused'
-											? 'Resume'
-											: audioState === 'playing'
-												? 'Pause'
-												: audioState === 'loading'
-													? 'Starting audio…'
-													: 'Audio idle'}
-									>
-										{#if audioBusy || audioState === 'loading'}
-											<LoaderCircle class="h-4 w-4 animate-spin" />
-										{:else if audioState === 'paused'}
-											<Play class="h-4 w-4 translate-x-[1px] fill-current" />
-										{:else}
-											<Pause class="h-4 w-4 fill-current" />
-										{/if}
-									</button>
-									<button
-										type="button"
-										class={buttonClass('secondary', 'sm', 'min-w-0 flex-1 px-2.5')}
-										onclick={() => void skipAction()}
-										disabled={skipBusy}
-										title="Skip this track"
-									>
-										{#if skipBusy}
-											<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-										{:else}
-											<SkipForward class="h-3.5 w-3.5" />
-										{/if}
-										Skip
-									</button>
-								</div>
-							{:else}
-								<div class="flex items-center gap-2.5 text-white/45">
-									<span
-										class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/[0.07] bg-white/[0.04]"
-									>
-										<ListMusic class="h-4 w-4" />
-									</span>
-									<div class="min-w-0">
-										<p class="text-xs font-semibold text-white/75">Nothing playing</p>
-										<p class="truncate text-[11px] text-white/40">Tracks start automatically.</p>
-									</div>
-								</div>
-							{/if}
-						</div>
-					</div>
+				{#if booted}
+					<InviteCard
+						active={Boolean(guestInfo)}
+						opening={Boolean(partyActive && !guestInfo)}
+						qrSvg={displayedQrSvg}
+						usingPublic={usingPublicInvite}
+						publicAvailable={Boolean(publicUrl)}
+						onshare={() => void shareInviteAction()}
+						ontoggle={() => (showLanInvite = !showLanInvite)}
+					/>
 				{/if}
 			</aside>
 
-			<!-- Main workspace: the only scrolling content region -->
+			<!-- Main column: workspace content + sticky bottom Now Playing -->
 			<main
 				bind:this={mainEl}
 				class="min-h-0 min-w-0 flex-1 overflow-y-auto"
@@ -1561,129 +1831,1185 @@
 							</button>
 						</div>
 					</div>
-				{:else if workspace === 'play'}
-					<!-- ============================ LIRE ============================ -->
-					<div class="mx-auto w-full max-w-[1120px] p-5 lg:p-7">
-						<section
-							aria-label="Now playing"
-							class="panel isolate overflow-hidden rounded-[28px] p-5 sm:p-7"
-						>
-							<div
-								class="pointer-events-none absolute -top-44 -right-28 -z-10 h-[420px] w-[420px] rounded-full"
-								style="background: radial-gradient(circle, rgba(217,70,239,0.15), transparent 68%)"
-							></div>
-							<div
-								class="pointer-events-none absolute -bottom-52 -left-24 -z-10 h-[380px] w-[380px] rounded-full"
-								style="background: radial-gradient(circle, rgba(124,58,237,0.16), transparent 68%)"
-							></div>
+				{:else}
+					<div class="flex min-h-[calc(100vh-4rem)] flex-col">
+						<div class="min-w-0 flex-1">
+					{#if workspace === 'search'}
+						<!-- ========================== SEARCH ========================== -->
+						<div class="mx-auto w-full max-w-[940px] p-5 lg:p-7">
+							<header class="flex flex-wrap items-end justify-between gap-3">
+								<div class="min-w-0">
+									<p class={EYEBROW}>Search</p>
+									<h2 class="mt-1 text-2xl font-extrabold tracking-tight text-white">Search music</h2>
+									{#if submittedQuery}
+										<p class="mt-1 text-sm text-white/50">
+											Results for
+											<span class="font-semibold text-white/85">“{submittedQuery}”</span>
+										</p>
+									{/if}
+								</div>
+								{#if submittedQuery}
+									<div
+										class="flex items-center gap-1 rounded-full border border-white/[0.07] bg-black/25 p-1"
+										role="group"
+										aria-label="Filter results by provider"
+									>
+										{#each PROVIDERS as provider (provider.value)}
+											{const count = $derived(
+												provider.value === 'all'
+													? results.length
+													: results.filter((item) => item.provider === provider.value).length
+											)}
+											<button
+												type="button"
+												class="inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-semibold transition duration-150 focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none {providerFilter ===
+												provider.value
+													? 'bg-accent-gradient text-white shadow-[0_8px_20px_-10px_rgba(217,70,239,0.8)]'
+													: 'text-white/55 hover:bg-white/[0.06] hover:text-white'}"
+												aria-pressed={providerFilter === provider.value}
+												onclick={() => (providerFilter = provider.value)}
+											>
+												{provider.label}
+												<span class="font-mono text-[10px] tabular-nums opacity-70">{count}</span>
+											</button>
+										{/each}
+									</div>
+								{/if}
+							</header>
 
+							<div class="mt-5">
+								{#if searchError && results.length === 0}
+									<div
+										class="rounded-2xl border border-rose-400/20 bg-rose-500/[0.08] px-4 py-3.5 text-sm leading-relaxed text-rose-100/85"
+									>
+										<p class="font-semibold">Search failed</p>
+										<p class="mt-1 text-xs leading-relaxed text-rose-100/75">{searchError}</p>
+										<button
+											type="button"
+											class={buttonClass('secondary', 'sm', 'mt-3')}
+											disabled={searching}
+											onclick={() => void runSearch(submittedQuery)}
+										>
+											{#if searching}
+												<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+											{:else}
+												<RefreshCw class="h-3.5 w-3.5" />
+											{/if}
+											Try again
+										</button>
+									</div>
+								{:else if searching && results.length === 0}
+									<div class="space-y-2.5" aria-label="Searching">
+										{#each [0, 1, 2, 3, 4] as index (index)}
+											<div
+												class="flex items-center gap-3.5 rounded-2xl border border-white/[0.05] bg-white/[0.025] p-2.5"
+											>
+												<div class="skeleton h-[68px] w-[68px] shrink-0 rounded-2xl"></div>
+												<div class="min-w-0 flex-1 space-y-2">
+													<div class="skeleton h-4 w-3/4 rounded-full"></div>
+													<div class="skeleton h-3 w-1/2 rounded-full"></div>
+												</div>
+												<div class="skeleton h-9 w-16 shrink-0 rounded-full"></div>
+											</div>
+										{/each}
+									</div>
+								{:else if !submittedQuery && !searched}
+									<div
+										class="flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/10 px-4 py-12 text-center"
+									>
+										<span
+											class="flex h-12 w-12 items-center justify-center rounded-2xl bg-white/[0.05] text-fuchsia-200"
+										>
+											<Search class="h-5 w-5" />
+										</span>
+										<h3 class="mt-3 text-base font-bold tracking-tight text-white">
+											Find a song for the queue
+										</h3>
+										<p class="mt-1 max-w-sm text-xs leading-relaxed text-white/45">
+											Type a song or artist in the search bar at the top of the window. Suggestions
+											appear as you type, and results load here from YouTube and SoundCloud.
+										</p>
+										<button
+											type="button"
+											class={buttonClass('primary', 'md', 'mt-4')}
+											onclick={focusSearch}
+										>
+											<Search class="h-4 w-4" />
+											Search a track
+										</button>
+									</div>
+								{:else if results.length === 0}
+									{#if searched}
+										<div
+											class="rounded-2xl border border-dashed border-white/10 px-4 py-10 text-center"
+										>
+											<p class="text-sm font-semibold text-white/75">No results</p>
+											<p class="mt-1 text-xs text-white/40">
+												Nothing matched “{submittedQuery}”. Try an artist name, a song title or a
+												different vibe.
+											</p>
+											<button
+												type="button"
+												class={buttonClass('secondary', 'sm', 'mt-4')}
+												onclick={focusSearch}
+											>
+												<Search class="h-3.5 w-3.5" />
+												Edit search
+											</button>
+										</div>
+									{/if}
+								{:else}
+									{#if filteredResults.length === 0}
+										<div
+											class="rounded-2xl border border-dashed border-white/10 px-4 py-8 text-center"
+										>
+											<p class="text-sm font-semibold text-white/75">
+												No {selectedProviderLabel} results loaded
+											</p>
+											<p class="mt-1 text-xs text-white/40">
+												{nextCursor
+													? 'Try another filter or load more results.'
+													: 'Try another filter.'}
+											</p>
+										</div>
+									{:else}
+										<ul class="space-y-2">
+											{#each filteredResults as item (item.provider + ':' + item.source_id)}
+												{const key = $derived(item.provider + ':' + item.source_id)}
+												{const itemState = $derived(trackState(item))}
+												{const busy = $derived(addingKey === key)}
+												<li
+													class="flex items-center gap-3.5 rounded-2xl border border-white/[0.05] bg-white/[0.03] p-2.5 transition hover:border-white/[0.09] hover:bg-white/[0.05]"
+												>
+													<TrackThumb
+														baseUrl={localBaseUrl}
+														provider={item.provider}
+														sourceId={item.source_id}
+														label={item.title}
+														class="h-[68px] w-[68px] rounded-2xl text-lg"
+													/>
+													<div class="min-w-0 flex-1">
+														<p
+															class="line-clamp-2 text-sm leading-snug font-semibold text-white/95"
+															title={item.title}
+														>
+															{item.title}
+														</p>
+														<p class="mt-1 truncate text-xs text-white/45">
+															{#if item.author}{item.author} ·
+															{/if}
+															{item.duration_secs != null ? formatDuration(item.duration_secs) : '—'}
+															·
+															<span class="font-semibold text-white/60">
+																{providerLabel(item.provider)}
+															</span>
+														</p>
+													</div>
+													<button
+														type="button"
+														class={buttonClass(itemState === 'idle' ? 'primary' : 'success', 'sm')}
+														disabled={addingKey != null ||
+															itemState === 'playing' ||
+															itemState === 'queued'}
+														onclick={() => void addTrack(item)}
+														aria-label={itemState === 'playing'
+															? `${item.title} is playing`
+															: itemState === 'queued' || itemState === 'added'
+																? `${item.title} is already queued`
+																: `Add ${item.title} to queue`}
+														title={itemState === 'playing'
+															? 'Currently playing'
+															: itemState === 'queued' || itemState === 'added'
+																? 'Already in the queue'
+																: 'Add to the queue'}
+													>
+														{#if busy}
+															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+														{:else if itemState !== 'idle'}
+															<Check class="h-3.5 w-3.5" />
+														{:else}
+															<Plus class="h-3.5 w-3.5" />
+														{/if}
+														{itemState === 'playing'
+															? 'Playing'
+															: itemState === 'queued'
+																? 'Queued'
+																: itemState === 'added'
+																	? 'Added'
+																	: 'Add'}
+													</button>
+												</li>
+											{/each}
+										</ul>
+									{/if}
+
+									{#if nextCursor}
+										<div class="mt-4 flex justify-center">
+											<button
+												type="button"
+												class={buttonClass('secondary', 'sm')}
+												disabled={loadingMore}
+												onclick={() => void loadMore()}
+											>
+												{#if loadingMore}
+													<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+												{/if}
+												{loadingMore ? 'Loading…' : 'Load more'}
+											</button>
+										</div>
+									{/if}
+								{/if}
+							</div>
+						</div>
+					{:else if workspace === 'share'}
+						<!-- =========================== SHARE =========================== -->
+						<div class="mx-auto w-full max-w-[980px] space-y-5 p-5 lg:p-7">
+							<header>
+								<p class={EYEBROW}>Share</p>
+								<h2 class="mt-1 text-2xl font-extrabold tracking-tight text-white">
+									Party access &amp; TV screen
+								</h2>
+								<p class="mt-1 text-sm text-white/50">
+									Runtime controls, network status and read-only TV screen links. The guest invite
+									QR and copy button live in the left sidebar.
+								</p>
+							</header>
+
+							<!-- Runtime actions + network status -->
+							<section aria-labelledby="share-runtime-title" class="panel rounded-[28px] p-5 lg:p-6">
+								<div class="flex flex-wrap items-start justify-between gap-3">
+									<div class="min-w-0">
+										<p class={EYEBROW}>Runtime</p>
+										<h2
+											id="share-runtime-title"
+											class="mt-1 text-xl font-extrabold tracking-tight text-white"
+										>
+											Party runtime
+										</h2>
+										<p class="mt-1.5 max-w-lg text-xs leading-relaxed text-white/50">
+											Starting the party opens the local guest server, mDNS address and the
+											OpenTunnel internet route together. Stopping closes guest access.
+										</p>
+									</div>
+									<span
+										class="inline-flex h-8 items-center gap-2 rounded-full border px-3 text-xs font-semibold {liveState ===
+										'live'
+											? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-100'
+											: liveState === 'starting'
+												? 'border-amber-300/25 bg-amber-400/10 text-amber-100'
+												: 'border-white/[0.08] bg-white/[0.04] text-white/55'}"
+									>
+										{#if liveState === 'live'}
+											<span class="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+											Live
+										{:else if liveState === 'starting'}
+											<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+											Starting…
+										{:else}
+											<span class="h-1.5 w-1.5 rounded-full bg-white/30"></span>
+											Offline
+										{/if}
+									</span>
+								</div>
+								<div class="mt-4 flex flex-wrap items-center gap-2">
+									{#if partyActive}
+										<button
+											type="button"
+											class={buttonClass('secondary', 'md')}
+											onclick={() => (confirmRuntimeAction = 'restart')}
+											disabled={runtimeBusy !== null}
+											title="Restart the guest server and internet tunnel"
+										>
+											{#if runtimeBusy === 'restart'}
+												<LoaderCircle class="h-4 w-4 animate-spin" />
+											{:else}
+												<RotateCw class="h-4 w-4" />
+											{/if}
+											Restart party
+										</button>
+										<button
+											type="button"
+											class={buttonClass('danger', 'md')}
+											onclick={() => (confirmRuntimeAction = 'stop')}
+											disabled={runtimeBusy !== null}
+											title="Stop the party and close guest access"
+										>
+											{#if runtimeBusy === 'stop'}
+												<LoaderCircle class="h-4 w-4 animate-spin" />
+											{:else}
+												<Square class="h-3.5 w-3.5 fill-current" />
+											{/if}
+											Stop party
+										</button>
+									{:else}
+										<button
+											type="button"
+											class={buttonClass('primary', 'md')}
+											onclick={() => void startPartyAction()}
+											disabled={runtimeBusy !== null || !booted}
+											title="Start the party and open guest access"
+										>
+											{#if runtimeBusy === 'start'}
+												<LoaderCircle class="h-4 w-4 animate-spin" />
+											{:else}
+												<Power class="h-4 w-4" />
+											{/if}
+											Start party
+										</button>
+									{/if}
+								</div>
+
+								<div class="mt-4 grid gap-2.5 sm:grid-cols-2">
+									<div
+										class="flex items-start gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-3.5 py-2.5"
+									>
+										<span
+											class="mt-1.5 h-2 w-2 shrink-0 rounded-full {guestInfo
+												? 'bg-emerald-400'
+												: runtime?.active
+													? 'live-dot bg-amber-400'
+													: 'bg-white/20'}"
+										></span>
+										<div class="min-w-0 flex-1">
+											<div class="flex items-center justify-between gap-2">
+												<p class="text-xs font-semibold text-white/80">Local network</p>
+												<span
+													class="text-[11px] font-semibold {guestInfo
+														? 'text-emerald-200'
+														: runtime?.active
+															? 'text-amber-200'
+															: 'text-white/35'}"
+												>
+													{guestInfo ? 'On' : runtime?.active ? 'Starting…' : 'Off'}
+												</span>
+											</div>
+											<p class="mt-0.5 truncate font-mono text-[11px] text-white/45">
+												{guestInfo
+													? guestInfo.base_url || localBaseUrl
+													: runtime?.active
+														? 'Opening the guest server…'
+														: 'Starts with the party.'}
+											</p>
+											{#if guestInfo?.mdns_host}
+												<p class="mt-1 truncate font-mono text-[10.5px] text-white/35">
+													mDNS · {guestInfo.mdns_host}
+												</p>
+											{/if}
+											{#if guestInfo?.mdns_error}
+												<p class="mt-1 text-[10.5px] leading-relaxed text-amber-200/70">
+													{guestInfo.mdns_error}
+												</p>
+											{/if}
+										</div>
+									</div>
+
+									<div
+										class="flex items-start gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-3.5 py-2.5"
+									>
+										<span
+											class="mt-1.5 h-2 w-2 shrink-0 rounded-full {runtime?.tunnel?.active
+												? 'bg-sky-400'
+												: runtime?.tunnel?.error
+													? 'bg-amber-400'
+													: 'bg-white/20'}"
+										></span>
+										<div class="min-w-0 flex-1">
+											<div class="flex items-center justify-between gap-2">
+												<p class="text-xs font-semibold text-white/80">Internet · OpenTunnel</p>
+												<span
+													class="text-[11px] font-semibold {runtime?.tunnel?.active
+														? 'text-sky-200'
+														: runtime?.tunnel?.error
+															? 'text-amber-200'
+															: 'text-white/35'}"
+												>
+													{runtime?.tunnel?.active
+														? 'Reachable'
+														: runtime?.tunnel?.error
+															? 'Unavailable'
+															: 'Local only'}
+												</span>
+											</div>
+											{#if runtime?.tunnel?.active}
+												{#if publicUrl}
+													<p class="mt-0.5 font-mono text-[10.5px] leading-relaxed break-all text-sky-50/70">
+														{publicUrl}
+													</p>
+												{:else}
+													<p class="mt-0.5 text-[11px] text-white/45">Assigning public URL…</p>
+												{/if}
+											{:else if runtime?.tunnel?.error}
+												<p class="mt-0.5 text-[10.5px] leading-relaxed text-amber-100/70">
+													{runtime.tunnel.error}
+												</p>
+											{:else}
+												<p class="mt-0.5 text-[10.5px] leading-relaxed text-white/40">
+													{runtime?.active
+														? 'No public route yet — guests on this Wi-Fi can still join.'
+														: 'Starts with the party.'}
+												</p>
+											{/if}
+										</div>
+									</div>
+								</div>
+								{#if runtime?.error}
+									<p
+										class="mt-3 rounded-2xl border border-rose-400/20 bg-rose-500/[0.08] px-3.5 py-2.5 text-xs leading-relaxed text-rose-100/85"
+									>
+										{runtime.error}
+									</p>
+								{/if}
+							</section>
+
+							<!-- TV screen -->
+							<section aria-labelledby="share-tv-title" class="panel rounded-[28px] p-5 lg:p-6">
+								<div class="flex flex-wrap items-start justify-between gap-3">
+									<div>
+										<p class={EYEBROW}>TV screen</p>
+										<h2
+											id="share-tv-title"
+											class="mt-1 text-xl font-extrabold tracking-tight text-white"
+										>
+											Party screen
+										</h2>
+									</div>
+									<button
+										type="button"
+										class={buttonClass('secondary', 'sm')}
+										onclick={() => void openKiosk()}
+										title="Open the read-only party screen in a second window"
+									>
+										<Monitor class="h-4 w-4" />
+										Open party screen window
+									</button>
+								</div>
+								<p class="mt-2 max-w-2xl text-xs leading-relaxed text-white/50">
+									Show the read-only TV screen on a second display or any TV browser. The read-only
+									<code
+										class="rounded bg-white/[0.06] px-1 py-0.5 font-mono text-[11px] text-white/70"
+									>
+										/screen
+									</code>
+									page can also be opened from the guest join screen (“Show TV screen”) or in any
+									browser. The LAN link works for devices on this Wi-Fi; the OpenTunnel link works
+									from anywhere while the party is live.
+								</p>
+
+								{#if tvLinks.length === 0}
+									<div
+										class="mt-4 rounded-2xl border border-dashed border-white/10 px-4 py-6 text-center text-xs text-white/45"
+									>
+										Start the party to generate the LAN and OpenTunnel TV screen links and QR codes.
+									</div>
+								{:else}
+									<div class="mt-4 space-y-3">
+										{#each tvLinks as link (link.key)}
+											<div
+												class="flex items-center gap-4 rounded-2xl border border-white/[0.07] bg-white/[0.03] p-3.5"
+											>
+												<div class="qr-frame w-24 shrink-0 rounded-2xl bg-white p-2 xl:w-28">
+													{#if link.qr}
+														{@html link.qr}
+													{:else if link.qrError}
+														<div
+															class="flex aspect-square items-center justify-center rounded-xl bg-rose-50 p-2 text-center text-[10px] leading-snug font-semibold text-rose-700"
+														>
+															QR unavailable
+														</div>
+													{:else}
+														<div class="skeleton aspect-square rounded-xl"></div>
+													{/if}
+												</div>
+												<div class="min-w-0 flex-1">
+													<div class="flex flex-wrap items-center justify-between gap-2">
+														<p class="flex items-center gap-1.5 text-xs font-semibold text-white/80">
+															{#if link.key === 'public'}
+																<Globe class="h-3.5 w-3.5 text-sky-200" />
+															{:else}
+																<Wifi class="h-3.5 w-3.5 text-white/45" />
+															{/if}
+															{link.label}
+														</p>
+														<button
+															type="button"
+															class={buttonClass(link.key === 'public' ? 'sky' : 'secondary', 'xs')}
+															onclick={() =>
+																void copyText(
+																	link.url,
+																	link.key === 'public' ? 'Public TV link' : 'LAN TV link'
+																)}
+															aria-label="Copy {link.label}"
+															title="Copy TV screen link"
+														>
+															<Copy class="h-3 w-3" />
+															Copy
+														</button>
+													</div>
+													<p
+														class="mt-1.5 font-mono text-[11.5px] leading-relaxed break-all text-white/65 select-all"
+													>
+														{link.url}
+													</p>
+													{#if link.qrError}
+														<p class="mt-1 text-[11px] leading-relaxed text-amber-200/75">
+															QR generation failed: {link.qrError}
+														</p>
+													{:else}
+														<p class="mt-1 text-[11px] leading-relaxed text-white/40">
+															{link.key === 'public'
+																? 'Works from any TV browser with internet access.'
+																: 'Works for TVs and browsers on this Wi-Fi.'}
+														</p>
+													{/if}
+												</div>
+											</div>
+										{/each}
+									</div>
+								{/if}
+							</section>
+						</div>
+					{:else if workspace === 'salon'}
+						<!-- ============================ ROOM ============================ -->
+						<div class="mx-auto w-full max-w-[940px] space-y-5 p-5 lg:p-7">
+							<header class="flex flex-wrap items-end justify-between gap-3">
+								<div>
+									<p class={EYEBROW}>Room</p>
+									<h2 class="mt-1 text-2xl font-extrabold tracking-tight text-white">Who's here</h2>
+									<p class="mt-1 text-sm text-white/50">
+										{members.length}
+										{members.length === 1 ? 'member' : 'members'} ·
+										{onlineCount} online
+									</p>
+								</div>
+								<span
+									class="inline-flex items-center gap-2 rounded-full border border-white/[0.07] bg-white/[0.04] px-3 py-1.5 text-xs font-semibold text-white/60"
+								>
+									Joining: {policyLabel}
+								</span>
+							</header>
+
+							{#if pendingJoins.length > 0}
+								<section
+									aria-label="Pending joins"
+									class="rounded-2xl border border-amber-300/20 bg-amber-400/[0.07] p-3.5"
+								>
+									<div class="flex items-center justify-between gap-2 px-1">
+										<p class="text-[11px] font-bold tracking-[0.14em] text-amber-100/85 uppercase">
+											Pending joins · {pendingJoins.length}
+										</p>
+										{#if joinPolicy !== 'approval_required'}
+											<span class="text-[11px] text-amber-100/55">Waiting for approval</span>
+										{/if}
+									</div>
+									<ul class="mt-2 space-y-1.5">
+										{#each pendingJoins as request (request.participant)}
+											<li
+												class="rise-in flex items-center gap-2.5 rounded-xl bg-black/20 px-2.5 py-2"
+											>
+												<Avatar name={request.display_name} size="sm" />
+												<span class="min-w-0 flex-1 truncate text-sm font-semibold text-amber-50">
+													{request.display_name}
+												</span>
+												<div class="flex shrink-0 items-center gap-1.5">
+													<button
+														type="button"
+														class={buttonClass('success', 'xs')}
+														onclick={() => approveGuest(request.participant)}
+														disabled={actionBusy}
+														aria-label="Approve {request.display_name}"
+													>
+														<Check class="h-3.5 w-3.5" />
+														Approve
+													</button>
+													<button
+														type="button"
+														class={buttonClass('danger', 'xs')}
+														onclick={() => rejectGuest(request.participant)}
+														disabled={actionBusy}
+														aria-label="Reject {request.display_name}"
+													>
+														<X class="h-3.5 w-3.5" />
+														Reject
+													</button>
+												</div>
+											</li>
+										{/each}
+									</ul>
+								</section>
+							{/if}
+
+							<!-- Join policy -->
+							<section aria-labelledby="salon-policy-title" class="panel rounded-[28px] p-5 lg:p-6">
+								<div class="flex items-center gap-3">
+									<span class="{ICON_TILE} text-fuchsia-200">
+										<ShieldCheck class="h-5 w-5" />
+									</span>
+									<div class="min-w-0">
+										<h3
+											id="salon-policy-title"
+											class="text-base font-extrabold tracking-tight text-white"
+										>
+											Join policy
+										</h3>
+										<p class="mt-0.5 text-xs text-white/45">Who is allowed to join the party.</p>
+									</div>
+								</div>
+								<div
+									class="mt-4 grid grid-cols-3 gap-1 rounded-2xl border border-white/[0.07] bg-black/25 p-1"
+									role="radiogroup"
+									aria-label="Who can join"
+								>
+									{#each POLICIES as option (option.value)}
+										<button
+											type="button"
+											role="radio"
+											aria-checked={joinPolicy === option.value}
+											class="min-h-10 rounded-xl px-2 py-2 text-xs leading-tight font-semibold transition duration-150 focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 {joinPolicy ===
+											option.value
+												? 'bg-accent-gradient text-white shadow-[0_8px_24px_-10px_rgba(217,70,239,0.8)]'
+												: 'text-white/55 hover:bg-white/[0.06] hover:text-white'}"
+											disabled={actionBusy}
+											onclick={() => {
+												if (joinPolicy !== option.value) changePolicy(option.value);
+											}}
+										>
+											{option.label}
+										</button>
+									{/each}
+								</div>
+								<p class="mt-2.5 text-xs leading-relaxed text-white/50">{policyHint}</p>
+							</section>
+
+							<!-- Presence & moderation -->
+							<section aria-labelledby="salon-members-title" class="panel rounded-[28px] p-5 lg:p-6">
+								<div class="flex items-center gap-3">
+									<span class="{ICON_TILE} text-violet-200">
+										<Users class="h-5 w-5" />
+									</span>
+									<div class="min-w-0">
+										<h3
+											id="salon-members-title"
+											class="text-base font-extrabold tracking-tight text-white"
+										>
+											In the room
+										</h3>
+										<p class="mt-0.5 text-xs text-white/45">Presence refreshes every few seconds.</p>
+									</div>
+								</div>
+
+								{#if presenceRows.length === 0}
+									<div
+										class="mt-4 rounded-2xl border border-dashed border-white/10 px-4 py-6 text-center"
+									>
+										<p class="text-sm font-semibold text-white/80">No one in the room yet</p>
+										<p class="mt-1 text-xs leading-relaxed text-white/45">
+											Share the invite QR from the left sidebar and guests will appear here the
+											moment they join.
+										</p>
+									</div>
+								{:else}
+									<ul class="mt-4 space-y-2">
+										{#each presenceRows as row (row.member.participant)}
+											<li
+												class="rise-in flex flex-wrap items-center gap-3 rounded-2xl border border-white/[0.05] bg-white/[0.03] px-3.5 py-3"
+											>
+												<div class="relative shrink-0">
+													<Avatar name={row.member.display_name} size="md" />
+													<span
+														class="absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full border-2 border-[#100c18] {row.online
+															? 'bg-emerald-400'
+															: 'bg-white/25'}"
+														aria-hidden="true"
+													></span>
+												</div>
+												<div class="min-w-[140px] flex-1">
+													<div class="flex flex-wrap items-center gap-1.5">
+														<p class="truncate text-sm font-semibold text-white/90">
+															{row.member.display_name}
+														</p>
+														{#if row.isHost}
+															<span
+																class="rounded-full border border-fuchsia-300/25 bg-fuchsia-500/10 px-1.5 py-0.5 text-[10px] font-bold tracking-wider text-fuchsia-100 uppercase"
+															>
+																Host
+															</span>
+														{/if}
+													</div>
+													<div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px]">
+														<span
+															class="inline-flex items-center gap-1.5 font-medium {row.online
+																? 'text-emerald-200'
+																: 'text-white/40'}"
+														>
+															<span
+																class="h-1.5 w-1.5 rounded-full {row.online
+																	? 'bg-emerald-400'
+																	: 'bg-white/25'}"
+															></span>
+															{row.statusLabel}
+														</span>
+														<span class="text-white/20">·</span>
+														<span class="text-white/40 tabular-nums">
+															{row.member.played_count ?? 0} played
+														</span>
+														<span class="text-white/20">·</span>
+														<span class="text-white/40 tabular-nums">
+															{row.member.pending_count} queued
+														</span>
+													</div>
+												</div>
+												<div class="flex shrink-0 items-center gap-1.5">
+													<button
+														type="button"
+														class={buttonClass('secondary', 'sm', 'px-3')}
+														onclick={() =>
+															void pingGuest(
+																row.member.participant,
+																row.member.display_name,
+																row.online
+															)}
+														disabled={pingBusy === row.member.participant}
+														title={row.online ? 'Ping this guest' : 'Guest is offline'}
+														aria-label="Ping {row.member.display_name}"
+													>
+														{#if pingBusy === row.member.participant}
+															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+														{:else}
+															<Send class="h-3.5 w-3.5" />
+														{/if}
+														Ping
+													</button>
+													{#if !row.isHost}
+														<button
+															type="button"
+															class={buttonClass('danger', 'sm', 'px-3')}
+															onclick={() => (confirmKick = row.member)}
+															aria-label="Remove {row.member.display_name}"
+															title="Remove from the party"
+														>
+															<UserMinus class="h-3.5 w-3.5" />
+															Remove
+														</button>
+													{/if}
+												</div>
+											</li>
+										{/each}
+									</ul>
+								{/if}
+
+								<p
+									class="mt-4 rounded-2xl border border-white/[0.06] bg-white/[0.02] px-3.5 py-3 text-xs leading-relaxed text-white/45"
+								>
+									<span class="font-semibold text-white/70">Fair queue:</span> the queue re-ranks by
+									completed tracks — guests with fewer played tracks go first and newcomers jump ahead.
+									Only completed tracks count.
+								</p>
+							</section>
+						</div>
+					{:else}
+						<!-- =========================== SETTINGS =========================== -->
+						<div class="mx-auto w-full max-w-[900px] space-y-5 p-5 lg:p-7">
+							<header>
+								<p class={EYEBROW}>Settings</p>
+								<h2 class="mt-1 text-2xl font-extrabold tracking-tight text-white">Settings</h2>
+								<p class="mt-1 text-sm text-white/50">Playback, audio health and recent activity.</p>
+							</header>
+
+							<!-- Playback volume + Auto-DJ -->
+							<section
+								aria-labelledby="settings-playback-title"
+								class="panel rounded-[28px] p-5 lg:p-6"
+							>
+								<div class="flex items-center gap-3">
+									<span class="{ICON_TILE} text-fuchsia-200">
+										<Volume2 class="h-5 w-5" />
+									</span>
+									<div class="min-w-0">
+										<h3
+											id="settings-playback-title"
+											class="text-base font-extrabold tracking-tight text-white"
+										>
+											Master volume
+										</h3>
+										<p class="mt-0.5 text-xs text-white/45">
+											Output level for playback — also available in the Now Playing controls.
+										</p>
+									</div>
+								</div>
+								<div class="mt-4 rounded-2xl border border-white/[0.06] bg-white/[0.03] p-3.5">
+									{@render volumeControl('Master volume', true)}
+								</div>
+
+								<div
+									class="mt-3 flex items-start gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-4"
+								>
+									<span
+										class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-fuchsia-400/20 bg-fuchsia-500/10 text-fuchsia-200"
+									>
+										<Sparkles class="h-4 w-4" />
+									</span>
+									<div class="min-w-0">
+										<p class="text-sm font-semibold text-white/90">Auto-DJ</p>
+										<p class="mt-1 text-xs leading-relaxed text-white/50">
+											Smart mix — automatic, fades always on. Tracks start on their own and blend
+											into the next one, so the room never goes quiet.
+										</p>
+									</div>
+								</div>
+							</section>
+
+							<!-- Audio diagnostics -->
+							<section aria-labelledby="settings-audio-title" class="panel rounded-[28px] p-5 lg:p-6">
+								<div class="flex items-center gap-3">
+									<span class="{ICON_TILE} text-sky-200">
+										<Activity class="h-5 w-5" />
+									</span>
+									<div class="min-w-0">
+										<h3
+											id="settings-audio-title"
+											class="text-base font-extrabold tracking-tight text-white"
+										>
+											Audio diagnostics
+										</h3>
+										<p class="mt-0.5 text-xs text-white/45">Live state of the playback engine.</p>
+									</div>
+								</div>
+
+								<dl class="mt-4 grid grid-cols-2 gap-2.5 xl:grid-cols-4">
+									<div class="rounded-2xl border border-white/[0.06] bg-white/[0.03] px-3.5 py-3">
+										<dt class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase">
+											Audio state
+										</dt>
+										<dd class="mt-1 text-sm font-semibold text-white/85">
+											{#if audioState === 'playing'}
+												Playing
+											{:else if audioState === 'paused'}
+												Paused
+											{:else if audioState === 'loading'}
+												Preparing
+											{:else}
+												Idle
+											{/if}
+										</dd>
+									</div>
+									<div class="rounded-2xl border border-white/[0.06] bg-white/[0.03] px-3.5 py-3">
+										<dt class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase">
+											Position
+										</dt>
+										<dd class="mt-1 font-mono text-sm text-white/85 tabular-nums">
+											{formatDuration(elapsed ?? playback?.position_secs ?? null)}
+										</dd>
+									</div>
+									<div class="rounded-2xl border border-white/[0.06] bg-white/[0.03] px-3.5 py-3">
+										<dt class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase">
+											Duration
+										</dt>
+										<dd class="mt-1 font-mono text-sm text-white/85 tabular-nums">
+											{formatDuration(durationSecs)}
+										</dd>
+									</div>
+									<div class="rounded-2xl border border-white/[0.06] bg-white/[0.03] px-3.5 py-3">
+										<dt class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase">
+											XRUNs
+										</dt>
+										<dd class="mt-1 font-mono text-sm text-white/85 tabular-nums">
+											{playback ? (playback.xruns ?? 0) : '—'}
+										</dd>
+									</div>
+								</dl>
+								{#if playback?.preparing}
+									<p class="mt-3 text-xs leading-relaxed text-white/50">
+										{preparingLabel}
+										{#if playback.prepare_bytes}
+											<span class="text-white/30"> · </span>
+											{(playback.prepare_bytes / 1_048_576).toFixed(1)} MB downloaded
+										{/if}
+									</p>
+								{/if}
+								<p class="mt-3 text-xs leading-relaxed text-white/40">
+									XRUNs count audio underruns and overruns since startup. Current output volume:
+									<span class="font-mono text-white/70 tabular-nums">
+										{Math.round(clamp01(volume) * 100)}%
+									</span>
+									.
+								</p>
+							</section>
+
+							<!-- System integration -->
+							<section aria-label="System integration" class="panel rounded-[28px] p-5 lg:p-6">
+								<div class="flex items-start gap-3">
+									<span class="{ICON_TILE} text-emerald-200">
+										<Radio class="h-5 w-5" />
+									</span>
+									<div class="min-w-0">
+										<p class="text-sm font-semibold text-white/90">
+											Media keys / MPRIS enabled when available
+										</p>
+										<p class="mt-1 text-xs leading-relaxed text-white/50">
+											Hardware media keys and desktop media controls work automatically when the
+											operating system supports them.
+										</p>
+									</div>
+								</div>
+							</section>
+
+							<!-- Audit activity log -->
+							<section aria-labelledby="settings-audit-title" class="panel rounded-[28px] p-5 lg:p-6">
+								<div class="flex items-center justify-between gap-3">
+									<div class="flex items-center gap-3">
+										<span class="{ICON_TILE} text-violet-200">
+											<ScrollText class="h-5 w-5" />
+										</span>
+										<div class="min-w-0">
+											<h3
+												id="settings-audit-title"
+												class="text-base font-extrabold tracking-tight text-white"
+											>
+												Activity log
+											</h3>
+											<p class="mt-0.5 text-xs text-white/45">Recent party events, newest first.</p>
+										</div>
+									</div>
+									<span
+										class="inline-flex h-7 shrink-0 items-center rounded-full border border-white/[0.08] bg-white/[0.04] px-2.5 text-[11px] font-semibold text-white/55 tabular-nums"
+									>
+										{auditEntries.length}
+									</span>
+								</div>
+
+								{#if auditEntries.length === 0}
+									<div
+										class="mt-4 rounded-2xl border border-dashed border-white/10 px-4 py-5 text-center text-xs text-white/40"
+									>
+										Nothing has happened yet.
+									</div>
+								{:else}
+									<ol
+										class="mt-4 max-h-72 space-y-0.5 overflow-y-auto rounded-2xl border border-white/[0.06] bg-black/20 p-2"
+									>
+										{#each auditEntries as entry (entry.sequence)}
+											<li class="flex items-start gap-2.5 rounded-xl px-2 py-2">
+												<span
+													class="mt-0.5 w-8 shrink-0 text-right font-mono text-[10px] text-white/25"
+												>
+													#{entry.sequence}
+												</span>
+												<span
+													class="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-fuchsia-400/70"
+												></span>
+												<p class="min-w-0 flex-1 text-xs leading-relaxed text-white/70">
+													{auditSummary(entry.event)}
+												</p>
+											</li>
+										{/each}
+									</ol>
+								{/if}
+							</section>
+
+							<!-- App info -->
+							<section
+								aria-label="App information"
+								class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-4 py-3.5"
+							>
+								<div class="flex min-w-0 items-center gap-2.5">
+									<Disc3 class="h-4 w-4 shrink-0 text-white/40" />
+									<span class="truncate text-sm font-medium text-white/75">
+										{appInfo?.name || 'Party Player'}
+									</span>
+								</div>
+								{#if appInfo}
+									<span class="shrink-0 font-mono text-[11px] text-white/40">
+										v{appInfo.version} · {appInfo.target}
+									</span>
+								{:else}
+									<span class="skeleton h-4 w-24 shrink-0 rounded-full"></span>
+								{/if}
+							</section>
+						</div>
+					{/if}
+						</div>
+						<!-- Compact Now Playing dock: full-height artwork, expanded-size waveform -->
+						<div class="sticky bottom-0 z-20 border-t border-white/[0.07] bg-[#090711] px-3 py-2.5 lg:px-5">
 							{#if current}
-								<div class="flex flex-wrap items-start justify-center gap-6 lg:gap-8">
-									<!-- Large artwork -->
-									<TrackThumb
+								<section
+									aria-label="Now playing"
+									class="relative overflow-hidden rounded-2xl border border-white/[0.1] bg-[#0d0a17] shadow-[0_18px_45px_-28px_rgba(0,0,0,0.95)]"
+								>
+									<NowPlayingBackdrop
 										baseUrl={localBaseUrl}
 										provider={current.provider}
 										sourceId={current.source_id}
-										label={current.title || current.display_name || current.participant}
-										eager
-										class="aspect-square w-56 rounded-3xl text-6xl shadow-[0_30px_60px_-25px_rgba(0,0,0,0.85)] ring-1 ring-white/15 sm:w-64 lg:w-72 xl:w-80"
+										label={current.title}
 									/>
-
-									<div class="min-w-[300px] flex-1 basis-[320px]">
-										<div class="flex flex-wrap items-center gap-2">
-											<span
-												class="inline-flex h-7 items-center gap-1.5 rounded-full border border-fuchsia-300/20 bg-fuchsia-500/10 px-2.5 text-[11px] font-bold tracking-[0.14em] text-fuchsia-100 uppercase"
-											>
-												<Radio class="h-3.5 w-3.5" />
-												Now playing
-											</span>
-											<span
-												class="inline-flex h-7 items-center rounded-full border border-white/[0.08] bg-white/[0.04] px-2.5 text-[11px] font-semibold text-white/60"
-											>
-												Round {current.round}
-											</span>
-											<span
-												class="inline-flex h-7 items-center rounded-full border border-white/[0.08] bg-white/[0.04] px-2.5 text-[11px] font-semibold text-white/60"
-											>
-												{providerLabel(current.provider)}
-											</span>
-										</div>
-
-										<h2
-											class="mt-3 line-clamp-3 text-3xl leading-[1.05] font-extrabold tracking-[-0.03em] text-balance [overflow-wrap:anywhere] text-white lg:text-4xl"
-											title={current.title}
+									<div class="relative z-10 flex items-stretch gap-3 p-3">
+										<button
+											type="button"
+											class="flex shrink-0 self-stretch rounded-2xl transition hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none"
+											onclick={openExpandedNowPlaying}
+											aria-label="Expand now playing"
+											title="Expand now playing"
 										>
-											{current.title}
-										</h2>
-										<div
-											class="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-sm text-white/55"
-										>
-											<Avatar
-												name={current.display_name ?? current.participant ?? 'Guest'}
-												size="sm"
+											<TrackThumb
+												baseUrl={localBaseUrl}
+												provider={current.provider}
+												sourceId={current.source_id}
+												label={current.title}
+												eager
+												class="h-full min-h-[104px] w-28 rounded-2xl text-2xl ring-1 ring-white/15"
 											/>
-											<span>
-												Proposed by
-												<span class="font-semibold text-white/90">
-													{current.display_name ?? 'a guest'}
-												</span>
-											</span>
-										</div>
+										</button>
 
-										<!-- Single large interactive waveform -->
-										<div class="mt-6">
-											<Waveform
-												peaks={waveformPeaks}
-												progress={progressPct}
-												interactive={durationSecs != null}
-												disabled={!durationSecs || seekBusy || audioState === 'loading'}
-												size="lg"
-												label="Seek in current track"
-												onseek={(ratio) => {
-													if (durationSecs) void seekTo(ratio * durationSecs);
-												}}
-											/>
-											<div class="mt-2 flex items-center justify-between gap-3">
-												<span class="font-mono text-xs text-white/65 tabular-nums">
+										<div class="flex min-w-0 flex-1 flex-col justify-center gap-2">
+											<div class="flex items-center gap-3">
+												<div class="min-w-0 flex-1">
+													<div class="flex min-w-0 items-center gap-2">
+														<p
+															class="truncate text-[15px] leading-tight font-extrabold tracking-tight text-white"
+															title={current.title}
+														>
+															{current.title}
+														</p>
+														<span
+															class="hidden shrink-0 items-center rounded-full border border-white/[0.08] bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-white/60 sm:inline-flex"
+														>
+															{providerLabel(current.provider)}
+														</span>
+														<span
+															class="hidden shrink-0 items-center rounded-full border border-white/[0.08] bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-white/60 xl:inline-flex"
+														>
+															Round {current.round}
+														</span>
+													</div>
+													<p class="mt-0.5 truncate text-[11.5px] text-white/55">
+														Proposed by
+														<span class="font-semibold text-white/85">
+															{current.display_name ?? 'a guest'}
+														</span>
+														<span class="text-white/25"> · </span>
+														<span
+															class={audioState === 'playing'
+																? 'text-emerald-200'
+																: audioState === 'paused'
+																	? 'text-amber-200'
+																	: audioState === 'loading'
+																		? 'text-fuchsia-200'
+																		: 'text-white/45'}
+														>
+															{#if audioState === 'playing'}Playing{:else if audioState === 'paused'}Paused{:else if audioState === 'loading'}{preparingLabel}{:else}Audio idle{/if}
+														</span>
+													</p>
+												</div>
+
+												<div class="flex shrink-0 items-center gap-1.5">
+													<button
+														type="button"
+														class="bg-accent-gradient flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-white shadow-[0_10px_24px_-12px_rgba(217,70,239,0.8)] transition duration-150 hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none active:scale-95 disabled:pointer-events-none disabled:opacity-40"
+														onclick={() => void togglePlayback()}
+														disabled={audioBusy || (audioState !== 'playing' && audioState !== 'paused')}
+														aria-label={audioState === 'paused'
+															? 'Resume playback'
+															: audioState === 'playing'
+																? 'Pause playback'
+																: 'Playback unavailable'}
+														title={audioState === 'paused'
+															? 'Resume (Space)'
+															: audioState === 'playing'
+																? 'Pause (Space)'
+																: audioState === 'loading'
+																	? 'Starting audio…'
+																	: 'Audio idle'}
+													>
+														{#if audioBusy || audioState === 'loading'}
+															<LoaderCircle class="h-4 w-4 animate-spin" />
+														{:else if audioState === 'paused'}
+															<Play class="h-4 w-4 translate-x-[1px] fill-current" />
+														{:else}
+															<Pause class="h-4 w-4 fill-current" />
+														{/if}
+													</button>
+
+													<button
+														type="button"
+														class={buttonClass('secondary', 'sm', 'px-3')}
+														onclick={() => void skipAction()}
+														disabled={skipBusy}
+														title="Skip this track (S)"
+														aria-label="Skip this track"
+													>
+														{#if skipBusy}
+															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+														{:else}
+															<SkipForward class="h-3.5 w-3.5" />
+														{/if}
+														<span class="hidden xl:inline">Skip</span>
+													</button>
+
+													<div class="relative">
+														<button
+															type="button"
+															class="flex h-9 w-9 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/70 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
+															onclick={() => (volumeMenuOpen = !volumeMenuOpen)}
+															aria-label={volume <= 0.005 ? 'Unmute' : 'Volume'}
+															aria-expanded={volumeMenuOpen}
+															title="Volume (M to mute)"
+														>
+															{#if volume <= 0.005}
+																<VolumeX class="h-4 w-4" />
+															{:else}
+																<Volume2 class="h-4 w-4" />
+															{/if}
+														</button>
+														{#if volumeMenuOpen}
+															<div
+																class="absolute top-full right-0 z-50 mt-2 w-56 rounded-2xl border border-white/10 bg-[#15111f] p-3 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.95)]"
+															>
+																{@render volumeControl('Playback volume', true)}
+															</div>
+														{/if}
+													</div>
+
+													<button
+														type="button"
+														class="flex h-9 w-9 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/70 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
+														onclick={openExpandedNowPlaying}
+														aria-label="Expand now playing"
+														title="Expand now playing"
+													>
+														<Maximize2 class="h-4 w-4" />
+													</button>
+												</div>
+											</div>
+
+											<div class="flex items-center gap-2.5">
+												<div class="min-w-0 flex-1">
+													{@render nowWaveform('lg')}
+												</div>
+												<span
+													class="shrink-0 font-mono text-[10.5px] whitespace-nowrap text-white/65 tabular-nums"
+												>
 													{formatDuration(displayPosition ?? 0)} / {formatDuration(durationSecs)}
 												</span>
-												<span
-													class="inline-flex items-center gap-1.5 text-xs font-semibold {audioState ===
-													'playing'
-														? 'text-emerald-200'
-														: audioState === 'paused'
-															? 'text-amber-200'
-															: audioState === 'loading'
-																? 'text-fuchsia-200'
-																: 'text-white/40'}"
-												>
-													{#if audioState === 'playing'}
-														<span class="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
-														Playing
-													{:else if audioState === 'paused'}
-														<span class="h-1.5 w-1.5 rounded-full bg-amber-300"></span>
-														Paused
-													{:else if audioState === 'loading'}
-														<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-														{preparingLabel}
-													{:else}
-														<span class="h-1.5 w-1.5 rounded-full bg-white/25"></span>
-														Audio idle
-													{/if}
-												</span>
+												{#if waveformLoading}
+													<span class="hidden shrink-0 text-[10px] font-medium text-white/40 xl:inline">
+														Analyzing…
+													</span>
+												{:else if waveformUnavailable}
+													<span
+														class="hidden shrink-0 text-[10px] font-medium text-white/40 xl:inline"
+														title={waveform?.error ?? 'Waveform unavailable — using a linear progress bar'}
+													>
+														Linear bar
+													</span>
+												{/if}
 											</div>
 
 											{#if audioState === 'loading'}
-												<div
-													class="mt-3 flex items-center gap-3 rounded-2xl border border-white/[0.07] bg-white/[0.03] px-3.5 py-2.5"
-												>
-													<LoaderCircle class="h-4 w-4 shrink-0 animate-spin text-fuchsia-200" />
-													<span class="min-w-0 truncate text-xs font-semibold text-white/75">
+												<div class="flex items-center gap-2">
+													<LoaderCircle class="h-3 w-3 shrink-0 animate-spin text-fuchsia-200" />
+													<span class="min-w-0 truncate text-[10.5px] font-semibold text-white/65">
 														{preparingLabel}
 													</span>
-													<div
-														class="relative h-1.5 min-w-[80px] flex-1 overflow-hidden rounded-full bg-white/[0.08]"
-													>
+													<div class="relative h-1 min-w-[60px] flex-1 overflow-hidden rounded-full bg-white/[0.1]">
 														{#if playback?.preparing && playback.prepare_progress != null}
 															<div
 																class="bg-accent-gradient h-full rounded-full transition-[width] duration-300"
@@ -1699,1490 +3025,563 @@
 												</div>
 											{/if}
 										</div>
-
-										<!-- Controls -->
-										<div class="mt-6 flex flex-wrap items-center gap-x-3 gap-y-4">
-											{#if audioState === 'playing' || audioState === 'paused'}
-												<button
-													type="button"
-													class="bg-accent-gradient flex h-14 w-14 shrink-0 items-center justify-center rounded-full text-white shadow-[0_16px_40px_-12px_rgba(217,70,239,0.8)] transition duration-150 hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0b0912] focus-visible:outline-none active:scale-95 disabled:opacity-50"
-													onclick={() => void togglePlayback()}
-													disabled={audioBusy}
-													aria-label={audioState === 'paused'
-														? 'Resume playback'
-														: 'Pause playback'}
-													title={audioState === 'paused' ? 'Resume' : 'Pause'}
-												>
-													{#if audioBusy}
-														<LoaderCircle class="h-6 w-6 animate-spin" />
-													{:else if audioState === 'paused'}
-														<Play class="h-6 w-6 translate-x-[1px] fill-current" />
-													{:else}
-														<Pause class="h-6 w-6 fill-current" />
-													{/if}
-												</button>
-											{:else if audioState === 'loading'}
-												<span
-													class="flex h-14 w-14 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.05] text-fuchsia-200"
-													title="Audio starts automatically — nothing to press"
-												>
-													<LoaderCircle class="h-6 w-6 animate-spin" />
-												</span>
-											{:else}
-												<span
-													class="flex h-14 w-14 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/25"
-													title="Audio starts automatically — nothing to press"
-												>
-													<Play class="h-6 w-6 translate-x-[1px] fill-current" />
-												</span>
-											{/if}
-
-											<button
-												type="button"
-												class={buttonClass('primary', 'lg')}
-												onclick={() => void skipAction()}
-												disabled={skipBusy}
-												title="Host override — fade out and move on to the next track"
-											>
-												{#if skipBusy}
-													<LoaderCircle class="h-4 w-4 animate-spin" />
-												{:else}
-													<SkipForward class="h-4 w-4" />
-												{/if}
-												Skip track
-											</button>
-
-											{#if canOpenSkipVote}
-												<button
-													type="button"
-													class={buttonClass('secondary', 'lg')}
-													onclick={() => void openSkipVoteAction()}
-													disabled={skipVoteBusy}
-													title="Ask guests to vote whether to skip this track"
-												>
-													{#if skipVoteBusy}
-														<LoaderCircle class="h-4 w-4 animate-spin" />
-													{:else}
-														<Vote class="h-4 w-4" />
-													{/if}
-													Open skip vote
-												</button>
-											{/if}
-
-											<div class="ml-auto flex max-w-[300px] min-w-[210px] flex-1 items-center">
-												{@render volumeControl('Playback volume', true)}
-											</div>
-										</div>
-
-										<!-- Host skip vote controls -->
-										{#if skipState?.open}
-											<div
-												class="mt-5 rounded-2xl border border-violet-300/20 bg-violet-500/[0.07] p-4"
-											>
-												<div class="flex flex-wrap items-center justify-between gap-2">
-													<span
-														class="inline-flex items-center gap-2 text-[11px] font-bold tracking-[0.14em] text-violet-100 uppercase"
-													>
-														<Vote class="h-3.5 w-3.5" />
-														Skip vote open
-													</span>
-													<span class="font-mono text-[11px] text-violet-100/80 tabular-nums">
-														{skipState.yes_votes}/{skipState.eligible_voters} yes · &gt;50% required
-													</span>
-												</div>
-												<div class="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
-													<div
-														class="h-full rounded-full bg-emerald-400 transition-[width] duration-500"
-														style="width: {yesPct}%"
-													></div>
-												</div>
-												<p class="mt-2 text-[11.5px] leading-relaxed text-white/50">
-													{skipState.no_votes} keep · {skipState.votes_cast} of
-													{skipState.eligible_voters} voted · absence counts as keep.
-												</p>
-												<div class="mt-3 flex flex-wrap items-center gap-2">
-													<button
-														type="button"
-														class={buttonClass('success', 'md')}
-														onclick={() => void hostVote('yes')}
-														disabled={hostVoteBusy != null}
-													>
-														{#if hostVoteBusy === 'yes'}
-															<LoaderCircle class="h-4 w-4 animate-spin" />
-														{:else}
-															<Check class="h-4 w-4" />
-														{/if}
-														Yes, skip
-													</button>
-													<button
-														type="button"
-														class={buttonClass('secondary', 'md')}
-														onclick={() => void hostVote('no')}
-														disabled={hostVoteBusy != null}
-													>
-														{#if hostVoteBusy === 'no'}
-															<LoaderCircle class="h-4 w-4 animate-spin" />
-														{:else}
-															<X class="h-4 w-4" />
-														{/if}
-														Keep track
-													</button>
-												</div>
-											</div>
-										{:else if skipStatus}
-											<div
-												class="mt-5 flex flex-wrap items-center gap-2 rounded-2xl border px-4 py-3 text-xs font-semibold {skipStatusClass}"
-											>
-												<Vote class="h-3.5 w-3.5" />
-												<span>{skipStatus.label}</span>
-												<span class="text-white/30">·</span>
-												<span class="font-mono text-[11px] font-medium tabular-nums">
-													{skipState?.yes_votes ?? 0}/{skipState?.eligible_voters ?? 0} yes · {skipState?.no_votes ??
-														0} keep
-												</span>
-											</div>
-										{/if}
 									</div>
-								</div>
+								</section>
 							{:else}
-								<!-- Empty states -->
-								<div
-									class="flex flex-col items-center justify-center px-2 py-12 text-center sm:py-16"
+								<section
+									aria-label="Now playing"
+									class="flex min-h-[84px] items-center gap-3 rounded-2xl border border-white/[0.07] bg-white/[0.03] px-3.5 py-3"
 								>
 									{#if runtime && !runtime.active}
-										<div
-											class="flex h-20 w-20 items-center justify-center rounded-[26px] border border-white/10 bg-white/[0.05] text-white/70"
+										<span
+											class="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-white/10 bg-white/[0.04] text-white/65"
 										>
-											<Power class="h-8 w-8" />
+											<Power class="h-5 w-5" />
+										</span>
+										<div class="min-w-0 flex-1">
+											<p class="text-sm font-bold text-white/90">The party is taking a quick break</p>
+											<p class="mt-0.5 truncate text-[11.5px] text-white/50">
+												Start the party to open guest access and bring the music back.
+											</p>
 										</div>
-										<p class="{EYEBROW} mt-6">Party stopped</p>
-										<h2
-											class="mt-2 max-w-xl text-3xl font-extrabold tracking-tight text-balance text-white"
-										>
-											The party is taking a quick break
-										</h2>
-										<p class="mt-3 max-w-md text-sm leading-relaxed text-white/55">
-											Start the party to open guest access, bring the music back and let everyone
-											queue again.
-										</p>
 										<button
 											type="button"
-											class={buttonClass('primary', 'lg', 'mt-6')}
+											class={buttonClass('primary', 'sm')}
 											onclick={() => void startPartyAction()}
 											disabled={runtimeBusy !== null}
 										>
 											{#if runtimeBusy === 'start'}
-												<LoaderCircle class="h-4 w-4 animate-spin" />
+												<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
 											{:else}
-												<Power class="h-4 w-4" />
+												<Power class="h-3.5 w-3.5" />
 											{/if}
 											Start party
 										</button>
 									{:else if pendingProposals.length > 0}
-										<div
-											class="flex h-20 w-20 items-center justify-center rounded-full border border-white/10 bg-white/[0.05]"
+										<span
+											class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-fuchsia-200"
 										>
-											<LoaderCircle class="h-8 w-8 animate-spin text-fuchsia-200" />
+											<LoaderCircle class="h-5 w-5 animate-spin" />
+										</span>
+										<div class="min-w-0 flex-1">
+											<p class="text-sm font-bold text-white/90">Cueing up the next track…</p>
+											<p class="mt-0.5 truncate text-[11.5px] text-white/50">
+												<span class="font-semibold text-white/75">{pendingProposals[0].title}</span>
+												by {pendingProposals[0].display_name} starts automatically.
+											</p>
 										</div>
-										<p class="{EYEBROW} mt-6">Smart mix</p>
-										<h2
-											class="mt-2 max-w-xl text-3xl font-extrabold tracking-tight text-balance text-white"
-										>
-											Cueing up the next track…
-										</h2>
-										<p class="mt-3 max-w-md text-sm leading-relaxed text-white/55">
-											<span class="font-semibold text-white/85">
-												{pendingProposals[0].title}
-											</span>
-											by {pendingProposals[0].display_name} starts automatically in a moment.
-										</p>
 									{:else}
-										<div
-											class="flex h-20 w-20 items-center justify-center rounded-[26px] border border-white/10 bg-white/[0.05] text-white/80"
+										<span
+											class="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-white/10 bg-white/[0.04] text-white/65"
 										>
-											<Search class="h-8 w-8" />
+											<Search class="h-5 w-5" />
+										</span>
+										<div class="min-w-0 flex-1">
+											<p class="text-sm font-bold text-white/90">Waiting for the first track</p>
+											<p class="mt-0.5 truncate text-[11.5px] text-white/50">
+												Search a song above or let a guest queue one — playback starts automatically.
+											</p>
 										</div>
-										<p class="{EYEBROW} mt-6">Waiting for the first track</p>
-										<h2
-											class="mt-2 max-w-xl text-3xl font-extrabold tracking-tight text-balance text-white"
-										>
-											Search a track to get the party started
-										</h2>
-										<p class="mt-3 max-w-md text-sm leading-relaxed text-white/55">
-											Use the search bar at the top or invite guests from Share so they can
-											propose songs from their phones. Playback starts all by itself.
-										</p>
-										<button
-											type="button"
-											class={buttonClass('primary', 'lg', 'mt-6')}
-											onclick={focusSearch}
-										>
-											<Search class="h-4 w-4" />
-											Search a track
-										</button>
-									{/if}
-								</div>
-							{/if}
-						</section>
-					</div>
-				{:else if workspace === 'search'}
-					<!-- ========================== RECHERCHER ========================== -->
-					<div class="mx-auto w-full max-w-[940px] p-5 lg:p-7">
-						<header class="flex flex-wrap items-end justify-between gap-3">
-							<div class="min-w-0">
-								<p class={EYEBROW}>Search</p>
-								<h2 class="mt-1 text-2xl font-extrabold tracking-tight text-white">Search music</h2>
-								{#if submittedQuery}
-									<p class="mt-1 text-sm text-white/50">
-										Results for
-										<span class="font-semibold text-white/85">“{submittedQuery}”</span>
-									</p>
-								{/if}
-							</div>
-							{#if submittedQuery}
-								<div
-									class="flex items-center gap-1 rounded-full border border-white/[0.07] bg-black/25 p-1"
-									role="group"
-									aria-label="Filter results by provider"
-								>
-									{#each PROVIDERS as provider (provider.value)}
-										{const count = $derived(
-											provider.value === 'all'
-												? results.length
-												: results.filter((item) => item.provider === provider.value).length
-										)}
-										<button
-											type="button"
-											class="inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-semibold transition duration-150 focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none {providerFilter ===
-											provider.value
-												? 'bg-accent-gradient text-white shadow-[0_8px_20px_-10px_rgba(217,70,239,0.8)]'
-												: 'text-white/55 hover:bg-white/[0.06] hover:text-white'}"
-											aria-pressed={providerFilter === provider.value}
-											onclick={() => (providerFilter = provider.value)}
-										>
-											{provider.label}
-											<span class="font-mono text-[10px] tabular-nums opacity-70">{count}</span>
-										</button>
-									{/each}
-								</div>
-							{/if}
-						</header>
-
-						<div class="mt-5">
-							{#if searchError && results.length === 0}
-								<div
-									class="rounded-2xl border border-rose-400/20 bg-rose-500/[0.08] px-4 py-3.5 text-sm leading-relaxed text-rose-100/85"
-								>
-									<p class="font-semibold">Search failed</p>
-									<p class="mt-1 text-xs leading-relaxed text-rose-100/75">{searchError}</p>
-									<button
-										type="button"
-										class={buttonClass('secondary', 'sm', 'mt-3')}
-										disabled={searching}
-										onclick={() => void runSearch(submittedQuery)}
-									>
-										{#if searching}
-											<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-										{:else}
-											<RefreshCw class="h-3.5 w-3.5" />
-										{/if}
-										Try again
-									</button>
-								</div>
-							{:else if searching && results.length === 0}
-								<div class="space-y-2.5" aria-label="Searching">
-									{#each [0, 1, 2, 3, 4] as index (index)}
-										<div
-											class="flex items-center gap-3.5 rounded-2xl border border-white/[0.05] bg-white/[0.025] p-2.5"
-										>
-											<div class="skeleton h-[68px] w-[68px] shrink-0 rounded-2xl"></div>
-											<div class="min-w-0 flex-1 space-y-2">
-												<div class="skeleton h-4 w-3/4 rounded-full"></div>
-												<div class="skeleton h-3 w-1/2 rounded-full"></div>
-											</div>
-											<div class="skeleton h-9 w-16 shrink-0 rounded-full"></div>
-										</div>
-									{/each}
-								</div>
-							{:else if !submittedQuery && !searched}
-								<div
-									class="flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/10 px-4 py-12 text-center"
-								>
-									<span
-										class="flex h-12 w-12 items-center justify-center rounded-2xl bg-white/[0.05] text-fuchsia-200"
-									>
-										<Search class="h-5 w-5" />
-									</span>
-									<h3 class="mt-3 text-base font-bold tracking-tight text-white">
-										Find a song for the queue
-									</h3>
-									<p class="mt-1 max-w-sm text-xs leading-relaxed text-white/45">
-										Type a song or artist in the search bar at the top of the window. Suggestions
-										appear as you type, and results load here from YouTube and SoundCloud.
-									</p>
-									<button
-										type="button"
-										class={buttonClass('primary', 'md', 'mt-4')}
-										onclick={focusSearch}
-									>
-										<Search class="h-4 w-4" />
-										Search a track
-									</button>
-								</div>
-							{:else if results.length === 0}
-								{#if searched}
-									<div
-										class="rounded-2xl border border-dashed border-white/10 px-4 py-10 text-center"
-									>
-										<p class="text-sm font-semibold text-white/75">No results</p>
-										<p class="mt-1 text-xs text-white/40">
-											Nothing matched “{submittedQuery}”. Try an artist name, a song title or a
-											different vibe.
-										</p>
-										<button
-											type="button"
-											class={buttonClass('secondary', 'sm', 'mt-4')}
-											onclick={focusSearch}
-										>
-											<Search class="h-3.5 w-3.5" />
-											Edit search
-										</button>
-									</div>
-								{/if}
-							{:else}
-								{#if filteredResults.length === 0}
-									<div
-										class="rounded-2xl border border-dashed border-white/10 px-4 py-8 text-center"
-									>
-										<p class="text-sm font-semibold text-white/75">
-											No {selectedProviderLabel} results loaded
-										</p>
-										<p class="mt-1 text-xs text-white/40">
-											{nextCursor
-												? 'Try another filter or load more results.'
-												: 'Try another filter.'}
-										</p>
-									</div>
-								{:else}
-									<ul class="space-y-2">
-										{#each filteredResults as item (item.provider + ':' + item.source_id)}
-											{const key = $derived(item.provider + ':' + item.source_id)}
-											{const added = $derived(addedKeys.has(key))}
-											{const busy = $derived(addingKey === key)}
-											<li
-												class="flex items-center gap-3.5 rounded-2xl border border-white/[0.05] bg-white/[0.03] p-2.5 transition hover:border-white/[0.09] hover:bg-white/[0.05]"
-											>
-												<TrackThumb
-													baseUrl={localBaseUrl}
-													provider={item.provider}
-													sourceId={item.source_id}
-													label={item.title}
-													class="h-[68px] w-[68px] rounded-2xl text-lg"
-												/>
-												<div class="min-w-0 flex-1">
-													<p
-														class="line-clamp-2 text-sm leading-snug font-semibold text-white/95"
-														title={item.title}
-													>
-														{item.title}
-													</p>
-													<p class="mt-1 truncate text-xs text-white/45">
-														{#if item.author}{item.author} ·
-														{/if}
-														{item.duration_secs != null ? formatDuration(item.duration_secs) : '—'}
-														·
-														<span class="font-semibold text-white/60">
-															{providerLabel(item.provider)}
-														</span>
-													</p>
-												</div>
-												<button
-													type="button"
-													class={buttonClass(added ? 'success' : 'primary', 'sm')}
-													disabled={addingKey != null}
-													onclick={() => void addTrack(item)}
-													aria-label={added
-														? `${item.title} added to queue — add again`
-														: `Add ${item.title} to queue`}
-													title="Add to the queue"
-												>
-													{#if busy}
-														<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-													{:else if added}
-														<Check class="h-3.5 w-3.5" />
-													{:else}
-														<Plus class="h-3.5 w-3.5" />
-													{/if}
-													{added ? 'Added' : 'Add'}
-												</button>
-											</li>
-										{/each}
-									</ul>
-								{/if}
-
-								{#if nextCursor}
-									<div class="mt-4 flex justify-center">
 										<button
 											type="button"
 											class={buttonClass('secondary', 'sm')}
-											disabled={loadingMore}
-											onclick={() => void loadMore()}
+											onclick={focusSearch}
 										>
-											{#if loadingMore}
-												<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-											{/if}
-											{loadingMore ? 'Loading…' : 'Load more'}
+											<Search class="h-3.5 w-3.5" />
+											Search
 										</button>
-									</div>
-								{/if}
+									{/if}
+								</section>
 							{/if}
 						</div>
 					</div>
-				{:else if workspace === 'share'}
-					<!-- =========================== PARTAGER =========================== -->
-					<div class="mx-auto w-full max-w-[980px] space-y-5 p-5 lg:p-7">
-						<header>
-							<p class={EYEBROW}>Share</p>
-							<h2 class="mt-1 text-2xl font-extrabold tracking-tight text-white">
-								Invite &amp; party access
-							</h2>
-							<p class="mt-1 text-sm text-white/50">
-								One place for the guest invite, the party runtime and the TV screen links.
-							</p>
-						</header>
 
-						<!-- Invite card -->
-						<section aria-labelledby="share-invite-title" class="panel rounded-[28px] p-5 lg:p-6">
-							<div class="flex items-start justify-between gap-3">
-								<div>
-									<p class={EYEBROW}>Invite</p>
-									<h2
-										id="share-invite-title"
-										class="mt-1 text-xl font-extrabold tracking-tight text-white"
-									>
-										Scan to join
-									</h2>
-								</div>
-								{#if guestInfo}
-									<span
-										class="inline-flex h-7 items-center gap-1.5 rounded-full border border-emerald-400/25 bg-emerald-500/10 px-2.5 text-[11px] font-bold tracking-wider text-emerald-100 uppercase"
-									>
-										<span class="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
-										Open
-									</span>
-								{:else if runtime?.active}
-									<span
-										class="inline-flex h-7 items-center gap-1.5 rounded-full border border-amber-300/25 bg-amber-400/10 px-2.5 text-[11px] font-bold tracking-wider text-amber-100 uppercase"
-									>
-										<LoaderCircle class="h-3 w-3 animate-spin" />
-										Opening
-									</span>
-								{/if}
-							</div>
-
-							{#if guestInfo}
-								<div class="mt-5 flex flex-wrap items-start gap-5">
-									<div class="mx-auto w-[200px] shrink-0">
-										<div
-											class="qr-frame rounded-[24px] bg-white p-3 shadow-[0_24px_50px_-20px_rgba(0,0,0,0.8)] ring-1 ring-white/25"
-										>
-											{#if displayedQrSvg}
-												{@html displayedQrSvg}
-											{:else}
-												<div
-													class="flex aspect-square items-center justify-center rounded-xl bg-white p-3 text-center text-xs font-semibold text-slate-500"
-												>
-													QR unavailable
-												</div>
-											{/if}
-										</div>
-										<p class="mt-2.5 text-center text-xs leading-relaxed text-white/50">
-											{#if usingPublicInvite}
-												Scan to join from anywhere — public OpenTunnel invite.
-											{:else}
-												Scan to join on this Wi-Fi — local invite.
-											{/if}
-										</p>
-									</div>
-
-									<div class="min-w-[240px] flex-1 basis-[260px] space-y-3">
-										<div
-											class="rounded-2xl border py-2.5 pr-3 pl-3.5 {usingPublicInvite
-												? 'border-sky-400/25 bg-sky-500/[0.08]'
-												: 'border-white/[0.07] bg-black/25'}"
-										>
-											<p
-												class="flex items-center gap-1.5 text-[10px] font-semibold tracking-[0.16em] uppercase {usingPublicInvite
-													? 'text-sky-200/80'
-													: 'text-white/35'}"
-											>
-												{#if usingPublicInvite}
-													<Globe class="h-3 w-3" />
-													OpenTunnel link
-												{:else}
-													<Wifi class="h-3 w-3" />
-													On this Wi-Fi
-												{/if}
-											</p>
-											<p
-												class="mt-1 font-mono text-[12px] leading-relaxed break-all text-white/85 select-all"
-											>
-												{displayedInviteUrl}
-											</p>
-										</div>
-
-										<div class="space-y-2">
-											<button
-												type="button"
-												class={buttonClass('primary', 'md', 'w-full')}
-												onclick={() =>
-													void copyText(
-														displayedInviteUrl,
-														usingPublicInvite ? 'Public invite link' : 'Invite link'
-													)}
-											>
-												<Copy class="h-4 w-4" />
-												Copy {usingPublicInvite ? 'public invite link' : 'LAN invite link'}
-											</button>
-											{#if publicUrl}
-												<button
-													type="button"
-													class={buttonClass('secondary', 'md', 'w-full')}
-													onclick={() => (showLanInvite = !showLanInvite)}
-												>
-													{#if usingPublicInvite}
-														<QrCode class="h-4 w-4" />
-														Show LAN QR &amp; link
-													{:else}
-														<Globe class="h-4 w-4" />
-														Show public QR &amp; link
-													{/if}
-												</button>
-											{/if}
-										</div>
-
-										{#if guestInfo.mdns_host}
-											<p class="flex items-center gap-2 px-1 text-xs text-white/45">
-												<Wifi class="h-3.5 w-3.5 shrink-0 text-white/35" />
-												Also at
-												<span class="truncate font-mono text-white/70">
-													{guestInfo.mdns_host}
-												</span>
-											</p>
-										{/if}
-										{#if guestInfo.mdns_error}
-											<p
-												class="flex items-start gap-2 px-1 text-xs leading-relaxed text-amber-200/70"
-											>
-												<TriangleExclamationPoint class="mt-0.5 h-3.5 w-3.5 shrink-0" />
-												{guestInfo.mdns_error}
-											</p>
-										{/if}
-
-										<div class="space-y-2 pt-1">
-											<div
-												class="flex items-start gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-3.5 py-2.5"
-											>
-												<span
-													class="mt-1.5 h-2 w-2 shrink-0 rounded-full {guestInfo
-														? 'bg-emerald-400'
-														: runtime?.active
-															? 'live-dot bg-amber-400'
-															: 'bg-white/20'}"
-												></span>
-												<div class="min-w-0 flex-1">
-													<div class="flex items-center justify-between gap-2">
-														<p class="text-xs font-semibold text-white/80">Local network</p>
-														<span
-															class="text-[11px] font-semibold {guestInfo
-																? 'text-emerald-200'
-																: runtime?.active
-																	? 'text-amber-200'
-																	: 'text-white/35'}"
-														>
-															{guestInfo ? 'On' : runtime?.active ? 'Starting…' : 'Off'}
-														</span>
-													</div>
-													<p class="mt-0.5 truncate font-mono text-[11px] text-white/45">
-														{guestInfo
-															? guestInfo.base_url || localBaseUrl
-															: runtime?.active
-																? 'Opening the guest server…'
-																: 'Starts with the party.'}
-													</p>
-												</div>
-											</div>
-
-											<div
-												class="flex items-start gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-3.5 py-2.5"
-											>
-												<span
-													class="mt-1.5 h-2 w-2 shrink-0 rounded-full {runtime?.tunnel?.active
-														? 'bg-sky-400'
-														: runtime?.tunnel?.error
-															? 'bg-amber-400'
-															: 'bg-white/20'}"
-												></span>
-												<div class="min-w-0 flex-1">
-													<div class="flex items-center justify-between gap-2">
-														<p class="text-xs font-semibold text-white/80">Internet · OpenTunnel</p>
-														<span
-															class="text-[11px] font-semibold {runtime?.tunnel?.active
-																? 'text-sky-200'
-																: runtime?.tunnel?.error
-																	? 'text-amber-200'
-																	: 'text-white/35'}"
-														>
-															{runtime?.tunnel?.active
-																? 'Reachable'
-																: runtime?.tunnel?.error
-																	? 'Unavailable'
-																	: 'Local only'}
-														</span>
-													</div>
-													{#if runtime?.tunnel?.active}
-														{#if publicUrl}
-															<p
-																class="mt-0.5 font-mono text-[11px] leading-relaxed break-all text-sky-50/70"
-															>
-																{publicUrl}
-															</p>
-														{:else}
-															<p class="mt-0.5 text-[11px] text-white/45">Assigning public URL…</p>
-														{/if}
-													{:else if runtime?.tunnel?.error}
-														<p class="mt-0.5 text-[11px] leading-relaxed text-amber-100/70">
-															{runtime.tunnel.error}
-														</p>
-													{:else}
-														<p class="mt-0.5 text-[11px] leading-relaxed text-white/40">
-															{runtime?.active
-																? 'No public route yet — guests on this Wi-Fi can still join.'
-																: 'Starts with the party.'}
-														</p>
-													{/if}
-												</div>
-											</div>
-										</div>
-
-										{#if runtime?.error}
-											<p
-												class="rounded-2xl border border-rose-400/20 bg-rose-500/[0.08] px-3.5 py-2.5 text-xs leading-relaxed text-rose-100/85"
-											>
-												{runtime.error}
-											</p>
-										{/if}
-									</div>
-								</div>
-							{:else if runtime?.active}
-								<div
-									class="mt-5 flex flex-col items-center justify-center gap-4 rounded-2xl border border-dashed border-white/10 px-4 py-10 text-center"
-								>
-									<div class="relative flex h-32 w-32 items-center justify-center">
-										<div class="skeleton absolute inset-0 rounded-[24px] opacity-60"></div>
-										<LoaderCircle class="relative h-7 w-7 animate-spin text-fuchsia-200" />
-									</div>
-									<div>
-										<p class="text-sm font-semibold text-white/85">Opening the guest server…</p>
-										<p class="mt-1 text-xs leading-relaxed text-white/45">
-											The invite QR code and links appear here as soon as they're ready.
-										</p>
-									</div>
-									{#if runtime.error}
-										<p
-											class="max-w-sm rounded-2xl border border-rose-400/20 bg-rose-500/[0.08] px-3 py-2 text-xs leading-relaxed text-rose-100/85"
-										>
-											{runtime.error}
-										</p>
-									{/if}
-								</div>
-							{:else}
-								<div
-									class="mt-5 flex flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-white/10 px-4 py-10 text-center"
-								>
-									<span
-										class="flex h-16 w-16 items-center justify-center rounded-[22px] border border-white/10 bg-white/[0.04] text-white/35"
-									>
-										<QrCode class="h-7 w-7" />
-									</span>
-									<div>
-										<p class="text-sm font-semibold text-white/80">Invite opens with the party</p>
-										<p class="mt-1 max-w-sm text-xs leading-relaxed text-white/45">
-											Start the party below and the QR code, invite link and TV screen links appear
-											here, ready to share.
-										</p>
-									</div>
-								</div>
-							{/if}
-						</section>
-
-						<!-- Runtime actions -->
-						<section aria-labelledby="share-runtime-title" class="panel rounded-[28px] p-5 lg:p-6">
-							<div class="flex flex-wrap items-start justify-between gap-3">
-								<div class="min-w-0">
-									<p class={EYEBROW}>Runtime</p>
-									<h2
-										id="share-runtime-title"
-										class="mt-1 text-xl font-extrabold tracking-tight text-white"
-									>
-										Party runtime
-									</h2>
-									<p class="mt-1.5 max-w-lg text-xs leading-relaxed text-white/50">
-										Starting the party opens the local guest server, mDNS address and the OpenTunnel
-										internet route together. Stopping closes guest access.
-									</p>
-								</div>
-								<span
-									class="inline-flex h-8 items-center gap-2 rounded-full border px-3 text-xs font-semibold {liveState ===
-									'live'
-										? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-100'
-										: liveState === 'starting'
-											? 'border-amber-300/25 bg-amber-400/10 text-amber-100'
-											: 'border-white/[0.08] bg-white/[0.04] text-white/55'}"
-								>
-									{#if liveState === 'live'}
-										<span class="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
-										Live
-									{:else if liveState === 'starting'}
-										<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-										Starting…
-									{:else}
-										<span class="h-1.5 w-1.5 rounded-full bg-white/30"></span>
-										Offline
-									{/if}
-								</span>
-							</div>
-							<div class="mt-4 flex flex-wrap items-center gap-2">
-								{#if partyActive}
-									<button
-										type="button"
-										class={buttonClass('secondary', 'md')}
-										onclick={() => void restartPartyAction()}
-										disabled={runtimeBusy !== null}
-										title="Restart the guest server and internet tunnel"
-									>
-										{#if runtimeBusy === 'restart'}
-											<LoaderCircle class="h-4 w-4 animate-spin" />
-										{:else}
-											<RotateCw class="h-4 w-4" />
-										{/if}
-										Restart party
-									</button>
-									<button
-										type="button"
-										class={buttonClass('danger', 'md')}
-										onclick={() => void stopPartyAction()}
-										disabled={runtimeBusy !== null}
-										title="Stop the party and close guest access"
-									>
-										{#if runtimeBusy === 'stop'}
-											<LoaderCircle class="h-4 w-4 animate-spin" />
-										{:else}
-											<Square class="h-3.5 w-3.5 fill-current" />
-										{/if}
-										Stop party
-									</button>
-								{:else}
-									<button
-										type="button"
-										class={buttonClass('primary', 'md')}
-										onclick={() => void startPartyAction()}
-										disabled={runtimeBusy !== null || !booted}
-										title="Start the party and open guest access"
-									>
-										{#if runtimeBusy === 'start'}
-											<LoaderCircle class="h-4 w-4 animate-spin" />
-										{:else}
-											<Power class="h-4 w-4" />
-										{/if}
-										Start party
-									</button>
-								{/if}
-							</div>
-						</section>
-
-						<!-- TV screen -->
-						<section aria-labelledby="share-tv-title" class="panel rounded-[28px] p-5 lg:p-6">
-							<div class="flex flex-wrap items-start justify-between gap-3">
-								<div>
-									<p class={EYEBROW}>TV screen</p>
-									<h2
-										id="share-tv-title"
-										class="mt-1 text-xl font-extrabold tracking-tight text-white"
-									>
-										Party screen
-									</h2>
-								</div>
-								<button
-									type="button"
-									class={buttonClass('secondary', 'sm')}
-									onclick={() => void openKiosk()}
-									title="Open the read-only party screen in a second window"
-								>
-									<Monitor class="h-4 w-4" />
-									Open party screen window
-								</button>
-							</div>
-							<p class="mt-2 max-w-2xl text-xs leading-relaxed text-white/50">
-								Show the read-only TV screen on a second display or any TV browser. The read-only
-								<code
-									class="rounded bg-white/[0.06] px-1 py-0.5 font-mono text-[11px] text-white/70"
-								>
-									/screen
-								</code>
-								page can also be opened from the guest join screen (“Show TV screen”) or in any browser.
-								The LAN link works for devices on this Wi-Fi; the OpenTunnel link works from anywhere
-								while the party is live.
-							</p>
-
-							{#if tvLinks.length === 0}
-								<div
-									class="mt-4 rounded-2xl border border-dashed border-white/10 px-4 py-6 text-center text-xs text-white/45"
-								>
-									Start the party to generate the LAN and OpenTunnel TV screen links and QR codes.
-								</div>
-							{:else}
-								<div class="mt-4 space-y-3">
-									{#each tvLinks as link (link.key)}
-										<div
-											class="flex items-center gap-4 rounded-2xl border border-white/[0.07] bg-white/[0.03] p-3.5"
-										>
-											<div class="qr-frame w-24 shrink-0 rounded-2xl bg-white p-2 xl:w-28">
-												{#if link.qr}
-													{@html link.qr}
-												{:else if link.qrError}
-													<div
-														class="flex aspect-square items-center justify-center rounded-xl bg-rose-50 p-2 text-center text-[10px] leading-snug font-semibold text-rose-700"
-													>
-														QR unavailable
-													</div>
-												{:else}
-													<div class="skeleton aspect-square rounded-xl"></div>
-												{/if}
-											</div>
-											<div class="min-w-0 flex-1">
-												<div class="flex flex-wrap items-center justify-between gap-2">
-													<p class="flex items-center gap-1.5 text-xs font-semibold text-white/80">
-														{#if link.key === 'public'}
-															<Globe class="h-3.5 w-3.5 text-sky-200" />
-														{:else}
-															<Wifi class="h-3.5 w-3.5 text-white/45" />
-														{/if}
-														{link.label}
-													</p>
-													<button
-														type="button"
-														class={buttonClass(link.key === 'public' ? 'sky' : 'secondary', 'xs')}
-														onclick={() =>
-															void copyText(
-																link.url,
-																link.key === 'public' ? 'Public TV link' : 'LAN TV link'
-															)}
-														aria-label="Copy {link.label}"
-														title="Copy TV screen link"
-													>
-														<Copy class="h-3 w-3" />
-														Copy
-													</button>
-												</div>
-												<p
-													class="mt-1.5 font-mono text-[11.5px] leading-relaxed break-all text-white/65 select-all"
-												>
-													{link.url}
-												</p>
-												{#if link.qrError}
-													<p class="mt-1 text-[11px] leading-relaxed text-amber-200/75">
-														QR generation failed: {link.qrError}
-													</p>
-												{:else}
-													<p class="mt-1 text-[11px] leading-relaxed text-white/40">
-														{link.key === 'public'
-															? 'Works from any TV browser with internet access.'
-															: 'Works for TVs and browsers on this Wi-Fi.'}
-													</p>
-												{/if}
-											</div>
-										</div>
-									{/each}
-								</div>
-							{/if}
-						</section>
-					</div>
-				{:else if workspace === 'salon'}
-					<!-- ============================ SALON ============================ -->
-					<div class="mx-auto w-full max-w-[940px] space-y-5 p-5 lg:p-7">
-						<header class="flex flex-wrap items-end justify-between gap-3">
-							<div>
-								<p class={EYEBROW}>Room</p>
-								<h2 class="mt-1 text-2xl font-extrabold tracking-tight text-white">Who's here</h2>
-								<p class="mt-1 text-sm text-white/50">
-									{members.length}
-									{members.length === 1 ? 'member' : 'members'} ·
-									{onlineCount} online
-								</p>
-							</div>
-							<span
-								class="inline-flex items-center gap-2 rounded-full border border-white/[0.07] bg-white/[0.04] px-3 py-1.5 text-xs font-semibold text-white/60"
-							>
-								Joining: {policyLabel}
-							</span>
-						</header>
-
-						{#if pendingJoins.length > 0}
-							<section
-								aria-label="Pending joins"
-								class="rounded-2xl border border-amber-300/20 bg-amber-400/[0.07] p-3.5"
-							>
-								<div class="flex items-center justify-between gap-2 px-1">
-									<p class="text-[11px] font-bold tracking-[0.14em] text-amber-100/85 uppercase">
-										Pending joins · {pendingJoins.length}
-									</p>
-									{#if joinPolicy !== 'approval_required'}
-										<span class="text-[11px] text-amber-100/55">Waiting for approval</span>
-									{/if}
-								</div>
-								<ul class="mt-2 space-y-1.5">
-									{#each pendingJoins as request (request.participant)}
-										<li
-											class="rise-in flex items-center gap-2.5 rounded-xl bg-black/20 px-2.5 py-2"
-										>
-											<Avatar name={request.display_name} size="sm" />
-											<span class="min-w-0 flex-1 truncate text-sm font-semibold text-amber-50">
-												{request.display_name}
-											</span>
-											<div class="flex shrink-0 items-center gap-1.5">
-												<button
-													type="button"
-													class={buttonClass('success', 'xs')}
-													onclick={() => approveGuest(request.participant)}
-													disabled={actionBusy}
-													aria-label="Approve {request.display_name}"
-												>
-													<Check class="h-3.5 w-3.5" />
-													Approve
-												</button>
-												<button
-													type="button"
-													class={buttonClass('danger', 'xs')}
-													onclick={() => rejectGuest(request.participant)}
-													disabled={actionBusy}
-													aria-label="Reject {request.display_name}"
-												>
-													<X class="h-3.5 w-3.5" />
-													Reject
-												</button>
-											</div>
-										</li>
-									{/each}
-								</ul>
-							</section>
-						{/if}
-
-						<!-- Join policy -->
-						<section aria-labelledby="salon-policy-title" class="panel rounded-[28px] p-5 lg:p-6">
-							<div class="flex items-center gap-3">
-								<span class="{ICON_TILE} text-fuchsia-200">
-									<ShieldCheck class="h-5 w-5" />
-								</span>
-								<div class="min-w-0">
-									<h3
-										id="salon-policy-title"
-										class="text-base font-extrabold tracking-tight text-white"
-									>
-										Join policy
-									</h3>
-									<p class="mt-0.5 text-xs text-white/45">Who is allowed to join the party.</p>
-								</div>
-							</div>
-							<div
-								class="mt-4 grid grid-cols-3 gap-1 rounded-2xl border border-white/[0.07] bg-black/25 p-1"
-								role="radiogroup"
-								aria-label="Who can join"
-							>
-								{#each POLICIES as option (option.value)}
-									<button
-										type="button"
-										role="radio"
-										aria-checked={joinPolicy === option.value}
-										class="min-h-10 rounded-xl px-2 py-2 text-xs leading-tight font-semibold transition duration-150 focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 {joinPolicy ===
-										option.value
-											? 'bg-accent-gradient text-white shadow-[0_8px_24px_-10px_rgba(217,70,239,0.8)]'
-											: 'text-white/55 hover:bg-white/[0.06] hover:text-white'}"
-										disabled={actionBusy}
-										onclick={() => {
-											if (joinPolicy !== option.value) changePolicy(option.value);
-										}}
-									>
-										{option.label}
-									</button>
-								{/each}
-							</div>
-							<p class="mt-2.5 text-xs leading-relaxed text-white/50">{policyHint}</p>
-						</section>
-
-						<!-- Presence & moderation -->
-						<section aria-labelledby="salon-members-title" class="panel rounded-[28px] p-5 lg:p-6">
-							<div class="flex items-center gap-3">
-								<span class="{ICON_TILE} text-violet-200">
-									<Users class="h-5 w-5" />
-								</span>
-								<div class="min-w-0">
-									<h3
-										id="salon-members-title"
-										class="text-base font-extrabold tracking-tight text-white"
-									>
-										In the room
-									</h3>
-									<p class="mt-0.5 text-xs text-white/45">Presence refreshes every few seconds.</p>
-								</div>
-							</div>
-
-							{#if presenceRows.length === 0}
-								<div
-									class="mt-4 rounded-2xl border border-dashed border-white/10 px-4 py-6 text-center"
-								>
-									<p class="text-sm font-semibold text-white/80">No one in the room yet</p>
-									<p class="mt-1 text-xs leading-relaxed text-white/45">
-										Share the invite from Share and guests will appear here the moment they join.
-									</p>
-								</div>
-							{:else}
-								<ul class="mt-4 space-y-2">
-									{#each presenceRows as row (row.member.participant)}
-										<li
-											class="rise-in flex flex-wrap items-center gap-3 rounded-2xl border border-white/[0.05] bg-white/[0.03] px-3.5 py-3"
-										>
-											<div class="relative shrink-0">
-												<Avatar name={row.member.display_name} size="md" />
-												<span
-													class="absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full border-2 border-[#100c18] {row.online
-														? 'bg-emerald-400'
-														: 'bg-white/25'}"
-													aria-hidden="true"
-												></span>
-											</div>
-											<div class="min-w-[140px] flex-1">
-												<div class="flex flex-wrap items-center gap-1.5">
-													<p class="truncate text-sm font-semibold text-white/90">
-														{row.member.display_name}
-													</p>
-													{#if row.isHost}
-														<span
-															class="rounded-full border border-fuchsia-300/25 bg-fuchsia-500/10 px-1.5 py-0.5 text-[10px] font-bold tracking-wider text-fuchsia-100 uppercase"
-														>
-															Host
-														</span>
-													{/if}
-												</div>
-												<div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px]">
-													<span
-														class="inline-flex items-center gap-1.5 font-medium {row.online
-															? 'text-emerald-200'
-															: 'text-white/40'}"
-													>
-														<span
-															class="h-1.5 w-1.5 rounded-full {row.online
-																? 'bg-emerald-400'
-																: 'bg-white/25'}"
-														></span>
-														{row.statusLabel}
-													</span>
-													<span class="text-white/20">·</span>
-													<span class="text-white/40 tabular-nums">
-														{row.member.played_count ?? 0} played
-													</span>
-													<span class="text-white/20">·</span>
-													<span class="text-white/40 tabular-nums">
-														{row.member.pending_count} queued
-													</span>
-												</div>
-											</div>
-											<div class="flex shrink-0 items-center gap-1.5">
-												<button
-													type="button"
-													class={buttonClass('secondary', 'sm', 'px-3')}
-													onclick={() =>
-														void pingGuest(
-															row.member.participant,
-															row.member.display_name,
-															row.online
-														)}
-													disabled={pingBusy === row.member.participant}
-													title={row.online ? 'Ping this guest' : 'Guest is offline'}
-													aria-label="Ping {row.member.display_name}"
-												>
-													{#if pingBusy === row.member.participant}
-														<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-													{:else}
-														<Send class="h-3.5 w-3.5" />
-													{/if}
-													Ping
-												</button>
-												{#if !row.isHost}
-													<button
-														type="button"
-														class={buttonClass('danger', 'sm', 'px-3')}
-														onclick={() => (confirmKick = row.member)}
-														aria-label="Remove {row.member.display_name}"
-														title="Remove from the party"
-													>
-														<UserMinus class="h-3.5 w-3.5" />
-														Remove
-													</button>
-												{/if}
-											</div>
-										</li>
-									{/each}
-								</ul>
-							{/if}
-
-							<p
-								class="mt-4 rounded-2xl border border-white/[0.06] bg-white/[0.02] px-3.5 py-3 text-xs leading-relaxed text-white/45"
-							>
-								<span class="font-semibold text-white/70">Fair queue:</span> the queue re-ranks by completed
-								tracks — guests with fewer played tracks go first and newcomers jump ahead. Only completed
-								tracks count.
-							</p>
-						</section>
-					</div>
-				{:else}
-					<!-- =========================== SETTINGS =========================== -->
-					<div class="mx-auto w-full max-w-[900px] space-y-5 p-5 lg:p-7">
-						<header>
-							<p class={EYEBROW}>Settings</p>
-							<h2 class="mt-1 text-2xl font-extrabold tracking-tight text-white">Settings</h2>
-							<p class="mt-1 text-sm text-white/50">Playback, audio health and recent activity.</p>
-						</header>
-
-						<!-- Playback volume + Auto-DJ -->
-						<section
-							aria-labelledby="settings-playback-title"
-							class="panel rounded-[28px] p-5 lg:p-6"
-						>
-							<div class="flex items-center gap-3">
-								<span class="{ICON_TILE} text-fuchsia-200">
-									<Volume2 class="h-5 w-5" />
-								</span>
-								<div class="min-w-0">
-									<h3
-										id="settings-playback-title"
-										class="text-base font-extrabold tracking-tight text-white"
-									>
-										Master volume
-									</h3>
-									<p class="mt-0.5 text-xs text-white/45">
-										Output level for playback — also available in the Play player controls.
-									</p>
-								</div>
-							</div>
-							<div class="mt-4 rounded-2xl border border-white/[0.06] bg-white/[0.03] p-3.5">
-								{@render volumeControl('Master volume', true)}
-							</div>
-
-							<div
-								class="mt-3 flex items-start gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-4"
-							>
-								<span
-									class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-fuchsia-400/20 bg-fuchsia-500/10 text-fuchsia-200"
-								>
-									<Sparkles class="h-4 w-4" />
-								</span>
-								<div class="min-w-0">
-									<p class="text-sm font-semibold text-white/90">Auto-DJ</p>
-									<p class="mt-1 text-xs leading-relaxed text-white/50">
-										Smart mix — automatic, fades always on. Tracks start on their own and blend into
-										the next one, so the room never goes quiet.
-									</p>
-								</div>
-							</div>
-						</section>
-
-						<!-- Audio diagnostics -->
-						<section aria-labelledby="settings-audio-title" class="panel rounded-[28px] p-5 lg:p-6">
-							<div class="flex items-center gap-3">
-								<span class="{ICON_TILE} text-sky-200">
-									<Activity class="h-5 w-5" />
-								</span>
-								<div class="min-w-0">
-									<h3
-										id="settings-audio-title"
-										class="text-base font-extrabold tracking-tight text-white"
-									>
-										Audio diagnostics
-									</h3>
-									<p class="mt-0.5 text-xs text-white/45">Live state of the playback engine.</p>
-								</div>
-							</div>
-
-							<dl class="mt-4 grid grid-cols-2 gap-2.5 xl:grid-cols-4">
-								<div class="rounded-2xl border border-white/[0.06] bg-white/[0.03] px-3.5 py-3">
-									<dt class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase">
-										Audio state
-									</dt>
-									<dd class="mt-1 text-sm font-semibold text-white/85">
-										{#if audioState === 'playing'}
-											Playing
-										{:else if audioState === 'paused'}
-											Paused
-										{:else if audioState === 'loading'}
-											Preparing
-										{:else}
-											Idle
-										{/if}
-									</dd>
-								</div>
-								<div class="rounded-2xl border border-white/[0.06] bg-white/[0.03] px-3.5 py-3">
-									<dt class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase">
-										Position
-									</dt>
-									<dd class="mt-1 font-mono text-sm text-white/85 tabular-nums">
-										{formatDuration(elapsed ?? playback?.position_secs ?? null)}
-									</dd>
-								</div>
-								<div class="rounded-2xl border border-white/[0.06] bg-white/[0.03] px-3.5 py-3">
-									<dt class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase">
-										Duration
-									</dt>
-									<dd class="mt-1 font-mono text-sm text-white/85 tabular-nums">
-										{formatDuration(durationSecs)}
-									</dd>
-								</div>
-								<div class="rounded-2xl border border-white/[0.06] bg-white/[0.03] px-3.5 py-3">
-									<dt class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase">
-										XRUNs
-									</dt>
-									<dd class="mt-1 font-mono text-sm text-white/85 tabular-nums">
-										{playback ? (playback.xruns ?? 0) : '—'}
-									</dd>
-								</div>
-							</dl>
-							{#if playback?.preparing}
-								<p class="mt-3 text-xs leading-relaxed text-white/50">
-									{preparingLabel}
-									{#if playback.prepare_bytes}
-										<span class="text-white/30"> · </span>
-										{(playback.prepare_bytes / 1_048_576).toFixed(1)} MB downloaded
-									{/if}
-								</p>
-							{/if}
-							<p class="mt-3 text-xs leading-relaxed text-white/40">
-								XRUNs count audio underruns and overruns since startup. Current output volume:
-								<span class="font-mono text-white/70 tabular-nums">
-									{Math.round(clamp01(volume) * 100)}%
-								</span>
-								.
-							</p>
-						</section>
-
-						<!-- System integration -->
-						<section aria-label="System integration" class="panel rounded-[28px] p-5 lg:p-6">
-							<div class="flex items-start gap-3">
-								<span class="{ICON_TILE} text-emerald-200">
-									<Radio class="h-5 w-5" />
-								</span>
-								<div class="min-w-0">
-									<p class="text-sm font-semibold text-white/90">
-										Media keys / MPRIS enabled when available
-									</p>
-									<p class="mt-1 text-xs leading-relaxed text-white/50">
-										Hardware media keys and desktop media controls work automatically when the
-										operating system supports them.
-									</p>
-								</div>
-							</div>
-						</section>
-
-						<!-- Audit activity log -->
-						<section aria-labelledby="settings-audit-title" class="panel rounded-[28px] p-5 lg:p-6">
-							<div class="flex items-center justify-between gap-3">
-								<div class="flex items-center gap-3">
-									<span class="{ICON_TILE} text-violet-200">
-										<ScrollText class="h-5 w-5" />
-									</span>
-									<div class="min-w-0">
-										<h3
-											id="settings-audit-title"
-											class="text-base font-extrabold tracking-tight text-white"
-										>
-											Activity log
-										</h3>
-										<p class="mt-0.5 text-xs text-white/45">Recent party events, newest first.</p>
-									</div>
-								</div>
-								<span
-									class="inline-flex h-7 shrink-0 items-center rounded-full border border-white/[0.08] bg-white/[0.04] px-2.5 text-[11px] font-semibold text-white/55 tabular-nums"
-								>
-									{auditEntries.length}
-								</span>
-							</div>
-
-							{#if auditEntries.length === 0}
-								<div
-									class="mt-4 rounded-2xl border border-dashed border-white/10 px-4 py-5 text-center text-xs text-white/40"
-								>
-									Nothing has happened yet.
-								</div>
-							{:else}
-								<ol
-									class="mt-4 max-h-72 space-y-0.5 overflow-y-auto rounded-2xl border border-white/[0.06] bg-black/20 p-2"
-								>
-									{#each auditEntries as entry (entry.sequence)}
-										<li class="flex items-start gap-2.5 rounded-xl px-2 py-2">
-											<span
-												class="mt-0.5 w-8 shrink-0 text-right font-mono text-[10px] text-white/25"
-											>
-												#{entry.sequence}
-											</span>
-											<span class="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-fuchsia-400/70"
-											></span>
-											<p class="min-w-0 flex-1 text-xs leading-relaxed text-white/70">
-												{auditSummary(entry.event)}
-											</p>
-										</li>
-									{/each}
-								</ol>
-							{/if}
-						</section>
-
-						<!-- App info -->
-						<section
-							aria-label="App information"
-							class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-4 py-3.5"
-						>
-							<div class="flex min-w-0 items-center gap-2.5">
-								<Disc3 class="h-4 w-4 shrink-0 text-white/40" />
-								<span class="truncate text-sm font-medium text-white/75">
-									{appInfo?.name || 'Party Player'}
-								</span>
-							</div>
-							{#if appInfo}
-								<span class="shrink-0 font-mono text-[11px] text-white/40">
-									v{appInfo.version} · {appInfo.target}
-								</span>
-							{:else}
-								<span class="skeleton h-4 w-24 shrink-0 rounded-full"></span>
-							{/if}
-						</section>
-					</div>
 				{/if}
 			</main>
 
-			<!-- Right column: Up next (always visible on desktop, all workspaces) -->
+			<!-- Right column: full-height Up next / History tabs -->
 			<aside
-				aria-label="Up next"
+				aria-label="Queue and playback history"
 				class="hidden w-[330px] shrink-0 flex-col border-l border-white/[0.07] bg-[#0a0812]/60 lg:flex"
 			>
-				<header
-					class="flex shrink-0 items-start justify-between gap-3 border-b border-white/[0.07] px-5 py-4"
-				>
-					<div class="min-w-0">
-						<div class="flex items-center gap-2">
-							<h2 class="text-base font-extrabold tracking-tight text-white">Up next</h2>
-							<span
-								class="inline-flex h-6 min-w-6 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] px-2 text-[11px] font-bold text-white/70 tabular-nums"
-								title="{pendingProposals.length} queued"
+				<header class="shrink-0 space-y-2.5 border-b border-white/[0.07] px-4 py-3.5">
+					<div class="flex items-center justify-between gap-2">
+						<div
+							class="inline-flex rounded-full border border-white/[0.07] bg-black/25 p-1"
+							role="tablist"
+							aria-label="Queue and history"
+						>
+							<button
+								type="button"
+								role="tab"
+								id="right-tab-queue"
+								aria-selected={rightTab === 'queue'}
+								aria-controls="right-panel-queue"
+								class="inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none {rightTab ===
+								'queue'
+									? 'bg-accent-gradient text-white shadow-[0_8px_20px_-10px_rgba(217,70,239,0.8)]'
+									: 'text-white/55 hover:bg-white/[0.06] hover:text-white'}"
+								onclick={() => (rightTab = 'queue')}
 							>
-								{pendingProposals.length}
-							</span>
+								Up next
+								<span class="font-mono text-[10px] tabular-nums opacity-75">
+									{pendingProposals.length}
+								</span>
+							</button>
+							<button
+								type="button"
+								role="tab"
+								id="right-tab-history"
+								aria-selected={rightTab === 'history'}
+								aria-controls="right-panel-history"
+								class="inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none {rightTab ===
+								'history'
+									? 'bg-accent-gradient text-white shadow-[0_8px_20px_-10px_rgba(217,70,239,0.8)]'
+									: 'text-white/55 hover:bg-white/[0.06] hover:text-white'}"
+								onclick={() => (rightTab = 'history')}
+							>
+								History
+								<span class="font-mono text-[10px] tabular-nums opacity-75">
+									{history.length}
+								</span>
+							</button>
 						</div>
-						<p class="mt-1 text-[11.5px] leading-relaxed text-white/45">
-							Fair queue · {fairQueueHint}
-						</p>
+						<span
+							class="{ICON_TILE} h-9 w-9 rounded-xl {rightTab === 'queue'
+								? 'text-sky-200'
+								: 'text-violet-200'}"
+						>
+							{#if rightTab === 'queue'}
+								<ListMusic class="h-4 w-4" />
+							{:else}
+								<HistoryIcon class="h-4 w-4" />
+							{/if}
+						</span>
 					</div>
-					<span class="{ICON_TILE} h-9 w-9 rounded-xl text-sky-200">
-						<ListMusic class="h-4 w-4" />
-					</span>
+					{#if rightTab === 'queue'}
+						<div class="flex flex-wrap items-center gap-2">
+							{#if queueDurationLabel}
+								<span
+									class="inline-flex h-6 items-center rounded-full border border-white/[0.08] bg-white/[0.04] px-2 text-[10.5px] font-semibold text-white/55 tabular-nums"
+									title="Estimated total duration of queued tracks"
+								>
+									{queueDurationLabel}
+								</span>
+							{/if}
+							<p
+								class="cursor-help text-[11.5px] leading-relaxed text-white/45"
+								title={fairnessTooltip}
+							>
+								Fair queue · {fairQueueHint}
+							</p>
+						</div>
+					{:else}
+						<p class="text-[11.5px] leading-relaxed text-white/45">
+							Recent plays, newest first. Replays reuse the cached audio when available.
+						</p>
+					{/if}
 				</header>
 
-				{#if !booted}
-					<div class="space-y-2 p-3" aria-busy="true" aria-label="Loading queue">
-						{#each [0, 1, 2] as index (index)}
-							<div
-								class="flex items-center gap-3 rounded-2xl border border-white/[0.04] bg-white/[0.025] p-2.5"
-							>
-								<div class="skeleton h-12 w-12 shrink-0 rounded-xl"></div>
-								<div class="min-w-0 flex-1 space-y-2">
-									<div class="skeleton h-3.5 w-4/5 rounded-full"></div>
-									<div class="skeleton h-3 w-1/2 rounded-full"></div>
-								</div>
-							</div>
-						{/each}
-					</div>
-				{:else if pendingProposals.length === 0}
+				{#if rightTab === 'queue'}
 					<div
-						class="flex min-h-0 flex-1 flex-col items-center justify-center px-6 py-8 text-center"
+						id="right-panel-queue"
+						role="tabpanel"
+						aria-labelledby="right-tab-queue"
+						class="flex min-h-0 flex-1 flex-col"
 					>
-						<span
-							class="flex h-11 w-11 items-center justify-center rounded-2xl border border-white/[0.07] bg-white/[0.04] text-white/35"
-						>
-							<ListMusic class="h-5 w-5" />
-						</span>
-						<p class="mt-3 text-sm font-semibold text-white/80">The queue is empty</p>
-						<p class="mt-1 max-w-[240px] text-xs leading-relaxed text-white/45">
-							Guests can propose from their phone, or search a track yourself. It starts
-							automatically once it's first in line.
-						</p>
-						<button
-							type="button"
-							class={buttonClass('secondary', 'sm', 'mt-4')}
-							onclick={focusSearch}
-						>
-							<Search class="h-3.5 w-3.5" />
-							Search a track
-						</button>
-					</div>
-				{:else}
-					<ol class="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
-						{#each pendingProposals as proposal, index (proposal.proposal_id)}
-							<li
-								class="rise-in flex items-center gap-3 rounded-2xl border px-2.5 py-2.5 transition duration-150 {index ===
-								0
-									? 'border-fuchsia-300/20 bg-fuchsia-500/[0.06]'
-									: 'border-transparent bg-white/[0.03] hover:border-white/[0.07] hover:bg-white/[0.05]'}"
+						{#if !booted}
+							<div class="space-y-2 p-3" aria-busy="true" aria-label="Loading queue">
+								{#each [0, 1, 2] as index (index)}
+									<div
+										class="flex items-center gap-3 rounded-2xl border border-white/[0.04] bg-white/[0.025] p-2.5"
+									>
+										<div class="skeleton h-12 w-12 shrink-0 rounded-xl"></div>
+										<div class="min-w-0 flex-1 space-y-2">
+											<div class="skeleton h-3.5 w-4/5 rounded-full"></div>
+											<div class="skeleton h-3 w-1/2 rounded-full"></div>
+										</div>
+									</div>
+								{/each}
+							</div>
+						{:else if pendingProposals.length === 0}
+							<div
+								class="flex min-h-0 flex-1 flex-col items-center justify-center px-6 py-8 text-center"
 							>
 								<span
-									class="w-5 shrink-0 text-center font-mono text-[11px] font-bold text-white/35 tabular-nums"
+									class="flex h-11 w-11 items-center justify-center rounded-2xl border border-white/[0.07] bg-white/[0.04] text-white/35"
 								>
-									{String(index + 1).padStart(2, '0')}
+									<ListMusic class="h-5 w-5" />
 								</span>
-								<TrackThumb
-									baseUrl={localBaseUrl}
-									provider={proposal.provider ?? null}
-									sourceId={proposal.source_id ?? null}
-									label={proposal.title}
-									class="h-12 w-12 rounded-xl text-sm"
-								/>
-								<div class="min-w-0 flex-1">
-									<p
-										class="truncate text-[13px] font-semibold text-white/95"
-										title={proposal.title}
+								<p class="mt-3 text-sm font-semibold text-white/80">The queue is empty</p>
+								<p class="mt-1 max-w-[240px] text-xs leading-relaxed text-white/45">
+									Guests can propose from their phone, or search a track yourself. It starts
+									automatically once it's first in line.
+								</p>
+								<button
+									type="button"
+									class={buttonClass('secondary', 'sm', 'mt-4')}
+									onclick={focusSearch}
+								>
+									<Search class="h-3.5 w-3.5" />
+									Search a track
+								</button>
+							</div>
+						{:else}
+							<ol class="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
+								{#each pendingProposals as proposal, index (proposal.proposal_id)}
+									<li
+										class="rise-in flex items-center gap-2.5 rounded-2xl border px-2.5 py-2.5 transition duration-150 {index ===
+										0
+											? 'border-fuchsia-300/20 bg-fuchsia-500/[0.06]'
+											: 'border-transparent bg-white/[0.03] hover:border-white/[0.07] hover:bg-white/[0.05]'}"
 									>
-										{proposal.title}
-									</p>
-									<p class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] text-white/45">
-										<span class="truncate">{proposal.display_name}</span>
-										<span class="shrink-0 text-white/25">·</span>
-										<span class="shrink-0 tabular-nums">
-											{proposal.played_count ?? 0} played
-										</span>
-									</p>
-									{#if index === 0}
 										<span
-											class="mt-1 inline-flex items-center gap-1 text-[10px] font-bold tracking-[0.12em] text-fuchsia-200 uppercase"
+											class="w-5 shrink-0 text-center font-mono text-[11px] font-bold text-white/35 tabular-nums"
 										>
-											<span class="h-1 w-1 rounded-full bg-fuchsia-300"></span>
-											up next
+											{String(index + 1).padStart(2, '0')}
 										</span>
-									{/if}
-								</div>
-							</li>
-						{/each}
-					</ol>
+										<TrackThumb
+											baseUrl={localBaseUrl}
+											provider={proposal.provider ?? null}
+											sourceId={proposal.source_id ?? null}
+											label={proposal.title}
+											class="h-12 w-12 rounded-xl text-sm"
+										/>
+										<div class="min-w-0 flex-1">
+											<p
+												class="truncate text-[13px] font-semibold text-white/95"
+												title={proposal.title}
+											>
+												{proposal.title}
+											</p>
+											<p class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] text-white/45">
+												<span class="truncate">{proposal.display_name}</span>
+												<span class="shrink-0 text-white/25">·</span>
+												<span class="shrink-0 tabular-nums">
+													{proposal.played_count ?? 0} played
+												</span>
+											</p>
+											{#if index === 0}
+												<span
+													class="mt-1 inline-flex items-center gap-1 text-[10px] font-bold tracking-[0.12em] text-fuchsia-200 uppercase"
+												>
+													<span class="h-1 w-1 rounded-full bg-fuchsia-300"></span>
+													up next
+												</span>
+											{/if}
+										</div>
+										<button
+											type="button"
+											class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/10 bg-black/20 text-white/45 transition hover:border-rose-400/30 hover:bg-rose-500/15 hover:text-rose-100 focus-visible:ring-2 focus-visible:ring-rose-400/70 focus-visible:outline-none disabled:opacity-40"
+											onclick={() => void removePendingProposalAction(proposal)}
+											disabled={removingProposalId !== null}
+											aria-label="Remove {proposal.title} from the queue"
+											title="Remove from queue (host moderation)"
+										>
+											{#if removingProposalId === proposal.proposal_id}
+												<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+											{:else}
+												<Trash2 class="h-3.5 w-3.5" />
+											{/if}
+										</button>
+									</li>
+								{/each}
+							</ol>
+						{/if}
+					</div>
+				{:else}
+					<div
+						id="right-panel-history"
+						role="tabpanel"
+						aria-labelledby="right-tab-history"
+						class="flex min-h-0 flex-1 flex-col"
+					>
+						{#if !booted}
+							<div class="space-y-2 p-3" aria-busy="true" aria-label="Loading playback history">
+								{#each [0, 1, 2] as index (index)}
+									<div
+										class="flex items-center gap-3 rounded-2xl border border-white/[0.04] bg-white/[0.025] p-2.5"
+									>
+										<div class="skeleton h-12 w-12 shrink-0 rounded-xl"></div>
+										<div class="min-w-0 flex-1 space-y-2">
+											<div class="skeleton h-3.5 w-4/5 rounded-full"></div>
+											<div class="skeleton h-3 w-1/2 rounded-full"></div>
+										</div>
+									</div>
+								{/each}
+							</div>
+						{:else if history.length === 0}
+							<div
+								class="flex min-h-0 flex-1 flex-col items-center justify-center px-6 py-8 text-center"
+							>
+								<span
+									class="flex h-11 w-11 items-center justify-center rounded-2xl border border-white/[0.07] bg-white/[0.04] text-white/35"
+								>
+									<HistoryIcon class="h-5 w-5" />
+								</span>
+								<p class="mt-3 text-sm font-semibold text-white/80">No history yet</p>
+								<p class="mt-1 max-w-[240px] text-xs leading-relaxed text-white/45">
+									Tracks appear here once they start playing and can be re-added to the queue
+									with one click.
+								</p>
+							</div>
+						{:else}
+							<ol class="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
+								{#each history as entry (entry.playback_id)}
+									{const state = $derived(queueState(entry.provider, entry.source_id))}
+									{const busy = $derived(
+										addingKey === `${entry.provider}:${entry.source_id}`
+									)}
+									<li
+										class="rise-in flex items-center gap-2.5 rounded-2xl border border-transparent bg-white/[0.03] px-2.5 py-2.5 transition duration-150 hover:border-white/[0.07] hover:bg-white/[0.05]"
+									>
+										<TrackThumb
+											baseUrl={localBaseUrl}
+											provider={entry.provider}
+											sourceId={entry.source_id}
+											label={entry.title}
+											class="h-12 w-12 rounded-xl text-sm"
+										/>
+										<div class="min-w-0 flex-1">
+											<p
+												class="truncate text-[13px] font-semibold text-white/95"
+												title={entry.title}
+											>
+												{entry.title}
+											</p>
+											<p class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] text-white/45">
+												<span class="truncate">{entry.display_name ?? 'a guest'}</span>
+												<span class="shrink-0 text-white/25">·</span>
+												<span class="shrink-0">{providerLabel(entry.provider)}</span>
+											</p>
+											<span
+												class="mt-1 inline-flex h-5 items-center rounded-full border border-white/[0.08] bg-white/[0.04] px-2 text-[10px] font-semibold text-white/55"
+											>
+												Round {entry.round}
+											</span>
+										</div>
+										<button
+											type="button"
+											class={buttonClass(
+												state === 'idle' || state === 'added' ? 'primary' : 'success',
+												'sm',
+												'px-2.5'
+											)}
+											disabled={addingKey != null || state === 'playing' || state === 'queued'}
+											onclick={() => replayHistoryEntry(entry)}
+											aria-label={state === 'playing' || state === 'queued'
+												? `${entry.title} is already ${state}`
+												: `Replay ${entry.title}`}
+											title={state === 'playing' || state === 'queued'
+												? 'Already in the queue'
+												: 'Replay from history (uses cached audio when available)'}
+										>
+											{#if busy}
+												<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+											{:else if state === 'playing' || state === 'queued'}
+												<Check class="h-3.5 w-3.5" />
+											{:else}
+												<Plus class="h-3.5 w-3.5" />
+											{/if}
+											{state === 'playing'
+												? 'Playing'
+												: state === 'queued'
+													? 'Queued'
+													: 'Replay'}
+										</button>
+									</li>
+								{/each}
+							</ol>
+						{/if}
+					</div>
 				{/if}
 			</aside>
 		</div>
 	</div>
 </div>
+
+<!-- Expanded Now Playing modal -->
+{#if expandedOpen && current}
+	<div class="fixed inset-0 z-[60] flex items-center justify-center p-4">
+		<button
+			type="button"
+			class="absolute inset-0 cursor-default bg-black/75"
+			onclick={closeExpandedNowPlaying}
+			aria-label="Close now playing"
+		></button>
+		<div
+			bind:this={expandedDialogEl}
+			role="dialog"
+			aria-modal="true"
+			aria-labelledby="expanded-now-title"
+			class="relative max-h-[92vh] w-full max-w-4xl overflow-y-auto rounded-[30px] border border-white/12 bg-[#0c0916] shadow-[0_45px_100px_-35px_rgba(0,0,0,0.98)]"
+		>
+			<NowPlayingBackdrop
+				baseUrl={localBaseUrl}
+				provider={current.provider}
+				sourceId={current.source_id}
+				label={current.title}
+			/>
+			<div class="relative z-10 p-5 sm:p-7">
+				<div class="flex items-start justify-between gap-3">
+					<div class="flex flex-wrap items-center gap-2">
+						<span
+							class="inline-flex h-7 items-center gap-1.5 rounded-full border border-fuchsia-300/20 bg-fuchsia-500/10 px-2.5 text-[11px] font-bold tracking-[0.14em] text-fuchsia-100 uppercase"
+						>
+							<Radio class="h-3.5 w-3.5" />
+							Now playing
+						</span>
+						<span
+							class="inline-flex h-7 items-center rounded-full border border-white/[0.08] bg-white/[0.04] px-2.5 text-[11px] font-semibold text-white/60"
+						>
+							Round {current.round}
+						</span>
+						<span
+							class="inline-flex h-7 items-center rounded-full border border-white/[0.08] bg-white/[0.04] px-2.5 text-[11px] font-semibold text-white/60"
+						>
+							{providerLabel(current.provider)}
+						</span>
+					</div>
+					<button
+						bind:this={expandedCloseEl}
+						type="button"
+						class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.06] text-white/75 transition hover:bg-white/[0.12] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
+						onclick={closeExpandedNowPlaying}
+						aria-label="Close now playing"
+						title="Close (Escape)"
+					>
+						<X class="h-4 w-4" />
+					</button>
+				</div>
+
+				<div class="mt-5 flex flex-col gap-6 sm:flex-row sm:items-start">
+					<TrackThumb
+						baseUrl={localBaseUrl}
+						provider={current.provider}
+						sourceId={current.source_id}
+						label={current.title}
+						eager
+						class="aspect-square w-56 shrink-0 rounded-[28px] text-6xl shadow-[0_30px_60px_-25px_rgba(0,0,0,0.85)] ring-1 ring-white/15 sm:w-64 lg:w-72 xl:w-80"
+					/>
+
+					<div class="min-w-0 flex-1">
+						<h2
+							id="expanded-now-title"
+							class="line-clamp-3 text-3xl leading-[1.05] font-extrabold tracking-[-0.03em] text-balance text-white [overflow-wrap:anywhere] lg:text-4xl"
+							title={current.title}
+						>
+							{current.title}
+						</h2>
+						<div class="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-sm text-white/55">
+							<Avatar name={current.display_name ?? current.participant ?? 'Guest'} size="sm" />
+							<span>
+								Proposed by
+								<span class="font-semibold text-white/90">
+									{current.display_name ?? 'a guest'}
+								</span>
+							</span>
+						</div>
+
+						<div class="mt-5">
+							{@render nowWaveform('lg')}
+							<div class="mt-2 flex items-center justify-between gap-3">
+								<span class="font-mono text-xs text-white/65 tabular-nums">
+									{formatDuration(displayPosition ?? 0)} / {formatDuration(durationSecs)}
+								</span>
+								<span
+									class="inline-flex items-center gap-1.5 text-xs font-semibold {audioState ===
+									'playing'
+										? 'text-emerald-200'
+										: audioState === 'paused'
+											? 'text-amber-200'
+											: audioState === 'loading'
+												? 'text-fuchsia-200'
+												: 'text-white/40'}"
+								>
+									{#if audioState === 'playing'}
+										<span class="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+										Playing
+									{:else if audioState === 'paused'}
+										<span class="h-1.5 w-1.5 rounded-full bg-amber-300"></span>
+										Paused
+									{:else if audioState === 'loading'}
+										<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+										{preparingLabel}
+									{:else}
+										<span class="h-1.5 w-1.5 rounded-full bg-white/25"></span>
+										Audio idle
+									{/if}
+								</span>
+							</div>
+							{#if !seekable}
+								<p class="mt-1.5 text-[11px] text-white/40">{seekDisabledReason}</p>
+							{:else if waveformUnavailable}
+								<p class="mt-1.5 text-[11px] text-white/40">
+									Waveform unavailable — using a linear seek bar.
+								</p>
+							{/if}
+						</div>
+
+						<div class="mt-5 flex flex-wrap items-center gap-2.5">
+							{#if audioState === 'playing' || audioState === 'paused'}
+								<button
+									type="button"
+									class="bg-accent-gradient flex h-12 w-12 shrink-0 items-center justify-center rounded-full text-white shadow-[0_16px_40px_-12px_rgba(217,70,239,0.8)] transition duration-150 hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none active:scale-95 disabled:opacity-50"
+									onclick={() => void togglePlayback()}
+									disabled={audioBusy}
+									aria-label={audioState === 'paused' ? 'Resume playback' : 'Pause playback'}
+									title={audioState === 'paused' ? 'Resume (Space)' : 'Pause (Space)'}
+								>
+									{#if audioBusy}
+										<LoaderCircle class="h-5 w-5 animate-spin" />
+									{:else if audioState === 'paused'}
+										<Play class="h-5 w-5 translate-x-[1px] fill-current" />
+									{:else}
+										<Pause class="h-5 w-5 fill-current" />
+									{/if}
+								</button>
+							{:else if audioState === 'loading'}
+								<span
+									class="flex h-12 w-12 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.05] text-fuchsia-200"
+									title="Audio starts automatically — nothing to press"
+								>
+									<LoaderCircle class="h-5 w-5 animate-spin" />
+								</span>
+							{:else}
+								<span
+									class="flex h-12 w-12 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/25"
+									title="Audio starts automatically — nothing to press"
+								>
+									<Play class="h-5 w-5 translate-x-[1px] fill-current" />
+								</span>
+							{/if}
+
+							<button
+								type="button"
+								class={buttonClass('primary', 'lg')}
+								onclick={() => void skipAction()}
+								disabled={skipBusy}
+								title="Host override — fade out and move on to the next track (S)"
+							>
+								{#if skipBusy}
+									<LoaderCircle class="h-4 w-4 animate-spin" />
+								{:else}
+									<SkipForward class="h-4 w-4" />
+								{/if}
+								Skip track
+							</button>
+
+						</div>
+
+						<div class="mt-4 rounded-2xl border border-white/[0.06] bg-white/[0.03] p-3.5">
+							{@render volumeControl('Playback volume', true)}
+						</div>
+					</div>
+				</div>
+			</div>
+		</div>
+	</div>
+{/if}
 
 <Toasts />
 
@@ -3195,6 +3594,21 @@
 		onconfirm={() => void confirmKickAction()}
 		oncancel={() => {
 			if (!kickBusy) confirmKick = null;
+		}}
+	/>
+{/if}
+
+{#if confirmRuntimeAction}
+	<ConfirmDialog
+		title={confirmRuntimeAction === 'stop' ? 'Stop the party?' : 'Restart the party?'}
+		message={confirmRuntimeAction === 'stop'
+			? 'Guests will be disconnected and the invite links will stop working until you start the party again.'
+			: 'The guest server, invite links and OpenTunnel route will briefly go offline while the party restarts.'}
+		confirmLabel={confirmRuntimeAction === 'stop' ? 'Stop party' : 'Restart party'}
+		busy={runtimeBusy !== null}
+		onconfirm={() => void confirmRuntimeActionNow()}
+		oncancel={() => {
+			if (!runtimeBusy) confirmRuntimeAction = null;
 		}}
 	/>
 {/if}

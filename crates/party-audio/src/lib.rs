@@ -29,7 +29,8 @@ pub use party_core::{TransitionDecision, TransitionEffect, TransitionStyle};
 #[cfg(feature = "rodio")]
 pub use playback::{
     AudioError, AudioPlayer, PlaybackStatus, ReadSeek, StreamReader, StreamingInput,
-    TransitionPhase, TransitionStatus, compute_waveform, compute_waveform_from_source,
-    compute_waveform_from_source_with_duration, compute_waveform_with_duration,
-    probe_audio_duration,
+    TransitionPhase, TransitionStatus, WaveformAnalysis,
+    analyze_waveform_from_source_with_duration, analyze_waveform_with_duration, compute_waveform,
+    compute_waveform_from_source, compute_waveform_from_source_with_duration,
+    compute_waveform_with_duration, probe_audio_duration,
 };

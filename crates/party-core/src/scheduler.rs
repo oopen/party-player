@@ -12,7 +12,9 @@
 //!   remaining proposals drop behind less-played participants.
 //! - Failed, skipped or merely granted plays never change the played counters; callers must
 //!   explicitly call [`FairTurnScheduler::record_play_completed`].
-//! - A participant has at most `max_pending_per_participant` pending proposals (default 3).
+//! - Pending proposals are unlimited by default (`DEFAULT_MAX_PENDING_PER_PARTICIPANT` is
+//!   `usize::MAX`): every addition is accepted and immediately re-ranked. Callers may still
+//!   construct a scheduler with an explicit cap through [`FairTurnScheduler::new`].
 //! - Removing a participant discards their state and pending proposals; re-adding them starts
 //!   again at zero plays at the end of the join order.
 //!
@@ -33,8 +35,8 @@ use crate::error::CoreError;
 use crate::ids::{ParticipantId, ProposalId};
 use crate::party::{Proposal, TrackRef};
 
-/// Default maximum number of pending proposals per participant.
-pub const DEFAULT_MAX_PENDING_PER_PARTICIPANT: usize = 3;
+/// Default maximum number of pending proposals per participant (unbounded).
+pub const DEFAULT_MAX_PENDING_PER_PARTICIPANT: usize = usize::MAX;
 
 /// A fairness round: the number and the ordered list of eligible participants.
 ///
@@ -243,6 +245,26 @@ impl FairTurnScheduler {
         self.refresh_active_round();
 
         Ok(proposal)
+    }
+
+    /// Removes a pending proposal from its participant queue without changing fairness counters.
+    ///
+    /// The participant's `played_count` and `last_played_seq` are preserved; remaining proposals
+    /// are re-ranked immediately. Returns the removed proposal, or `None` if the identifier is
+    /// not pending. A removed proposal identifier may be submitted again later.
+    pub fn remove_proposal(&mut self, proposal_id: &ProposalId) -> Option<Proposal> {
+        let location = self.participants.iter().find_map(|(participant, state)| {
+            state
+                .pending
+                .iter()
+                .position(|proposal| &proposal.id == proposal_id)
+                .map(|index| (participant.clone(), index))
+        })?;
+        let state = self.participants.get_mut(&location.0)?;
+        let removed = state.pending.remove(location.1)?;
+        self.pending_ids.remove(proposal_id);
+        self.refresh_active_round();
+        Some(removed)
     }
 
     /// Records that a playback of `participant`'s proposal completed normally.
@@ -507,21 +529,15 @@ mod tests {
     }
 
     #[test]
-    fn default_pending_limit_is_three() {
+    fn default_pending_queue_is_unbounded_and_accepts_many_additions() {
         let mut s = FairTurnScheduler::default();
         s.add_participant(pid("alice")).unwrap();
-        assert_eq!(s.max_pending_per_participant(), 3);
-        submit(&mut s, "alice", "p1", "t1");
-        submit(&mut s, "alice", "p2", "t2");
-        submit(&mut s, "alice", "p3", "t3");
-        assert_eq!(
-            s.submit_proposal(&pid("alice"), ProposalId::new("p4"), track("t4"))
-                .unwrap_err(),
-            CoreError::PendingLimitReached {
-                participant: pid("alice"),
-                max: 3
-            }
-        );
+        assert_eq!(s.max_pending_per_participant(), usize::MAX);
+        for index in 0..12 {
+            submit(&mut s, "alice", &format!("p{index}"), &format!("t{index}"));
+        }
+        assert_eq!(s.pending_count(&pid("alice")), Some(12));
+        assert_eq!(s.total_pending(), 12);
     }
 
     #[test]
@@ -715,6 +731,34 @@ mod tests {
         submit(&mut s, "alice", "p3", "t3");
         assert_eq!(s.pending_count(&pid("alice")), Some(2));
         assert_eq!(proposal_ids(&s.ranked_pending()), vec!["p2", "p3"]);
+    }
+
+    #[test]
+    fn remove_proposal_updates_ranked_queue_without_touching_played_counters() {
+        let mut s = scheduler(&["alice", "bob"]);
+        submit(&mut s, "alice", "a1", "t1");
+        submit(&mut s, "alice", "a2", "t2");
+        submit(&mut s, "bob", "b1", "t3");
+        let round = s.start_next_round().unwrap();
+        assert_eq!(round.eligible_order, vec![pid("alice"), pid("bob")]);
+
+        let removed = s
+            .remove_proposal(&ProposalId::new("a1"))
+            .expect("pending proposal removed");
+        assert_eq!(removed.id, ProposalId::new("a1"));
+        assert_eq!(proposal_ids(&s.ranked_pending()), vec!["a2", "b1"]);
+        assert_eq!(s.pending_count(&pid("alice")), Some(1));
+        assert_eq!(s.played_count(&pid("alice")), Some(0));
+        assert_eq!(
+            s.current_round().unwrap().eligible_order,
+            vec![pid("alice"), pid("bob")]
+        );
+        assert!(s.remove_proposal(&ProposalId::new("a1")).is_none());
+        assert!(s.remove_proposal(&ProposalId::new("missing")).is_none());
+
+        // The freed proposal id can be submitted again.
+        submit(&mut s, "alice", "a1", "t4");
+        assert_eq!(proposal_ids(&s.ranked_pending()), vec!["a2", "a1", "b1"]);
     }
 
     #[test]

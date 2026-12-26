@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="fr">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -895,7 +895,10 @@
     border-radius: 28px 28px 0 0;
     border: 1px solid var(--line-strong);
     border-bottom: none;
-    background: linear-gradient(180deg, #171021 0%, #0b0912 100%);
+    background-color: #0f0b18;
+    background-image: linear-gradient(180deg, rgba(23, 16, 33, 0.94) 0%, rgba(11, 9, 18, 0.98) 100%);
+    background-size: cover;
+    background-position: center;
     padding: 10px 18px calc(24px + env(safe-area-inset-bottom));
     box-shadow: 0 -24px 60px -20px rgba(0, 0, 0, 0.9);
     animation: sheet-up 0.22s ease-out both;
@@ -1047,7 +1050,7 @@
     <p class="muted">Pick a name so everyone knows who queued each track.</p>
     <form id="join-form" class="stack" autocomplete="off" novalidate>
       <label for="display-name" class="brand-label">Your name</label>
-      <input id="display-name" name="display_name" type="text" maxlength="40" placeholder="ex. Alice" enterkeyhint="go" autocomplete="off" autocapitalize="words" spellcheck="false" required>
+      <input id="display-name" name="display_name" type="text" maxlength="40" placeholder="e.g. Alice" enterkeyhint="go" autocomplete="off" autocapitalize="words" spellcheck="false" required>
       <button id="join-button" class="btn btn-primary btn-big" type="submit">Join the party</button>
     </form>
     <a id="join-screen-link" class="btn btn-secondary btn-big secondary-link" href="/screen" target="_blank" rel="noopener">Show TV screen</a>
@@ -1081,7 +1084,7 @@
           <button id="search-button" class="btn btn-primary btn-search" type="submit">Search</button>
         </form>
         <ul id="search-suggestions" class="suggestions-list" role="listbox" hidden></ul>
-        <div id="provider-chips" class="filter-chips" role="group" aria-label="Filtrer par plateforme">
+        <div id="provider-chips" class="filter-chips" role="group" aria-label="Filter by platform">
           <button type="button" class="chip is-active" data-provider="all" aria-pressed="true" >All</button>
           <button type="button" class="chip" data-provider="youtube" aria-pressed="false">YouTube</button>
           <button type="button" class="chip" data-provider="soundcloud" aria-pressed="false">SoundCloud</button>
@@ -1174,7 +1177,7 @@
 <!-- Fixed bottom dock: now-playing bar + three-tab navigation -->
 <div id="bottom-dock" class="bottom-dock" hidden>
   <div class="dock-inner">
-    <div id="player-bar" class="player-bar" role="region" aria-label="Lecture en cours">
+    <div id="player-bar" class="player-bar" role="region" aria-label="Now playing">
       <button id="player-open" class="player-open" type="button" aria-label="Open player and skip vote">
         <span id="np-art" class="bar-art is-idle" aria-hidden="true"><img id="np-art-img" alt="" hidden><span id="np-initial">♪</span></span>
         <span class="bar-body">
@@ -1188,7 +1191,7 @@
       </button>
       <button id="bar-skip" class="bar-skip" type="button" disabled>Skip</button>
     </div>
-    <nav class="bottom-nav" aria-label="Navigation principale" role="tablist">
+    <nav class="bottom-nav" aria-label="Main navigation" role="tablist">
       <button id="tab-btn-search" class="tab-btn is-active" type="button" role="tab" aria-selected="true" aria-controls="tab-search" data-tab="search">Search</button>
       <button id="tab-btn-file" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-file" data-tab="file">Queue <span id="nav-queue-badge" class="nav-badge" hidden></span></button>
       <button id="tab-btn-room" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-room" data-tab="room">Room</button>
@@ -1202,7 +1205,7 @@
   <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
     <div class="sheet-handle" aria-hidden="true"></div>
     <div class="sheet-head">
-      <p class="eyebrow">Lecture en cours</p>
+      <p class="eyebrow">Now playing</p>
       <button id="sheet-close" class="sheet-close" type="button" aria-label="Close player">Close</button>
     </div>
     <div class="sheet-now">
@@ -1244,6 +1247,8 @@
   'use strict';
 
   var PARTICIPANT_KEY = 'party-player.participant-id';
+  var NICKNAME_KEY = 'party-player.nickname';
+  var MAX_PROPOSAL_TITLE_CHARS = 120;
   var STATE_POLL_MS = 1500;
   var PLAYBACK_POLL_MS = 1000;
   var PRESENCE_POLL_MS = 3000;
@@ -1354,7 +1359,8 @@
     sheetSkipOutcome: document.getElementById('sheet-skip-outcome'),
     sheetSkipYes: document.getElementById('sheet-skip-yes'),
     sheetSkipNo: document.getElementById('sheet-skip-no'),
-    sheetSkipHint: document.getElementById('sheet-skip-hint')
+    sheetSkipHint: document.getElementById('sheet-skip-hint'),
+    sheetPanel: document.querySelector('#player-sheet .sheet')
   };
 
   var state = {
@@ -1372,7 +1378,11 @@
     myParticipantId: null,
     pendingJoinName: null,
     joinTimer: null,
+    joinAttempts: 0,
     joinClosed: false,
+    outbound: [],
+    connectionLost: false,
+    membershipCheckInFlight: false,
     isMember: false,
     isPending: false,
     myVote: null,
@@ -1423,6 +1433,33 @@
       }
     } catch (err) {
       /* Storage can be unavailable in private modes; the in-memory id still works. */
+    }
+  }
+
+  function loadStoredNickname() {
+    try {
+      return localStorage.getItem(NICKNAME_KEY) || '';
+    } catch (err) {
+      return '';
+    }
+  }
+
+  function storeNickname(name) {
+    try {
+      if (name) localStorage.setItem(NICKNAME_KEY, name);
+      else localStorage.removeItem(NICKNAME_KEY);
+    } catch (err) {
+      /* Best-effort convenience only. */
+    }
+  }
+
+  function tapFeedback(ms) {
+    try {
+      if (navigator && typeof navigator.vibrate === 'function') {
+        navigator.vibrate(ms || 12);
+      }
+    } catch (err) {
+      /* Haptics are optional and unavailable on most desktops. */
     }
   }
 
@@ -1527,6 +1564,9 @@
     if (view !== 'home' && state.sheetOpen) {
       closeSheet(false);
     }
+    if (view === 'join' && !el.displayName.value) {
+      el.displayName.value = loadStoredNickname();
+    }
     if (changed && view === 'home') {
       renderProgress();
       fetchPlayback();
@@ -1586,6 +1626,7 @@
     var closed = policy === 'closed';
     var approval = policy === 'approval_required';
     var joining = Boolean(state.pendingJoinName);
+    var wsReady = Boolean(state.ws && state.ws.readyState === WebSocket.OPEN);
     state.joinClosed = closed;
     el.joinHint.classList.toggle('is-warn', closed || approval);
     if (closed) {
@@ -1598,7 +1639,7 @@
     el.displayName.disabled = closed;
     el.joinButton.disabled = closed || joining;
     el.joinButton.textContent = joining
-      ? 'Connecting…'
+      ? (state.joinAttempts > 1 ? 'Retrying…' : (wsReady ? 'Joining…' : 'Connecting…'))
       : closed
         ? 'Guest list closed'
         : approval
@@ -1608,6 +1649,7 @@
 
   function clearJoinWait() {
     state.pendingJoinName = null;
+    state.joinAttempts = 0;
     if (state.joinTimer) {
       clearTimeout(state.joinTimer);
       state.joinTimer = null;
@@ -1676,7 +1718,7 @@
       var barHeight = Math.max(2 * dpr, values[j] * maxBar);
       var x = j * (barWidth + gap);
       var y = centerY - barHeight / 2;
-      ctx.fillStyle = (j + 0.5) / count <= clamped ? played : 'rgba(255,255,255,0.18)';
+      ctx.fillStyle = (j + 0.5) / count <= clamped ? played : 'rgba(255,255,255,0.34)';
       ctx.beginPath();
       if (typeof ctx.roundRect === 'function') {
         ctx.roundRect(x, y, barWidth, barHeight, barWidth / 2);
@@ -1700,7 +1742,7 @@
       };
     }
     if (p && p.playing) {
-      return p.paused ? { key: 'paused', label: 'En pause' } : { key: 'playing', label: 'En lecture' };
+      return p.paused ? { key: 'paused', label: 'Paused' } : { key: 'playing', label: 'Playing' };
     }
     return { key: 'idle', label: 'Waiting' };
   }
@@ -1753,7 +1795,9 @@
     var pos = currentPosition(duration);
     var pct = pos != null && duration ? Math.max(0, Math.min(100, (pos / duration) * 100)) : 0;
     var peaks = Array.isArray(p.peaks) ? p.peaks : [];
-    var hasPeaks = peaks.length > 0;
+    var hasPeaks = peaks.some(function (value) {
+      return typeof value === 'number' && isFinite(value) && value > 0;
+    });
 
     setHidden(el.sheetProgressWrap, false);
     el.sheetElapsed.textContent = pos != null ? formatDuration(pos) : '0:00';
@@ -1797,6 +1841,7 @@
       imgEl.removeAttribute('src');
       imgEl.dataset.key = '';
       imgEl.hidden = true;
+      if (el.sheetPanel) el.sheetPanel.style.backgroundImage = '';
       return;
     }
     initialEl.textContent = initialFor(owner);
@@ -1805,7 +1850,12 @@
     var provider = typeof playback.provider === 'string' ? playback.provider : '';
     var sourceId = typeof playback.source_id === 'string' ? playback.source_id : '';
     if (provider && sourceId) {
+      var thumbUrl = '/api/thumbnail/' + encodeURIComponent(provider) + '/' + encodeURIComponent(sourceId);
       var artKey = provider + ':' + sourceId;
+      if (el.sheetPanel) {
+        el.sheetPanel.style.backgroundImage =
+          'linear-gradient(180deg, rgba(23,16,33,0.84) 0%, rgba(11,9,18,0.95) 100%), url("' + thumbUrl + '")';
+      }
       if (imgEl.dataset.key !== artKey) {
         imgEl.dataset.key = artKey;
         imgEl.hidden = true;
@@ -1818,13 +1868,14 @@
           imgEl.hidden = true;
           artEl.classList.remove('has-art');
         };
-        imgEl.src = '/api/thumbnail/' + encodeURIComponent(provider) + '/' + encodeURIComponent(sourceId);
+        imgEl.src = thumbUrl;
       }
     } else {
       imgEl.removeAttribute('src');
       imgEl.dataset.key = '';
       imgEl.hidden = true;
       artEl.classList.remove('has-art');
+      if (el.sheetPanel) el.sheetPanel.style.backgroundImage = '';
     }
   }
 
@@ -1843,7 +1894,7 @@
       return;
     }
     var owner = playback.display_name ? String(playback.display_name) : 'A guest';
-    var title = playback.title ? String(playback.title) : 'Sans titre';
+    var title = playback.title ? String(playback.title) : 'Untitled';
     var provider = typeof playback.provider === 'string' ? playback.provider : '';
     var providerLabel = provider === 'soundcloud' ? 'SoundCloud' : provider === 'youtube' ? 'YouTube' : (provider || 'media');
     el.nowPlayingTitle.textContent = title;
@@ -2134,7 +2185,7 @@
       titleRow.className = 'queue-title-row';
       var title = document.createElement('span');
       title.className = 'queue-title';
-      title.textContent = proposal.title ? String(proposal.title) : 'Sans titre';
+      title.textContent = proposal.title ? String(proposal.title) : 'Untitled';
       titleRow.appendChild(title);
       if (index === 0) {
         var next = document.createElement('span');
@@ -2145,7 +2196,7 @@
       var meta = document.createElement('div');
       meta.className = 'item-meta';
       var owner = proposal.display_name ? String(proposal.display_name) : 'Guest';
-      if (isMine) owner += ' (toi)';
+      if (isMine) owner += ' (you)';
       var plays = typeof proposal.played_count === 'number' ? proposal.played_count : 0;
       meta.textContent = 'Proposed by ' + owner + ' · played ' + plays + (plays === 1 ? ' times' : ' times');
       main.appendChild(titleRow);
@@ -2169,7 +2220,7 @@
     });
     clearChildren(el.membersList);
     var onlineCount = 0;
-    el.membersCount.textContent = members.length + (members.length === 1 ? ' membre' : ' membres');
+    el.membersCount.textContent = members.length + (members.length === 1 ? ' member' : ' members');
     setHidden(el.membersCount, members.length === 0);
     if (members.length === 0) {
       el.membersEmpty.hidden = false;
@@ -2209,7 +2260,7 @@
       if (isMe) {
         var you = document.createElement('span');
         you.className = 'you';
-        you.textContent = 'toi';
+        you.textContent = 'you';
         row.appendChild(you);
       }
       if (member.is_host) {
@@ -2404,10 +2455,12 @@
       img.alt = '';
       img.loading = 'lazy';
       img.decoding = 'async';
+      img.hidden = true;
       img.addEventListener('load', function () { img.hidden = false; fallback.hidden = true; });
       img.addEventListener('error', function () { img.hidden = true; fallback.hidden = false; });
-      img.src = '/api/thumbnail/' + encodeURIComponent(provider) + '/' + encodeURIComponent(sourceId);
-      img.hidden = true;
+      if (sourceId) {
+        img.src = '/api/thumbnail/' + encodeURIComponent(provider) + '/' + encodeURIComponent(sourceId);
+      }
       thumb.appendChild(fallback);
       thumb.appendChild(img);
 
@@ -2522,12 +2575,26 @@
     state.searchObserver.observe(el.searchSentinel);
   }
 
+  function truncateProposalTitle(value) {
+    var clean = String(value || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+    var chars = Array.from(clean);
+    if (chars.length === 0) return '';
+    if (chars.length <= MAX_PROPOSAL_TITLE_CHARS) return chars.join('');
+    return chars.slice(0, MAX_PROPOSAL_TITLE_CHARS - 1).join('') + '…';
+  }
+
   function queueResult(title, sourceId, provider, button) {
     if (!state.isMember) {
       showError("You can queue tracks once the host approves you.");
       return;
     }
-    if (sendMessage({ type: 'submit_proposal', title: title, source_id: sourceId, provider: provider })) {
+    var proposalTitle = truncateProposalTitle(title);
+    if (!proposalTitle) {
+      showError("This track has no usable title.");
+      return;
+    }
+    if (sendMessage({ type: 'submit_proposal', title: proposalTitle, source_id: sourceId, provider: provider })) {
+      tapFeedback(10);
       button.disabled = true;
       button.classList.add('is-queued');
       button.textContent = 'Added';
@@ -2604,52 +2671,81 @@
     }, SKIP_TIMEOUT_MS);
   }
 
+  function revokeMembership() {
+    var wasInSession = state.sessionReady;
+    storeParticipant(null);
+    state.isMember = false;
+    state.isPending = false;
+    state.myVote = null;
+    clearSkipBusy();
+    if (wasInSession) {
+      showBanner("You are no longer on the guest list. Ask to join again below.", 'info');
+    }
+    refreshView();
+  }
+
+  function verifyMembership() {
+    if (state.membershipCheckInFlight || !state.myParticipantId) return;
+    var expected = state.myParticipantId;
+    state.membershipCheckInFlight = true;
+    Promise.all([fetchMe(), fetchState()]).then(function (results) {
+      if (state.myParticipantId !== expected) return;
+      var me = results[0];
+      var fresh = results[1];
+      if (me.status === 'unauthorized' || fresh.status === 'unauthorized') {
+        stopSession('Your session has ended. Scan the QR code again to rejoin.');
+        return;
+      }
+      if (fresh.status === 'ok' && fresh.data) {
+        var freshMembers = Array.isArray(fresh.data.members) ? fresh.data.members : [];
+        var freshPending = Array.isArray(fresh.data.pending_joins) ? fresh.data.pending_joins : [];
+        var known = freshMembers.some(function (m) {
+          return m && m.participant === expected;
+        }) || freshPending.some(function (p) {
+          return p && p.participant === expected;
+        });
+        if (known) {
+          // The apparently missing participant was a stale in-flight snapshot: resync cleanly.
+          applySnapshot(fresh.data);
+          return;
+        }
+        revokeMembership();
+        return;
+      }
+      if (fresh.status === 'error') {
+        // Transient network failure: keep current identity and let the next poll retry.
+        return;
+      }
+      revokeMembership();
+    }).catch(function () {
+      /* Keep the current identity on network errors; the next poll retries. */
+    }).then(function () {
+      state.membershipCheckInFlight = false;
+    });
+  }
+
   function applySnapshot(data) {
     if (!data || typeof data !== 'object') {
       return;
     }
-    state.snapshot = data;
 
     var pending = Array.isArray(data.pending_joins) ? data.pending_joins : [];
     var members = Array.isArray(data.members) ? data.members : [];
     var queue = Array.isArray(data.pending_proposals) ? data.pending_proposals : [];
 
-    if (!state.myParticipantId && state.pendingJoinName) {
-      var wanted = state.pendingJoinName;
-      var joined = null;
-      for (var i = 0; i < members.length; i += 1) {
-        if (members[i] && members[i].display_name === wanted) {
-          joined = members[i];
-          break;
-        }
-      }
-      if (!joined) {
-        for (var j = 0; j < pending.length; j += 1) {
-          if (pending[j] && pending[j].display_name === wanted) {
-            joined = pending[j];
-            break;
-          }
-        }
-      }
-      if (joined && typeof joined.participant === 'string') {
-        storeParticipant(joined.participant);
-        clearJoinWait();
-      }
-    }
-
+    // Identity is authoritative: it comes from the direct `joined` acknowledgement or `/api/me`,
+    // never from matching the display name in a snapshot (duplicate names/races are fragile).
+    // A snapshot missing our participant can be an in-flight reply from before the join ack:
+    // confirm against /api/me + a fresh state before revoking the guest.
     if (state.myParticipantId) {
       var stillKnown = members.some(function (m) { return m && m.participant === state.myParticipantId; }) ||
         pending.some(function (p) { return p && p.participant === state.myParticipantId; });
       if (!stillKnown) {
-        var wasInSession = state.sessionReady;
-        storeParticipant(null);
-        state.myVote = null;
-        clearSkipBusy();
-        if (wasInSession) {
-          showBanner("You are no longer on the guest list. Ask to join again below.", 'info');
-        }
+        verifyMembership();
+        return;
       }
     }
+    state.snapshot = data;
 
     var isMember = Boolean(state.myParticipantId) && members.some(function (m) {
       return m && m.participant === state.myParticipantId;
@@ -2708,6 +2804,21 @@
         fetchPresence();
       }
     }
+  }
+
+  function recoverIdentityFromServer() {
+    return fetchMe().then(function (me) {
+      if (me.status === 'ok' && me.participant) {
+        storeParticipant(me.participant);
+        clearJoinWait();
+        return fetchState().then(function (result) {
+          if (result.status === 'ok') applySnapshot(result.data);
+          updateJoinForm();
+          return true;
+        });
+      }
+      return false;
+    });
   }
 
   function displayNameFor(entries, participantId) {
@@ -2948,7 +3059,7 @@
       return 'You already voted on this skip vote.';
     }
     if (lower.indexOf('already joined') >= 0) {
-      return 'You're already in the party.';
+      return "You're already in the party.";
     }
     if (lower.indexOf('not joined') >= 0) {
       return "Join the party first, then try again.";
@@ -2986,6 +3097,22 @@
     showError(friendlyServerError(message));
   }
 
+  function flushOutbound() {
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN || state.outbound.length === 0) {
+      return;
+    }
+    var pending = state.outbound.splice(0, state.outbound.length);
+    for (var i = 0; i < pending.length; i += 1) {
+      try {
+        state.ws.send(JSON.stringify(pending[i]));
+      } catch (err) {
+        // Re-queue the failed and remaining actions; the next open flushes them.
+        state.outbound = pending.slice(i).concat(state.outbound);
+        return;
+      }
+    }
+  }
+
   function connectWebSocket() {
     if (!state.sessionReady) {
       return;
@@ -3007,10 +3134,19 @@
       if (state.ws === socket) {
         state.wsRetryMs = 1000;
         setConnectionStatus(true);
+        if (state.connectionLost) {
+          state.connectionLost = false;
+          showBanner('Back online', 'info');
+        }
+        // Replay queued actions (such as an early Join click) before requesting a fresh snapshot.
+        flushOutbound();
         try {
           socket.send(JSON.stringify({ type: 'refresh' }));
         } catch (err) {
           /* The next snapshot or poll will catch us up. */
+        }
+        if (state.pendingJoinName) {
+          updateJoinForm();
         }
       }
     };
@@ -3025,7 +3161,19 @@
         return;
       }
       if (message.type === 'snapshot' && message.data) {
+        var initialHomeView = state.view === 'home';
         applySnapshot(message.data);
+        if (initialHomeView) flushOutbound();
+      } else if (message.type === 'joined') {
+        if (typeof message.participant === 'string' && message.participant) {
+          storeParticipant(message.participant);
+          clearJoinWait();
+          updateJoinForm();
+          // Pull the authoritative snapshot (membership/pending role) immediately.
+          fetchState().then(function (result) {
+            if (result.status === 'ok') applySnapshot(result.data);
+          });
+        }
       } else if (message.type === 'error') {
         handleServerError(typeof message.message === 'string' ? message.message : '');
       } else if (message.type === 'ping') {
@@ -3040,6 +3188,10 @@
         state.ws = null;
         if (state.sessionReady) {
           setConnectionStatus(false);
+          if (!state.connectionLost) {
+            state.connectionLost = true;
+            showBanner('Connection lost — reconnecting…', 'info');
+          }
         }
       }
       scheduleReconnect();
@@ -3054,17 +3206,35 @@
   }
 
   function sendMessage(payload) {
-    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+    if (!state.sessionReady) {
       showError("Not connected to the party yet. Wait a moment and try again.");
       return false;
     }
-    try {
-      state.ws.send(JSON.stringify(payload));
-      return true;
-    } catch (err) {
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      try {
+        state.ws.send(JSON.stringify(payload));
+        return true;
+      } catch (err) {
+        try { state.ws.close(); } catch (closeErr) { /* reconnect handles it */ }
+        /* Fall through to the queue so the action is not lost. */
+      }
+    }
+    if (payload.type !== 'join' && payload.type !== 'submit_proposal') {
+      // Skip/vote actions are time-sensitive: never replay them later on a reconnect.
+      showError("Not connected to the party yet. Wait a moment and try again.");
+      return false;
+    }
+    if (state.outbound.length >= 32) {
       showError("Couldn't send that to the party. Try again in a moment.");
       return false;
     }
+    // The WebSocket may still be connecting (or reconnecting): queue the action and replay it as
+    // soon as the socket is OPEN. This is what makes an early Join click reliable.
+    state.outbound.push(payload);
+    if (!state.ws || state.ws.readyState === WebSocket.CLOSED || state.ws.readyState === WebSocket.CLOSING) {
+      connectWebSocket();
+    }
+    return true;
   }
 
   function beginSession() {
@@ -3198,6 +3368,7 @@
       return;
     }
     if (!sendMessage({ type: 'request_skip' })) return;
+    tapFeedback(18);
     state.skipBusy = true;
     state.pendingSkipPlaybackId = playback.playback_id;
     startSkipBusyTimer();
@@ -3214,6 +3385,7 @@
     }
     if (state.skipBusy || state.pendingSkipPlaybackId || currentLocalVote()) return;
     if (!sendMessage({ type: 'vote', choice: choice })) return;
+    tapFeedback(12);
     state.myVote = { playbackId: skip.playback_id, choice: choice };
     renderSkip();
   }
@@ -3254,6 +3426,29 @@
 
   /* ---------- Event wiring ---------- */
 
+  function armJoinTimer(name) {
+    if (state.joinTimer) clearTimeout(state.joinTimer);
+    state.joinTimer = setTimeout(function () {
+      state.joinTimer = null;
+      if (state.pendingJoinName !== name) return;
+      // First try the authoritative session identity (covers an acknowledgement lost over a
+      // flaky tunnel); if still unjoined, retry once, then surface a clear error.
+      recoverIdentityFromServer().then(function (recovered) {
+        if (recovered || state.pendingJoinName !== name) return;
+        if (state.joinAttempts < 2) {
+          state.joinAttempts += 1;
+          sendMessage({ type: 'join', display_name: name });
+          updateJoinForm();
+          armJoinTimer(name);
+          return;
+        }
+        clearJoinWait();
+        updateJoinForm();
+        showError("Couldn't join the party yet. Check your connection and try again.");
+      });
+    }, 8000);
+  }
+
   el.joinForm.addEventListener('submit', function (event) {
     event.preventDefault();
     if (state.pendingJoinName) {
@@ -3269,23 +3464,16 @@
       el.displayName.focus();
       return;
     }
+    storeNickname(name);
     state.pendingJoinName = name;
+    state.joinAttempts = 1;
     if (!sendMessage({ type: 'join', display_name: name })) {
       state.pendingJoinName = null;
       updateJoinForm();
       return;
     }
     updateJoinForm();
-    if (state.joinTimer) {
-      clearTimeout(state.joinTimer);
-    }
-    state.joinTimer = setTimeout(function () {
-      state.joinTimer = null;
-      if (state.pendingJoinName === name) {
-        state.pendingJoinName = null;
-        updateJoinForm();
-      }
-    }, 8000);
+    armJoinTimer(name);
   });
 
   el.tabBtnSearch.addEventListener('click', function () { switchTab('search'); });
@@ -3346,6 +3534,25 @@
   el.sheetSkipNo.addEventListener('click', function () { castVote('no'); });
   el.sheetClose.addEventListener('click', function () { closeSheet(true); });
   el.sheetBackdrop.addEventListener('click', function () { closeSheet(true); });
+  if (el.sheetPanel) {
+    var sheetTouchStartY = null;
+    var sheetTouchStartX = null;
+    el.sheetPanel.addEventListener('touchstart', function (event) {
+      if (!event.touches || event.touches.length !== 1) return;
+      sheetTouchStartY = event.touches[0].clientY;
+      sheetTouchStartX = event.touches[0].clientX;
+    }, { passive: true });
+    el.sheetPanel.addEventListener('touchend', function (event) {
+      if (sheetTouchStartY == null || !event.changedTouches || event.changedTouches.length === 0) return;
+      var dy = event.changedTouches[0].clientY - sheetTouchStartY;
+      var dx = Math.abs(event.changedTouches[0].clientX - sheetTouchStartX);
+      sheetTouchStartY = null;
+      sheetTouchStartX = null;
+      if (dy > 86 && dx < 70 && el.sheetPanel.scrollTop <= 0) {
+        closeSheet(true);
+      }
+    }, { passive: true });
+  }
   document.addEventListener('keydown', function (event) {
     if (event.key === 'Escape' && state.sheetOpen) {
       closeSheet(true);

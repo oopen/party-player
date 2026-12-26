@@ -29,3 +29,6 @@ party-tunnel = { path = "../../../crates/party-tunnel" }
 
 # Standalone Cargo workspace: Tauri builds into src-tauri/target and keeps its own lockfile.
 [workspace]
+[patch.crates-io]
+# Local patch: upstream 0.1.1 panics in debug builds on a shift overflow in the CELT collapse mask.
+opus-decoder = { path = "../../../vendor/opus-decoder" }
