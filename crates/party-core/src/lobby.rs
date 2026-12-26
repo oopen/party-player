@@ -171,6 +171,46 @@ impl Lobby {
         }
     }
 
+    /// Adds a pre-approved member directly, bypassing the admission policy.
+    ///
+    /// This is reserved for trusted party roles such as the host, so it works even when the
+    /// lobby is `ApprovalRequired` or `Closed`. The display name is trimmed and validated like
+    /// a regular join request; duplicate participant identities are rejected.
+    pub fn add_approved(
+        &mut self,
+        participant: ParticipantId,
+        display_name: impl AsRef<str>,
+    ) -> Result<JoinRequest, LobbyError> {
+        let trimmed = display_name.as_ref().trim();
+        if trimmed.is_empty() {
+            return Err(LobbyError::EmptyDisplayName);
+        }
+        if trimmed.chars().count() > MAX_DISPLAY_NAME_CHARS {
+            return Err(LobbyError::DisplayNameTooLong {
+                max: MAX_DISPLAY_NAME_CHARS,
+            });
+        }
+        if self.approved.contains_key(&participant) {
+            return Err(LobbyError::AlreadyMember(participant));
+        }
+        if self
+            .pending
+            .iter()
+            .any(|request| request.participant == participant)
+        {
+            return Err(LobbyError::AlreadyPending(participant));
+        }
+
+        let request = JoinRequest {
+            participant: participant.clone(),
+            display_name: trimmed.to_owned(),
+            sequence: self.next_sequence,
+        };
+        self.next_sequence += 1;
+        self.approved.insert(participant, request.clone());
+        Ok(request)
+    }
+
     /// Approves a pending request and returns it.
     pub fn approve(&mut self, participant: &ParticipantId) -> Result<JoinRequest, LobbyError> {
         let index = self
@@ -310,6 +350,40 @@ mod tests {
             lobby.request_join(pid("alice"), "Alice again").unwrap_err(),
             LobbyError::AlreadyMember(pid("alice"))
         );
+    }
+
+    #[test]
+    fn add_approved_bypasses_policy_and_validates_input() {
+        let mut lobby = Lobby::new(JoinPolicy::Closed);
+        let host = lobby
+            .add_approved(pid("host"), "  Host  ")
+            .expect("trusted member is admitted");
+        assert_eq!(host.participant, pid("host"));
+        assert_eq!(host.display_name, "Host");
+        assert!(lobby.is_approved(&pid("host")));
+        assert_eq!(
+            lobby.add_approved(pid("host"), "Host").unwrap_err(),
+            LobbyError::AlreadyMember(pid("host"))
+        );
+        assert_eq!(
+            lobby.add_approved(pid("other"), "   ").unwrap_err(),
+            LobbyError::EmptyDisplayName
+        );
+        assert_eq!(
+            lobby
+                .add_approved(pid("other"), "x".repeat(MAX_DISPLAY_NAME_CHARS + 1))
+                .unwrap_err(),
+            LobbyError::DisplayNameTooLong {
+                max: MAX_DISPLAY_NAME_CHARS
+            }
+        );
+        // Existing pending requests are untouched.
+        lobby.set_policy(JoinPolicy::ApprovalRequired);
+        lobby.request_join(pid("guest"), "Guest").unwrap();
+        assert_eq!(lobby.pending_count(), 1);
+        lobby.add_approved(pid("host-2"), "Co-host").unwrap();
+        assert_eq!(lobby.approved_count(), 2);
+        assert_eq!(lobby.pending_count(), 1);
     }
 
     #[test]
