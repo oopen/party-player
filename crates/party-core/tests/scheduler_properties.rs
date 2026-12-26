@@ -1,290 +1,374 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, VecDeque};
 
-use party_core::{CoreError, FairTurnScheduler, ParticipantId, ProposalId, TrackRef};
+use party_core::{FairTurnScheduler, ParticipantId, Proposal, ProposalId, TrackRef};
 use proptest::prelude::*;
+
+fn ranked_reference(
+    join_order: &[ParticipantId],
+    played: &BTreeMap<ParticipantId, u64>,
+    last_seq: &BTreeMap<ParticipantId, Option<u64>>,
+    pending: &BTreeMap<ParticipantId, VecDeque<Proposal>>,
+) -> (Vec<ParticipantId>, Vec<Proposal>) {
+    let mut ranked_participants: Vec<ParticipantId> = join_order
+        .iter()
+        .filter(|participant| {
+            pending
+                .get(*participant)
+                .is_some_and(|queue| !queue.is_empty())
+        })
+        .cloned()
+        .collect();
+    ranked_participants.sort_by_key(|participant| {
+        let join_index = join_order
+            .iter()
+            .position(|candidate| candidate == participant)
+            .unwrap_or(usize::MAX);
+        (
+            played.get(participant).copied().unwrap_or(0),
+            last_seq.get(participant).copied().flatten(),
+            join_index,
+        )
+    });
+    let ranked_proposals = ranked_participants
+        .iter()
+        .flat_map(|participant| {
+            pending
+                .get(participant)
+                .map(|queue| queue.iter().cloned().collect::<Vec<_>>())
+                .unwrap_or_default()
+        })
+        .collect();
+    (ranked_participants, ranked_proposals)
+}
 
 proptest! {
     #[test]
-    fn rounds_are_fair_and_bounded(
+    fn dynamic_ranking_matches_reference_model_across_completions(
         pending_counts in prop::collection::vec(0usize..=3, 1..=6),
-        requested_rounds in 1usize..=4,
+        completion_flags in prop::collection::vec(any::<bool>(), 1..=40),
     ) {
         let ids: Vec<ParticipantId> = (0..pending_counts.len())
             .map(|index| ParticipantId::new(format!("p{index}")))
             .collect();
         let mut scheduler = FairTurnScheduler::new(ids.clone(), 3).expect("valid scheduler");
-        let mut expected: BTreeMap<ParticipantId, usize> = BTreeMap::new();
+        let mut played: BTreeMap<ParticipantId, u64> =
+            ids.iter().map(|id| (id.clone(), 0)).collect();
+        let mut last_seq: BTreeMap<ParticipantId, Option<u64>> =
+            ids.iter().map(|id| (id.clone(), None)).collect();
+        let mut pending: BTreeMap<ParticipantId, VecDeque<Proposal>> =
+            ids.iter().map(|id| (id.clone(), VecDeque::new())).collect();
+        let mut next_play_seq = 0u64;
         let mut sequence = 0usize;
 
         for (index, count) in pending_counts.iter().enumerate() {
-            expected.insert(ids[index].clone(), *count);
             for _ in 0..*count {
-                scheduler
+                let proposal = scheduler
                     .submit_proposal(
                         &ids[index],
                         ProposalId::new(format!("proposal-{sequence}")),
                         TrackRef::new("test", format!("track-{sequence}")),
                     )
                     .expect("within pending cap");
+                pending
+                    .get_mut(&ids[index])
+                    .expect("known participant")
+                    .push_back(proposal);
                 sequence += 1;
             }
         }
 
-        for round_index in 0..requested_rounds {
-            if expected.values().all(|count| *count == 0) {
+        for complete in completion_flags {
+            let (expected_participants, expected_proposals) =
+                ranked_reference(&ids, &played, &last_seq, &pending);
+            let current_participants = scheduler.ranked_participants();
+            let current_proposals = scheduler.ranked_pending();
+            let current_next = scheduler.next_pending_proposal();
+            prop_assert_eq!(&current_participants, &expected_participants);
+            prop_assert_eq!(&current_proposals, &expected_proposals);
+            prop_assert_eq!(current_next.as_ref(), expected_proposals.first());
+            prop_assert_eq!(scheduler.total_pending(), expected_proposals.len());
+            for id in &ids {
                 prop_assert_eq!(
-                    scheduler.start_next_round().unwrap_err(),
-                    CoreError::NoEligibleParticipants
+                    scheduler.pending_count(id),
+                    Some(pending.get(id).map_or(0, VecDeque::len))
                 );
+                prop_assert_eq!(scheduler.played_count(id), Some(played[id]));
+            }
+
+            let Some(expected_next) = expected_proposals.first() else {
+                prop_assert!(scheduler.next_turn().expect("no pending").is_none());
                 break;
-            }
-
-            let round = scheduler.start_next_round().expect("eligible proposals exist");
-            prop_assert_eq!(round.number as usize, round_index + 1);
-
-            // Eligible order is the current rotation filtered to non-empty queues.
-            let expected_eligible: Vec<ParticipantId> = scheduler
-                .rotation_order()
-                .into_iter()
-                .filter(|participant| expected.get(participant).copied().unwrap_or(0) > 0)
-                .collect();
-            prop_assert_eq!(&round.eligible_order, &expected_eligible);
-
-            let mut seen = BTreeSet::new();
-            let mut actual_order = Vec::new();
-            while let Some(turn) = scheduler.next_turn().expect("active round") {
-                prop_assert_eq!(turn.round, round.number);
-                prop_assert_eq!(&turn.participant, &turn.proposal.participant);
-                prop_assert!(seen.insert(turn.participant.clone()), "one turn per participant per round");
-                let remaining = expected
-                    .get_mut(&turn.participant)
-                    .expect("participant is known");
-                prop_assert!(*remaining > 0, "turn granted only with a pending proposal");
-                *remaining -= 1;
-                actual_order.push(turn.participant);
-            }
-
-            prop_assert_eq!(actual_order, round.eligible_order);
-            prop_assert!(!scheduler.is_round_active());
-            prop_assert_eq!(scheduler.total_pending(), expected.values().sum::<usize>());
-            prop_assert!(scheduler.current_round().is_none());
-            prop_assert_eq!(scheduler.next_turn().unwrap_err(), CoreError::NoActiveRound);
-        }
-    }
-
-    #[test]
-    fn removal_at_any_cursor_position_preserves_fair_remaining_turns(
-        pending_counts in prop::collection::vec(0usize..=3, 1..=6),
-        victim_seed in 0usize..6,
-        turns_before in 0usize..=6,
-    ) {
-        let ids: Vec<ParticipantId> = (0..pending_counts.len())
-            .map(|index| ParticipantId::new(format!("p{index}")))
-            .collect();
-        let mut scheduler = FairTurnScheduler::new(ids.clone(), 3).expect("valid scheduler");
-        let mut expected: BTreeMap<ParticipantId, usize> = BTreeMap::new();
-        let mut sequence = 0usize;
-
-        for (index, count) in pending_counts.iter().enumerate() {
-            expected.insert(ids[index].clone(), *count);
-            for _ in 0..*count {
-                scheduler
-                    .submit_proposal(
-                        &ids[index],
-                        ProposalId::new(format!("proposal-{sequence}")),
-                        TrackRef::new("test", format!("track-{sequence}")),
-                    )
-                    .expect("within pending cap");
-                sequence += 1;
-            }
-        }
-
-        let victim = ids[victim_seed % ids.len()].clone();
-        let mut original_eligible = Vec::new();
-        if scheduler.total_pending() > 0 {
-            original_eligible = scheduler
-                .start_next_round()
-                .expect("pending proposals exist")
-                .eligible_order;
-        }
-
-        let turns_before = turns_before.min(original_eligible.len());
-        let mut played = Vec::new();
-        for _ in 0..turns_before {
+            };
             let turn = scheduler
                 .next_turn()
-                .expect("active round")
-                .expect("eligible turn");
-            played.push(turn.participant.clone());
-            let remaining = expected
-                .get_mut(&turn.participant)
-                .expect("participant is known");
-            prop_assert!(*remaining > 0);
-            *remaining -= 1;
-        }
+                .expect("turn grant")
+                .expect("pending proposal exists");
+            prop_assert_eq!(&turn.participant, &expected_next.participant);
+            prop_assert_eq!(&turn.proposal, expected_next);
+            let expected_participant = expected_participants
+                .first()
+                .expect("ranked participant exists")
+                .clone();
+            prop_assert_eq!(turn.participant, expected_participant.clone());
+            let popped = pending
+                .get_mut(&expected_participant)
+                .expect("known participant")
+                .pop_front()
+                .expect("pending proposal");
+            prop_assert_eq!(popped, turn.proposal);
 
-        prop_assert!(scheduler.remove_participant(&victim));
-        prop_assert!(!scheduler.remove_participant(&victim));
-        prop_assert!(!scheduler.rotation_order().contains(&victim));
-        prop_assert_eq!(scheduler.pending_count(&victim), None);
-        prop_assert_eq!(scheduler.pending_for(&victim), None);
-        expected.insert(victim.clone(), 0);
-        prop_assert_eq!(scheduler.total_pending(), expected.values().sum::<usize>());
-
-        let expected_remaining: Vec<ParticipantId> = original_eligible
-            .iter()
-            .skip(played.len())
-            .filter(|participant| **participant != victim)
-            .cloned()
-            .collect();
-        let mut actual_remaining = Vec::new();
-        if !original_eligible.is_empty() {
-            while let Some(turn) = scheduler.next_turn().expect("round state") {
-                prop_assert_ne!(&turn.participant, &victim);
-                actual_remaining.push(turn.participant.clone());
-                let remaining = expected
-                    .get_mut(&turn.participant)
-                    .expect("participant is known");
-                prop_assert!(*remaining > 0);
-                *remaining -= 1;
+            prop_assert_eq!(
+                scheduler.total_pending(),
+                pending.values().map(VecDeque::len).sum::<usize>()
+            );
+            if complete {
+                prop_assert!(scheduler.record_play_completed(&expected_participant));
+                *played.get_mut(&expected_participant).expect("known participant") += 1;
+                last_seq.insert(expected_participant.clone(), Some(next_play_seq));
+                next_play_seq += 1;
             }
+            prop_assert_eq!(
+                scheduler.played_count(&expected_participant),
+                Some(played[&expected_participant])
+            );
         }
-        prop_assert_eq!(actual_remaining, expected_remaining);
-        prop_assert!(!scheduler.is_round_active());
-        prop_assert_eq!(scheduler.total_pending(), expected.values().sum::<usize>());
-
-        for (participant, count) in &expected {
-            if participant == &victim {
-                continue;
-            }
-            prop_assert_eq!(scheduler.pending_count(participant), Some(*count));
-        }
-
-        if expected.values().any(|count| *count > 0) {
-            let next_round = scheduler.start_next_round().expect("remaining proposals exist");
-            prop_assert!(!next_round.eligible_order.contains(&victim));
-            while let Some(turn) = scheduler.next_turn().expect("active round") {
-                prop_assert_ne!(&turn.participant, &victim);
-                let remaining = expected
-                    .get_mut(&turn.participant)
-                    .expect("participant is known");
-                prop_assert!(*remaining > 0);
-                *remaining -= 1;
-            }
-        }
-        prop_assert_eq!(scheduler.total_pending(), expected.values().sum::<usize>());
     }
 
     #[test]
-    fn removed_participant_can_be_readded_at_any_phase(
-        pending_counts in prop::collection::vec(0usize..=2, 1..=4),
-        victim_seed in 0usize..4,
-        turns_before in 0usize..=4,
+    fn removal_and_readdition_reset_state_and_keep_queue_consistent(
+        pending_counts in prop::collection::vec(0usize..=3, 1..=6),
+        victim_seed in 0usize..6,
+        turns_before in 0usize..=8,
+        complete_every_other in any::<bool>(),
     ) {
         let ids: Vec<ParticipantId> = (0..pending_counts.len())
             .map(|index| ParticipantId::new(format!("p{index}")))
             .collect();
         let mut scheduler = FairTurnScheduler::new(ids.clone(), 3).expect("valid scheduler");
+        let mut join_order = ids.clone();
+        let mut played: BTreeMap<ParticipantId, u64> =
+            ids.iter().map(|id| (id.clone(), 0)).collect();
+        let mut last_seq: BTreeMap<ParticipantId, Option<u64>> =
+            ids.iter().map(|id| (id.clone(), None)).collect();
+        let mut pending: BTreeMap<ParticipantId, VecDeque<Proposal>> =
+            ids.iter().map(|id| (id.clone(), VecDeque::new())).collect();
+        let mut next_play_seq = 0u64;
         let mut sequence = 0usize;
+
         for (index, count) in pending_counts.iter().enumerate() {
             for _ in 0..*count {
-                scheduler
+                let proposal = scheduler
                     .submit_proposal(
                         &ids[index],
                         ProposalId::new(format!("proposal-{sequence}")),
                         TrackRef::new("test", format!("track-{sequence}")),
                     )
                     .expect("within pending cap");
+                pending
+                    .get_mut(&ids[index])
+                    .expect("known participant")
+                    .push_back(proposal);
                 sequence += 1;
             }
         }
-        let victim = ids[victim_seed % ids.len()].clone();
-        let eligible = if scheduler.total_pending() > 0 {
-            scheduler
-                .start_next_round()
-                .expect("pending proposals exist")
-                .eligible_order
-        } else {
-            Vec::new()
-        };
-        for _ in 0..turns_before.min(eligible.len()) {
-            scheduler
+
+        for turn_index in 0..turns_before {
+            let (_, expected_proposals) = ranked_reference(&join_order, &played, &last_seq, &pending);
+            let Some(expected_next) = expected_proposals.first() else {
+                break;
+            };
+            let turn = scheduler
                 .next_turn()
-                .expect("active round")
-                .expect("eligible turn");
+                .expect("turn grant")
+                .expect("pending proposal exists");
+            prop_assert_eq!(&turn.proposal, expected_next);
+            pending
+                .get_mut(&turn.participant)
+                .expect("known participant")
+                .pop_front();
+            if complete_every_other && turn_index % 2 == 0 {
+                prop_assert!(scheduler.record_play_completed(&turn.participant));
+                *played.get_mut(&turn.participant).expect("known participant") += 1;
+                last_seq.insert(turn.participant.clone(), Some(next_play_seq));
+                next_play_seq += 1;
+            }
         }
 
+        let victim = ids[victim_seed % ids.len()].clone();
         prop_assert!(scheduler.remove_participant(&victim));
+        prop_assert!(!scheduler.remove_participant(&victim));
+        prop_assert_eq!(scheduler.pending_count(&victim), None);
+        prop_assert_eq!(scheduler.pending_for(&victim), None);
+        prop_assert_eq!(scheduler.played_count(&victim), None);
+        prop_assert_eq!(scheduler.participant_priority(&victim), None);
+        prop_assert!(!scheduler.rotation_order().contains(&victim));
+        join_order.retain(|candidate| candidate != &victim);
+        pending.get_mut(&victim).expect("known participant").clear();
+        played.remove(&victim);
+        last_seq.remove(&victim);
+
+        let (expected_participants, expected_proposals) =
+            ranked_reference(&join_order, &played, &last_seq, &pending);
+        let current_participants = scheduler.ranked_participants();
+        let current_proposals = scheduler.ranked_pending();
+        prop_assert_eq!(&current_participants, &expected_participants);
+        prop_assert_eq!(&current_proposals, &expected_proposals);
+        prop_assert_eq!(
+            scheduler.total_pending(),
+            pending.values().map(VecDeque::len).sum::<usize>()
+        );
+
         scheduler
             .add_participant(victim.clone())
             .expect("removed participant can be added again");
+        prop_assert_eq!(scheduler.played_count(&victim), Some(0));
         prop_assert_eq!(scheduler.pending_count(&victim), Some(0));
+        let rotation_order = scheduler.rotation_order();
         prop_assert_eq!(
-            scheduler
-                .rotation_order()
+            rotation_order
                 .iter()
                 .filter(|participant| **participant == victim)
                 .count(),
             1
         );
-        if scheduler.is_round_active() {
-            let still_eligible = scheduler
-                .current_round()
-                .is_some_and(|round| round.eligible_order.contains(&victim));
-            prop_assert!(!still_eligible);
-            while let Some(turn) = scheduler.next_turn().expect("active round") {
-                prop_assert_ne!(&turn.participant, &victim);
-            }
-        }
+        prop_assert_eq!(rotation_order.last(), Some(&victim));
+        join_order.push(victim.clone());
+        played.insert(victim.clone(), 0);
+        last_seq.insert(victim.clone(), None);
+        pending.insert(victim.clone(), VecDeque::new());
 
-        scheduler
+        let refreshed = scheduler
             .submit_proposal(
                 &victim,
                 ProposalId::new(format!("readded-{sequence}")),
                 TrackRef::new("test", "track-readded"),
             )
             .expect("readded participant can propose");
-        let round = scheduler.start_next_round().expect("readded proposal exists");
-        prop_assert!(round.eligible_order.contains(&victim));
-        let mut victim_turns = 0;
-        while let Some(turn) = scheduler.next_turn().expect("active round") {
-            if turn.participant == victim {
-                victim_turns += 1;
+        pending
+            .get_mut(&victim)
+            .expect("known participant")
+            .push_back(refreshed);
+
+        loop {
+            let (_, expected_proposals) =
+                ranked_reference(&join_order, &played, &last_seq, &pending);
+            let current_proposals = scheduler.ranked_pending();
+            prop_assert_eq!(&current_proposals, &expected_proposals);
+            let Some(expected_next) = expected_proposals.first() else {
+                break;
+            };
+            let turn = scheduler
+                .next_turn()
+                .expect("turn grant")
+                .expect("pending proposal exists");
+            prop_assert_eq!(&turn.proposal, expected_next);
+            prop_assert_eq!(&turn.participant, &expected_next.participant);
+            pending
+                .get_mut(&turn.participant)
+                .expect("known participant")
+                .pop_front();
+            // Complete every remaining play so the queue drains deterministically.
+            prop_assert!(scheduler.record_play_completed(&turn.participant));
+            *played.get_mut(&turn.participant).expect("known participant") += 1;
+            last_seq.insert(turn.participant.clone(), Some(next_play_seq));
+            next_play_seq += 1;
+        }
+        prop_assert!(scheduler.next_turn().expect("no pending").is_none());
+        prop_assert!(!scheduler.is_round_active());
+        prop_assert_eq!(scheduler.total_pending(), 0);
+    }
+
+    #[test]
+    fn completed_plays_cycle_all_participants_fairly(
+        participant_count in 1usize..=6,
+        cycles in 1usize..=4,
+    ) {
+        let ids: Vec<ParticipantId> = (0..participant_count)
+            .map(|index| ParticipantId::new(format!("p{index}")))
+            .collect();
+        let mut scheduler = FairTurnScheduler::new(ids.clone(), 3).expect("valid scheduler");
+        let mut sequence = 0usize;
+
+        for cycle in 0..cycles {
+            for participant in &ids {
+                scheduler
+                    .submit_proposal(
+                        participant,
+                        ProposalId::new(format!("proposal-{sequence}")),
+                        TrackRef::new("test", format!("track-{sequence}")),
+                    )
+                    .expect("within pending cap");
+                sequence += 1;
             }
+
+            let mut order = Vec::new();
+            while let Some(turn) = scheduler.next_turn().expect("turn grant") {
+                prop_assert_eq!(&turn.participant, &turn.proposal.participant);
+                prop_assert!(scheduler.record_play_completed(&turn.participant));
+                order.push(turn.participant);
+            }
+            prop_assert_eq!(&order, &ids);
+            for participant in &ids {
+                prop_assert_eq!(scheduler.played_count(participant), Some((cycle + 1) as u64));
+            }
+            prop_assert_eq!(scheduler.total_pending(), 0);
         }
-        prop_assert_eq!(victim_turns, 1);
     }
-}
 
-#[test]
-fn rotation_visits_every_participant_as_starter() {
-    let ids: Vec<ParticipantId> = ["a", "b", "c", "d"]
-        .iter()
-        .map(|id| ParticipantId::new(*id))
-        .collect();
-    let mut scheduler = FairTurnScheduler::new(ids.clone(), 4).expect("valid scheduler");
+    #[test]
+    fn deterministic_operations_produce_identical_rankings(
+        pending_counts in prop::collection::vec(0usize..=3, 1..=5),
+        completion_bits in prop::collection::vec(any::<bool>(), 1..=20),
+    ) {
+        let ids: Vec<ParticipantId> = (0..pending_counts.len())
+            .map(|index| ParticipantId::new(format!("p{index}")))
+            .collect();
 
-    let mut starters = Vec::new();
-    for round in 0..ids.len() {
-        for (index, participant) in ids.iter().enumerate() {
+        fn build(
+            ids: &[ParticipantId],
+            pending_counts: &[usize],
+            completion_bits: &[bool],
+        ) -> FairTurnScheduler {
+            let mut scheduler = FairTurnScheduler::new(ids.to_vec(), 3).expect("valid scheduler");
+            let mut sequence = 0usize;
+            for (index, count) in pending_counts.iter().enumerate() {
+                for _ in 0..*count {
+                    scheduler
+                        .submit_proposal(
+                            &ids[index],
+                            ProposalId::new(format!("proposal-{sequence}")),
+                            TrackRef::new("test", format!("track-{sequence}")),
+                        )
+                        .expect("within pending cap");
+                    sequence += 1;
+                }
+            }
+            for complete in completion_bits {
+                let Ok(Some(turn)) = scheduler.next_turn() else {
+                    break;
+                };
+                if *complete {
+                    scheduler.record_play_completed(&turn.participant);
+                }
+            }
             scheduler
-                .submit_proposal(
-                    participant,
-                    ProposalId::new(format!("p-{index}-{round}")),
-                    TrackRef::new("test", "t"),
-                )
-                .expect("accepted");
         }
-        let started = scheduler.start_next_round().expect("round starts");
-        starters.push(started.eligible_order[0].clone());
-        while scheduler.next_turn().expect("active round").is_some() {}
-    }
 
-    let expected: Vec<ParticipantId> = vec![
-        ParticipantId::new("a"),
-        ParticipantId::new("b"),
-        ParticipantId::new("c"),
-        ParticipantId::new("d"),
-    ];
-    assert_eq!(starters, expected);
+        let first = build(&ids, &pending_counts, &completion_bits);
+        let second = build(&ids, &pending_counts, &completion_bits);
+        prop_assert_eq!(first.rotation_order(), second.rotation_order());
+        prop_assert_eq!(first.ranked_participants(), second.ranked_participants());
+        prop_assert_eq!(first.ranked_pending(), second.ranked_pending());
+        prop_assert_eq!(
+            first.next_pending_proposal(),
+            second.next_pending_proposal()
+        );
+        for id in &ids {
+            prop_assert_eq!(first.played_count(id), second.played_count(id));
+            prop_assert_eq!(
+                first.participant_priority(id),
+                second.participant_priority(id)
+            );
+        }
+    }
 }

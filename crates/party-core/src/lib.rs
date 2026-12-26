@@ -23,5 +23,7 @@ pub use error::CoreError;
 pub use ids::{ParticipantId, PlaybackId, ProposalId, TrackId};
 pub use lobby::{JoinOutcome, JoinPolicy, JoinRequest, Lobby, LobbyError, MAX_DISPLAY_NAME_CHARS};
 pub use party::{Participant, Proposal, TrackRef};
-pub use scheduler::{DEFAULT_MAX_PENDING_PER_PARTICIPANT, FairTurnScheduler, Round, Turn};
+pub use scheduler::{
+    DEFAULT_MAX_PENDING_PER_PARTICIPANT, FairTurnScheduler, ParticipantPriority, Round, Turn,
+};
 pub use vote::{GraceWindow, SkipMotion, SkipVoteChoice, VoteError, VoteOutcome};
