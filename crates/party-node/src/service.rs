@@ -1,6 +1,6 @@
 //! Stateful party orchestration built on `party-core`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use party_core::{
     AuditEntry, AuditEvent, AuditLog, CoreError, FairTurnScheduler, GraceWindow, HostOverride,
@@ -13,6 +13,9 @@ use thiserror::Error;
 
 /// Maximum accepted proposal title length (Unicode scalar values).
 pub const MAX_PROPOSAL_TITLE_CHARS: usize = 120;
+
+/// Maximum number of playback history entries retained in memory (newest first).
+pub const MAX_PLAYBACK_HISTORY_ENTRIES: usize = 50;
 
 /// Reserved stable participant identifier of the party host.
 pub const HOST_PARTICIPANT_ID: &str = "host";
@@ -59,6 +62,10 @@ pub enum ServiceError {
     /// A vote was requested without an open motion.
     #[error("no skip motion is open")]
     NoActiveMotion,
+
+    /// A host moderation action referenced a proposal that is not pending.
+    #[error("pending proposal not found: {0}")]
+    ProposalNotFound(ProposalId),
 }
 
 /// Result of a guest join request.
@@ -140,6 +147,25 @@ pub struct PlaybackView {
     pub played_count: u64,
 }
 
+/// One in-memory playback history entry, newest first in the snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybackHistoryEntry {
+    /// Playback instance identifier.
+    pub playback_id: PlaybackId,
+    /// Turn/cycle in which the playback was granted.
+    pub round: u32,
+    /// Participant whose proposal started playing.
+    pub participant: ParticipantId,
+    /// Display name of the proposer at playback time.
+    pub display_name: Option<String>,
+    /// Human-readable track title.
+    pub title: String,
+    /// Media provider key (`youtube`, `soundcloud`, ...).
+    pub provider: String,
+    /// Provider-specific source identifier.
+    pub source_id: String,
+}
+
 /// Skip motion view.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkipView {
@@ -180,6 +206,8 @@ pub struct PartySnapshot {
     pub current_round: Option<Round>,
     /// Currently playing track, if any.
     pub current_playback: Option<PlaybackView>,
+    /// In-memory playback history (newest first), used to replay tracks with their cached media.
+    pub history: Vec<PlaybackHistoryEntry>,
     /// Skip motion, if any.
     pub skip: Option<SkipView>,
     /// Append-only audit log (chronological).
@@ -207,6 +235,7 @@ pub struct PartyService {
     next_proposal_seq: u64,
     next_playback_seq: u64,
     current_playback: Option<PlaybackState>,
+    history: VecDeque<PlaybackHistoryEntry>,
     skip: Option<SkipMotion>,
 }
 
@@ -243,6 +272,7 @@ impl PartyService {
             next_proposal_seq: 0,
             next_playback_seq: 0,
             current_playback: None,
+            history: VecDeque::new(),
             skip: None,
         }
     }
@@ -496,6 +526,27 @@ impl PartyService {
         Ok(proposal)
     }
 
+    /// Host moderation: removes a pending proposal from the queue.
+    ///
+    /// The proposer's played count and fairness priority are unchanged, and the remaining queue is
+    /// immediately re-ranked. Returns the removed proposal; fails with
+    /// [`ServiceError::ProposalNotFound`] if the proposal is no longer pending.
+    pub fn remove_pending_proposal(
+        &mut self,
+        proposal_id: &ProposalId,
+    ) -> Result<Proposal, ServiceError> {
+        let proposal = self
+            .scheduler
+            .remove_proposal(proposal_id)
+            .ok_or_else(|| ServiceError::ProposalNotFound(proposal_id.clone()))?;
+        self.proposal_titles.remove(proposal_id);
+        self.audit.record(AuditEvent::ProposalRemoved {
+            participant: proposal.participant.clone(),
+            proposal: proposal_id.clone(),
+        });
+        Ok(proposal)
+    }
+
     /// Starts the next logical fairness round/cycle.
     ///
     /// The returned `eligible_order` is the current dynamic priority ranking of participants
@@ -524,8 +575,25 @@ impl PartyService {
     fn begin_playback(&mut self, turn: &Turn) {
         self.expire_skip_motion();
         self.next_playback_seq += 1;
+        let playback_id = PlaybackId::new(format!("playback-{}", self.next_playback_seq));
+        let title = self
+            .proposal_titles
+            .get(&turn.proposal.id)
+            .cloned()
+            .unwrap_or_else(|| turn.proposal.track.source_id.clone());
+        let display_name = self.display_names.get(&turn.proposal.participant).cloned();
+        self.history.push_front(PlaybackHistoryEntry {
+            playback_id: playback_id.clone(),
+            round: turn.round,
+            participant: turn.proposal.participant.clone(),
+            display_name,
+            title,
+            provider: turn.proposal.track.provider.clone(),
+            source_id: turn.proposal.track.source_id.clone(),
+        });
+        self.history.truncate(MAX_PLAYBACK_HISTORY_ENTRIES);
         self.current_playback = Some(PlaybackState {
-            playback_id: PlaybackId::new(format!("playback-{}", self.next_playback_seq)),
+            playback_id,
             round: turn.round,
             proposal: turn.proposal.clone(),
         });
@@ -853,6 +921,7 @@ impl PartyService {
             pending_proposals,
             current_round,
             current_playback,
+            history: self.history.iter().cloned().collect(),
             skip,
             audit: self.audit.entries().to_vec(),
         }
@@ -2282,30 +2351,164 @@ mod tests {
     }
 
     #[test]
-    fn service_enforces_default_pending_cap() {
-        let mut service = PartyService::new("Cap Party");
+    fn service_accepts_unlimited_additions_and_reranks_on_every_addition() {
+        let mut service = PartyService::new("Unlimited Party");
         let alice = service.request_join("Alice").expect("join").participant;
-        for title in ["One", "Two", "Three"] {
-            service.submit_proposal(&alice, title).expect("within cap");
+        for index in 0..5 {
+            service
+                .submit_proposal(&alice, format!("Alice {index}"))
+                .expect("unlimited pending proposals");
         }
-        let err = service
-            .submit_proposal(&alice, "Four")
-            .expect_err("cap reached");
-        assert!(matches!(
-            err,
-            ServiceError::Core(CoreError::PendingLimitReached { participant, max })
-                if participant == alice && max == 3
-        ));
+        assert_eq!(service.snapshot().members[0].pending_count, 5);
 
-        // Granting a turn frees a pending slot even before playback completion.
-        service
+        let first = service
             .auto_advance()
             .expect("advance")
-            .expect("turn exists");
+            .expect("first turn");
+        assert_eq!(first.proposal.track.source_id, "Alice 0");
+        let playback_id = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        assert!(
+            service
+                .mark_playback_completed(&playback_id)
+                .expect("complete")
+        );
+
+        let bob = service.request_join("Bob").expect("join").participant;
         service
-            .submit_proposal(&alice, "Four")
-            .expect("slot freed after grant");
-        assert_eq!(service.snapshot().members[0].pending_count, 3);
+            .submit_external_proposal(&bob, "Bob 0", "youtube", "bob-0")
+            .expect("bob add");
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.pending_proposals[0].title, "Bob 0");
+        assert_eq!(
+            snapshot.current_round.expect("live round").eligible_order,
+            vec![bob.clone(), alice.clone()]
+        );
+
+        let before = snapshot.pending_proposals.len();
+        service
+            .submit_proposal(&alice, "Alice 5")
+            .expect("sixth addition accepted");
+        let after = service.snapshot();
+        assert_eq!(after.pending_proposals.len(), before + 1);
+        assert_eq!(after.pending_proposals[0].title, "Bob 0");
+        assert_eq!(
+            after
+                .members
+                .iter()
+                .find(|member| member.participant == alice)
+                .expect("alice member")
+                .pending_count,
+            5
+        );
+    }
+
+    #[test]
+    fn remove_pending_proposal_removes_track_audits_and_reranks() {
+        let mut service = PartyService::new("Moderation Party");
+        let alice = service.request_join("Alice").expect("join").participant;
+        let bob = service.request_join("Bob").expect("join").participant;
+        service
+            .submit_external_proposal(&alice, "A1", "youtube", "a1")
+            .expect("a1");
+        service
+            .submit_external_proposal(&alice, "A2", "youtube", "a2")
+            .expect("a2");
+        service
+            .submit_external_proposal(&bob, "B1", "youtube", "b1")
+            .expect("b1");
+        let snapshot = service.snapshot();
+        let target = snapshot
+            .pending_proposals
+            .iter()
+            .find(|proposal| proposal.title == "A1")
+            .expect("A1 queued")
+            .proposal_id
+            .clone();
+        let removed = service
+            .remove_pending_proposal(&target)
+            .expect("host removes pending proposal");
+        assert_eq!(removed.id, target);
+
+        let after = service.snapshot();
+        assert!(
+            after
+                .pending_proposals
+                .iter()
+                .all(|proposal| proposal.proposal_id != target)
+        );
+        assert_eq!(after.pending_proposals.len(), 2);
+        assert!(after.audit.iter().any(|entry| matches!(
+            &entry.event,
+            AuditEvent::ProposalRemoved { proposal, participant }
+                if proposal == &target && participant == &alice
+        )));
+        assert_eq!(
+            after
+                .members
+                .iter()
+                .find(|member| member.participant == alice)
+                .expect("alice member")
+                .pending_count,
+            1
+        );
+        let err = service
+            .remove_pending_proposal(&target)
+            .expect_err("already removed");
+        assert!(matches!(err, ServiceError::ProposalNotFound(id) if id == target));
+    }
+
+    #[test]
+    fn playback_history_records_started_tracks_newest_first_and_caps_entries() {
+        let mut service = PartyService::new("History Party");
+        let alice = service.request_join("Alice").expect("join").participant;
+        let bob = service.request_join("Bob").expect("join").participant;
+        service
+            .submit_external_proposal(&alice, "A1", "youtube", "a1")
+            .expect("a1");
+        service
+            .submit_external_proposal(&bob, "B1", "soundcloud", "b1")
+            .expect("b1");
+        service.auto_advance().expect("advance").expect("A1");
+        service.auto_advance().expect("advance").expect("B1");
+
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.history.len(), 2);
+        assert_eq!(snapshot.history[0].title, "B1");
+        assert_eq!(snapshot.history[0].provider, "soundcloud");
+        assert_eq!(snapshot.history[0].source_id, "b1");
+        assert_eq!(snapshot.history[0].participant, bob);
+        assert_eq!(snapshot.history[0].display_name.as_deref(), Some("Bob"));
+        assert_eq!(snapshot.history[1].title, "A1");
+        assert_eq!(snapshot.history[1].participant, alice);
+
+        service.host_skip_current().expect("host skip");
+        assert_eq!(service.snapshot().history.len(), 2);
+
+        let mut long_history = PartyService::new("History Cap Party");
+        let carol = long_history
+            .request_join("Carol")
+            .expect("join")
+            .participant;
+        for index in 0..(MAX_PLAYBACK_HISTORY_ENTRIES + 5) {
+            long_history
+                .submit_proposal(&carol, format!("T{index}"))
+                .expect("proposal accepted");
+            long_history
+                .auto_advance()
+                .expect("advance")
+                .expect("turn exists");
+        }
+        let capped = long_history.snapshot();
+        assert_eq!(capped.history.len(), MAX_PLAYBACK_HISTORY_ENTRIES);
+        assert_eq!(
+            capped.history[0].title,
+            format!("T{}", MAX_PLAYBACK_HISTORY_ENTRIES + 4)
+        );
+        assert_eq!(capped.history.last().expect("oldest retained").title, "T5");
     }
 
     #[test]

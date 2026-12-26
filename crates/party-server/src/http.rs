@@ -127,7 +127,12 @@ pub(crate) fn build_router(state: AppState) -> Router {
 }
 
 /// Adds defence-in-depth headers to every response (page, API and errors alike).
+///
+/// Thumbnail responses are intentionally embeddable cross-origin so the Tauri Master WebView
+/// (`tauri://localhost`) can display artwork served by the loopback guest server; other
+/// responses keep the restrictive same-origin policy.
 async fn security_headers(request: Request, next: Next) -> Response {
+    let thumbnail_route = request.uri().path().starts_with("/api/thumbnail/");
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     headers.insert(
@@ -146,7 +151,11 @@ async fn security_headers(request: Request, next: Next) -> Response {
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(
         header::HeaderName::from_static("cross-origin-resource-policy"),
-        HeaderValue::from_static("same-origin"),
+        HeaderValue::from_static(if thumbnail_route {
+            "cross-origin"
+        } else {
+            "same-origin"
+        }),
     );
     response
 }
@@ -608,6 +617,27 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId
                                     if send_server_message(&mut sink, &message).await.is_err() {
                                         break;
                                     }
+                                }
+                            }
+                            ActionOutcome::BroadcastWithAck { snapshot, ack } => {
+                                // The join has already mutated server state: broadcast the snapshot
+                                // even if sending the direct acknowledgement fails.
+                                let ack_sent = send_server_message(&mut sink, &ack).await.is_ok();
+                                if let Err(tokio::sync::broadcast::error::SendError(snapshot)) =
+                                    state.updates.send(*snapshot)
+                                {
+                                    // No receivers left (race with disconnect): reply directly.
+                                    let message = ServerMessage::Snapshot {
+                                        data: Box::new(snapshot),
+                                    };
+                                    if ack_sent
+                                        && send_server_message(&mut sink, &message).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                if !ack_sent {
+                                    break;
                                 }
                             }
                             ActionOutcome::Direct(snapshot) => {

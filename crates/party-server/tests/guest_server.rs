@@ -299,12 +299,30 @@ async fn next_json(stream: &mut WsStream) -> Value {
 }
 
 async fn expect_snapshot(stream: &mut WsStream) -> PartySnapshot {
-    let message = next_json(stream).await;
-    assert_eq!(
-        message["type"], "snapshot",
-        "expected snapshot message, got {message}"
-    );
-    serde_json::from_value(message["data"].clone()).expect("snapshot payload")
+    loop {
+        let message = next_json(stream).await;
+        if message["type"] == "joined" {
+            continue;
+        }
+        assert_eq!(
+            message["type"], "snapshot",
+            "expected snapshot message, got {message}"
+        );
+        return serde_json::from_value(message["data"].clone()).expect("snapshot payload");
+    }
+}
+
+async fn expect_joined(stream: &mut WsStream) -> Value {
+    loop {
+        let message = next_json(stream).await;
+        if message["type"] == "joined" {
+            return message;
+        }
+        assert_eq!(
+            message["type"], "joined",
+            "expected joined acknowledgement, got {message}"
+        );
+    }
 }
 
 async fn expect_error(stream: &mut WsStream) -> String {
@@ -862,20 +880,28 @@ async fn websocket_guest_errors_and_no_admin_operations() {
     let error = expect_error(&mut stream).await;
     assert!(error.contains("display name"), "error: {error}");
 
-    // Joining twice in one session is rejected.
+    // Joining twice in one session is idempotent and returns the same participant identity.
     send_json(
         &mut stream,
         json!({ "type": "join", "display_name": "Alice" }),
     )
     .await;
+    let ack = expect_joined(&mut stream).await;
+    assert_eq!(ack["pending"], true);
+    assert_eq!(ack["role"], "pending");
     let snapshot = expect_snapshot(&mut stream).await;
     let alice = snapshot.pending_joins[0].participant.clone();
+    assert_eq!(ack["participant"].as_str(), Some(alice.as_str()));
     send_json(
         &mut stream,
         json!({ "type": "join", "display_name": "Alice2" }),
     )
     .await;
-    assert_eq!(expect_error(&mut stream).await, "already joined");
+    let duplicate_ack = expect_joined(&mut stream).await;
+    assert_eq!(duplicate_ack["participant"].as_str(), Some(alice.as_str()));
+    assert_eq!(duplicate_ack["display_name"], "Alice");
+    assert_eq!(duplicate_ack["pending"], true);
+    expect_snapshot(&mut stream).await;
 
     // Invalid vote choice.
     server
@@ -1535,6 +1561,26 @@ async fn websocket_external_proposal_validates_title_and_source_id() {
     }
     let snapshot = server.party.lock().expect("party").snapshot();
     assert!(snapshot.pending_proposals.is_empty());
+
+    // Exactly 120 Unicode scalar values is the accepted maximum (clients truncate longer titles).
+    let max_title = "é".repeat(120);
+    send_json(
+        &mut stream,
+        json!({
+            "type": "submit_proposal",
+            "title": max_title,
+            "provider": "soundcloud",
+            "source_id": "123"
+        }),
+    )
+    .await;
+    let accepted = expect_snapshot(&mut stream).await;
+    assert_eq!(accepted.pending_proposals.len(), 1);
+    assert_eq!(
+        accepted.pending_proposals[0].title.chars().count(),
+        120,
+        "120-char title must be accepted verbatim"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1848,6 +1894,25 @@ fn thumbnail_proxy_validates_provider_and_source_id_and_serves_images() {
             .and_then(|value| value.to_str().ok()),
         Some("no-store")
     );
+    // Thumbnails must be embeddable from the Tauri WebView (tauri://localhost); all other routes
+    // keep the same-origin policy.
+    assert_eq!(
+        jpeg.headers()
+            .get("cross-origin-resource-policy")
+            .and_then(|value| value.to_str().ok()),
+        Some("cross-origin")
+    );
+    let page = server
+        .agent
+        .get(&server.url("/"))
+        .call()
+        .expect("GET guest page");
+    assert_eq!(
+        page.headers()
+            .get("cross-origin-resource-policy")
+            .and_then(|value| value.to_str().ok()),
+        Some("same-origin")
+    );
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut jpeg.body_mut().as_reader(), &mut bytes).expect("read bytes");
     assert_eq!(bytes, vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3]);
@@ -1905,6 +1970,173 @@ fn thumbnail_proxy_validates_provider_and_source_id_and_serves_images() {
         .to_owned();
     assert!(error.contains("thumbnail unavailable"), "error: {error}");
     assert!(!error.contains("secret"), "provider details must be hidden");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_join_direct_ack_open_lobby_and_idempotent_rejoin() {
+    let server = TestServer::start();
+    server
+        .party
+        .lock()
+        .expect("party")
+        .set_join_policy(party_core::JoinPolicy::Open);
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut stream).await;
+
+    send_json(
+        &mut stream,
+        json!({ "type": "join", "display_name": "Alice" }),
+    )
+    .await;
+    let ack = expect_joined(&mut stream).await;
+    assert_eq!(ack["pending"], false);
+    assert_eq!(ack["role"], "member");
+    assert_eq!(ack["display_name"], "Alice");
+    let participant = ack["participant"]
+        .as_str()
+        .expect("participant id")
+        .to_owned();
+    let snapshot = expect_snapshot(&mut stream).await;
+    assert_eq!(snapshot.members.len(), 1);
+    assert_eq!(snapshot.members[0].participant.as_str(), participant);
+    assert!(snapshot.pending_joins.is_empty());
+
+    // The same session retrying join (for example after a reconnect) gets the same identity.
+    send_json(
+        &mut stream,
+        json!({ "type": "join", "display_name": "Alice" }),
+    )
+    .await;
+    let retry_ack = expect_joined(&mut stream).await;
+    assert_eq!(retry_ack["participant"], participant);
+    assert_eq!(retry_ack["role"], "member");
+    expect_snapshot(&mut stream).await;
+
+    let mut me = server
+        .agent
+        .get(&server.url("/api/me"))
+        .header("Cookie", &cookie)
+        .call()
+        .expect("GET /api/me");
+    assert_eq!(me.status(), 200);
+    assert_eq!(json_body(&mut me)["participant"], participant);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_rejected_guest_can_rejoin_with_fresh_identity_and_ack() {
+    let server = TestServer::start();
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut stream).await;
+
+    send_json(
+        &mut stream,
+        json!({ "type": "join", "display_name": "Alice" }),
+    )
+    .await;
+    let first_ack = expect_joined(&mut stream).await;
+    let first_id = first_ack["participant"]
+        .as_str()
+        .expect("first participant")
+        .to_owned();
+    expect_snapshot(&mut stream).await;
+
+    server
+        .party
+        .lock()
+        .expect("party")
+        .reject_join(&party_core::ParticipantId::new(first_id.clone()))
+        .expect("reject");
+    server.handle().notify_state_changed();
+    let after_reject = expect_snapshot(&mut stream).await;
+    assert!(after_reject.pending_joins.is_empty());
+    assert!(after_reject.members.is_empty());
+
+    send_json(
+        &mut stream,
+        json!({ "type": "join", "display_name": "Alice" }),
+    )
+    .await;
+    let second_ack = expect_joined(&mut stream).await;
+    let second_id = second_ack["participant"]
+        .as_str()
+        .expect("second participant")
+        .to_owned();
+    assert_ne!(second_id, first_id, "re-join must receive a fresh identity");
+    assert_eq!(second_ack["pending"], true);
+    assert_eq!(second_ack["role"], "pending");
+    let snapshot = expect_snapshot(&mut stream).await;
+    assert_eq!(snapshot.pending_joins.len(), 1);
+    assert_eq!(snapshot.pending_joins[0].participant.as_str(), second_id);
+
+    let mut me = server
+        .agent
+        .get(&server.url("/api/me"))
+        .header("Cookie", &cookie)
+        .call()
+        .expect("GET /api/me");
+    assert_eq!(me.status(), 200);
+    assert_eq!(json_body(&mut me)["participant"], second_id);
+}
+
+#[test]
+fn guest_pages_keep_autocomplete_and_join_queue_until_open() {
+    let server = TestServer::start();
+    let mut guest = server.agent.get(&server.url("/")).call().expect("guest");
+    let body = guest.body_mut().read_to_string().expect("guest body");
+    // Autocomplete regression guards (Master has its own svelte-check/build coverage).
+    assert!(body.contains("/api/suggest"));
+    assert!(body.contains("scheduleSuggestions"));
+    // Join must queue actions until the WebSocket is OPEN and recover identity from /api/me
+    // instead of matching display names in snapshots.
+    assert!(body.contains("state.outbound"));
+    assert!(body.contains("flushOutbound"));
+    assert!(body.contains("truncateProposalTitle"));
+    assert!(body.contains("MAX_PROPOSAL_TITLE_CHARS = 120"));
+    assert!(body.contains("message.type === 'joined'"));
+    assert!(!body.contains("members[i].display_name === wanted"));
+    assert!(body.contains("safe-area-inset-bottom"));
+    assert!(body.contains("prefers-reduced-motion") || body.contains("reduced-motion"));
+
+    let mut screen = server
+        .agent
+        .get(&server.url("/screen"))
+        .call()
+        .expect("screen");
+    let screen_body = screen.body_mut().read_to_string().expect("screen body");
+    assert!(screen_body.contains("[hidden] { display: none !important; }"));
+    assert!(screen_body.contains("fullscreen"));
+
+    // Regression: unescaped apostrophes in single-quoted strings broke the entire guest and TV
+    // scripts in browsers. If Node is available, let its parser validate both embedded scripts.
+    if std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        for (name, html) in [("guest", body.as_str()), ("screen", screen_body.as_str())] {
+            let script = html
+                .split_once("<script>")
+                .and_then(|(_, rest)| rest.rsplit_once("</script>"))
+                .map(|(script, _)| script)
+                .expect("embedded script block");
+            let path =
+                std::env::temp_dir().join(format!("party-player-{}-{name}.js", std::process::id()));
+            std::fs::write(&path, script).expect("write script");
+            let output = std::process::Command::new("node")
+                .arg("--check")
+                .arg(&path)
+                .output()
+                .expect("run node --check");
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                output.status.success(),
+                "{name} embedded script has a syntax error:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
 }
 
 #[test]

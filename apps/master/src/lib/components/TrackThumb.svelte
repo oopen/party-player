@@ -19,44 +19,50 @@
 		eager = false
 	}: Props = $props();
 
-	let loaded = $state(false);
-	let failed = $state(false);
+	// Load state is keyed by `src` so a late load/error event from a previous track can never
+	// hide a newly loaded image, and no effect resets an image that already finished loading.
+	let loadedSrc = $state<string | null>(null);
+	let failedSrc = $state<string | null>(null);
 
 	const src = $derived.by(() => {
 		if (!baseUrl || !provider || !sourceId) return null;
 		return `${baseUrl.replace(/\/+$/, '')}/api/thumbnail/${encodeURIComponent(provider)}/${encodeURIComponent(sourceId)}`;
 	});
-
-	$effect(() => {
-		void src;
-		loaded = false;
-		failed = false;
-	});
+	const loaded = $derived(Boolean(src) && loadedSrc === src && failedSrc !== src);
+	const failed = $derived(Boolean(src) && failedSrc === src);
 </script>
 
 <div
 	class="relative flex shrink-0 items-center justify-center overflow-hidden bg-gradient-to-br font-black text-white/90 uppercase select-none {className}"
 	style="background-image: {artworkGradient(label || sourceId || 'track')};"
 >
-	<span class={src && loaded && !failed ? 'opacity-0' : 'opacity-100'}>
+	<span class={loaded ? 'opacity-0' : 'opacity-100'}>
 		{initials(label)}
 	</span>
 	{#if src && !failed}
-		<img
-			{src}
-			alt=""
-			loading={eager ? 'eager' : 'lazy'}
-			decoding="async"
-			class="absolute inset-0 h-full w-full object-cover transition-opacity duration-200 {loaded
-				? 'opacity-100'
-				: 'opacity-0'}"
-			onload={() => {
-				loaded = true;
-			}}
-			onerror={() => {
-				failed = true;
-				loaded = false;
-			}}
-		/>
+		{#key src}
+			<img
+				{src}
+				alt=""
+				loading={eager ? 'eager' : 'lazy'}
+				decoding="async"
+				draggable="false"
+				class="absolute inset-0 h-full w-full object-cover transition-opacity duration-200 {loaded
+					? 'opacity-100'
+					: 'opacity-0'}"
+				onload={(event) => {
+					const loadedUrl = (event.currentTarget as HTMLImageElement | null)?.getAttribute('src');
+					if (!loadedUrl || loadedUrl !== src) return;
+					loadedSrc = loadedUrl;
+					failedSrc = null;
+				}}
+				onerror={(event) => {
+					const failedUrl = (event.currentTarget as HTMLImageElement | null)?.getAttribute('src');
+					if (!failedUrl || failedUrl !== src) return;
+					failedSrc = failedUrl;
+					if (loadedSrc === failedUrl) loadedSrc = null;
+				}}
+			/>
+		{/key}
 	{/if}
 </div>

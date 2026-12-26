@@ -49,6 +49,16 @@ export interface PlaybackView {
 	played_count?: number;
 }
 
+export interface HistoryEntry {
+	playback_id: string;
+	round: number;
+	participant: string;
+	display_name: string | null;
+	title: string;
+	provider: string;
+	source_id: string;
+}
+
 export interface SkipView {
 	playback_id: string;
 	outcome: VoteOutcome;
@@ -72,6 +82,7 @@ export interface PartySnapshot {
 	pending_proposals: PendingProposalView[];
 	current_round: RoundView | null;
 	current_playback: PlaybackView | null;
+	history?: HistoryEntry[];
 	skip: SkipView | null;
 	audit: AuditEntry[];
 }
@@ -92,6 +103,8 @@ export interface PlaybackStatus {
 	prepare_bytes?: number;
 	/** Audio output underrun/overrun counter since startup. */
 	xruns?: number;
+	/** Whether the active track can be seeked right now (false while streaming incomplete). */
+	seekable?: boolean;
 }
 
 export interface MusicSearchResult {
@@ -112,6 +125,11 @@ export interface Waveform {
 	playback_id: string | null;
 	peaks: number[];
 	ready: boolean;
+	/** Decoded duration fallback when the container exposes no duration. */
+	duration_secs?: number | null;
+	/** `idle`, `loading`, `ready` or `unavailable`. */
+	status?: string;
+	error?: string | null;
 }
 
 export interface GuestServerInfo {
@@ -181,6 +199,8 @@ export const seekPlayback = (positionSecs: number) =>
 export const getCurrentWaveform = () => invoke<Waveform>('get_current_waveform');
 export const hostAddTrack = (provider: string, sourceId: string, title: string) =>
 	invoke<PartySnapshot>('host_add_track', { provider, sourceId, title });
+export const removePendingProposal = (proposalId: string) =>
+	invoke<PartySnapshot>('remove_pending_proposal', { proposalId });
 export const searchMusicPage = (query: string, cursor: string | null = null, limit = 8) =>
 	invoke<MusicSearchPage>('search_music_page', { query, cursor, limit });
 export const searchMusicSuggestions = (query: string) =>
@@ -210,7 +230,8 @@ export const PARTY_EVENT = {
 	state: 'party://state',
 	playback: 'party://playback',
 	runtime: 'party://runtime',
-	notice: 'party://notice'
+	notice: 'party://notice',
+	waveform: 'party://waveform'
 } as const;
 
 export function onPartyState(handler: (snapshot: PartySnapshot) => void): Promise<UnlistenFn> {
@@ -229,11 +250,16 @@ export function onPartyNotice(handler: (notice: PartyNotice) => void): Promise<U
 	return listen<PartyNotice>(PARTY_EVENT.notice, (event) => handler(event.payload));
 }
 
+export function onPartyWaveform(handler: (waveform: Waveform) => void): Promise<UnlistenFn> {
+	return listen<Waveform>(PARTY_EVENT.waveform, (event) => handler(event.payload));
+}
+
 export interface PartyEventHandlers {
 	onState?: (snapshot: PartySnapshot) => void;
 	onPlayback?: (status: PlaybackStatus) => void;
 	onRuntime?: (runtime: RuntimeStatus) => void;
 	onNotice?: (notice: PartyNotice) => void;
+	onWaveform?: (waveform: Waveform) => void;
 }
 
 /**
@@ -245,7 +271,8 @@ export async function subscribePartyEvents(handlers: PartyEventHandlers): Promis
 		handlers.onState ? onPartyState(handlers.onState) : Promise.resolve(null),
 		handlers.onPlayback ? onPartyPlayback(handlers.onPlayback) : Promise.resolve(null),
 		handlers.onRuntime ? onPartyRuntime(handlers.onRuntime) : Promise.resolve(null),
-		handlers.onNotice ? onPartyNotice(handlers.onNotice) : Promise.resolve(null)
+		handlers.onNotice ? onPartyNotice(handlers.onNotice) : Promise.resolve(null),
+		handlers.onWaveform ? onPartyWaveform(handlers.onWaveform) : Promise.resolve(null)
 	]);
 	const active = unlisteners.filter((unlisten): unlisten is UnlistenFn => unlisten !== null);
 	return () => {
@@ -332,6 +359,8 @@ export function auditSummary(event: AuditEntry['event']): string {
 			return `Join request declined: ${text(event.participant, 'guest')}`;
 		case 'proposal_submitted':
 			return `Track added to the queue by ${text(event.participant, 'a guest')}`;
+		case 'proposal_removed':
+			return `Queued track removed by host (${text(event.participant, 'guest')})`;
 		case 'vote_opened':
 			return `Skip vote opened · ${text(event.eligible_voters, '?')} eligible`;
 		case 'vote_cast': {
