@@ -8,11 +8,14 @@
 //!   travels in the URL fragment (`/join#<token>`) so it never reaches server access logs or a
 //!   `Referer` header, is compared in constant time and is never logged by this crate.
 //! - `GET /api/state` returns the current [`party_node::PartySnapshot`] for a valid session.
+//! - `GET /api/playback` returns the guest-safe playback view, including optional waveform
+//!   `peaks` for the current track.
+//! - `GET /api/presence` returns the lightweight online/last-seen list for approved members.
 //! - `POST /api/search` runs a guest query through an optional host-provided
 //!   [`GuestSearchProvider`] (or returns 503 when none is configured).
 //! - `GET /ws` upgrades to a WebSocket that pushes snapshots and accepts guest actions: `join`,
-//!   `submit_proposal` (manual or external with `source_id`), `vote` and `refresh`. Host/admin
-//!   operations are not exposed.
+//!   `submit_proposal` (manual or external with `source_id`), `vote`, `request_skip` and
+//!   `refresh`. Host/admin operations are not exposed.
 //! - When enabled, `_partyplayer._tcp.local.` is advertised via mDNS with only safe metadata.
 //!
 //! # Runtime model
@@ -135,6 +138,31 @@ pub struct GuestPlaybackView {
     pub duration_secs: Option<f64>,
     /// Download progress fraction `0.0..=1.0` while preparing.
     pub prepare_progress: Option<f64>,
+    /// Normalized waveform peaks (`0.0..=1.0`) for the current track, when available.
+    ///
+    /// Defaults to an empty vector for backward compatibility; an empty list means the guest
+    /// page and TV screen fall back to a plain progress bar.
+    #[serde(default)]
+    pub peaks: Vec<f32>,
+}
+
+/// Presence entry for one approved party member.
+///
+/// Returned by [`GuestServerHandle::presence`] and `GET /api/presence`. The host participant
+/// (`"host"`) is always reported online with `last_seen_secs = None`; guests report whether they
+/// had recent authenticated activity or an open WebSocket (`online`) and, when known, how many
+/// whole seconds elapsed since their last activity (`last_seen_secs`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestPresence {
+    /// Party-scoped participant identifier.
+    pub participant: String,
+    /// Display name shown to guests.
+    pub display_name: String,
+    /// Whether the participant is currently online.
+    pub online: bool,
+    /// Whole seconds elapsed since the participant was last seen, or `None` when never seen (or
+    /// for the host entry).
+    pub last_seen_secs: Option<u64>,
 }
 
 /// Information about a running guest server, intended for the Master UI.
@@ -172,6 +200,8 @@ pub struct GuestServerHandle {
     info: GuestServerInfo,
     party: SharedParty,
     updates: broadcast::Sender<PartySnapshot>,
+    pings: broadcast::Sender<state::PingEvent>,
+    presence: state::PresenceTracker,
     playback: Arc<Mutex<GuestPlaybackView>>,
     shutdown: watch::Sender<bool>,
     server_thread: Option<std::thread::JoinHandle<()>>,
@@ -203,6 +233,37 @@ impl GuestServerHandle {
         if let Ok(mut guard) = self.playback.lock() {
             *guard = view;
         }
+    }
+
+    /// Returns the presence of every approved member in the current party snapshot.
+    ///
+    /// Online participants are sorted first, then by display name. The reserved host participant
+    /// is always reported online with `last_seen_secs = None`.
+    #[must_use]
+    pub fn presence(&self) -> Vec<GuestPresence> {
+        state::collect_presence(&self.party, &self.presence)
+    }
+
+    /// Sends a lightweight ping toast to one participant's open guest WebSocket(s).
+    ///
+    /// Returns `Ok(true)` when at least one WebSocket for `participant` was targeted, `Ok(false)`
+    /// when the participant has no open guest WebSocket, and `Err` for an empty participant id.
+    /// The ping is delivered as `{"type":"ping","from":"host","message":"👋 The host pinged you"}` and
+    /// does not play any sound on the guest device.
+    pub fn ping_participant(&self, participant: &str) -> Result<bool, String> {
+        let participant = participant.trim();
+        if participant.is_empty() {
+            return Err("participant is required".to_owned());
+        }
+        if !self.presence.has_ws_connection(participant) {
+            return Ok(false);
+        }
+        let event = state::PingEvent {
+            participant: participant.to_owned(),
+            from: Some("host".to_owned()),
+            message: "👋 The host pinged you".to_owned(),
+        };
+        Ok(self.pings.send(event).is_ok())
     }
 
     /// Stops the HTTP/WebSocket server, closes guest WebSockets and unregisters mDNS.
@@ -312,14 +373,19 @@ impl GuestServer {
         let invite_token = InviteToken::new(token);
 
         let (updates, _) = broadcast::channel::<PartySnapshot>(state::SNAPSHOT_CHANNEL_CAPACITY);
+        let (pings, _) = broadcast::channel::<state::PingEvent>(state::PING_CHANNEL_CAPACITY);
         let (shutdown, _) = watch::channel(false);
         let playback = Arc::new(Mutex::new(GuestPlaybackView::default()));
+        let presence = state::PresenceTracker::new();
 
         let state = AppState {
             party: Arc::clone(&party),
             sessions: SessionStore::new(),
             invite_token,
+            qr_svg: qr_svg.as_str().into(),
             updates: updates.clone(),
+            pings: pings.clone(),
+            presence: presence.clone(),
             playback: Arc::clone(&playback),
             shutdown: shutdown.clone(),
             search,
@@ -370,6 +436,8 @@ impl GuestServer {
             },
             party,
             updates,
+            pings,
+            presence,
             playback,
             shutdown,
             server_thread: Some(server_thread),
@@ -521,6 +589,7 @@ mod tests {
         assert_send_sync::<GuestServerHandle>();
         assert_send_sync::<GuestServerInfo>();
         assert_send_sync::<GuestServerConfig>();
+        assert_send_sync::<GuestPresence>();
         assert_send_sync::<ServerError>();
     }
 

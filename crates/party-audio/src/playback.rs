@@ -570,133 +570,137 @@ const MAX_WAVEFORM_BINS: usize = 512;
 /// returned vector always has that clamped length and is normalized so its loudest bucket is
 /// `1.0` (all zeros for silence or an empty file).
 pub fn compute_waveform(path: &Path, bins: usize) -> Result<Vec<f32>, AudioError> {
+    compute_waveform_with_duration(path, bins, None)
+}
+
+/// Like [`compute_waveform`], with an optional duration hint (for example from SoundCloud's
+/// metadata sidecar) for containers whose decoder does not expose a duration.
+///
+/// The waveform layout is always based on the actual decoded stream, so an approximate or
+/// missing hint never shifts buckets or mixes time scales.
+pub fn compute_waveform_with_duration(
+    path: &Path,
+    bins: usize,
+    duration_hint_secs: Option<f64>,
+) -> Result<Vec<f32>, AudioError> {
     let mut source = open_raw_source(path)?;
-    Ok(compute_waveform_from_source(&mut *source, bins))
+    Ok(compute_waveform_from_source_with_duration(
+        &mut *source,
+        bins,
+        duration_hint_secs,
+    ))
 }
 
 /// Streaming waveform helper over any rodio [`Source`] (useful for tests and future decoders).
 ///
-/// Returns `bins` normalized peak buckets clamped to `16..=512`. Uses the source's declared
-/// `total_duration` for uniform bucketing when available; otherwise falls back to a
-/// deterministic single-pass coalescing reducer that keeps only O(bins) memory.
+/// Returns `bins` normalized peak buckets clamped to `16..=512`.
 pub fn compute_waveform_from_source<S>(source: &mut S, bins: usize) -> Vec<f32>
+where
+    S: Source<Item = f32> + ?Sized,
+{
+    compute_waveform_from_source_with_duration(source, bins, None)
+}
+
+/// Streaming waveform helper accepting an optional duration hint.
+///
+/// The stream is aggregated into fixed ~20 ms RMS blocks first, then folded uniformly into the
+/// requested number of bins. This avoids mixing buckets of different durations when the decoder
+/// does not know the track length (fragmented MP4/AAC) and keeps memory bounded for long tracks.
+#[allow(clippy::while_let_on_iterator)]
+pub fn compute_waveform_from_source_with_duration<S>(
+    source: &mut S,
+    bins: usize,
+    _duration_hint_secs: Option<f64>,
+) -> Vec<f32>
 where
     S: Source<Item = f32> + ?Sized,
 {
     let bins = bins.clamp(MIN_WAVEFORM_BINS, MAX_WAVEFORM_BINS);
     let channels = usize::from(source.channels().get()).max(1);
     let sample_rate = source.sample_rate().get().max(1);
-    let total_frames = source
-        .total_duration()
-        .map(|duration| (duration.as_secs_f64() * f64::from(sample_rate)).round())
-        .filter(|frames| frames.is_finite() && *frames >= 1.0)
-        .map(|frames| frames as u64);
+    let block_frames = ((u64::from(sample_rate) * 20) / 1000).max(1) as usize;
 
-    let mut peaks = match total_frames {
-        Some(total_frames) => collect_waveform_uniform(source, channels, bins, total_frames),
-        None => collect_waveform_unknown_length(source, channels, bins),
-    };
+    let mut blocks: Vec<f32> = Vec::new();
+    let mut block_energy = 0.0_f64;
+    let mut block_samples = 0_u64;
+    let mut block_frames_done = 0_usize;
+    let mut frame_channels = 0_usize;
+
+    while let Some(sample) = source.next() {
+        if sample.is_finite() {
+            block_energy += f64::from(sample) * f64::from(sample);
+        }
+        block_samples = block_samples.saturating_add(1);
+        frame_channels += 1;
+        if frame_channels >= channels {
+            frame_channels = 0;
+            block_frames_done += 1;
+            if block_frames_done >= block_frames {
+                let rms = if block_samples > 0 {
+                    (block_energy / block_samples as f64).sqrt() as f32
+                } else {
+                    0.0
+                };
+                blocks.push(rms);
+                block_energy = 0.0;
+                block_samples = 0;
+                block_frames_done = 0;
+            }
+        }
+    }
+    if block_samples > 0 {
+        let rms = (block_energy / block_samples as f64).sqrt() as f32;
+        blocks.push(rms);
+    }
+    if blocks.is_empty() {
+        return vec![0.0_f32; bins];
+    }
+
+    let block_len = blocks.len();
+    let mut peaks = vec![0.0_f32; bins];
+    if block_len >= bins {
+        for (index, slot) in peaks.iter_mut().enumerate() {
+            let start = index * block_len / bins;
+            let end = ((index + 1) * block_len / bins).min(block_len);
+            let end = end.max(start + 1).min(block_len);
+            let sum: f32 = blocks[start..end].iter().copied().sum();
+            *slot = sum / (end - start) as f32;
+        }
+    } else {
+        for (index, slot) in peaks.iter_mut().enumerate() {
+            let block_index = (index * block_len / bins).min(block_len - 1);
+            *slot = blocks[block_index];
+        }
+    }
     normalize_waveform_peaks(&mut peaks);
     peaks
 }
 
-fn next_frame_peak<S>(source: &mut S, channels: usize) -> Option<f32>
-where
-    S: Source<Item = f32> + ?Sized,
-{
-    let mut peak = 0.0_f32;
-    for _ in 0..channels {
-        let sample = source.next()?;
-        let value = sample.abs();
-        if value.is_finite() {
-            peak = peak.max(value);
-        }
-    }
-    Some(peak)
-}
-
-fn collect_waveform_uniform<S>(
-    source: &mut S,
-    channels: usize,
-    bins: usize,
-    total_frames: u64,
-) -> Vec<f32>
-where
-    S: Source<Item = f32> + ?Sized,
-{
-    let mut peaks = vec![0.0_f32; bins];
-    let bins_u64 = bins as u64;
-    let mut frame_index = 0_u64;
-    while let Some(peak) = next_frame_peak(source, channels) {
-        let bucket = ((u128::from(frame_index) * u128::from(bins_u64)) / u128::from(total_frames))
-            .min(u128::from(bins_u64.saturating_sub(1))) as usize;
-        if let Some(slot) = peaks.get_mut(bucket)
-            && peak > *slot
-        {
-            *slot = peak;
-        }
-        frame_index = frame_index.saturating_add(1);
-    }
-    peaks
-}
-
-fn collect_waveform_unknown_length<S>(source: &mut S, channels: usize, bins: usize) -> Vec<f32>
-where
-    S: Source<Item = f32> + ?Sized,
-{
-    // Keep at most 2*bins chronological buckets; whenever the list fills up, merge adjacent
-    // pairs by maximum. This preserves order, stays O(bins) in memory and is deterministic.
-    let mut peaks: Vec<f32> = Vec::with_capacity(bins * 2);
-    while let Some(peak) = next_frame_peak(source, channels) {
-        peaks.push(peak);
-        if peaks.len() >= bins * 2 {
-            let (pairs, remainder) = peaks.as_chunks::<2>();
-            let mut merged = Vec::with_capacity(bins);
-            for pair in pairs {
-                merged.push(pair[0].max(pair[1]));
-            }
-            if let Some(last) = remainder.first() {
-                merged.push(*last);
-            }
-            peaks = merged;
-        }
-    }
-    if peaks.is_empty() {
-        return vec![0.0_f32; bins];
-    }
-    if peaks.len() == bins {
-        return peaks;
-    }
-    let len = peaks.len();
-    let mut folded = vec![0.0_f32; bins];
-    if len > bins {
-        for (index, peak) in peaks.iter().enumerate() {
-            let bucket = (index * bins / len).min(bins - 1);
-            if let Some(slot) = folded.get_mut(bucket)
-                && *peak > *slot
-            {
-                *slot = *peak;
-            }
-        }
-    } else {
-        for (bucket, slot) in folded.iter_mut().enumerate() {
-            let index = (bucket * len / bins).min(len - 1);
-            if let Some(peak) = peaks.get(index) {
-                *slot = *peak;
-            }
-        }
-    }
-    folded
-}
-
 fn normalize_waveform_peaks(peaks: &mut [f32]) {
-    let max_peak = peaks.iter().fold(0.0_f32, |max, peak| max.max(*peak));
-    if max_peak > 0.0 && max_peak.is_finite() {
-        for peak in peaks.iter_mut() {
-            *peak = (*peak / max_peak).clamp(0.0, 1.0);
-        }
-    } else {
+    let mut sorted: Vec<f32> = peaks
+        .iter()
+        .copied()
+        .filter(|peak| peak.is_finite() && *peak > 0.0)
+        .collect();
+    if sorted.is_empty() {
         peaks.fill(0.0);
+        return;
+    }
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let percentile_index = ((sorted.len() as f32) * 0.95).floor() as usize;
+    let reference = sorted[percentile_index.min(sorted.len() - 1)];
+    if !reference.is_finite() || reference <= 0.0 {
+        peaks.fill(0.0);
+        return;
+    }
+    for peak in peaks.iter_mut() {
+        if !peak.is_finite() || *peak <= 0.0 {
+            *peak = 0.0;
+            continue;
+        }
+        let ratio = (*peak / reference).clamp(0.0, 1.0);
+        // Square-root compression lifts quiet passages; the visual floor keeps bars readable.
+        *peak = ratio.sqrt().clamp(0.08, 1.0);
     }
 }
 
@@ -3025,6 +3029,35 @@ mod tests {
         let max_peak = first.iter().copied().fold(0.0_f32, f32::max);
         assert!((max_peak - 1.0).abs() < 1e-6);
         assert!(first.iter().filter(|peak| **peak > 0.1).count() >= 10);
+    }
+
+    #[test]
+    fn waveform_preserves_time_order_on_long_unknown_duration_streams() {
+        let samples: Vec<f32> = (0..120_000)
+            .map(|index| {
+                let amplitude = if index < 60_000 { 0.2 } else { 0.8 };
+                (index as f32 * 0.11).sin() * amplitude
+            })
+            .collect();
+        let mut source = NoDurationSource {
+            samples: samples.into_iter(),
+            channels: ChannelCount::new(1).expect("mono"),
+            sample_rate: SampleRate::new(1_000).expect("rate"),
+        };
+        let peaks = compute_waveform_from_source_with_duration(&mut source, 40, Some(120.0));
+        assert_eq!(peaks.len(), 40);
+        let left = peaks[..20].iter().sum::<f32>() / 20.0;
+        let right = peaks[20..].iter().sum::<f32>() / 20.0;
+        assert!(
+            right > left + 0.15,
+            "later louder section must stay louder (left={left:.3}, right={right:.3}): {peaks:?}"
+        );
+        assert!(
+            peaks[..20].iter().all(|peak| *peak > 0.2),
+            "quiet half should remain visible: {peaks:?}"
+        );
+        let max_peak = peaks.iter().copied().fold(0.0_f32, f32::max);
+        assert!((max_peak - 1.0).abs() < 1e-6);
     }
 
     #[test]

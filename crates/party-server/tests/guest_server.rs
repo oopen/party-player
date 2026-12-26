@@ -11,9 +11,9 @@ use futures_util::{SinkExt, StreamExt};
 use party_core::VoteOutcome;
 use party_node::{PartyService, PartySnapshot};
 use party_server::{
-    GuestPlaybackView, GuestSearchItem, GuestSearchPage, GuestSearchProvider, GuestServer,
-    GuestServerConfig, GuestServerHandle, GuestServerInfo, GuestThumbnail, GuestThumbnailProvider,
-    SharedParty, qr_svg,
+    GuestPlaybackView, GuestPresence, GuestSearchItem, GuestSearchPage, GuestSearchProvider,
+    GuestServer, GuestServerConfig, GuestServerHandle, GuestServerInfo, GuestThumbnail,
+    GuestThumbnailProvider, SharedParty, qr_svg,
 };
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -405,6 +405,11 @@ fn guest_page_is_embedded_self_contained_and_hardened() {
         assert!(body.contains("t="));
         assert!(body.contains("/api/session"));
         assert!(body.contains("/api/state"));
+        assert!(body.contains("/api/me"));
+        assert!(body.contains("fetchMe"));
+        assert!(body.contains("restoreSessionIdentity"));
+        assert!(body.contains("/api/playback"));
+        assert!(body.contains("/api/presence"));
         assert!(body.contains("/api/search"));
         assert!(body.contains("/ws"));
         assert!(body.contains("id=\"join-form\""));
@@ -413,7 +418,28 @@ fn guest_page_is_embedded_self_contained_and_hardened() {
         assert!(!body.contains("id=\"propose-form\""));
         assert!(!body.contains("Or add manually"));
         assert!(body.contains("id=\"skip-card\""));
+        assert!(body.contains("id=\"player-bar\""));
+        assert!(body.contains("id=\"player-sheet\""));
+        assert!(body.contains("id=\"bottom-dock\""));
+        assert!(body.contains("Search"));
+        assert!(body.contains("Room"));
+        assert!(body.contains("Who's here"));
+        assert!(body.contains("Host"));
+        assert!(body.contains("Show TV screen"));
+        assert!(body.contains("join-screen-link"));
+        assert!(body.contains("room-screen-link"));
+        assert!(body.contains("/screen#"));
+        assert!(body.contains("request_skip"));
+        assert!(body.contains("Voted skip"));
+        assert!(body.contains("Voted keep"));
+        assert!(body.contains("Keep"));
+        assert!(body.contains("up next"));
+        assert!(body.contains("peaks"));
+        assert!(body.contains("The host pinged you"));
+        assert!(body.contains("message.type === 'ping'"));
+        assert!(body.contains("Strict majority"));
         assert!(body.contains("1500"));
+        assert!(body.contains("1000"));
         assert!(
             !body.contains("innerHTML"),
             "upstream data must be rendered with textContent only"
@@ -1577,10 +1603,27 @@ fn screen_page_is_public_read_only_and_uses_session_and_playback_apis() {
     assert!(body.contains("/api/session"));
     assert!(body.contains("/api/state"));
     assert!(body.contains("/api/playback"));
+    assert!(body.contains("/api/presence"));
+    assert!(body.contains("/api/qr"));
     assert!(body.contains("/api/thumbnail/"));
     assert!(body.contains("location.hash"));
     assert!(body.contains("Up next"));
     assert!(body.contains("Scan to join"));
+    assert!(body.contains("Join the party"));
+    assert!(body.contains("Show"));
+    assert!(body.contains("/join#"));
+    assert!(body.contains("peaks"));
+    assert!(body.contains("drawWaveform"));
+    assert!(
+        body.contains("if (existing.ok)"),
+        "TV screen reuses an existing session cookie before exchanging the token"
+    );
+    let reconnect_index = body.find("if (existing.ok)").expect("session reuse check");
+    let session_index = body.find("/api/session").expect("session exchange");
+    assert!(
+        reconnect_index < session_index,
+        "existing session check must run before token exchange"
+    );
     assert!(
         !body.contains("/api/search"),
         "TV screen must not expose search or write actions"
@@ -1886,6 +1929,7 @@ fn playback_endpoint_requires_session_and_returns_guest_safe_fields() {
         position_secs: Some(42.5),
         duration_secs: Some(200.0),
         prepare_progress: None,
+        peaks: vec![0.0, 0.25, 0.75, 1.0],
     });
 
     let anonymous = server
@@ -1910,6 +1954,731 @@ fn playback_endpoint_requires_session_and_returns_guest_safe_fields() {
     assert_eq!(body["position_secs"], 42.5);
     assert_eq!(body["duration_secs"], 200.0);
     assert!(body["prepare_progress"].is_null());
+    assert_eq!(body["peaks"], json!([0.0, 0.25, 0.75, 1.0]));
     assert!(body.get("path").is_none());
     assert!(body.get("volume").is_none());
+
+    // Older payloads without `peaks` deserialize with an empty waveform.
+    let legacy: GuestPlaybackView = serde_json::from_value(json!({
+        "playing": false,
+        "paused": false,
+        "preparing": false,
+        "position_secs": null,
+        "duration_secs": null,
+        "prepare_progress": null
+    }))
+    .expect("legacy playback view");
+    assert!(legacy.peaks.is_empty());
+    let defaulted = serde_json::to_value(GuestPlaybackView::default()).expect("serialize default");
+    assert_eq!(defaulted["peaks"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_exchange_reuses_valid_cookie_and_me_reports_participant() {
+    let server = TestServer::start();
+
+    // /api/me requires a valid session cookie.
+    let mut anonymous = server
+        .agent
+        .get(&server.url("/api/me"))
+        .call()
+        .expect("GET /api/me anon");
+    assert_eq!(anonymous.status(), 401);
+    assert_eq!(json_body(&mut anonymous)["ok"], false);
+
+    // A fresh session has no participant yet.
+    let cookie = server.create_session();
+    let mut me = server
+        .agent
+        .get(&server.url("/api/me"))
+        .header("Cookie", &cookie)
+        .call()
+        .expect("GET /api/me");
+    assert_eq!(me.status(), 200);
+    assert_eq!(json_body(&mut me), json!({ "participant": null }));
+
+    // Join via WebSocket and approve; /api/me reports the session's participant.
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut stream).await;
+    send_json(
+        &mut stream,
+        json!({ "type": "join", "display_name": "Alice" }),
+    )
+    .await;
+    let joined = expect_snapshot(&mut stream).await;
+    let alice = joined.pending_joins[0].participant.clone();
+    server
+        .party
+        .lock()
+        .expect("party")
+        .approve_join(&alice)
+        .expect("approve");
+    server.handle().notify_state_changed();
+    expect_snapshot(&mut stream).await;
+
+    let mut me = server
+        .agent
+        .get(&server.url("/api/me"))
+        .header("Cookie", &cookie)
+        .call()
+        .expect("GET /api/me after join");
+    assert_eq!(me.status(), 200);
+    assert_eq!(json_body(&mut me), json!({ "participant": alice.as_str() }));
+
+    // Re-exchanging a valid token with the existing cookie reuses the session: 200, no
+    // Set-Cookie and the participant mapping is preserved.
+    let mut reused = server
+        .agent
+        .post(&server.url("/api/session"))
+        .header("Content-Type", "application/json")
+        .header("Cookie", &cookie)
+        .send(&json!({ "token": server.token }).to_string())
+        .expect("POST /api/session reuse");
+    assert_eq!(reused.status(), 200);
+    assert_eq!(json_body(&mut reused), json!({ "ok": true }));
+    assert!(
+        reused.headers().get("set-cookie").is_none(),
+        "reusing a valid session must not overwrite the cookie"
+    );
+    let mut me = server
+        .agent
+        .get(&server.url("/api/me"))
+        .header("Cookie", &cookie)
+        .call()
+        .expect("GET /api/me after reuse");
+    assert_eq!(json_body(&mut me), json!({ "participant": alice.as_str() }));
+
+    // An invalid token is still rejected even with a valid session cookie, without touching it.
+    let mut wrong = server.token.clone().into_bytes();
+    wrong[0] = if wrong[0] == b'0' { b'1' } else { b'0' };
+    let wrong = String::from_utf8(wrong).expect("utf8");
+    let mut rejected = server
+        .agent
+        .post(&server.url("/api/session"))
+        .header("Content-Type", "application/json")
+        .header("Cookie", &cookie)
+        .send(&json!({ "token": wrong }).to_string())
+        .expect("POST /api/session bad token");
+    assert_eq!(rejected.status(), 401);
+    assert!(rejected.headers().get("set-cookie").is_none());
+    assert_eq!(json_body(&mut rejected)["error"], "invalid invite token");
+    let mut me = server
+        .agent
+        .get(&server.url("/api/me"))
+        .header("Cookie", &cookie)
+        .call()
+        .expect("GET /api/me after rejected reuse");
+    assert_eq!(json_body(&mut me), json!({ "participant": alice.as_str() }));
+
+    // An unknown cookie is not reused: a fresh session cookie is issued instead.
+    let fresh = server
+        .agent
+        .post(&server.url("/api/session"))
+        .header("Content-Type", "application/json")
+        .header("Cookie", "pp_session=ffffffffffffffffffffffffffffffff")
+        .send(&json!({ "token": server.token }).to_string())
+        .expect("POST /api/session bogus cookie");
+    assert_eq!(fresh.status(), 200);
+    let new_cookie = fresh
+        .headers()
+        .get("set-cookie")
+        .and_then(|value| value.to_str().ok())
+        .expect("new session Set-Cookie")
+        .to_owned();
+    assert!(new_cookie.starts_with("pp_session="));
+    assert!(!new_cookie.contains("ffffffffffffffffffffffffffffffff"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guest_refresh_with_cookie_and_token_keeps_membership_for_proposal_and_skip() {
+    let server = TestServer::start();
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut stream).await;
+    send_json(
+        &mut stream,
+        json!({ "type": "join", "display_name": "Alice" }),
+    )
+    .await;
+    let joined = expect_snapshot(&mut stream).await;
+    let alice = joined.pending_joins[0].participant.clone();
+    server
+        .party
+        .lock()
+        .expect("party")
+        .approve_join(&alice)
+        .expect("approve");
+    server.handle().notify_state_changed();
+    expect_snapshot(&mut stream).await;
+    // Simulate closing the tab: the browser keeps the session cookie (sessionStorage may be
+    // cleared, so identity must be recoverable from /api/me).
+    drop(stream);
+
+    // Reload with the invite token still in the URL: startup checks /api/state and /api/me and
+    // may re-POST /api/session; none of these may reset the session or participant.
+    let mut state_response = server.state(Some(&cookie));
+    assert_eq!(state_response.status(), 200);
+    let _ = json_body(&mut state_response);
+    let mut me = server
+        .agent
+        .get(&server.url("/api/me"))
+        .header("Cookie", &cookie)
+        .call()
+        .expect("GET /api/me");
+    assert_eq!(json_body(&mut me), json!({ "participant": alice.as_str() }));
+    let reused = server
+        .agent
+        .post(&server.url("/api/session"))
+        .header("Content-Type", "application/json")
+        .header("Cookie", &cookie)
+        .send(&json!({ "token": server.token }).to_string())
+        .expect("POST /api/session with token still in URL");
+    assert_eq!(reused.status(), 200);
+    assert!(reused.headers().get("set-cookie").is_none());
+
+    // New WebSocket with the same cookie is still the approved member.
+    let mut refreshed = connect_ws(server.port(), &cookie).await;
+    let snapshot = expect_snapshot(&mut refreshed).await;
+    assert_eq!(snapshot.members.len(), 1);
+    assert_eq!(snapshot.members[0].participant, alice);
+
+    send_json(
+        &mut refreshed,
+        json!({
+            "type": "submit_proposal",
+            "title": "Daft Punk - One More Time",
+            "source_id": "A2VpR8HahKc"
+        }),
+    )
+    .await;
+    let proposed = expect_snapshot(&mut refreshed).await;
+    assert_eq!(proposed.pending_proposals.len(), 1);
+    assert_eq!(proposed.pending_proposals[0].participant, alice);
+
+    {
+        let mut party = server.party.lock().expect("party");
+        party.start_next_round().expect("round");
+        party.next_turn().expect("turn").expect("turn exists");
+    }
+    server.handle().notify_state_changed();
+    expect_snapshot(&mut refreshed).await;
+    server.handle().set_playback(GuestPlaybackView {
+        playing: true,
+        paused: false,
+        preparing: false,
+        position_secs: Some(45.0),
+        duration_secs: Some(180.0),
+        prepare_progress: None,
+        peaks: vec![0.2, 0.9, 0.4, 0.1],
+    });
+
+    send_json(&mut refreshed, json!({ "type": "request_skip" })).await;
+    let skipped = expect_snapshot(&mut refreshed).await;
+    let skip = skipped.skip.as_ref().expect("skip view");
+    assert_eq!(skip.outcome, VoteOutcome::Passed);
+    assert_eq!(skip.yes_votes, 1);
+    assert_eq!(skip.eligible_voters, 1);
+
+    // Opening /screen with the same cookie only reads state and keeps the guest session intact.
+    let mut screen_state = server.state(Some(&cookie));
+    assert_eq!(screen_state.status(), 200);
+    let _ = json_body(&mut screen_state);
+    let mut me = server
+        .agent
+        .get(&server.url("/api/me"))
+        .header("Cookie", &cookie)
+        .call()
+        .expect("GET /api/me after screen");
+    assert_eq!(json_body(&mut me), json!({ "participant": alice.as_str() }));
+}
+
+#[test]
+fn qr_endpoint_requires_session_and_serves_svg() {
+    let server = TestServer::start();
+
+    let anonymous = server
+        .agent
+        .get(&server.url("/api/qr"))
+        .call()
+        .expect("GET /api/qr anon");
+    assert_eq!(anonymous.status(), 401);
+
+    let cookie = server.create_session();
+    let mut response = server
+        .agent
+        .get(&server.url("/api/qr"))
+        .header("Cookie", &cookie)
+        .call()
+        .expect("GET /api/qr");
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("image/svg+xml")
+    );
+    let body = response.body_mut().read_to_string().expect("qr svg");
+    assert!(body.contains("<svg"));
+    assert_eq!(body, server.info().qr_svg);
+}
+
+struct GuestConn {
+    cookie: String,
+    stream: WsStream,
+    participant: party_core::ParticipantId,
+}
+
+async fn connect_guests(server: &TestServer, names: &[&str]) -> Vec<GuestConn> {
+    let mut guests: Vec<GuestConn> = Vec::new();
+    for name in names {
+        let cookie = server.create_session();
+        let mut stream = connect_ws(server.port(), &cookie).await;
+        expect_snapshot(&mut stream).await;
+        send_json(&mut stream, json!({ "type": "join", "display_name": name })).await;
+        let own = expect_snapshot(&mut stream).await;
+        let participant = own
+            .pending_joins
+            .iter()
+            .find(|pending| pending.display_name == *name)
+            .expect("pending join snapshot")
+            .participant
+            .clone();
+        for guest in &mut guests {
+            expect_snapshot(&mut guest.stream).await;
+        }
+        guests.push(GuestConn {
+            cookie,
+            stream,
+            participant,
+        });
+    }
+    {
+        let mut party = server.party.lock().expect("party");
+        for guest in &guests {
+            party
+                .approve_join(&guest.participant)
+                .expect("approve guest");
+        }
+    }
+    server.handle().notify_state_changed();
+    for guest in &mut guests {
+        expect_snapshot(&mut guest.stream).await;
+    }
+    guests
+}
+
+async fn send_and_expect_all(
+    guests: &mut [GuestConn],
+    actor: usize,
+    message: Value,
+) -> PartySnapshot {
+    send_json(&mut guests[actor].stream, message).await;
+    let mut last = None;
+    for guest in guests.iter_mut() {
+        last = Some(expect_snapshot(&mut guest.stream).await);
+    }
+    last.expect("at least one guest snapshot")
+}
+
+async fn start_playback(server: &TestServer, guests: &mut [GuestConn], title: &str) {
+    send_and_expect_all(
+        guests,
+        0,
+        json!({
+            "type": "submit_proposal",
+            "title": title,
+            "source_id": "A2VpR8HahKc"
+        }),
+    )
+    .await;
+    {
+        let mut party = server.party.lock().expect("party");
+        party.start_next_round().expect("round");
+        party.next_turn().expect("turn").expect("turn exists");
+    }
+    server.handle().notify_state_changed();
+    for guest in guests.iter_mut() {
+        expect_snapshot(&mut guest.stream).await;
+    }
+}
+
+fn set_playback(server: &TestServer, position_secs: f64, peaks: Vec<f32>) {
+    server.handle().set_playback(GuestPlaybackView {
+        playing: true,
+        paused: false,
+        preparing: false,
+        position_secs: Some(position_secs),
+        duration_secs: Some(240.0),
+        prepare_progress: None,
+        peaks,
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_skip_opens_auto_votes_and_requires_strict_majority() {
+    let server = TestServer::start();
+    let mut guests = connect_guests(&server, &["Alice", "Bob", "Carol"]).await;
+    start_playback(&server, &mut guests, "Track One").await;
+
+    // At position 0 the grace period blocks opening; the server error is surfaced verbatim.
+    send_json(&mut guests[0].stream, json!({ "type": "request_skip" })).await;
+    let grace = expect_error(&mut guests[0].stream).await;
+    assert!(grace.contains("grace period"), "error: {grace}");
+    assert!(grace.contains("remaining"), "error: {grace}");
+    assert!(
+        server
+            .party
+            .lock()
+            .expect("party")
+            .snapshot()
+            .skip
+            .is_none()
+    );
+
+    set_playback(&server, 60.0, vec![0.1, 0.8, 0.4, 0.2]);
+
+    // Approved guest request_skip opens the motion and auto-votes Yes (1 of 3: open).
+    let first = send_and_expect_all(&mut guests, 0, json!({ "type": "request_skip" })).await;
+    let skip = first.skip.as_ref().expect("skip view");
+    assert!(skip.open);
+    assert_eq!(skip.yes_votes, 1);
+    assert_eq!(skip.no_votes, 0);
+    assert_eq!(skip.votes_cast, 1);
+    assert_eq!(skip.eligible_voters, 3);
+    assert_eq!(skip.outcome, VoteOutcome::Open);
+
+    // Requesting skip again after already voting returns a friendly error and changes nothing.
+    send_json(&mut guests[0].stream, json!({ "type": "request_skip" })).await;
+    let already = expect_error(&mut guests[0].stream).await;
+    assert!(already.contains("already voted"), "error: {already}");
+    assert_eq!(
+        server
+            .party
+            .lock()
+            .expect("party")
+            .snapshot()
+            .skip
+            .as_ref()
+            .expect("skip view")
+            .yes_votes,
+        1
+    );
+
+    // A second guest's request_skip casts Yes: 2 of 3 passes (strict majority > 50%).
+    let second = send_and_expect_all(&mut guests, 1, json!({ "type": "request_skip" })).await;
+    let skip = second.skip.as_ref().expect("skip view");
+    assert!(!skip.open);
+    assert_eq!(skip.outcome, VoteOutcome::Passed);
+    assert_eq!(skip.yes_votes, 2);
+    assert_eq!(skip.no_votes, 0);
+    assert_eq!(skip.votes_cast, 2);
+    assert_eq!(skip.eligible_voters, 3);
+
+    // A closed motion for the same playback is never reopened by a guest request_skip.
+    send_json(&mut guests[2].stream, json!({ "type": "request_skip" })).await;
+    let closed = expect_error(&mut guests[2].stream).await;
+    assert!(closed.contains("closed"), "error: {closed}");
+    let snapshot = server.party.lock().expect("party").snapshot();
+    let skip = snapshot.skip.as_ref().expect("skip view");
+    assert_eq!(skip.outcome, VoteOutcome::Passed);
+    assert_eq!(skip.yes_votes, 2);
+    assert_eq!(skip.votes_cast, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_skip_absence_keeps_track_and_existing_no_vote_rejects() {
+    let server = TestServer::start();
+    let mut guests = connect_guests(&server, &["Alice", "Bob"]).await;
+    start_playback(&server, &mut guests, "Track Two").await;
+    set_playback(&server, 45.0, vec![]);
+
+    // 1 yes out of 2 eligible does not pass; the missing vote keeps the motion open.
+    let first = send_and_expect_all(&mut guests, 0, json!({ "type": "request_skip" })).await;
+    let skip = first.skip.as_ref().expect("skip view");
+    assert!(skip.open);
+    assert_eq!(skip.outcome, VoteOutcome::Open);
+    assert_eq!(skip.yes_votes, 1);
+    assert_eq!(skip.no_votes, 0);
+    assert_eq!(skip.eligible_voters, 2);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let still_open = server.party.lock().expect("party").snapshot();
+    let skip = still_open.skip.as_ref().expect("skip view");
+    assert!(skip.open);
+    assert_eq!(skip.outcome, VoteOutcome::Open);
+
+    // Ballots are final: the existing vote action cannot overwrite Alice's Yes.
+    send_json(
+        &mut guests[0].stream,
+        json!({ "type": "vote", "choice": "no" }),
+    )
+    .await;
+    let already = expect_error(&mut guests[0].stream).await;
+    assert!(already.contains("already voted"), "error: {already}");
+    assert_eq!(
+        server
+            .party
+            .lock()
+            .expect("party")
+            .snapshot()
+            .skip
+            .as_ref()
+            .expect("skip view")
+            .no_votes,
+        0
+    );
+
+    // The existing vote action with `no` rejects the motion (absence would have kept it too).
+    let rejected =
+        send_and_expect_all(&mut guests, 1, json!({ "type": "vote", "choice": "no" })).await;
+    let skip = rejected.skip.as_ref().expect("skip view");
+    assert!(!skip.open);
+    assert_eq!(skip.outcome, VoteOutcome::Rejected);
+    assert_eq!(skip.yes_votes, 1);
+    assert_eq!(skip.no_votes, 1);
+    assert_eq!(skip.votes_cast, 2);
+
+    // No reopen after the final outcome, even from a different guest or the voter.
+    for index in [0, 1] {
+        send_json(&mut guests[index].stream, json!({ "type": "request_skip" })).await;
+        let closed = expect_error(&mut guests[index].stream).await;
+        assert!(closed.contains("closed"), "error: {closed}");
+    }
+    let snapshot = server.party.lock().expect("party").snapshot();
+    let skip = snapshot.skip.as_ref().expect("skip view");
+    assert_eq!(skip.outcome, VoteOutcome::Rejected);
+    assert_eq!(skip.yes_votes, 1);
+    assert_eq!(skip.no_votes, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_skip_requires_approved_member_and_current_playback() {
+    let server = TestServer::start();
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut stream).await;
+
+    // Not joined.
+    send_json(&mut stream, json!({ "type": "request_skip" })).await;
+    assert_eq!(expect_error(&mut stream).await, "not joined");
+
+    // Pending join is rejected with a clear not-yet-approved error.
+    send_json(
+        &mut stream,
+        json!({ "type": "join", "display_name": "Pending" }),
+    )
+    .await;
+    let joined = expect_snapshot(&mut stream).await;
+    let participant = joined.pending_joins[0].participant.clone();
+    send_json(&mut stream, json!({ "type": "request_skip" })).await;
+    let pending = expect_error(&mut stream).await;
+    assert!(pending.contains("pending approval"), "error: {pending}");
+    assert!(
+        pending.contains("not an approved member"),
+        "error: {pending}"
+    );
+    assert!(
+        server
+            .party
+            .lock()
+            .expect("party")
+            .snapshot()
+            .skip
+            .is_none()
+    );
+
+    // Approved guest with no current playback.
+    server
+        .party
+        .lock()
+        .expect("party")
+        .approve_join(&participant)
+        .expect("approve");
+    server.handle().notify_state_changed();
+    expect_snapshot(&mut stream).await;
+
+    send_json(&mut stream, json!({ "type": "request_skip" })).await;
+    assert_eq!(
+        expect_error(&mut stream).await,
+        "no track is currently playing"
+    );
+    assert!(
+        server
+            .party
+            .lock()
+            .expect("party")
+            .snapshot()
+            .skip
+            .is_none()
+    );
+
+    // The existing vote action also rejects when there is no playback.
+    send_json(&mut stream, json!({ "type": "vote", "choice": "no" })).await;
+    let error = expect_error(&mut stream).await;
+    assert!(
+        error.contains("no track is currently playing"),
+        "error: {error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn presence_endpoint_requires_session_and_tracks_http_and_websocket_activity() {
+    let server = TestServer::start();
+
+    let mut anonymous = server
+        .agent
+        .get(&server.url("/api/presence"))
+        .call()
+        .expect("GET /api/presence anon");
+    assert_eq!(anonymous.status(), 401);
+    assert_eq!(json_body(&mut anonymous)["ok"], false);
+
+    let mut guests = connect_guests(&server, &["Alice", "Bob"]).await;
+    {
+        let mut party = server.party.lock().expect("party");
+        party.ensure_host_member("DJ Host").expect("host member");
+    }
+    server.handle().notify_state_changed();
+    for guest in guests.iter_mut() {
+        expect_snapshot(&mut guest.stream).await;
+    }
+
+    let presence = server.handle().presence();
+    assert_eq!(presence.len(), 3);
+    let host = presence
+        .iter()
+        .find(|entry| entry.participant == "host")
+        .expect("host presence");
+    assert_eq!(host.display_name, "DJ Host");
+    assert!(host.online);
+    assert_eq!(host.last_seen_secs, None);
+    for guest in &guests {
+        let entry = presence
+            .iter()
+            .find(|entry| entry.participant == guest.participant.as_str())
+            .expect("guest presence");
+        assert!(entry.online, "connected guest must be online");
+        assert!(entry.last_seen_secs.is_some());
+    }
+
+    let mut response = server
+        .agent
+        .get(&server.url("/api/presence"))
+        .header("Cookie", &guests[0].cookie)
+        .call()
+        .expect("GET /api/presence");
+    assert_eq!(response.status(), 200);
+    let payload: Vec<GuestPresence> =
+        serde_json::from_value(json_body(&mut response)).expect("presence JSON");
+    assert_eq!(payload.len(), 3);
+    assert!(
+        payload
+            .iter()
+            .any(|entry| entry.participant == "host" && entry.online)
+    );
+
+    // Disconnecting Bob's WebSocket marks him offline immediately.
+    let bob_id = guests[1].participant.as_str().to_owned();
+    let bob_cookie = guests[1].cookie.clone();
+    let dropped = guests.remove(1);
+    drop(dropped.stream);
+    let mut went_offline = false;
+    for _ in 0..100 {
+        let entries = server.handle().presence();
+        if let Some(entry) = entries.iter().find(|entry| entry.participant == bob_id)
+            && !entry.online
+        {
+            went_offline = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(went_offline, "Bob must go offline after WS disconnect");
+
+    // Authenticated HTTP activity (state fetch) brings him back online.
+    let mut state_response = server.state(Some(&bob_cookie));
+    assert_eq!(state_response.status(), 200);
+    let _ = json_body(&mut state_response);
+    let entries = server.handle().presence();
+    let bob_entry = entries
+        .iter()
+        .find(|entry| entry.participant == bob_id)
+        .expect("bob presence");
+    assert!(bob_entry.online);
+    assert_eq!(bob_entry.last_seen_secs, Some(0));
+
+    // Alice is still online through her open WebSocket.
+    let alice_id = guests[0].participant.as_str();
+    assert!(
+        server
+            .handle()
+            .presence()
+            .iter()
+            .any(|entry| entry.participant == alice_id && entry.online)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ping_participant_forwards_only_to_matching_websocket() {
+    let server = TestServer::start();
+    let mut guests = connect_guests(&server, &["Alice", "Bob"]).await;
+    let alice_id = guests[0].participant.as_str().to_owned();
+    let bob_id = guests[1].participant.as_str().to_owned();
+
+    assert!(
+        server
+            .handle()
+            .ping_participant(&alice_id)
+            .expect("ping alice")
+    );
+    let ping = next_json(&mut guests[0].stream).await;
+    assert_eq!(ping["type"], "ping");
+    assert_eq!(ping["from"], "host");
+    let message = ping["message"].as_str().expect("ping message");
+    assert!(
+        message.contains("The host pinged you"),
+        "message: {message}"
+    );
+
+    // Bob must not receive Alice's ping.
+    let bob_next = timeout(Duration::from_millis(250), guests[1].stream.next()).await;
+    assert!(
+        bob_next.is_err(),
+        "non-target guest must not receive the ping"
+    );
+    // Bob's socket still works after the unrelated ping.
+    send_json(&mut guests[1].stream, json!({ "type": "refresh" })).await;
+    expect_snapshot(&mut guests[1].stream).await;
+
+    // Approved participant without any open WebSocket is not reachable.
+    let ghost = {
+        let mut party = server.party.lock().expect("party");
+        let join = party.request_join("Ghost").expect("join");
+        party.approve_join(&join.participant).expect("approve");
+        join.participant
+    };
+    assert!(
+        !server
+            .handle()
+            .ping_participant(ghost.as_str())
+            .expect("ping ghost")
+    );
+    assert!(
+        !server
+            .handle()
+            .ping_participant("p-missing")
+            .expect("ping missing")
+    );
+    assert!(server.handle().ping_participant("   ").is_err());
+
+    assert!(server.handle().ping_participant(&bob_id).expect("ping bob"));
+    let bob_ping = next_json(&mut guests[1].stream).await;
+    assert_eq!(bob_ping["type"], "ping");
+    assert!(
+        bob_ping["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("The host pinged you")
+    );
 }

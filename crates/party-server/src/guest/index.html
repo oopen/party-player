@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="fr">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -13,18 +13,19 @@
     color-scheme: dark;
     --bg: #07060c;
     --text: #f6f3fc;
-    --muted: rgba(246, 243, 252, 0.58);
-    --faint: rgba(246, 243, 252, 0.36);
+    --muted: rgba(246, 243, 252, 0.62);
+    --faint: rgba(246, 243, 252, 0.38);
     --line: rgba(255, 255, 255, 0.075);
-    --line-strong: rgba(255, 255, 255, 0.12);
+    --line-strong: rgba(255, 255, 255, 0.13);
     --surface: linear-gradient(180deg, rgba(255, 255, 255, 0.058) 0%, rgba(255, 255, 255, 0.024) 45%, rgba(255, 255, 255, 0.014) 100%);
     --accent: linear-gradient(100deg, #8b5cf6 0%, #d946ef 46%, #fb923c 100%);
     --emerald: #34d399;
     --amber: #fbbf24;
     --rose: #fb7185;
     --fuchsia: #e879f9;
-    --radius: 26px;
+    --radius: 24px;
     --mono: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+    --dock-space: 152px;
   }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
@@ -47,6 +48,7 @@
     -webkit-tap-highlight-color: transparent;
     overflow-x: hidden;
   }
+  body.sheet-open { overflow: hidden; }
   ::selection { background: rgba(217, 70, 239, 0.35); color: #fff; }
   h1, h2, h3, p { margin: 0; }
   button {
@@ -58,7 +60,8 @@
     cursor: pointer;
     touch-action: manipulation;
   }
-  button:focus-visible, summary:focus-visible, input:focus-visible {
+  a { color: inherit; }
+  button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visible {
     outline: 2px solid var(--fuchsia);
     outline-offset: 2px;
   }
@@ -66,12 +69,15 @@
 
   .app {
     width: 100%;
-    max-width: 620px;
+    max-width: 680px;
     margin: 0 auto;
-    padding: calc(14px + env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) calc(34px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+    padding: calc(12px + env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) calc(30px + env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 12px;
+  }
+  body.is-home .app {
+    padding-bottom: calc(var(--dock-space) + 24px + env(safe-area-inset-bottom));
   }
 
   /* ---------- Top bar ---------- */
@@ -79,15 +85,15 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 4px 2px 2px;
+    gap: 10px;
+    padding: 2px 2px 0;
   }
-  .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
   .brand-mark {
-    width: 42px;
-    height: 42px;
+    width: 38px;
+    height: 38px;
     flex-shrink: 0;
-    border-radius: 15px;
+    border-radius: 14px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -95,17 +101,17 @@
     background-image: var(--accent);
     box-shadow: 0 14px 30px -12px rgba(217, 70, 239, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.35);
   }
-  .brand-text { min-width: 0; line-height: 1.15; }
+  .brand-text { min-width: 0; line-height: 1.12; }
   .brand-label {
     font-size: 0.64rem;
     font-weight: 700;
-    letter-spacing: 0.22em;
+    letter-spacing: 0.2em;
     text-transform: uppercase;
     color: var(--faint);
   }
   #party-name {
-    margin-top: 3px;
-    font-size: 1.32rem;
+    margin-top: 2px;
+    font-size: 1.18rem;
     font-weight: 800;
     letter-spacing: -0.03em;
     line-height: 1.12;
@@ -116,12 +122,12 @@
     display: inline-flex;
     align-items: center;
     gap: 7px;
-    height: 32px;
-    padding: 0 12px;
+    height: 30px;
+    padding: 0 11px;
     border-radius: 999px;
     border: 1px solid var(--line);
     background: rgba(255, 255, 255, 0.04);
-    font-size: 0.76rem;
+    font-size: 0.72rem;
     font-weight: 650;
     color: var(--muted);
     white-space: nowrap;
@@ -141,15 +147,15 @@
   .banner {
     position: fixed;
     top: calc(12px + env(safe-area-inset-top));
-    left: 16px;
-    right: 16px;
-    z-index: 40;
-    max-width: 588px;
+    left: 14px;
+    right: 14px;
+    z-index: 80;
+    max-width: 620px;
     margin: 0 auto;
     padding: 13px 16px;
     border-radius: 18px;
     border: 1px solid rgba(251, 113, 133, 0.32);
-    background: rgba(46, 15, 26, 0.94);
+    background: rgba(46, 15, 26, 0.95);
     color: #ffe4e6;
     font-size: 0.9rem;
     font-weight: 550;
@@ -162,32 +168,32 @@
   }
   .banner.info {
     border-color: rgba(232, 121, 249, 0.3);
-    background: rgba(32, 19, 52, 0.95);
+    background: rgba(32, 19, 52, 0.96);
     color: #f5e8ff;
   }
 
-  /* ---------- Cards ---------- */
+  /* ---------- Cards & typography ---------- */
   .card {
     position: relative;
     border-radius: var(--radius);
     border: 1px solid var(--line);
     background: var(--surface);
     box-shadow: 0 26px 60px -38px rgba(0, 0, 0, 0.9), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-    padding: 18px;
+    padding: 16px;
   }
   .eyebrow {
-    font-size: 0.67rem;
+    font-size: 0.66rem;
     font-weight: 700;
-    letter-spacing: 0.18em;
+    letter-spacing: 0.17em;
     text-transform: uppercase;
     color: var(--faint);
   }
   .card-title {
     margin-top: 4px;
-    font-size: 1.28rem;
+    font-size: 1.18rem;
     font-weight: 800;
     letter-spacing: -0.025em;
-    line-height: 1.15;
+    line-height: 1.16;
   }
   .muted { margin-top: 6px; color: var(--muted); font-size: 0.9rem; line-height: 1.5; }
   .hint { margin-top: 10px; color: #e9d5ff; font-size: 0.82rem; line-height: 1.45; }
@@ -213,7 +219,7 @@
     border-radius: 999px;
     border: 1px solid var(--line);
     background: rgba(255, 255, 255, 0.05);
-    font-size: 0.71rem;
+    font-size: 0.7rem;
     font-weight: 700;
     letter-spacing: 0.02em;
     color: var(--muted);
@@ -227,13 +233,6 @@
   .pill-passed { border-color: rgba(52, 211, 153, 0.35); background: rgba(52, 211, 153, 0.14); color: #a7f3d0; }
   .pill-rejected { border-color: rgba(251, 113, 133, 0.35); background: rgba(251, 113, 133, 0.14); color: #fecdd3; }
   .pill-amber { border-color: rgba(251, 191, 36, 0.3); background: rgba(251, 191, 36, 0.12); color: #fde68a; }
-  .pulse-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--emerald);
-    animation: pulse-dot 1.9s ease-in-out infinite;
-  }
 
   /* ---------- Buttons ---------- */
   .btn {
@@ -247,6 +246,7 @@
     font-weight: 700;
     font-size: 0.95rem;
     line-height: 1.1;
+    text-decoration: none;
     transition: transform 0.14s ease, filter 0.14s ease, background-color 0.14s ease, border-color 0.14s ease;
     text-align: center;
   }
@@ -263,7 +263,8 @@
     border: 1px solid var(--line-strong);
     background: rgba(255, 255, 255, 0.06);
   }
-  .btn-big { width: 100%; min-height: 56px; font-size: 1rem; }
+  .btn-big { width: 100%; min-height: 52px; font-size: 0.98rem; }
+  .secondary-link { margin-top: 10px; }
 
   /* ---------- Setup & pending screens ---------- */
   .center-card {
@@ -272,7 +273,7 @@
     align-items: center;
     text-align: center;
     gap: 6px;
-    padding: 36px 22px 34px;
+    padding: 34px 22px 32px;
     margin-top: 6px;
   }
   .setup-orb {
@@ -301,15 +302,15 @@
     font-weight: 800;
     color: #fda4af;
   }
-  .center-card .card-title { font-size: 1.5rem; letter-spacing: -0.03em; }
+  .center-card .card-title { font-size: 1.45rem; letter-spacing: -0.03em; }
   .center-card .muted { max-width: 320px; }
 
-  .pending-card { padding: 34px 22px 30px; text-align: center; }
+  .pending-card { padding: 32px 22px 28px; text-align: center; }
   .pending-orb {
-    width: 84px;
-    height: 84px;
+    width: 80px;
+    height: 80px;
     margin: 0 auto 16px;
-    border-radius: 28px;
+    border-radius: 26px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -318,7 +319,7 @@
     box-shadow: 0 20px 44px -18px rgba(217, 70, 239, 0.75), inset 0 1px 0 rgba(255, 255, 255, 0.35);
     animation: ring-pulse 2.4s ease-out infinite;
   }
-  .pending-card .card-title { font-size: 1.62rem; letter-spacing: -0.03em; margin-top: 6px; }
+  .pending-card .card-title { font-size: 1.55rem; letter-spacing: -0.03em; margin-top: 6px; }
   .pending-card .muted { margin: 8px auto 0; max-width: 330px; }
   .pending-dots { display: flex; justify-content: center; gap: 7px; margin-top: 18px; }
   .pending-dots span {
@@ -332,7 +333,7 @@
   .pending-dots span:nth-child(3) { animation-delay: 0.32s; }
 
   /* ---------- Join screen ---------- */
-  .join-card { padding: 26px 20px 24px; overflow: hidden; }
+  .join-card { padding: 24px 18px 22px; overflow: hidden; }
   .join-card::before {
     content: "";
     position: absolute;
@@ -348,19 +349,19 @@
   .join-card > * { position: relative; }
   .join-title {
     margin-top: 8px;
-    font-size: clamp(1.85rem, 7vw, 2.4rem);
+    font-size: clamp(1.8rem, 7vw, 2.3rem);
     line-height: 1.04;
     font-weight: 800;
     letter-spacing: -0.04em;
     text-wrap: balance;
   }
-  .join-card .muted { font-size: 0.94rem; margin-top: 10px; max-width: 330px; }
-  .stack { display: flex; flex-direction: column; gap: 10px; margin-top: 20px; }
+  .join-card .muted { font-size: 0.93rem; margin-top: 10px; max-width: 330px; }
+  .stack { display: flex; flex-direction: column; gap: 10px; margin-top: 18px; }
   input[type="text"] {
     width: 100%;
-    height: 56px;
-    padding: 0 18px;
-    border-radius: 18px;
+    height: 52px;
+    padding: 0 16px;
+    border-radius: 16px;
     border: 1px solid rgba(255, 255, 255, 0.1);
     background: rgba(0, 0, 0, 0.28);
     color: var(--text);
@@ -374,69 +375,166 @@
   .hint-line { margin-top: 14px; text-align: center; font-size: 0.8rem; color: var(--muted); }
   .hint-line.is-warn { color: #fde68a; }
 
-  /* ---------- Home ---------- */
-  .home { display: flex; flex-direction: column; gap: 14px; }
+  /* ---------- Home & tabs ---------- */
+  .home { display: flex; flex-direction: column; gap: 10px; }
+  .tab-panel { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
 
-  .now-playing {
-    display: flex;
-    align-items: center;
-    gap: 14px;
-    padding: 16px;
-    overflow: hidden;
+  /* ---------- Search (natural page scroll) ---------- */
+  .search-sticky {
+    position: sticky;
+    top: calc(6px + env(safe-area-inset-top));
+    z-index: 25;
+    margin: 0 -4px;
+    padding: 6px 4px 10px;
+    background: rgba(7, 6, 12, 0.86);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border-radius: 20px;
   }
-  .now-playing::before {
-    content: "";
+  .search-form { display: flex; gap: 8px; }
+  .search-field { position: relative; flex: 1; min-width: 0; }
+  .search-icon {
     position: absolute;
-    inset: 0;
-    border-radius: inherit;
-    background: radial-gradient(360px 180px at 0% 0%, rgba(217, 70, 239, 0.2), transparent 70%);
+    left: 14px;
+    top: 50%;
+    transform: translateY(-50%);
+    display: flex;
+    color: var(--faint);
     pointer-events: none;
   }
-  .np-art {
-    position: relative;
-    width: 84px;
-    height: 84px;
-    flex-shrink: 0;
-    border-radius: 22px;
+  .search-field input { height: 50px; padding: 0 12px 0 40px; border-radius: 16px; }
+  .btn-search { min-height: 50px; padding: 0 18px; border-radius: 16px; font-size: 0.9rem; flex-shrink: 0; }
+  .btn-search.is-busy { opacity: 0.7; }
+  .suggestions-list {
+    position: absolute;
+    top: 62px;
+    left: 4px;
+    right: 4px;
+    z-index: 35;
+    list-style: none;
+    margin: 0;
+    padding: 6px;
+    border-radius: 16px;
+    border: 1px solid var(--line-strong);
+    background: rgba(18, 14, 28, 0.98);
+    box-shadow: 0 24px 50px -20px rgba(0, 0, 0, 0.9);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .suggestion-item {
     display: flex;
     align-items: center;
-    justify-content: center;
-    font-size: 2.15rem;
-    font-weight: 900;
-    line-height: 1;
-    color: rgba(255, 255, 255, 0.96);
-    background-image: var(--accent);
-    box-shadow: 0 16px 32px -14px rgba(0, 0, 0, 0.75), inset 0 1px 0 rgba(255, 255, 255, 0.3);
-    text-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
-    user-select: none;
+    gap: 8px;
+    width: 100%;
+    min-height: 44px;
+    padding: 8px 10px;
+    border: 0;
+    border-radius: 11px;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: 0.88rem;
+    text-align: left;
+    cursor: pointer;
   }
-  .np-art { overflow: hidden; }
-  .np-art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
-  .np-art span { position: relative; z-index: 1; }
-  .np-art.has-art span { display: none; }
-  .np-art.is-idle { font-size: 1.9rem; }
-  .np-body { position: relative; min-width: 0; flex: 1; }
-  .track-title {
-    margin-top: 4px;
-    font-size: 1.16rem;
-    line-height: 1.22;
-    font-weight: 800;
-    letter-spacing: -0.02em;
+  .suggestion-item:hover, .suggestion-item.is-active { background: rgba(255, 255, 255, 0.08); }
+  .suggestion-icon { color: var(--faint); flex-shrink: 0; }
+  .filter-chips {
+    display: flex;
+    gap: 8px;
+    margin-top: 10px;
+    overflow-x: auto;
+    padding-bottom: 2px;
+    scrollbar-width: none;
+  }
+  .filter-chips::-webkit-scrollbar { display: none; }
+  .chip {
+    min-height: 44px;
+    padding: 0 16px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--muted);
+    font-weight: 700;
+    font-size: 0.82rem;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .chip.is-active {
+    color: #fff;
+    border-color: rgba(232, 121, 249, 0.45);
+    background: rgba(217, 70, 239, 0.18);
+  }
+  .search-status { margin: 2px 2px 0; font-size: 0.84rem; line-height: 1.4; color: var(--muted); overflow-wrap: anywhere; }
+  .search-status:empty { display: none; }
+  .search-status.error { color: #fda4af; }
+  .list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  .search-results:empty { display: none; }
+  .search-item {
+    display: grid;
+    grid-template-columns: 66px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 11px;
+    padding: 10px;
+    border-radius: 20px;
+    background: rgba(255, 255, 255, 0.038);
+    border: 1px solid transparent;
+  }
+  .search-thumb {
+    width: 66px;
+    height: 66px;
+    border-radius: 16px;
+    overflow: hidden;
+    position: relative;
+    display: grid;
+    place-items: center;
+    background: linear-gradient(135deg, rgba(139, 92, 246, 0.45), rgba(236, 72, 153, 0.4));
+  }
+  .search-thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+  .search-rank {
+    color: rgba(255, 255, 255, 0.82);
+    font-family: var(--mono);
+    font-size: 0.8rem;
+    font-weight: 700;
+  }
+  .search-item-main { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+  .search-item-title {
+    font-size: 0.95rem;
+    font-weight: 650;
+    line-height: 1.3;
     overflow-wrap: anywhere;
     display: -webkit-box;
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow: hidden;
   }
-  .track-meta { margin-top: 4px; color: var(--muted); font-size: 0.86rem; overflow-wrap: anywhere; }
-  .np-pill-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .search-item-meta { color: var(--muted); font-size: 0.78rem; overflow-wrap: anywhere; }
+  .queue-btn {
+    flex-shrink: 0;
+    min-height: 44px;
+    padding: 0 14px;
+    border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text);
+    font-size: 0.82rem;
+    font-weight: 700;
+  }
+  .queue-btn:not(:disabled):hover { background: rgba(255, 255, 255, 0.14); }
+  .queue-btn.is-queued {
+    border-color: rgba(52, 211, 153, 0.35);
+    background: rgba(52, 211, 153, 0.16);
+    color: #a7f3d0;
+  }
+  .search-sentinel { text-align: center; color: var(--muted); font-size: 0.82rem; padding: 14px 10px; min-height: 44px; }
 
+  /* ---------- Turn card ---------- */
   .turn-card {
-    position: relative;
     display: flex;
     align-items: center;
-    gap: 13px;
-    padding: 14px 15px;
+    gap: 12px;
+    padding: 12px 14px;
     border-radius: 22px;
     border: 1px solid rgba(232, 121, 249, 0.22);
     background: linear-gradient(100deg, rgba(139, 92, 246, 0.2) 0%, rgba(217, 70, 239, 0.11) 48%, rgba(251, 146, 60, 0.13) 100%);
@@ -447,10 +545,10 @@
     box-shadow: 0 20px 46px -26px rgba(251, 146, 60, 0.6);
   }
   .turn-icon {
-    width: 40px;
-    height: 40px;
+    width: 38px;
+    height: 38px;
     flex-shrink: 0;
-    border-radius: 14px;
+    border-radius: 13px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -459,26 +557,44 @@
     box-shadow: 0 10px 24px -10px rgba(217, 70, 239, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.3);
   }
   .turn-body { min-width: 0; flex: 1; }
-  .turn-title { font-size: 1rem; font-weight: 800; letter-spacing: -0.015em; line-height: 1.25; overflow-wrap: anywhere; }
-  .turn-sub { margin-top: 2px; font-size: 0.82rem; line-height: 1.4; color: var(--muted); overflow-wrap: anywhere; }
+  .turn-title { font-size: 0.96rem; font-weight: 800; letter-spacing: -0.015em; line-height: 1.25; overflow-wrap: anywhere; }
+  .turn-sub { margin-top: 2px; font-size: 0.8rem; line-height: 1.4; color: var(--muted); overflow-wrap: anywhere; }
 
+  /* ---------- Skip vote card ---------- */
   .skip-card { border-color: rgba(196, 181, 253, 0.2); }
   .skip-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
-  .skip-meter { height: 6px; margin-top: 14px; border-radius: 999px; background: rgba(255, 255, 255, 0.09); overflow: hidden; }
+  .skip-head .card-title { font-size: 1.08rem; }
+  .skip-meter {
+    position: relative;
+    height: 8px;
+    margin-top: 14px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.09);
+  }
   .skip-meter-fill {
     display: block;
     height: 100%;
     width: 0;
     border-radius: 999px;
     background: linear-gradient(90deg, #34d399, #a3e635);
-    transition: width 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+    transition: width 0.4s cubic-bezier(0.22, 1, 0.36, 1);
   }
   .skip-meter-fill.is-rejected { background: linear-gradient(90deg, #fb7185, #f97316); }
   .skip-meter-fill.is-expired { background: rgba(255, 255, 255, 0.25); }
-  .counts { margin-top: 9px; font-size: 0.84rem; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; }
-  .outcome { margin-top: 4px; font-size: 0.92rem; font-weight: 600; line-height: 1.4; color: rgba(246, 243, 252, 0.86); overflow-wrap: anywhere; }
+  .skip-threshold {
+    position: absolute;
+    left: 50%;
+    top: -4px;
+    bottom: -4px;
+    width: 2px;
+    border-radius: 2px;
+    background: rgba(255, 255, 255, 0.55);
+  }
+  .counts { margin-top: 10px; font-size: 0.83rem; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .threshold-hint { margin-top: 6px; font-size: 0.76rem; line-height: 1.4; color: var(--faint); }
+  .outcome { margin-top: 5px; font-size: 0.9rem; font-weight: 600; line-height: 1.4; color: rgba(246, 243, 252, 0.86); overflow-wrap: anywhere; }
   .vote-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 14px; }
-  .btn-vote { min-height: 54px; padding: 0 12px; font-size: 0.94rem; }
+  .btn-vote { min-height: 52px; padding: 0 12px; font-size: 0.93rem; }
   .btn-yes {
     color: #04231a;
     background: linear-gradient(135deg, #34d399 0%, #10b981 100%);
@@ -492,136 +608,31 @@
   .btn-vote.is-chosen { outline: 2px solid rgba(255, 255, 255, 0.75); outline-offset: 2px; }
   .btn-vote:disabled { opacity: 0.5; }
 
-  .search-form { display: flex; gap: 8px; margin-top: 14px; }
-  .search-field { position: relative; flex: 1; min-width: 0; }
-  .search-icon {
-    position: absolute;
-    left: 15px;
-    top: 50%;
-    transform: translateY(-50%);
-    display: flex;
-    color: var(--faint);
-    pointer-events: none;
-  }
-  .search-field input { height: 52px; padding: 0 14px 0 42px; border-radius: 16px; }
-  .btn-search { min-height: 52px; padding: 0 20px; border-radius: 16px; font-size: 0.92rem; flex-shrink: 0; }
-  .btn-search.is-busy { opacity: 0.7; }
-  .search-status { margin-top: 10px; font-size: 0.84rem; line-height: 1.4; color: var(--muted); overflow-wrap: anywhere; }
-  .search-status:empty { display: none; }
-  .search-status.error { color: #fda4af; }
-  .search-results { margin-top: 12px; }
-  .search-results:empty { display: none; }
-  .suggestions-list {
-    list-style: none;
-    margin: 8px 0 0;
-    padding: 6px;
-    border-radius: 16px;
-    border: 1px solid var(--line);
-    background: rgba(18, 14, 28, 0.96);
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .suggestion-item {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    width: 100%;
-    min-height: 42px;
-    padding: 8px 10px;
-    border: 0;
-    border-radius: 11px;
-    background: transparent;
-    color: var(--text);
-    font: inherit;
-    font-size: 0.88rem;
-    text-align: left;
-    cursor: pointer;
-  }
-  .suggestion-item:hover, .suggestion-item.is-active { background: rgba(255, 255, 255, 0.08); }
-  .suggestion-icon { color: var(--faint); flex-shrink: 0; }
-  .search-sentinel { margin-top: 12px; text-align: center; color: var(--muted); font-size: 0.82rem; padding: 10px; }
-
-  .list { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
-  .search-item {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 10px 11px;
-    border-radius: 18px;
-    background: rgba(255, 255, 255, 0.035);
-    border: 1px solid transparent;
-  }
-  .search-thumb {
-    width: 58px;
-    height: 58px;
-    flex-shrink: 0;
-    border-radius: 14px;
-    overflow: hidden;
-    position: relative;
-    display: grid;
-    place-items: center;
-    background: linear-gradient(135deg, rgba(139, 92, 246, 0.45), rgba(236, 72, 153, 0.4));
-  }
-  .search-thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
-  .search-rank {
-    color: rgba(255, 255, 255, 0.8);
-    font-family: var(--mono);
-    font-size: 0.78rem;
-    font-weight: 700;
-  }
-  .search-item-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-  .search-item-title {
-    font-size: 0.95rem;
-    font-weight: 650;
-    line-height: 1.3;
-    overflow-wrap: anywhere;
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-  }
-  .search-item-meta { color: var(--muted); font-size: 0.79rem; overflow-wrap: anywhere; }
-  .queue-btn {
-    flex-shrink: 0;
-    height: 40px;
-    padding: 0 15px;
-    border-radius: 999px;
-    border: 1px solid var(--line-strong);
-    background: rgba(255, 255, 255, 0.08);
-    color: var(--text);
-    font-size: 0.84rem;
-    font-weight: 700;
-  }
-  .queue-btn:not(:disabled):hover { background: rgba(255, 255, 255, 0.14); }
-  .queue-btn.is-queued {
-    border-color: rgba(52, 211, 153, 0.35);
-    background: rgba(52, 211, 153, 0.16);
-    color: #a7f3d0;
-  }
-
+  /* ---------- Queue ---------- */
+  .queue-section { padding-top: 4px; }
+  .queue-section .list { margin-top: 12px; }
   .queue-item {
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 10px 12px;
+    gap: 10px;
+    padding: 9px 10px;
     border-radius: 18px;
     background: rgba(255, 255, 255, 0.035);
     border: 1px solid transparent;
   }
   .queue-item.is-mine { border-color: rgba(232, 121, 249, 0.22); background: rgba(217, 70, 239, 0.07); }
   .rank {
-    width: 36px;
-    height: 36px;
+    width: 32px;
+    height: 32px;
     flex-shrink: 0;
-    border-radius: 12px;
+    border-radius: 11px;
     display: flex;
     align-items: center;
     justify-content: center;
     background: rgba(255, 255, 255, 0.05);
     color: var(--faint);
     font-family: var(--mono);
-    font-size: 0.77rem;
+    font-size: 0.74rem;
     font-weight: 700;
   }
   .rank-next {
@@ -629,9 +640,23 @@
     background-image: var(--accent);
     box-shadow: 0 8px 20px -8px rgba(217, 70, 239, 0.7);
   }
+  .qthumb {
+    width: 46px;
+    height: 46px;
+    border-radius: 13px;
+    overflow: hidden;
+    position: relative;
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
+    background: linear-gradient(135deg, rgba(139, 92, 246, 0.55), rgba(236, 72, 153, 0.45));
+  }
+  .qthumb-fallback { font-size: 0.8rem; font-weight: 800; color: #fff; }
+  .qthumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
   .item-main { flex: 1; min-width: 0; }
+  .queue-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
   .queue-title {
-    font-size: 0.94rem;
+    font-size: 0.93rem;
     font-weight: 650;
     line-height: 1.3;
     overflow-wrap: anywhere;
@@ -639,50 +664,297 @@
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow: hidden;
+    min-width: 0;
   }
-  .item-meta { margin-top: 2px; color: var(--muted); font-size: 0.79rem; overflow-wrap: anywhere; }
-
-  .members-list { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
-  .members-list:empty { display: none; }
-  .member-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    max-width: 100%;
-    padding: 5px 10px 5px 5px;
+  .q-next {
+    flex-shrink: 0;
+    padding: 2px 7px;
     border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.07);
+    background: rgba(251, 146, 60, 0.18);
+    border: 1px solid rgba(251, 146, 60, 0.35);
+    color: #fed7aa;
+    font-size: 0.62rem;
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+  .item-meta { margin-top: 2px; color: var(--muted); font-size: 0.78rem; overflow-wrap: anywhere; }
+
+  /* ---------- Room / members ---------- */
+  .online-count { margin-top: 8px; color: #a7f3d0; font-size: 0.82rem; font-weight: 650; }
+  .members-list { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+  .members-list:empty { display: none; }
+  .member-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 48px;
+    padding: 6px 10px;
+    border-radius: 16px;
+    border: 1px solid rgba(255, 255, 255, 0.06);
     background: rgba(255, 255, 255, 0.035);
   }
-  .member-chip.is-me { border-color: rgba(232, 121, 249, 0.3); background: rgba(217, 70, 239, 0.1); }
+  .member-row.is-me { border-color: rgba(232, 121, 249, 0.3); background: rgba(217, 70, 239, 0.1); }
+  .member-avatar-wrap { position: relative; flex-shrink: 0; }
   .avatar {
-    width: 28px;
-    height: 28px;
-    flex-shrink: 0;
+    width: 32px;
+    height: 32px;
     border-radius: 50%;
     display: flex;
     align-items: center;
     justify-content: center;
     color: #fff;
-    font-size: 0.68rem;
+    font-size: 0.72rem;
     font-weight: 800;
     text-transform: uppercase;
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
   }
-  .member-name { max-width: 150px; font-size: 0.86rem; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .you { font-size: 0.65rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: #f0abfc; }
-  .member-count {
-    min-width: 22px;
-    height: 22px;
+  .presence-dot {
+    position: absolute;
+    right: -1px;
+    bottom: -1px;
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    border: 2px solid #14101e;
+    background: rgba(255, 255, 255, 0.25);
+  }
+  .member-row.is-online .presence-dot { background: var(--emerald); }
+  .member-name { min-width: 0; flex: 1; font-size: 0.9rem; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .you, .host-badge {
+    flex-shrink: 0;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 0.62rem;
+    font-weight: 800;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+  }
+  .you { background: rgba(217, 70, 239, 0.2); color: #f5d0fe; }
+  .host-badge { background: rgba(251, 191, 36, 0.16); border: 1px solid rgba(251, 191, 36, 0.32); color: #fde68a; }
+  .room-links .muted { margin-bottom: 12px; }
+  .connection-info {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+  }
+  .connection-value { font-size: 0.82rem; font-weight: 650; color: var(--muted); text-align: right; overflow-wrap: anywhere; }
+
+  /* ---------- Fixed bottom dock ---------- */
+  .bottom-dock {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 40;
+    padding-bottom: env(safe-area-inset-bottom);
+    background: linear-gradient(180deg, rgba(7, 6, 12, 0.72) 0%, rgba(7, 6, 12, 0.97) 42%, rgba(7, 6, 12, 0.995) 100%);
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+  }
+  .dock-inner {
+    max-width: 680px;
+    margin: 0 auto;
+    padding: 8px max(10px, env(safe-area-inset-right)) 6px max(10px, env(safe-area-inset-left));
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .player-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 62px;
+    padding: 7px 8px;
+    border-radius: 22px;
+    border: 1px solid rgba(232, 121, 249, 0.24);
+    background: rgba(24, 17, 37, 0.92);
+    box-shadow: 0 16px 38px -20px rgba(0, 0, 0, 0.95), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  }
+  .player-open {
+    flex: 1;
+    min-width: 0;
+    min-height: 46px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    text-align: left;
+    border-radius: 16px;
+    padding: 0;
+  }
+  .bar-art {
+    position: relative;
+    width: 46px;
+    height: 46px;
+    flex-shrink: 0;
+    border-radius: 14px;
+    overflow: hidden;
+    display: grid;
+    place-items: center;
+    background-image: var(--accent);
+    color: #fff;
+    font-size: 1.15rem;
+    font-weight: 800;
+  }
+  .bar-art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+  .bar-art span { position: relative; z-index: 1; }
+  .bar-art.has-art span { display: none; }
+  .bar-art.is-idle { font-size: 1.05rem; background-image: linear-gradient(140deg, rgba(139, 92, 246, 0.35), rgba(26, 20, 40, 0.9)); }
+  .bar-body { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 1px; }
+  .bar-title {
+    font-size: 0.88rem;
+    font-weight: 750;
+    line-height: 1.25;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .bar-meta { color: var(--muted); font-size: 0.74rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bar-progress-wrap { display: block; margin-top: 4px; }
+  .bar-wave { width: 100%; height: 16px; display: block; }
+  .mini-progress { display: block; height: 5px; margin-top: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.1); overflow: hidden; }
+  .mini-progress-fill { display: block; height: 100%; width: 0%; border-radius: 999px; background-image: var(--accent); transition: width 0.3s linear; }
+  .bar-skip {
+    flex-shrink: 0;
+    min-width: 76px;
+    min-height: 46px;
+    padding: 0 12px;
+    border-radius: 16px;
+    color: #fff;
+    font-size: 0.82rem;
+    font-weight: 800;
+    line-height: 1.1;
+    background-image: var(--accent);
+    box-shadow: 0 12px 26px -12px rgba(217, 70, 239, 0.75);
+  }
+  .bar-skip:disabled { opacity: 0.5; cursor: not-allowed; box-shadow: none; }
+  .bar-skip.is-yes { background: linear-gradient(135deg, #34d399, #10b981); color: #04231a; }
+  .bar-skip.is-no { background: rgba(251, 113, 133, 0.18); border: 1px solid rgba(251, 113, 133, 0.4); color: #ffe4e6; }
+  .bar-skip.is-busy { opacity: 0.7; }
+  .bottom-nav { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
+  .tab-btn {
+    min-height: 48px;
+    border-radius: 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    color: var(--muted);
+    font-size: 0.8rem;
+    font-weight: 750;
+    border: 1px solid transparent;
+  }
+  .tab-btn.is-active {
+    color: #fff;
+    border-color: rgba(232, 121, 249, 0.28);
+    background: rgba(217, 70, 239, 0.16);
+  }
+  .nav-badge {
+    min-width: 20px;
+    height: 20px;
     padding: 0 6px;
     border-radius: 999px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    background: rgba(217, 70, 239, 0.22);
+    background: rgba(217, 70, 239, 0.24);
     color: #f5d0fe;
-    font-size: 0.69rem;
+    font-size: 0.66rem;
     font-weight: 800;
+  }
+
+  /* ---------- Now playing sheet ---------- */
+  .sheet-layer {
+    position: fixed;
+    inset: 0;
+    z-index: 70;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+  }
+  .sheet-backdrop {
+    position: absolute;
+    inset: 0;
+    background: rgba(3, 2, 8, 0.72);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+  }
+  .sheet {
+    position: relative;
+    width: 100%;
+    max-width: 680px;
+    max-height: 92vh;
+    max-height: 92dvh;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    border-radius: 28px 28px 0 0;
+    border: 1px solid var(--line-strong);
+    border-bottom: none;
+    background: linear-gradient(180deg, #171021 0%, #0b0912 100%);
+    padding: 10px 18px calc(24px + env(safe-area-inset-bottom));
+    box-shadow: 0 -24px 60px -20px rgba(0, 0, 0, 0.9);
+    animation: sheet-up 0.22s ease-out both;
+  }
+  .sheet-handle { width: 42px; height: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.22); margin: 0 auto 10px; }
+  .sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .sheet-close {
+    min-height: 44px;
+    padding: 0 15px;
+    border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    background: rgba(255, 255, 255, 0.06);
+    font-size: 0.82rem;
+    font-weight: 700;
+  }
+  .sheet-now { display: flex; align-items: center; gap: 14px; margin-top: 12px; min-width: 0; }
+  .sheet-art {
+    position: relative;
+    width: 104px;
+    height: 104px;
+    flex-shrink: 0;
+    border-radius: 24px;
+    overflow: hidden;
+    display: grid;
+    place-items: center;
+    background-image: var(--accent);
+    color: #fff;
+    font-size: 2.2rem;
+    font-weight: 900;
+    box-shadow: 0 18px 36px -16px rgba(0, 0, 0, 0.8), inset 0 1px 0 rgba(255, 255, 255, 0.3);
+  }
+  .sheet-art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+  .sheet-art span { position: relative; z-index: 1; }
+  .sheet-art.has-art span { display: none; }
+  .sheet-art.is-idle { font-size: 1.9rem; background-image: linear-gradient(140deg, rgba(139, 92, 246, 0.35), rgba(26, 20, 40, 0.9)); }
+  .sheet-info { min-width: 0; flex: 1; display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+  .sheet-title {
+    font-size: 1.2rem;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    line-height: 1.2;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .track-meta { color: var(--muted); font-size: 0.84rem; overflow-wrap: anywhere; }
+  .sheet-progress-wrap { margin-top: 16px; }
+  .sheet-wave { width: 100%; height: 82px; display: block; }
+  .progress-bar { height: 8px; border-radius: 999px; background: rgba(255, 255, 255, 0.1); overflow: hidden; }
+  .progress-fill { display: block; height: 100%; width: 0%; border-radius: 999px; background-image: var(--accent); transition: width 0.3s linear; }
+  .times { display: flex; justify-content: space-between; gap: 10px; margin-top: 6px; font-variant-numeric: tabular-nums; color: var(--muted); font-size: 0.78rem; }
+  .sheet-skip {
+    margin-top: 16px;
+    padding: 14px;
+    border-radius: 20px;
+    border: 1px solid rgba(196, 181, 253, 0.2);
+    background: rgba(255, 255, 255, 0.03);
   }
 
   .foot {
@@ -695,20 +967,21 @@
     letter-spacing: 0.04em;
     color: rgba(246, 243, 252, 0.3);
   }
-  .foot-mark {
-    width: 14px;
-    height: 4px;
-    border-radius: 999px;
-    background-image: var(--accent);
-  }
+  .foot-mark { width: 14px; height: 4px; border-radius: 999px; background-image: var(--accent); }
 
   @media (min-width: 520px) {
-    .app { gap: 16px; padding-top: calc(20px + env(safe-area-inset-top)); }
-    .card { padding: 22px; }
-    .now-playing { padding: 18px; gap: 16px; }
-    .np-art { width: 92px; height: 92px; font-size: 2.35rem; }
-    .join-card { padding: 30px 26px 28px; }
-    .center-card { padding: 46px 28px 42px; }
+    .app { padding-top: calc(18px + env(safe-area-inset-top)); }
+    .card { padding: 20px; }
+    .join-card { padding: 28px 24px 26px; }
+    .center-card { padding: 44px 28px 40px; }
+    .sheet { border-radius: 28px 28px 0 0; padding-left: 24px; padding-right: 24px; }
+    .sheet-art { width: 124px; height: 124px; }
+  }
+  @media (max-width: 390px) {
+    .search-item { grid-template-columns: 58px minmax(0, 1fr) auto; gap: 9px; padding: 8px; }
+    .search-thumb { width: 58px; height: 58px; border-radius: 14px; }
+    .btn-search { padding: 0 14px; }
+    .sheet-art { width: 88px; height: 88px; }
   }
 
   @keyframes spin { to { transform: rotate(360deg); } }
@@ -729,6 +1002,10 @@
     70% { box-shadow: 0 0 0 20px rgba(217, 70, 239, 0), inset 0 1px 0 rgba(255, 255, 255, 0.35); }
     100% { box-shadow: 0 0 0 0 rgba(217, 70, 239, 0), inset 0 1px 0 rgba(255, 255, 255, 0.35); }
   }
+  @keyframes sheet-up {
+    from { opacity: 0; transform: translateY(24px); }
+    to { opacity: 1; transform: none; }
+  }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after {
       animation-duration: 0.01ms !important;
@@ -743,7 +1020,7 @@
   <header class="topbar">
     <div class="brand">
       <span class="brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><circle cx="12" cy="12" r="2.4"/><path d="M12 2.5a9.5 9.5 0 0 1 9.5 9.5"/></svg>
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><circle cx="12" cy="12" r="2.4"/><path d="M12 2.5a9.5 9.5 0 0 1 9.5 9.5"/></svg>
       </span>
       <div class="brand-text">
         <p class="brand-label">Party Player</p>
@@ -767,19 +1044,20 @@
   <section id="join-card" class="card join-card" hidden>
     <p class="eyebrow">You're invited</p>
     <h2 class="join-title">Join the party</h2>
-    <p class="muted">Pick a name so everyone knows who dropped the track.</p>
+    <p class="muted">Pick a name so everyone knows who queued each track.</p>
     <form id="join-form" class="stack" autocomplete="off" novalidate>
       <label for="display-name" class="brand-label">Your name</label>
-      <input id="display-name" name="display_name" type="text" maxlength="40" placeholder="e.g. Alice" enterkeyhint="go" autocomplete="off" autocapitalize="words" spellcheck="false" required>
+      <input id="display-name" name="display_name" type="text" maxlength="40" placeholder="ex. Alice" enterkeyhint="go" autocomplete="off" autocapitalize="words" spellcheck="false" required>
       <button id="join-button" class="btn btn-primary btn-big" type="submit">Join the party</button>
     </form>
+    <a id="join-screen-link" class="btn btn-secondary btn-big secondary-link" href="/screen" target="_blank" rel="noopener">Show TV screen</a>
     <p id="join-hint" class="hint-line">You're in instantly — no app, no account.</p>
   </section>
 
   <!-- Waiting for host approval -->
   <section id="pending-card" class="card pending-card" aria-live="polite" hidden>
     <div class="pending-orb" aria-hidden="true">
-      <svg viewBox="0 0 24 24" width="34" height="34" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h12"/><path d="M6 21h12"/><path d="M7 3v3.5a5 5 0 0 0 10 0V3"/><path d="M7 21v-3.5a5 5 0 0 1 10 0V21"/></svg>
+      <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h12"/><path d="M6 21h12"/><path d="M7 3v3.5a5 5 0 0 0 10 0V3"/><path d="M7 21v-3.5a5 5 0 0 1 10 0V21"/></svg>
     </div>
     <p class="eyebrow">Almost there</p>
     <h2 class="pending-title card-title">Waiting for the host</h2>
@@ -787,100 +1065,104 @@
     <div class="pending-dots" aria-hidden="true"><span></span><span></span><span></span></div>
   </section>
 
-  <!-- Home (admitted guests) -->
+  <!-- Home (admitted guests): one primary tab visible at a time -->
   <div id="home" class="home" hidden>
-    <section id="now-playing-card" class="card now-playing" aria-label="Now playing">
-      <div id="np-art" class="np-art is-idle" aria-hidden="true"><img id="np-art-img" alt="" hidden><span id="np-initial">♪</span></div>
-      <div class="np-body">
-        <p class="eyebrow">Now playing</p>
-        <div id="now-playing-title" class="track-title">Waiting for the first track</div>
-        <div id="now-playing-meta" class="track-meta"></div>
-        <div class="np-pill-row">
-          <span id="np-state-pill" class="pill pill-muted"><span class="pulse-dot" id="np-state-dot" hidden></span><span id="np-state-text">Idle</span></span>
+    <!-- Tab 1: Search -->
+    <section id="tab-search" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-search">
+      <div class="search-sticky">
+        <form id="search-form" class="search-form" autocomplete="off" novalidate>
+          <label for="search-query" class="brand-label" hidden>Song, artist or video</label>
+          <div class="search-field">
+            <span class="search-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-3.6-3.6"/></svg>
+            </span>
+            <input id="search-query" name="query" type="text" maxlength="200" placeholder="Song, artist or vibe" enterkeyhint="search" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+          </div>
+          <button id="search-button" class="btn btn-primary btn-search" type="submit">Search</button>
+        </form>
+        <ul id="search-suggestions" class="suggestions-list" role="listbox" hidden></ul>
+        <div id="provider-chips" class="filter-chips" role="group" aria-label="Filtrer par plateforme">
+          <button type="button" class="chip is-active" data-provider="all" aria-pressed="true" >All</button>
+          <button type="button" class="chip" data-provider="youtube" aria-pressed="false">YouTube</button>
+          <button type="button" class="chip" data-provider="soundcloud" aria-pressed="false">SoundCloud</button>
         </div>
       </div>
-    </section>
-
-    <section id="turn-card" class="turn-card" aria-live="polite">
-      <div class="turn-icon" aria-hidden="true">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15z"/></svg>
-      </div>
-      <div class="turn-body">
-        <p id="turn-title" class="turn-title">You're in the mix</p>
-        <p id="turn-sub" class="turn-sub">Queue a song to get your turn.</p>
-      </div>
-      <span id="turn-round" class="pill pill-round" hidden></span>
-    </section>
-
-    <section id="skip-card" class="card skip-card" hidden>
-      <div class="skip-head">
-        <div>
-          <p class="eyebrow">Skip vote</p>
-          <h2 id="skip-title" class="card-title">Skip this track?</h2>
-        </div>
-        <span id="skip-badge" class="pill pill-violet">Open</span>
-      </div>
-      <div class="skip-meter" aria-hidden="true"><span id="skip-meter-fill" class="skip-meter-fill"></span></div>
-      <div id="skip-counts" class="counts"></div>
-      <div id="skip-outcome" class="outcome"></div>
-      <div id="vote-row" class="vote-row">
-        <button id="vote-yes" class="btn btn-yes btn-vote" type="button">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M5 4.5l9.5 7.5L5 19.5V4.5z"/><rect x="17" y="4.5" width="2.4" height="15" rx="1"/></svg>
-          Yes, skip it
-        </button>
-        <button id="vote-no" class="btn btn-no btn-vote" type="button">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12"/><path d="M18 6L6 18"/></svg>
-          Keep it
-        </button>
-      </div>
-      <p id="skip-hint" class="hint" hidden></p>
-    </section>
-
-    <section id="search-card" class="card" aria-label="Search YouTube and SoundCloud">
-      <p class="eyebrow">Add a track</p>
-      <h2 class="card-title">Search music</h2>
-      <p class="muted">Find a song on YouTube or SoundCloud and drop it straight into the party queue.</p>
-      <form id="search-form" class="search-form" autocomplete="off" novalidate>
-        <label for="search-query" class="brand-label" hidden>Song, artist or video</label>
-        <div class="search-field">
-          <span class="search-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-3.6-3.6"/></svg>
-          </span>
-          <input id="search-query" name="query" type="text" maxlength="200" placeholder="Song, artist or vibe" enterkeyhint="search" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" required>
-        </div>
-        <button id="search-button" class="btn btn-primary btn-search" type="submit">Search</button>
-      </form>
-      <ul id="search-suggestions" class="suggestions-list" role="listbox" hidden></ul>
       <p id="search-status" class="search-status" role="status" aria-live="polite"></p>
-      <ul id="search-results" class="list search-results"></ul>
-      <div id="search-sentinel" class="search-sentinel" hidden>Loading more…</div>
+      <ul id="search-results" class="list search-results" aria-label="Search results"></ul>
+      <div id="search-sentinel" class="search-sentinel" hidden>Load more…</div>
       <p id="search-hint" class="hint" hidden></p>
     </section>
 
-    <section id="queue-card" class="card" aria-label="Up next">
-      <div class="section-head">
-        <div>
-          <p class="eyebrow">Line up</p>
-          <h2 class="card-title">Up next</h2>
+    <!-- Tab 2: Queue -->
+    <section id="tab-file" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-file" hidden>
+      <section id="turn-card" class="turn-card" aria-live="polite">
+        <div class="turn-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15z"/></svg>
         </div>
-        <span id="queue-count" class="pill" hidden></span>
-      </div>
-      <p id="queue-empty" class="empty">The queue is empty. Be the first to queue a song!</p>
-      <ol id="queue-list" class="list queue-list"></ol>
+        <div class="turn-body">
+          <p id="turn-title" class="turn-title">You're in the mix</p>
+          <p id="turn-sub" class="turn-sub">Queue a song to get your turn.</p>
+        </div>
+        <span id="turn-round" class="pill pill-round" hidden></span>
+      </section>
+
+      <section id="skip-card" class="card skip-card" aria-label="Skip vote">
+        <div class="skip-head">
+          <div>
+            <p class="eyebrow">Skip vote</p>
+            <h2 id="skip-title" class="card-title">Skip this track?</h2>
+          </div>
+          <span id="skip-badge" class="pill pill-muted">No vote</span>
+        </div>
+        <div class="skip-meter" aria-hidden="true"><span id="skip-meter-fill" class="skip-meter-fill"></span><span class="skip-threshold"></span></div>
+        <div id="skip-counts" class="counts"></div>
+        <p id="skip-threshold-hint" class="threshold-hint">Strict majority required: more than 50% of eligible voters. No vote = Keep.</p>
+        <div id="skip-outcome" class="outcome"></div>
+        <div id="vote-row" class="vote-row">
+          <button id="vote-yes" class="btn btn-yes btn-vote" type="button">Skip</button>
+          <button id="vote-no" class="btn btn-no btn-vote" type="button" aria-label="Keep this track">Keep</button>
+        </div>
+        <p id="skip-hint" class="hint" hidden></p>
+      </section>
+
+      <section id="queue-card" class="queue-section" aria-label="Queue">
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">Up next</p>
+            <h2 class="card-title">Queue</h2>
+          </div>
+          <span id="queue-count" class="pill" hidden></span>
+        </div>
+        <p id="queue-empty" class="empty">The queue is empty. Be the first to queue a song!</p>
+        <ol id="queue-list" class="list queue-list"></ol>
+      </section>
     </section>
 
-    <section id="members-card" class="card" aria-label="Members">
-      <div class="section-head">
-        <div>
-          <p class="eyebrow">In the room</p>
-          <h2 class="card-title">Who's here</h2>
+    <!-- Tab 3: Room -->
+    <section id="tab-room" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-room" hidden>
+      <section id="members-card" class="card" aria-label="Members">
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">Room</p>
+            <h2 class="card-title">Who's here</h2>
+          </div>
+          <span id="members-count" class="pill" hidden></span>
         </div>
-        <span id="members-count" class="pill" hidden></span>
-      </div>
-      <ul id="members-list" class="members-list"></ul>
-      <p id="members-empty" class="empty">No approved members yet.</p>
+        <p id="room-online-count" class="online-count">0 online</p>
+        <ul id="members-list" class="members-list"></ul>
+        <p id="members-empty" class="empty">No approved members yet.</p>
+      </section>
+      <section class="card room-links" aria-label="TV screen and connection">
+        <p class="eyebrow">Party screen</p>
+        <h2 class="card-title">Show the party on a screen</h2>
+        <p class="muted">Open the read-only TV screen on this device or another screen on the same Wi-Fi.</p>
+        <a id="room-screen-link" class="btn btn-primary btn-big secondary-link" href="/screen" target="_blank" rel="noopener">Show TV screen</a>
+        <div class="connection-info">
+          <span class="brand-label">Connection</span>
+          <span id="room-connection" class="connection-value">—</span>
+        </div>
+      </section>
     </section>
-
   </div>
 
   <footer class="foot">
@@ -889,12 +1171,83 @@
   </footer>
 </main>
 
+<!-- Fixed bottom dock: now-playing bar + three-tab navigation -->
+<div id="bottom-dock" class="bottom-dock" hidden>
+  <div class="dock-inner">
+    <div id="player-bar" class="player-bar" role="region" aria-label="Lecture en cours">
+      <button id="player-open" class="player-open" type="button" aria-label="Open player and skip vote">
+        <span id="np-art" class="bar-art is-idle" aria-hidden="true"><img id="np-art-img" alt="" hidden><span id="np-initial">♪</span></span>
+        <span class="bar-body">
+          <span id="now-playing-title" class="bar-title">Nothing playing</span>
+          <span id="now-playing-meta" class="bar-meta">Waiting for the first track</span>
+          <span id="bar-progress-wrap" class="bar-progress-wrap" hidden>
+            <canvas id="bar-wave" class="bar-wave" aria-hidden="true" hidden></canvas>
+            <span id="bar-progress" class="mini-progress" hidden><span id="bar-progress-fill" class="mini-progress-fill"></span></span>
+          </span>
+        </span>
+      </button>
+      <button id="bar-skip" class="bar-skip" type="button" disabled>Skip</button>
+    </div>
+    <nav class="bottom-nav" aria-label="Navigation principale" role="tablist">
+      <button id="tab-btn-search" class="tab-btn is-active" type="button" role="tab" aria-selected="true" aria-controls="tab-search" data-tab="search">Search</button>
+      <button id="tab-btn-file" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-file" data-tab="file">Queue <span id="nav-queue-badge" class="nav-badge" hidden></span></button>
+      <button id="tab-btn-room" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-room" data-tab="room">Room</button>
+    </nav>
+  </div>
+</div>
+
+<!-- Now-playing sheet -->
+<div id="player-sheet" class="sheet-layer" hidden>
+  <div id="sheet-backdrop" class="sheet-backdrop"></div>
+  <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-head">
+      <p class="eyebrow">Lecture en cours</p>
+      <button id="sheet-close" class="sheet-close" type="button" aria-label="Close player">Close</button>
+    </div>
+    <div class="sheet-now">
+      <div id="sheet-art" class="sheet-art is-idle" aria-hidden="true"><img id="sheet-art-img" alt="" hidden><span id="sheet-initial">♪</span></div>
+      <div class="sheet-info">
+        <h2 id="sheet-title" class="sheet-title">Nothing playing</h2>
+        <p id="sheet-meta" class="track-meta"></p>
+        <span id="sheet-state-pill" class="pill pill-muted">Idle</span>
+      </div>
+    </div>
+    <div id="sheet-progress-wrap" class="sheet-progress-wrap" hidden>
+      <canvas id="sheet-wave" class="sheet-wave" aria-hidden="true" hidden></canvas>
+      <div id="sheet-progress" class="progress-bar" hidden><span id="sheet-progress-fill" class="progress-fill"></span></div>
+      <div class="times"><span id="sheet-elapsed">0:00</span><span id="sheet-duration">—</span></div>
+    </div>
+    <div class="sheet-skip" aria-label="Skip vote">
+      <div class="skip-head">
+        <div>
+          <p class="eyebrow">Skip vote</p>
+          <h3 id="sheet-skip-title" class="card-title">Skip this track?</h3>
+        </div>
+        <span id="sheet-skip-badge" class="pill pill-muted">No vote</span>
+      </div>
+      <div class="skip-meter" aria-hidden="true"><span id="sheet-skip-meter-fill" class="skip-meter-fill"></span><span class="skip-threshold"></span></div>
+      <div id="sheet-skip-counts" class="counts"></div>
+      <p class="threshold-hint">Strict majority required: more than 50% of eligible voters. No vote = Keep.</p>
+      <div id="sheet-skip-outcome" class="outcome"></div>
+      <div class="vote-row">
+        <button id="sheet-skip-yes" class="btn btn-yes btn-vote" type="button">Skip</button>
+        <button id="sheet-skip-no" class="btn btn-no btn-vote" type="button" aria-label="Keep this track">Keep</button>
+      </div>
+      <p id="sheet-skip-hint" class="hint" hidden></p>
+    </div>
+  </section>
+</div>
+
 <script>
 (function () {
   'use strict';
 
   var PARTICIPANT_KEY = 'party-player.participant-id';
-  var POLL_MS = 1500;
+  var STATE_POLL_MS = 1500;
+  var PLAYBACK_POLL_MS = 1000;
+  var PRESENCE_POLL_MS = 3000;
+  var SKIP_TIMEOUT_MS = 6000;
   var ART_GRADIENTS = [
     'linear-gradient(140deg, #7c3aed 0%, #d946ef 55%, #fb923c 115%)',
     'linear-gradient(140deg, #4f46e5 0%, #a855f7 50%, #ec4899 110%)',
@@ -922,18 +1275,27 @@
     joinForm: document.getElementById('join-form'),
     joinButton: document.getElementById('join-button'),
     joinHint: document.getElementById('join-hint'),
+    joinScreenLink: document.getElementById('join-screen-link'),
     displayName: document.getElementById('display-name'),
     pendingCard: document.getElementById('pending-card'),
     pendingText: document.getElementById('pending-text'),
     home: document.getElementById('home'),
-    npArt: document.getElementById('np-art'),
-    npArtImg: document.getElementById('np-art-img'),
-    npInitial: document.getElementById('np-initial'),
-    nowPlayingTitle: document.getElementById('now-playing-title'),
-    nowPlayingMeta: document.getElementById('now-playing-meta'),
-    npStatePill: document.getElementById('np-state-pill'),
-    npStateDot: document.getElementById('np-state-dot'),
-    npStateText: document.getElementById('np-state-text'),
+    tabSearch: document.getElementById('tab-search'),
+    tabFile: document.getElementById('tab-file'),
+    tabRoom: document.getElementById('tab-room'),
+    tabBtnSearch: document.getElementById('tab-btn-search'),
+    tabBtnFile: document.getElementById('tab-btn-file'),
+    tabBtnRoom: document.getElementById('tab-btn-room'),
+    navQueueBadge: document.getElementById('nav-queue-badge'),
+    searchForm: document.getElementById('search-form'),
+    searchQuery: document.getElementById('search-query'),
+    searchButton: document.getElementById('search-button'),
+    searchSuggestions: document.getElementById('search-suggestions'),
+    searchStatus: document.getElementById('search-status'),
+    searchResults: document.getElementById('search-results'),
+    searchSentinel: document.getElementById('search-sentinel'),
+    searchHint: document.getElementById('search-hint'),
+    providerChips: document.getElementById('provider-chips'),
     turnCard: document.getElementById('turn-card'),
     turnTitle: document.getElementById('turn-title'),
     turnSub: document.getElementById('turn-sub'),
@@ -948,25 +1310,65 @@
     voteYes: document.getElementById('vote-yes'),
     voteNo: document.getElementById('vote-no'),
     skipHint: document.getElementById('skip-hint'),
-    searchForm: document.getElementById('search-form'),
-    searchQuery: document.getElementById('search-query'),
-    searchButton: document.getElementById('search-button'),
-    searchSuggestions: document.getElementById('search-suggestions'),
-    searchStatus: document.getElementById('search-status'),
-    searchResults: document.getElementById('search-results'),
-    searchSentinel: document.getElementById('search-sentinel'),
-    searchHint: document.getElementById('search-hint'),
     queueCount: document.getElementById('queue-count'),
     queueEmpty: document.getElementById('queue-empty'),
     queueList: document.getElementById('queue-list'),
     membersCount: document.getElementById('members-count'),
     membersEmpty: document.getElementById('members-empty'),
-    membersList: document.getElementById('members-list')
+    membersList: document.getElementById('members-list'),
+    roomOnlineCount: document.getElementById('room-online-count'),
+    roomScreenLink: document.getElementById('room-screen-link'),
+    roomConnection: document.getElementById('room-connection'),
+    bottomDock: document.getElementById('bottom-dock'),
+    playerBar: document.getElementById('player-bar'),
+    playerOpen: document.getElementById('player-open'),
+    barArt: document.getElementById('np-art'),
+    barArtImg: document.getElementById('np-art-img'),
+    barInitial: document.getElementById('np-initial'),
+    nowPlayingTitle: document.getElementById('now-playing-title'),
+    nowPlayingMeta: document.getElementById('now-playing-meta'),
+    barProgressWrap: document.getElementById('bar-progress-wrap'),
+    barWave: document.getElementById('bar-wave'),
+    barProgress: document.getElementById('bar-progress'),
+    barProgressFill: document.getElementById('bar-progress-fill'),
+    barSkip: document.getElementById('bar-skip'),
+    playerSheet: document.getElementById('player-sheet'),
+    sheetBackdrop: document.getElementById('sheet-backdrop'),
+    sheetClose: document.getElementById('sheet-close'),
+    sheetArt: document.getElementById('sheet-art'),
+    sheetArtImg: document.getElementById('sheet-art-img'),
+    sheetInitial: document.getElementById('sheet-initial'),
+    sheetTitle: document.getElementById('sheet-title'),
+    sheetMeta: document.getElementById('sheet-meta'),
+    sheetStatePill: document.getElementById('sheet-state-pill'),
+    sheetProgressWrap: document.getElementById('sheet-progress-wrap'),
+    sheetWave: document.getElementById('sheet-wave'),
+    sheetProgress: document.getElementById('sheet-progress'),
+    sheetProgressFill: document.getElementById('sheet-progress-fill'),
+    sheetElapsed: document.getElementById('sheet-elapsed'),
+    sheetDuration: document.getElementById('sheet-duration'),
+    sheetSkipTitle: document.getElementById('sheet-skip-title'),
+    sheetSkipBadge: document.getElementById('sheet-skip-badge'),
+    sheetSkipMeterFill: document.getElementById('sheet-skip-meter-fill'),
+    sheetSkipCounts: document.getElementById('sheet-skip-counts'),
+    sheetSkipOutcome: document.getElementById('sheet-skip-outcome'),
+    sheetSkipYes: document.getElementById('sheet-skip-yes'),
+    sheetSkipNo: document.getElementById('sheet-skip-no'),
+    sheetSkipHint: document.getElementById('sheet-skip-hint')
   };
 
   var state = {
     snapshot: null,
+    playback: null,
+    playbackAnchorPos: null,
+    playbackAnchorAt: 0,
+    playbackRunning: false,
+    presence: [],
+    presenceLoaded: false,
+    presenceFetching: false,
     view: 'setup',
+    tab: 'search',
+    providerFilter: 'all',
     myParticipantId: null,
     pendingJoinName: null,
     joinTimer: null,
@@ -974,10 +1376,16 @@
     isMember: false,
     isPending: false,
     myVote: null,
+    pendingSkipPlaybackId: null,
+    skipBusy: false,
+    skipBusyTimer: null,
     ws: null,
     wsRetryMs: 1000,
     reconnectTimer: null,
     pollTimer: null,
+    playbackTimer: null,
+    presenceTimer: null,
+    tickTimer: null,
     sessionReady: false,
     searchBusy: false,
     searchMoreBusy: false,
@@ -989,8 +1397,10 @@
     suggestions: [],
     suggestActive: -1,
     searchObserver: null,
-    lastNowArt: null,
-    errorTimer: null
+    errorTimer: null,
+    inviteHash: '',
+    inviteToken: null,
+    sheetOpen: false
   };
 
   /* ---------- Small helpers ---------- */
@@ -1017,7 +1427,7 @@
   }
 
   function setHidden(node, hidden) {
-    node.hidden = Boolean(hidden);
+    if (node) node.hidden = Boolean(hidden);
   }
 
   function clearChildren(node) {
@@ -1060,7 +1470,15 @@
     return minutes + ':' + (seconds < 10 ? '0' : '') + seconds;
   }
 
-  /* ---------- Banners, views, connection pill ---------- */
+  function providerFor(item) {
+    if (item && typeof item.provider === 'string' && item.provider) {
+      return item.provider.toLowerCase();
+    }
+    var sourceId = item && typeof item.source_id === 'string' ? item.source_id : '';
+    return /^\d+$/.test(sourceId) ? 'soundcloud' : 'youtube';
+  }
+
+  /* ---------- Banners, views, tabs, connection pill ---------- */
 
   function showBanner(message, tone) {
     el.errorBanner.textContent = String(message || 'Something went wrong.');
@@ -1083,19 +1501,37 @@
     el.connection.classList.toggle('live', Boolean(connected));
     el.connection.classList.toggle('is-idle', label === 'Connecting…' || label === 'Offline');
     el.connection.textContent = label || (connected ? 'Live' : 'Reconnecting…');
+    updateRoomConnection();
   }
 
   function setConnectionStatus(connected) {
     setConnection(connected);
   }
 
+  function updateRoomConnection() {
+    if (!el.roomConnection) return;
+    var status = el.connection.textContent || '—';
+    var party = state.snapshot && state.snapshot.party_name ? state.snapshot.party_name : '';
+    el.roomConnection.textContent = party ? party + ' · ' + status : status;
+  }
+
   function setView(view) {
+    var changed = state.view !== view;
     state.view = view;
     setHidden(el.setupCard, view !== 'setup');
     setHidden(el.joinCard, view !== 'join');
     setHidden(el.pendingCard, view !== 'pending');
     setHidden(el.home, view !== 'home');
+    setHidden(el.bottomDock, view !== 'home');
     document.body.classList.toggle('is-home', view === 'home');
+    if (view !== 'home' && state.sheetOpen) {
+      closeSheet(false);
+    }
+    if (changed && view === 'home') {
+      renderProgress();
+      fetchPlayback();
+      fetchPresence();
+    }
   }
 
   function setSetup(title, message, isError) {
@@ -1120,6 +1556,29 @@
     updateJoinForm();
   }
 
+  function switchTab(tab) {
+    if (tab !== 'search' && tab !== 'file' && tab !== 'room') return;
+    state.tab = tab;
+    setHidden(el.tabSearch, tab !== 'search');
+    setHidden(el.tabFile, tab !== 'file');
+    setHidden(el.tabRoom, tab !== 'room');
+    el.tabBtnSearch.classList.toggle('is-active', tab === 'search');
+    el.tabBtnFile.classList.toggle('is-active', tab === 'file');
+    el.tabBtnRoom.classList.toggle('is-active', tab === 'room');
+    el.tabBtnSearch.setAttribute('aria-selected', tab === 'search' ? 'true' : 'false');
+    el.tabBtnFile.setAttribute('aria-selected', tab === 'file' ? 'true' : 'false');
+    el.tabBtnRoom.setAttribute('aria-selected', tab === 'room' ? 'true' : 'false');
+    if (tab === 'file') {
+      renderSkip();
+    } else if (tab === 'room') {
+      renderMembers();
+      fetchPresence();
+    } else if (tab === 'search') {
+      updateSearchSentinel();
+    }
+    window.scrollTo(0, 0);
+  }
+
   function updateJoinForm() {
     var policy = state.snapshot && typeof state.snapshot.join_policy === 'string'
       ? state.snapshot.join_policy
@@ -1130,16 +1589,16 @@
     state.joinClosed = closed;
     el.joinHint.classList.toggle('is-warn', closed || approval);
     if (closed) {
-      el.joinHint.textContent = 'The guest list is closed for now. Ask the host to open it.';
+      el.joinHint.textContent = "The guest list is closed right now. Ask the host to open it.";
     } else if (approval) {
-      el.joinHint.textContent = 'The host will approve you before you can queue.';
+      el.joinHint.textContent = "The host needs to approve you before you can queue tracks.";
     } else {
       el.joinHint.textContent = "You're in instantly — no app, no account.";
     }
     el.displayName.disabled = closed;
     el.joinButton.disabled = closed || joining;
     el.joinButton.textContent = joining
-      ? 'Joining…'
+      ? 'Connecting…'
       : closed
         ? 'Guest list closed'
         : approval
@@ -1164,54 +1623,421 @@
     }
   }
 
-  /* ---------- Rendering ---------- */
+  function screenHref() {
+    if (state.inviteHash && state.inviteHash.length > 1) {
+      return '/screen' + state.inviteHash;
+    }
+    if (state.inviteToken) {
+      return '/screen#' + state.inviteToken;
+    }
+    return '/screen';
+  }
+
+  function updateScreenLinks() {
+    var href = screenHref();
+    if (el.joinScreenLink) el.joinScreenLink.setAttribute('href', href);
+    if (el.roomScreenLink) el.roomScreenLink.setAttribute('href', href);
+  }
+
+  /* ---------- Waveform & progress rendering ---------- */
+
+  function drawWaveform(canvas, peaks, progress, maxBars) {
+    if (!canvas || !Array.isArray(peaks) || peaks.length === 0) return;
+    var rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    var width = Math.max(1, Math.round(rect.width * dpr));
+    var height = Math.max(1, Math.round(rect.height * dpr));
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    var ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, width, height);
+    var limit = maxBars || 128;
+    var count = Math.min(limit, peaks.length);
+    var values = [];
+    for (var i = 0; i < count; i += 1) {
+      var index = Math.min(peaks.length - 1, Math.floor((i / count) * peaks.length));
+      var value = Number(peaks[index]);
+      values.push(isFinite(value) ? Math.max(0, Math.min(1, value)) : 0);
+    }
+    var gap = Math.max(1 * dpr, (width / count) * 0.28);
+    var barWidth = Math.max(1 * dpr, (width - gap * (count - 1)) / count);
+    var centerY = height / 2;
+    var maxBar = Math.max(2 * dpr, height - 3 * dpr);
+    var played = ctx.createLinearGradient(0, 0, width, 0);
+    played.addColorStop(0, '#8b5cf6');
+    played.addColorStop(0.55, '#e879f9');
+    played.addColorStop(1, '#fb923c');
+    var clamped = Math.max(0, Math.min(1, progress || 0));
+    for (var j = 0; j < count; j += 1) {
+      var barHeight = Math.max(2 * dpr, values[j] * maxBar);
+      var x = j * (barWidth + gap);
+      var y = centerY - barHeight / 2;
+      ctx.fillStyle = (j + 0.5) / count <= clamped ? played : 'rgba(255,255,255,0.18)';
+      ctx.beginPath();
+      if (typeof ctx.roundRect === 'function') {
+        ctx.roundRect(x, y, barWidth, barHeight, barWidth / 2);
+      } else {
+        ctx.rect(x, y, barWidth, barHeight);
+      }
+      ctx.fill();
+    }
+  }
+
+  function playbackStateInfo() {
+    var current = state.snapshot && state.snapshot.current_playback;
+    if (!current) return { key: 'idle', label: 'Idle' };
+    var p = state.playback;
+    if (p && p.preparing) {
+      return {
+        key: 'loading',
+        label: p.prepare_progress != null
+          ? 'Preparing… ' + Math.round(p.prepare_progress * 100) + '%'
+          : 'Preparing…'
+      };
+    }
+    if (p && p.playing) {
+      return p.paused ? { key: 'paused', label: 'En pause' } : { key: 'playing', label: 'En lecture' };
+    }
+    return { key: 'idle', label: 'Waiting' };
+  }
+
+  function applyPlayback(p) {
+    state.playback = p && typeof p === 'object' ? p : null;
+    if (p && typeof p.position_secs === 'number' && isFinite(p.position_secs)) {
+      state.playbackAnchorPos = p.position_secs;
+      state.playbackAnchorAt = Date.now();
+      state.playbackRunning = Boolean(p.playing && !p.paused);
+    } else {
+      state.playbackAnchorPos = null;
+      state.playbackRunning = false;
+    }
+    renderProgress();
+  }
+
+  function currentPosition(duration) {
+    var pos = state.playbackAnchorPos;
+    if (pos != null && state.playbackRunning) {
+      pos += Math.max(0, (Date.now() - state.playbackAnchorAt) / 1000);
+    }
+    if (pos != null && duration) {
+      pos = Math.min(pos, duration);
+    }
+    return pos;
+  }
+
+  function renderProgress() {
+    var current = state.snapshot && state.snapshot.current_playback;
+    var info = playbackStateInfo();
+    el.sheetStatePill.textContent = info.label;
+    el.sheetStatePill.className = 'pill ' + (
+      info.key === 'playing' ? 'pill-live' :
+        info.key === 'loading' || info.key === 'paused' ? 'pill-amber' : 'pill-muted'
+    );
+    if (!current) {
+      setHidden(el.barProgressWrap, true);
+      setHidden(el.sheetProgressWrap, true);
+      el.barWave.hidden = true;
+      el.barProgress.hidden = true;
+      el.sheetWave.hidden = true;
+      el.sheetProgress.hidden = true;
+      el.sheetElapsed.textContent = '0:00';
+      el.sheetDuration.textContent = '—';
+      return;
+    }
+    var p = state.playback || {};
+    var duration = typeof p.duration_secs === 'number' && p.duration_secs > 0 ? p.duration_secs : null;
+    var pos = currentPosition(duration);
+    var pct = pos != null && duration ? Math.max(0, Math.min(100, (pos / duration) * 100)) : 0;
+    var peaks = Array.isArray(p.peaks) ? p.peaks : [];
+    var hasPeaks = peaks.length > 0;
+
+    setHidden(el.sheetProgressWrap, false);
+    el.sheetElapsed.textContent = pos != null ? formatDuration(pos) : '0:00';
+    el.sheetDuration.textContent = duration ? formatDuration(duration) : '—';
+    if (hasPeaks) {
+      el.sheetWave.hidden = false;
+      el.sheetProgress.hidden = true;
+      drawWaveform(el.sheetWave, peaks, pct / 100, 160);
+    } else {
+      el.sheetWave.hidden = true;
+      el.sheetProgress.hidden = false;
+      el.sheetProgressFill.style.width = pct + '%';
+    }
+
+    setHidden(el.barProgressWrap, false);
+    if (hasPeaks) {
+      el.barWave.hidden = false;
+      el.barProgress.hidden = true;
+      drawWaveform(el.barWave, peaks, pct / 100, 64);
+    } else {
+      el.barWave.hidden = true;
+      el.barProgress.hidden = false;
+      el.barProgressFill.style.width = pct + '%';
+    }
+  }
+
+  function tickPlayback() {
+    if (!state.sessionReady || state.view !== 'home') return;
+    renderProgress();
+  }
+
+  /* ---------- Rendering: now playing, skip, turn, queue, members ---------- */
+
+  function paintArt(artEl, imgEl, initialEl, playback, owner) {
+    if (!artEl || !imgEl || !initialEl) return;
+    if (!playback) {
+      initialEl.textContent = '♪';
+      artEl.classList.add('is-idle');
+      artEl.classList.remove('has-art');
+      artEl.style.backgroundImage = 'linear-gradient(140deg, rgba(139,92,246,0.35), rgba(26,20,40,0.9))';
+      imgEl.removeAttribute('src');
+      imgEl.dataset.key = '';
+      imgEl.hidden = true;
+      return;
+    }
+    initialEl.textContent = initialFor(owner);
+    artEl.classList.remove('is-idle');
+    artEl.style.backgroundImage = artGradient(owner + '|' + (playback.title || ''));
+    var provider = typeof playback.provider === 'string' ? playback.provider : '';
+    var sourceId = typeof playback.source_id === 'string' ? playback.source_id : '';
+    if (provider && sourceId) {
+      var artKey = provider + ':' + sourceId;
+      if (imgEl.dataset.key !== artKey) {
+        imgEl.dataset.key = artKey;
+        imgEl.hidden = true;
+        artEl.classList.remove('has-art');
+        imgEl.onload = function () {
+          imgEl.hidden = false;
+          artEl.classList.add('has-art');
+        };
+        imgEl.onerror = function () {
+          imgEl.hidden = true;
+          artEl.classList.remove('has-art');
+        };
+        imgEl.src = '/api/thumbnail/' + encodeURIComponent(provider) + '/' + encodeURIComponent(sourceId);
+      }
+    } else {
+      imgEl.removeAttribute('src');
+      imgEl.dataset.key = '';
+      imgEl.hidden = true;
+      artEl.classList.remove('has-art');
+    }
+  }
 
   function renderNowPlaying(data) {
-    var playback = data.current_playback;
-    if (playback && typeof playback === 'object') {
-      var owner = playback.display_name ? String(playback.display_name) : 'A guest';
-      el.nowPlayingTitle.textContent = playback.title ? String(playback.title) : 'Untitled';
-      el.nowPlayingMeta.textContent = 'Proposed by ' + owner;
-      el.npInitial.textContent = initialFor(owner);
-      el.npArt.classList.remove('is-idle');
-      el.npArt.style.backgroundImage = artGradient(owner + '|' + (playback.title || ''));
-      var provider = typeof playback.provider === 'string' ? playback.provider : '';
-      var sourceId = typeof playback.source_id === 'string' ? playback.source_id : '';
-      var artKey = provider + ':' + sourceId;
-      if (provider && sourceId && state.lastNowArt !== artKey) {
-        state.lastNowArt = artKey;
-        el.npArtImg.onload = function () {
-          el.npArtImg.hidden = false;
-          el.npArt.classList.add('has-art');
-        };
-        el.npArtImg.onerror = function () {
-          el.npArtImg.hidden = true;
-          el.npArt.classList.remove('has-art');
-        };
-        el.npArtImg.src = '/api/thumbnail/' + encodeURIComponent(provider) + '/' + encodeURIComponent(sourceId);
-      } else if (!provider || !sourceId) {
-        state.lastNowArt = null;
-        el.npArtImg.removeAttribute('src');
-        el.npArtImg.hidden = true;
-        el.npArt.classList.remove('has-art');
-      }
-      el.npStatePill.className = 'pill pill-live';
-      setHidden(el.npStateDot, false);
-      el.npStateText.textContent = 'Playing now';
-    } else {
-      el.nowPlayingTitle.textContent = 'Waiting for the first track';
-      el.nowPlayingMeta.textContent = 'Queue a song below and it starts all by itself.';
-      el.npInitial.textContent = '♪';
-      el.npArt.classList.add('is-idle');
-      el.npArt.classList.remove('has-art');
-      el.npArtImg.removeAttribute('src');
-      el.npArtImg.hidden = true;
-      state.lastNowArt = null;
-      el.npArt.style.backgroundImage = 'linear-gradient(140deg, rgba(139,92,246,0.35), rgba(26,20,40,0.9))';
-      el.npStatePill.className = 'pill pill-muted';
-      setHidden(el.npStateDot, true);
-      el.npStateText.textContent = 'Idle';
+    var playback = data.current_playback && typeof data.current_playback === 'object'
+      ? data.current_playback
+      : null;
+    if (!playback) {
+      el.nowPlayingTitle.textContent = 'Nothing playing';
+      el.nowPlayingMeta.textContent = 'Waiting for the first track';
+      el.sheetTitle.textContent = 'Nothing playing';
+      el.sheetMeta.textContent = 'Queue a track to start the party.';
+      paintArt(el.barArt, el.barArtImg, el.barInitial, null, '');
+      paintArt(el.sheetArt, el.sheetArtImg, el.sheetInitial, null, '');
+      renderProgress();
+      return;
     }
+    var owner = playback.display_name ? String(playback.display_name) : 'A guest';
+    var title = playback.title ? String(playback.title) : 'Sans titre';
+    var provider = typeof playback.provider === 'string' ? playback.provider : '';
+    var providerLabel = provider === 'soundcloud' ? 'SoundCloud' : provider === 'youtube' ? 'YouTube' : (provider || 'media');
+    el.nowPlayingTitle.textContent = title;
+    el.nowPlayingMeta.textContent = 'Proposed by ' + owner;
+    el.sheetTitle.textContent = title;
+    el.sheetMeta.textContent = 'Proposed by ' + owner + ' · ' + providerLabel;
+    paintArt(el.barArt, el.barArtImg, el.barInitial, playback, owner);
+    paintArt(el.sheetArt, el.sheetArtImg, el.sheetInitial, playback, owner);
+    renderProgress();
+  }
+
+  function currentSkipFor(playback) {
+    var skip = state.snapshot && state.snapshot.skip;
+    if (!skip || !playback) return null;
+    return skip.playback_id === playback.playback_id ? skip : null;
+  }
+
+  function currentLocalVote() {
+    var playback = state.snapshot && state.snapshot.current_playback;
+    var skip = currentSkipFor(playback);
+    if (!skip || !skip.open || !state.myVote) return null;
+    if (state.myVote.playbackId !== skip.playback_id) return null;
+    return state.myVote.choice;
+  }
+
+  function applySkipControls(prefix, open, isMember, playback, myVote, closedMotion) {
+    var yes = prefix.yes;
+    var no = prefix.no;
+    if (yes) {
+      yes.textContent = myVote === 'yes' ? 'Voted skip' : 'Skip';
+      yes.disabled = !playback || !isMember || state.skipBusy || Boolean(myVote) || closedMotion;
+      yes.classList.toggle('is-chosen', myVote === 'yes');
+    }
+    if (no) {
+      no.textContent = myVote === 'no' ? 'Voted keep' : 'Keep';
+      no.disabled = !playback || !open || !isMember || state.skipBusy || Boolean(myVote);
+      no.classList.toggle('is-chosen', myVote === 'no');
+    }
+  }
+
+  function renderSkip() {
+    var data = state.snapshot || {};
+    var playback = data.current_playback || null;
+    var skip = currentSkipFor(playback);
+    var open = Boolean(skip && skip.open);
+    var members = Array.isArray(data.members) ? data.members : [];
+    var eligible = skip ? Number(skip.eligible_voters) || 0 : members.length;
+    var yes = skip ? Number(skip.yes_votes) || 0 : 0;
+    var no = skip ? Number(skip.no_votes) || 0 : 0;
+    var cast = skip ? Number(skip.votes_cast) || 0 : 0;
+    var pct = eligible > 0 ? Math.min(100, Math.round((yes / eligible) * 100)) : 0;
+    var outcome = skip && typeof skip.outcome === 'string' ? skip.outcome : '';
+    var myVote = currentLocalVote();
+    var closedMotion = Boolean(skip && !open);
+
+    var title;
+    var badge;
+    var badgeClass;
+    var outcomeText;
+    var meterClass = 'skip-meter-fill';
+    if (!playback) {
+      title = 'Nothing playing';
+      badge = 'No vote';
+      badgeClass = 'pill pill-muted';
+      outcomeText = 'Start a track to open a skip vote.';
+      meterClass += ' is-expired';
+    } else if (!skip) {
+      title = 'Skip this track?';
+      badge = 'No vote';
+      badgeClass = 'pill pill-muted';
+      outcomeText = 'No vote open. Press Skip to open a vote and vote Yes.';
+    } else if (open) {
+      title = 'Skip this track?';
+      badge = 'Vote open';
+      badgeClass = 'pill pill-violet';
+      outcomeText = 'Vote open: strict majority required (> 50% of eligible voters). No vote = Keep.';
+    } else if (outcome === 'passed') {
+      title = 'Skip this track?';
+      badge = 'Passed';
+      badgeClass = 'pill pill-passed';
+      outcomeText = 'Vote passed: skipping this track.';
+    } else if (outcome === 'rejected') {
+      title = 'Skip this track?';
+      badge = 'Rejected';
+      badgeClass = 'pill pill-rejected';
+      outcomeText = 'Vote rejected: the track stays.';
+      meterClass += ' is-rejected';
+    } else if (outcome === 'expired') {
+      title = 'Vote closed';
+      badge = 'Expired';
+      badgeClass = 'pill pill-muted';
+      outcomeText = 'Vote expired when the track changed.';
+      meterClass += ' is-expired';
+    } else {
+      title = 'Vote closed';
+      badge = 'Closed';
+      badgeClass = 'pill pill-muted';
+      outcomeText = 'Vote closed for this track. The host can still skip manually.';
+      meterClass += ' is-expired';
+    }
+
+    var countsText = yes + ' yes · ' + no + ' no · ' + cast + ' voted / ' + eligible + ' eligible';
+    var hint = '';
+    if (!playback) {
+      hint = '';
+    } else if (!state.isMember) {
+      hint = 'Only approved members can vote.';
+    } else if (open && myVote === 'yes') {
+      hint = 'You voted Skip — waiting for the other voters.';
+    } else if (open && myVote === 'no') {
+      hint = 'You voted Keep — waiting for the other voters.';
+    } else if (open) {
+      hint = 'One vote per person. Strict majority: more than 50% of eligible voters. No vote = Keep.';
+    } else if (closedMotion) {
+      hint = 'Vote closed for this track. The host can still skip manually.';
+    }
+
+    var cards = [
+      {
+        prefix: {
+          title: el.skipTitle,
+          badge: el.skipBadge,
+          meter: el.skipMeterFill,
+          counts: el.skipCounts,
+          outcome: el.skipOutcome,
+          hint: el.skipHint,
+          yes: el.voteYes,
+          no: el.voteNo,
+          row: el.voteRow
+        },
+        alwaysShow: true
+      },
+      {
+        prefix: {
+          title: el.sheetSkipTitle,
+          badge: el.sheetSkipBadge,
+          meter: el.sheetSkipMeterFill,
+          counts: el.sheetSkipCounts,
+          outcome: el.sheetSkipOutcome,
+          hint: el.sheetSkipHint,
+          yes: el.sheetSkipYes,
+          no: el.sheetSkipNo,
+          row: null
+        },
+        alwaysShow: true
+      }
+    ];
+    cards.forEach(function (card) {
+      var p = card.prefix;
+      if (p.title) p.title.textContent = title;
+      if (p.badge) {
+        p.badge.textContent = badge;
+        p.badge.className = badgeClass;
+      }
+      if (p.meter) {
+        p.meter.className = meterClass;
+        p.meter.style.width = pct + '%';
+      }
+      if (p.counts) p.counts.textContent = countsText;
+      if (p.outcome) p.outcome.textContent = outcomeText;
+      if (p.hint) {
+        setHidden(p.hint, !hint);
+        p.hint.textContent = hint;
+      }
+      setHidden(card.prefix.row, false);
+      applySkipControls(p, open, state.isMember, playback, myVote, closedMotion);
+    });
+
+    /* Persistent bottom bar skip button */
+    var barLabel = 'Skip';
+    var barDisabled = false;
+    var barClass = 'bar-skip';
+    if (myVote === 'yes') {
+      barLabel = 'Voted skip';
+      barDisabled = true;
+      barClass += ' is-yes';
+    } else if (myVote === 'no') {
+      barLabel = 'Voted keep';
+      barDisabled = true;
+      barClass += ' is-no';
+    } else if (!playback || !state.isMember) {
+      barLabel = 'Skip';
+      barDisabled = true;
+    } else if (state.skipBusy) {
+      barLabel = '…';
+      barDisabled = true;
+      barClass += ' is-busy';
+    } else if (closedMotion) {
+      barLabel = 'Vote closed';
+      barDisabled = true;
+    }
+    el.barSkip.textContent = barLabel;
+    el.barSkip.disabled = barDisabled;
+    el.barSkip.className = barClass;
   }
 
   function renderTurn(data, queue) {
@@ -1239,13 +2065,13 @@
       sub = myIndex + (myIndex === 1 ? ' track' : ' tracks') + ' ahead of you this round.';
     } else if (playback) {
       title = round != null ? 'Round ' + round + ' is rolling' : 'The party is rolling';
-      sub = "Queue a song and you'll get your turn in the mix.";
+      sub = "Queue a song and you'll get your turn in the line.";
     } else if (queue.length > 0) {
-      title = 'Cueing up the first track';
-      sub = "Queue a song now and you're right behind it.";
+      title = 'Setting up the first track';
+      sub = "Queue a track now and you'll be right up.";
     } else {
       title = 'Be the first to queue';
-      sub = 'Search for a song below — it starts playing automatically.';
+      sub = 'Search for a song in Search — it starts all by itself.';
     }
 
     el.turnTitle.textContent = title;
@@ -1260,107 +2086,21 @@
     }
   }
 
-  function renderSkip(data, isMember) {
-    var skip = data.skip;
-    if (!skip || typeof skip !== 'object') {
-      setHidden(el.skipCard, true);
-      return;
-    }
-    setHidden(el.skipCard, false);
-
-    var open = Boolean(skip.open);
-    var yes = Number(skip.yes_votes) || 0;
-    var no = Number(skip.no_votes) || 0;
-    var cast = Number(skip.votes_cast) || 0;
-    var eligible = Number(skip.eligible_voters) || 0;
-    var pct = eligible > 0 ? Math.min(100, Math.round((yes / eligible) * 100)) : 0;
-    var outcome = typeof skip.outcome === 'string' ? skip.outcome : '';
-
-    el.skipCounts.textContent = yes + ' yes · ' + no + ' no · ' + cast + ' of ' + eligible + ' voted';
-    el.skipMeterFill.style.width = pct + '%';
-
-    var title;
-    var badge;
-    var badgeClass;
-    var text;
-    var meterClass = 'skip-meter-fill';
-    if (open) {
-      title = 'Skip this track?';
-      badge = 'Open';
-      badgeClass = 'pill pill-violet';
-      text = 'Voting is open for the current track.';
-    } else if (outcome === 'passed') {
-      title = 'Skipping this track';
-      badge = 'Passed';
-      badgeClass = 'pill pill-passed';
-      text = 'The vote passed — the track is being skipped.';
-      meterClass += ' is-passed';
-    } else if (outcome === 'rejected') {
-      title = 'The track stays on';
-      badge = 'Rejected';
-      badgeClass = 'pill pill-rejected';
-      text = 'The vote was rejected — the track keeps playing.';
-      meterClass += ' is-rejected';
-    } else if (outcome === 'expired') {
-      title = 'Vote closed';
-      badge = 'Expired';
-      badgeClass = 'pill pill-muted';
-      text = 'The vote expired when the track changed.';
-      meterClass += ' is-expired';
-    } else {
-      title = 'Vote closed';
-      badge = 'Closed';
-      badgeClass = 'pill pill-muted';
-      text = 'Voting is closed for this track.';
-      meterClass += ' is-expired';
-    }
-
-    el.skipTitle.textContent = title;
-    el.skipBadge.textContent = badge;
-    el.skipBadge.className = badgeClass;
-    el.skipMeterFill.className = meterClass;
-    el.skipOutcome.textContent = text;
-
-    var myVote = null;
-    if (state.myVote && state.myVote.playbackId === skip.playback_id) {
-      myVote = state.myVote.choice;
-    }
-
-    var canVote = open && isMember && !myVote;
-    el.voteYes.disabled = !canVote;
-    el.voteNo.disabled = !canVote;
-    el.voteYes.classList.toggle('is-chosen', myVote === 'yes');
-    el.voteNo.classList.toggle('is-chosen', myVote === 'no');
-    setHidden(el.voteRow, !open);
-
-    var hint = '';
-    if (open) {
-      if (!state.myParticipantId) {
-        hint = 'Join the party to vote on skipping.';
-      } else if (!isMember) {
-        hint = 'You can vote once the host admits you.';
-      } else if (myVote) {
-        hint = 'You voted ' + (myVote === 'yes' ? 'Yes' : 'No') + ' — waiting on everyone else.';
-      } else {
-        hint = 'One vote each. The track is skipped if a majority agrees.';
-      }
-    }
-    setHidden(el.skipHint, !hint);
-    el.skipHint.textContent = hint;
-  }
-
   function renderQueue(queue) {
     clearChildren(el.queueList);
     var count = queue.length;
     el.queueCount.textContent = count + (count === 1 ? ' track' : ' tracks');
     setHidden(el.queueCount, count === 0);
+    el.navQueueBadge.textContent = count > 0 ? String(count) : '';
+    setHidden(el.navQueueBadge, count === 0);
     if (count === 0) {
       el.queueEmpty.hidden = false;
       return;
     }
     el.queueEmpty.hidden = true;
     queue.forEach(function (proposal, index) {
-      var isMine = Boolean(proposal && proposal.participant && proposal.participant === state.myParticipantId);
+      if (!proposal) return;
+      var isMine = Boolean(proposal.participant && proposal.participant === state.myParticipantId);
       var item = document.createElement('li');
       item.className = 'queue-item' + (isMine ? ' is-mine' : '');
 
@@ -1368,76 +2108,122 @@
       rank.className = 'rank' + (index === 0 ? ' rank-next' : '');
       rank.textContent = (index + 1 < 10 ? '0' : '') + (index + 1);
 
+      var provider = providerFor(proposal);
+      var sourceId = typeof proposal.source_id === 'string' ? proposal.source_id : '';
+      var thumb = document.createElement('span');
+      thumb.className = 'qthumb';
+      var fallback = document.createElement('span');
+      fallback.className = 'qthumb-fallback';
+      fallback.textContent = initialFor(proposal.title || '♪');
+      var img = document.createElement('img');
+      img.alt = '';
+      img.loading = 'lazy';
+      img.decoding = 'async';
+      img.hidden = true;
+      img.addEventListener('load', function () { img.hidden = false; fallback.hidden = true; });
+      img.addEventListener('error', function () { img.hidden = true; fallback.hidden = false; });
+      if (sourceId) {
+        img.src = '/api/thumbnail/' + encodeURIComponent(provider) + '/' + encodeURIComponent(sourceId);
+      }
+      thumb.appendChild(fallback);
+      thumb.appendChild(img);
+
       var main = document.createElement('div');
       main.className = 'item-main';
-      var title = document.createElement('div');
+      var titleRow = document.createElement('div');
+      titleRow.className = 'queue-title-row';
+      var title = document.createElement('span');
       title.className = 'queue-title';
-      title.textContent = proposal && proposal.title ? String(proposal.title) : 'Untitled';
+      title.textContent = proposal.title ? String(proposal.title) : 'Sans titre';
+      titleRow.appendChild(title);
+      if (index === 0) {
+        var next = document.createElement('span');
+        next.className = 'q-next';
+        next.textContent = 'up next';
+        titleRow.appendChild(next);
+      }
       var meta = document.createElement('div');
       meta.className = 'item-meta';
-      var owner = proposal && proposal.display_name ? String(proposal.display_name) : 'Guest';
-      if (isMine) {
-        owner += ' (you)';
-      }
-      if (index === 0) {
-        owner += ' · up next';
-      }
-      meta.textContent = owner;
-      main.appendChild(title);
+      var owner = proposal.display_name ? String(proposal.display_name) : 'Guest';
+      if (isMine) owner += ' (toi)';
+      var plays = typeof proposal.played_count === 'number' ? proposal.played_count : 0;
+      meta.textContent = 'Proposed by ' + owner + ' · played ' + plays + (plays === 1 ? ' times' : ' times');
+      main.appendChild(titleRow);
       main.appendChild(meta);
 
       item.appendChild(rank);
+      item.appendChild(thumb);
       item.appendChild(main);
       el.queueList.appendChild(item);
     });
   }
 
-  function renderMembers(members) {
+  function renderMembers() {
+    var data = state.snapshot || {};
+    var members = Array.isArray(data.members) ? data.members : [];
+    var presenceById = {};
+    (state.presence || []).forEach(function (entry) {
+      if (entry && typeof entry.participant === 'string') {
+        presenceById[entry.participant] = entry;
+      }
+    });
     clearChildren(el.membersList);
-    var count = members.length;
-    el.membersCount.textContent = count + ' here';
-    setHidden(el.membersCount, count === 0);
-    if (count === 0) {
+    var onlineCount = 0;
+    el.membersCount.textContent = members.length + (members.length === 1 ? ' membre' : ' membres');
+    setHidden(el.membersCount, members.length === 0);
+    if (members.length === 0) {
       el.membersEmpty.hidden = false;
+      el.roomOnlineCount.textContent = '0 online';
       return;
     }
     el.membersEmpty.hidden = true;
     members.forEach(function (member) {
-      if (!member) {
-        return;
-      }
+      if (!member) return;
       var name = member.display_name ? String(member.display_name) : 'Guest';
       var isMe = Boolean(state.myParticipantId && member.participant === state.myParticipantId);
-      var chip = document.createElement('li');
-      chip.className = 'member-chip' + (isMe ? ' is-me' : '');
+      var entry = presenceById[member.participant];
+      var online = entry ? Boolean(entry.online) : Boolean(member.is_host);
+      if (online) onlineCount += 1;
 
+      var row = document.createElement('li');
+      row.className = 'member-row' + (isMe ? ' is-me' : '') + (online ? ' is-online' : '');
+
+      var avatarWrap = document.createElement('span');
+      avatarWrap.className = 'member-avatar-wrap';
       var avatar = document.createElement('span');
       avatar.className = 'avatar';
       avatar.textContent = initialFor(name);
       avatar.style.backgroundImage = avatarGradient(name);
+      var dot = document.createElement('span');
+      dot.className = 'presence-dot';
+      dot.setAttribute('aria-label', online ? 'Online' : 'Offline');
+      dot.title = online ? 'Online' : 'Offline';
+      avatarWrap.appendChild(avatar);
+      avatarWrap.appendChild(dot);
 
       var label = document.createElement('span');
       label.className = 'member-name';
       label.textContent = name;
-
-      chip.appendChild(avatar);
-      chip.appendChild(label);
+      row.appendChild(avatarWrap);
+      row.appendChild(label);
       if (isMe) {
         var you = document.createElement('span');
         you.className = 'you';
-        you.textContent = 'you';
-        chip.appendChild(you);
+        you.textContent = 'toi';
+        row.appendChild(you);
       }
-      var queued = Number(member.pending_count) || 0;
-      if (queued > 0) {
-        var badge = document.createElement('span');
-        badge.className = 'member-count';
-        badge.textContent = String(queued);
-        chip.appendChild(badge);
+      if (member.is_host) {
+        var host = document.createElement('span');
+        host.className = 'host-badge';
+        host.textContent = 'Host';
+        row.appendChild(host);
       }
-      el.membersList.appendChild(chip);
+      el.membersList.appendChild(row);
     });
+    el.roomOnlineCount.textContent = onlineCount + ' online';
   }
+
+  /* ---------- Search ---------- */
 
   function setSearchStatus(message, isError) {
     el.searchStatus.textContent = message ? String(message) : '';
@@ -1547,6 +2333,50 @@
     }
   }
 
+  function applyProviderFilterToItem(item, provider) {
+    item.hidden = state.providerFilter !== 'all' && provider !== state.providerFilter;
+  }
+
+  function visibleSearchCount() {
+    var items = el.searchResults.querySelectorAll('.search-item');
+    var visible = 0;
+    for (var i = 0; i < items.length; i += 1) {
+      if (!items[i].hidden) visible += 1;
+    }
+    return visible;
+  }
+
+  function updateSearchSummary() {
+    if (!state.currentQuery || state.resultsCount === 0) return;
+    var visible = visibleSearchCount();
+    var hiddenCount = state.resultsCount - visible;
+    var message = visible + (visible === 1 ? ' result' : ' results');
+    if (hiddenCount > 0) {
+      message += ' · ' + hiddenCount + (hiddenCount === 1 ? ' hidden' : ' hidden');
+    }
+    if (state.nextCursor) {
+      message += ' · scroll for more';
+    }
+    setSearchStatus(message, false);
+  }
+
+  function setProviderFilter(filter) {
+    if (filter !== 'all' && filter !== 'youtube' && filter !== 'soundcloud') return;
+    state.providerFilter = filter;
+    var chips = el.providerChips.querySelectorAll('.chip');
+    for (var i = 0; i < chips.length; i += 1) {
+      var active = chips[i].dataset.provider === filter;
+      chips[i].classList.toggle('is-active', active);
+      chips[i].setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+    var items = el.searchResults.querySelectorAll('.search-item');
+    for (var j = 0; j < items.length; j += 1) {
+      applyProviderFilterToItem(items[j], items[j].dataset.provider || 'youtube');
+    }
+    updateSearchSummary();
+    updateSearchSentinel();
+  }
+
   function appendSearchResults(results) {
     var shown = 0;
     results.slice(0, 8).forEach(function (result) {
@@ -1558,13 +2388,12 @@
       if (!title || !sourceId) {
         return;
       }
-      var provider = typeof result.provider === 'string' && result.provider
-        ? result.provider.toLowerCase()
-        : (/^\d+$/.test(sourceId) ? 'soundcloud' : 'youtube');
+      var provider = providerFor(result);
       var providerLabel = provider === 'soundcloud' ? 'SoundCloud' : 'YouTube';
 
       var item = document.createElement('li');
       item.className = 'search-item';
+      item.dataset.provider = provider;
 
       var thumb = document.createElement('div');
       thumb.className = 'search-thumb';
@@ -1597,18 +2426,16 @@
       if (duration) {
         metaParts.push(duration);
       }
-      if (metaParts.length > 0) {
-        var metaNode = document.createElement('div');
-        metaNode.className = 'search-item-meta';
-        metaNode.textContent = metaParts.join(' · ');
-        main.appendChild(metaNode);
-      }
+      var metaNode = document.createElement('div');
+      metaNode.className = 'search-item-meta';
+      metaNode.textContent = metaParts.join(' · ');
+      main.appendChild(metaNode);
 
       var queueButton = document.createElement('button');
       queueButton.type = 'button';
       queueButton.className = 'queue-btn';
       queueButton.textContent = 'Queue';
-      queueButton.setAttribute('aria-label', 'Queue ' + title);
+      queueButton.setAttribute('aria-label', 'Add ' + title + ' to the queue');
       queueButton.addEventListener('click', function () {
         queueResult(title, sourceId, provider, queueButton);
       });
@@ -1616,6 +2443,7 @@
       item.appendChild(thumb);
       item.appendChild(main);
       item.appendChild(queueButton);
+      applyProviderFilterToItem(item, provider);
       el.searchResults.appendChild(item);
       shown += 1;
     });
@@ -1624,7 +2452,7 @@
 
   function updateSearchSentinel() {
     el.searchSentinel.hidden = !state.nextCursor || state.resultsCount === 0;
-    el.searchSentinel.textContent = state.searchMoreBusy ? 'Loading more…' : 'Scroll for more';
+    el.searchSentinel.textContent = state.searchMoreBusy ? 'Loading…' : 'Load more';
   }
 
   async function loadSearchPage(query, cursor, append) {
@@ -1659,10 +2487,10 @@
     var shown = appendSearchResults(results);
     state.resultsCount += shown;
     if (state.resultsCount > 0) {
-      setSearchStatus(state.resultsCount + (state.resultsCount === 1 ? ' result' : ' results') + (state.nextCursor ? ' · scroll for more' : ''), false);
+      updateSearchSummary();
     } else if (!append) {
       state.nextCursor = null;
-      setSearchStatus('No results for "' + query + '". Try another search.', false);
+      setSearchStatus('No results for \"' + query + '\". Try something else.', false);
     }
     updateSearchSentinel();
     return shown > 0;
@@ -1690,19 +2518,19 @@
       if (entries.some(function (entry) { return entry.isIntersecting; })) {
         void loadMoreResults();
       }
-    }, { rootMargin: '220px 0px' });
+    }, { root: null, rootMargin: '320px 0px' });
     state.searchObserver.observe(el.searchSentinel);
   }
 
   function queueResult(title, sourceId, provider, button) {
     if (!state.isMember) {
-      showError('You can queue tracks once the host admits you.');
+      showError("You can queue tracks once the host approves you.");
       return;
     }
     if (sendMessage({ type: 'submit_proposal', title: title, source_id: sourceId, provider: provider })) {
       button.disabled = true;
       button.classList.add('is-queued');
-      button.textContent = 'Queued';
+      button.textContent = 'Added';
       var resetButton = function () {
         button.disabled = false;
         button.classList.remove('is-queued');
@@ -1716,7 +2544,65 @@
     }
   }
 
+  async function runSearch(event) {
+    event.preventDefault();
+    if (state.searchBusy) {
+      return;
+    }
+    var query = el.searchQuery.value.trim();
+    if (!query) {
+      showError("Type what you want to hear first.");
+      return;
+    }
+    if (query.length > 200) {
+      showError('Search terms must be 200 characters or fewer.');
+      return;
+    }
+    state.searchBusy = true;
+    state.currentQuery = query;
+    state.searchMoreBusy = false;
+    clearSuggestions();
+    el.searchButton.disabled = true;
+    el.searchButton.classList.add('is-busy');
+    el.searchButton.textContent = 'Searching…';
+    setSearchStatus('Searching YouTube & SoundCloud…', false);
+    clearSearchResults();
+    try {
+      await loadSearchPage(query, null, false);
+    } catch (err) {
+      if (state.sessionReady) {
+        setSearchStatus('Network hiccup while searching. Check your connection and try again.', true);
+      }
+    } finally {
+      state.searchBusy = false;
+      el.searchButton.disabled = false;
+      el.searchButton.classList.remove('is-busy');
+      el.searchButton.textContent = 'Search';
+    }
+  }
+
   /* ---------- Snapshot handling ---------- */
+
+  function clearSkipBusy() {
+    state.skipBusy = false;
+    state.pendingSkipPlaybackId = null;
+    if (state.skipBusyTimer) {
+      clearTimeout(state.skipBusyTimer);
+      state.skipBusyTimer = null;
+    }
+  }
+
+  function startSkipBusyTimer() {
+    if (state.skipBusyTimer) clearTimeout(state.skipBusyTimer);
+    state.skipBusyTimer = setTimeout(function () {
+      state.skipBusyTimer = null;
+      if (state.pendingSkipPlaybackId) {
+        clearSkipBusy();
+        renderSkip();
+        showError("No response for the skip vote. Try again in a moment.");
+      }
+    }, SKIP_TIMEOUT_MS);
+  }
 
   function applySnapshot(data) {
     if (!data || typeof data !== 'object') {
@@ -1758,8 +2644,9 @@
         var wasInSession = state.sessionReady;
         storeParticipant(null);
         state.myVote = null;
+        clearSkipBusy();
         if (wasInSession) {
-          showBanner('You are no longer on the guest list. Ask to join again below.', 'info');
+          showBanner("You are no longer on the guest list. Ask to join again below.", 'info');
         }
       }
     }
@@ -1773,13 +2660,34 @@
     state.isMember = isMember;
     state.isPending = isPending;
 
-    if (!data.skip || !data.skip.open) {
+    var currentPlayback = data.current_playback && typeof data.current_playback === 'object'
+      ? data.current_playback
+      : null;
+    var skip = currentPlayback && data.skip && data.skip.playback_id === currentPlayback.playback_id
+      ? data.skip
+      : null;
+
+    if (state.pendingSkipPlaybackId) {
+      var samePlayback = Boolean(currentPlayback && currentPlayback.playback_id === state.pendingSkipPlaybackId);
+      if (!samePlayback) {
+        clearSkipBusy();
+      } else if (skip) {
+        if (skip.open) {
+          state.myVote = { playbackId: skip.playback_id, choice: 'yes' };
+        } else {
+          state.myVote = null;
+        }
+        clearSkipBusy();
+      }
+    }
+    if (state.myVote && (!skip || !skip.open || state.myVote.playbackId !== skip.playback_id)) {
       state.myVote = null;
     }
 
     var partyName = typeof data.party_name === 'string' && data.party_name ? data.party_name : 'Party';
     el.partyName.textContent = partyName;
     document.title = partyName + ' · Party Player';
+    updateRoomConnection();
 
     if (isPending) {
       var pendingName = displayNameFor(pending, state.myParticipantId);
@@ -1790,12 +2698,15 @@
     updateJoinForm();
     renderNowPlaying(data);
     renderTurn(data, queue);
-    renderSkip(data, isMember);
+    renderSkip();
     renderQueue(queue);
-    renderMembers(members);
+    renderMembers();
 
     if (state.sessionReady) {
       refreshView();
+      if (state.view === 'home') {
+        fetchPresence();
+      }
     }
   }
 
@@ -1808,7 +2719,7 @@
     return '';
   }
 
-  /* ---------- Session, polling and WebSocket ---------- */
+  /* ---------- Presence & playback polling ---------- */
 
   async function fetchState() {
     try {
@@ -1831,14 +2742,118 @@
     }
   }
 
+  async function fetchMe() {
+    try {
+      var response = await fetch('/api/me', {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { 'Accept': 'application/json' },
+        cache: 'no-store'
+      });
+      if (response.status === 401) {
+        return { status: 'unauthorized', participant: null };
+      }
+      if (!response.ok) {
+        return { status: 'error', participant: null };
+      }
+      var data = await response.json().catch(function () { return null; });
+      var participant = data && typeof data.participant === 'string' && data.participant
+        ? data.participant
+        : null;
+      return { status: 'ok', participant: participant };
+    } catch (err) {
+      return { status: 'error', participant: null };
+    }
+  }
+
+  async function restoreSessionIdentity(snapshot, token) {
+    if (token) {
+      // The server session cookie is valid and already mapped to this guest; drop the invite
+      // fragment so refreshes keep reusing the session without another token exchange.
+      clearUrlFragment();
+    }
+    var me = await fetchMe();
+    var participant = me.status === 'ok' ? me.participant : loadStoredParticipant();
+    storeParticipant(participant);
+    applySnapshot(snapshot);
+    beginSession();
+  }
+
+  async function fetchPlayback() {
+    if (!state.sessionReady) return;
+    try {
+      var response = await fetch('/api/playback', {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { 'Accept': 'application/json' },
+        cache: 'no-store'
+      });
+      if (!state.sessionReady) return;
+      if (response.status === 401) {
+        stopSession('Your session has ended. Scan the QR code again to rejoin.');
+        return;
+      }
+      if (!response.ok) return;
+      var data = await response.json();
+      if (state.sessionReady) applyPlayback(data);
+    } catch (err) {
+      /* Transient network errors are ignored; the next poll retries. */
+    }
+  }
+
+  async function fetchPresence() {
+    if (!state.sessionReady || state.presenceFetching) return;
+    state.presenceFetching = true;
+    try {
+      var response = await fetch('/api/presence', {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { 'Accept': 'application/json' },
+        cache: 'no-store'
+      });
+      if (!state.sessionReady) return;
+      if (response.status === 401) {
+        stopSession('Your session has ended. Scan the QR code again to rejoin.');
+        return;
+      }
+      if (!response.ok) return;
+      var data = await response.json();
+      state.presence = Array.isArray(data) ? data.filter(function (entry) {
+        return entry && typeof entry === 'object' && typeof entry.participant === 'string';
+      }) : [];
+      state.presenceLoaded = true;
+      renderMembers();
+    } catch (err) {
+      /* Ignore transient presence failures. */
+    } finally {
+      state.presenceFetching = false;
+    }
+  }
+
   function stopSession(message) {
     state.sessionReady = false;
     state.isMember = false;
     state.isPending = false;
     clearJoinWait();
+    clearSkipBusy();
+    state.myVote = null;
+    state.presence = [];
+    state.presenceLoaded = false;
     if (state.pollTimer) {
       clearInterval(state.pollTimer);
       state.pollTimer = null;
+    }
+    if (state.playbackTimer) {
+      clearInterval(state.playbackTimer);
+      state.playbackTimer = null;
+    }
+    if (state.presenceTimer) {
+      clearInterval(state.presenceTimer);
+      state.presenceTimer = null;
+    }
+    if (state.tickTimer) {
+      clearInterval(state.tickTimer);
+      state.tickTimer = null;
     }
     if (state.reconnectTimer) {
       clearTimeout(state.reconnectTimer);
@@ -1882,7 +2897,27 @@
     if (state.pollTimer) {
       clearInterval(state.pollTimer);
     }
-    state.pollTimer = setInterval(pollState, POLL_MS);
+    if (state.playbackTimer) {
+      clearInterval(state.playbackTimer);
+    }
+    if (state.presenceTimer) {
+      clearInterval(state.presenceTimer);
+    }
+    if (state.tickTimer) {
+      clearInterval(state.tickTimer);
+    }
+    state.pollTimer = setInterval(pollState, STATE_POLL_MS);
+    state.playbackTimer = setInterval(function () {
+      if (state.sessionReady && state.view === 'home' && !document.hidden) {
+        fetchPlayback();
+      }
+    }, PLAYBACK_POLL_MS);
+    state.presenceTimer = setInterval(function () {
+      if (state.sessionReady && state.view === 'home' && !document.hidden) {
+        fetchPresence();
+      }
+    }, PRESENCE_POLL_MS);
+    state.tickTimer = setInterval(tickPlayback, 250);
   }
 
   function scheduleReconnect() {
@@ -1901,22 +2936,40 @@
     var text = String(message || '').trim();
     var lower = text.toLowerCase();
     if (!text) {
-      return 'Something went wrong. Please try again.';
+      return 'Something went wrong. Try again.';
+    }
+    if (lower.indexOf('grace period') >= 0) {
+      return text;
+    }
+    if (lower.indexOf('skip vote is already closed') >= 0 || lower.indexOf('skip motion is closed') >= 0) {
+      return text;
+    }
+    if (lower.indexOf('already voted') >= 0) {
+      return 'You already voted on this skip vote.';
     }
     if (lower.indexOf('already joined') >= 0) {
-      return "You're already in the party.";
+      return 'You're already in the party.';
     }
     if (lower.indexOf('not joined') >= 0) {
-      return 'Join the party first, then try again.';
+      return "Join the party first, then try again.";
     }
-    if (lower.indexOf('closed') >= 0) {
-      return 'The guest list is closed right now. Ask the host to open it.';
+    if (lower.indexOf('pending approval') >= 0) {
+      return "Your join request is still waiting for the host's approval.";
+    }
+    if (lower.indexOf('not an approved member') >= 0) {
+      return "You need the host's approval to do that.";
+    }
+    if (lower.indexOf('no track is currently playing') >= 0) {
+      return "Nothing is playing right now.";
+    }
+    if (lower.indexOf('guest list') >= 0 && lower.indexOf('closed') >= 0) {
+      return "The guest list is closed right now. Ask the host to open it.";
     }
     if (lower.indexOf('title is required') >= 0) {
-      return 'Pick a song first.';
+      return "Pick a song first.";
     }
     if (lower.indexOf('characters') >= 0 || lower.indexOf('too long') >= 0) {
-      return 'That one is a little too long. Try something shorter.';
+      return "That one is a little too long. Try something shorter.";
     }
     return text;
   }
@@ -1925,12 +2978,11 @@
     clearJoinWait();
     updateJoinForm();
     resetQueuedButtons();
+    clearSkipBusy();
     if (state.myVote) {
       state.myVote = null;
-      if (state.snapshot) {
-        applySnapshot(state.snapshot);
-      }
     }
+    renderSkip();
     showError(friendlyServerError(message));
   }
 
@@ -1976,6 +3028,11 @@
         applySnapshot(message.data);
       } else if (message.type === 'error') {
         handleServerError(typeof message.message === 'string' ? message.message : '');
+      } else if (message.type === 'ping') {
+        var pingText = typeof message.message === 'string' && message.message.trim()
+          ? message.message
+          : "👋 The host pinged you";
+        showBanner(pingText, 'info');
       }
     };
     socket.onclose = function () {
@@ -1998,7 +3055,7 @@
 
   function sendMessage(payload) {
     if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
-      showError('Not connected to the party yet. Hang on a moment and try again.');
+      showError("Not connected to the party yet. Wait a moment and try again.");
       return false;
     }
     try {
@@ -2020,12 +3077,18 @@
     refreshView();
     startPolling();
     connectWebSocket();
+    if (state.view === 'home') {
+      fetchPlayback();
+      fetchPresence();
+    }
   }
 
   async function exchangeToken(token) {
-    setSetup('Checking your invite…', 'One moment while we connect you to the party.', false);
+    setSetup('Checking your invite…', "One moment while we connect you to the party.", false);
     setView('setup');
     setConnection(false, 'Connecting…');
+    state.inviteToken = token;
+    updateScreenLinks();
     try {
       var response = await fetch('/api/session', {
         method: 'POST',
@@ -2044,9 +3107,10 @@
         return;
       }
       clearUrlFragment();
-      // A freshly exchanged invite starts a new session; forget any participant id from a
-      // previous session in this tab.
-      storeParticipant(null);
+      // A freshly exchanged invite starts a new session; recover the authoritative participant
+      // from the server (normally null until the guest submits the join form).
+      var me = await fetchMe();
+      storeParticipant(me.status === 'ok' ? me.participant : null);
       var initial = await fetchState();
       if (initial.status === 'ok') {
         applySnapshot(initial.data);
@@ -2061,24 +3125,31 @@
   async function start() {
     setConnection(false, 'Connecting…');
     setView('setup');
+    state.inviteHash = location.hash || '';
     var token = readTokenFromHash();
+    state.inviteToken = token || null;
+    updateScreenLinks();
+
+    // Always check an existing session cookie first, even when the URL still carries an invite
+    // token. Re-exchanging a token in the same browser must not replace a live session (which
+    // would lose the participant mapping and make Queue/Skip fail with "not joined").
+    var existing = await fetchState();
+    if (existing.status === 'ok') {
+      await restoreSessionIdentity(existing.data, token);
+      return;
+    }
+    if (existing.status === 'error') {
+      setConnection(false, 'Offline');
+      setSetup("Can't reach the party", 'Check your Wi-Fi connection and reload this page.', true);
+      return;
+    }
+    // No valid session cookie: exchange the invite token from the fragment if there is one.
     if (token) {
       await exchangeToken(token);
       return;
     }
-    // No token in the URL: resume an existing session cookie (for example after a page reload).
-    var result = await fetchState();
-    if (result.status === 'ok') {
-      storeParticipant(loadStoredParticipant());
-      applySnapshot(result.data);
-      beginSession();
-    } else if (result.status === 'unauthorized') {
-      setConnection(false, 'Offline');
-      setSetup('Invite needed', 'This page needs an invite link. Scan the QR code shown by the host.', true);
-    } else {
-      setConnection(false, 'Offline');
-      setSetup("Can't reach the party", 'Check your Wi-Fi connection and reload this page.', true);
-    }
+    setConnection(false, 'Offline');
+    setSetup('Invite needed', "This page needs an invite link. Scan the QR code shown by the host.", true);
   }
 
   function readTokenFromHash() {
@@ -2102,42 +3173,82 @@
     }
   }
 
-  /* ---------- Search ---------- */
+  /* ---------- Skip voting actions ---------- */
 
-  async function runSearch(event) {
-    event.preventDefault();
-    if (state.searchBusy) {
+  function requestSkip() {
+    if (!state.isMember) {
+      showError("You can vote once the host approves you.");
       return;
     }
-    var query = el.searchQuery.value.trim();
-    if (!query) {
-      showError('Type what you want to hear first.');
+    var playback = state.snapshot && state.snapshot.current_playback;
+    if (!playback) {
+      showError("Nothing is playing right now.");
       return;
     }
-    if (query.length > 200) {
-      showError('Search terms must be 200 characters or fewer.');
+    if (state.skipBusy || state.pendingSkipPlaybackId) return;
+    var myVote = currentLocalVote();
+    if (myVote === 'yes') return;
+    if (myVote === 'no') {
+      showError('You already voted Keep on this track.');
       return;
     }
-    state.searchBusy = true;
-    state.currentQuery = query;
-    state.searchMoreBusy = false;
-    clearSuggestions();
-    el.searchButton.disabled = true;
-    el.searchButton.classList.add('is-busy');
-    el.searchButton.textContent = 'Searching…';
-    setSearchStatus('Searching YouTube & SoundCloud…', false);
-    clearSearchResults();
+    var skip = currentSkipFor(playback);
+    if (skip && !skip.open) {
+      showError('The vote is already closed for this track.');
+      return;
+    }
+    if (!sendMessage({ type: 'request_skip' })) return;
+    state.skipBusy = true;
+    state.pendingSkipPlaybackId = playback.playback_id;
+    startSkipBusyTimer();
+    renderSkip();
+  }
+
+  function castVote(choice) {
+    var playback = state.snapshot && state.snapshot.current_playback;
+    var skip = currentSkipFor(playback);
+    if (!playback || !skip || !skip.open) return;
+    if (!state.isMember) {
+      showError('Only approved members can vote.');
+      return;
+    }
+    if (state.skipBusy || state.pendingSkipPlaybackId || currentLocalVote()) return;
+    if (!sendMessage({ type: 'vote', choice: choice })) return;
+    state.myVote = { playbackId: skip.playback_id, choice: choice };
+    renderSkip();
+  }
+
+  /* ---------- Player sheet ---------- */
+
+  function openSheet() {
+    if (state.view !== 'home') return;
+    state.sheetOpen = true;
+    el.playerSheet.hidden = false;
+    document.body.classList.add('sheet-open');
+    renderSkip();
+    renderProgress();
     try {
-      await loadSearchPage(query, null, false);
+      el.sheetClose.focus();
     } catch (err) {
-      if (state.sessionReady) {
-        setSearchStatus('Network hiccup while searching. Check your connection and try again.', true);
+      /* Focus is best-effort. */
+    }
+  }
+
+  function closeSheet(restoreFocus) {
+    if (!state.sheetOpen) {
+      el.playerSheet.hidden = true;
+      document.body.classList.remove('sheet-open');
+      return;
+    }
+    state.sheetOpen = false;
+    el.playerSheet.hidden = true;
+    document.body.classList.remove('sheet-open');
+    if (restoreFocus !== false) {
+      try {
+        el.playerOpen.focus();
+      } catch (err) {
+        /* Focus is best-effort. */
       }
-    } finally {
-      state.searchBusy = false;
-      el.searchButton.disabled = false;
-      el.searchButton.classList.remove('is-busy');
-      el.searchButton.textContent = 'Search';
     }
   }
 
@@ -2149,12 +3260,12 @@
       return;
     }
     if (state.joinClosed) {
-      showError('The guest list is closed right now. Ask the host to open it.');
+      showError("The guest list is closed right now. Ask the host to open it.");
       return;
     }
     var name = el.displayName.value.trim();
     if (!name) {
-      showError('Enter a name first so everyone knows who queued what.');
+      showError("Enter a name first so everyone knows who queued what.");
       el.displayName.focus();
       return;
     }
@@ -2176,6 +3287,10 @@
       }
     }, 8000);
   });
+
+  el.tabBtnSearch.addEventListener('click', function () { switchTab('search'); });
+  el.tabBtnFile.addEventListener('click', function () { switchTab('file'); });
+  el.tabBtnRoom.addEventListener('click', function () { switchTab('room'); });
 
   el.searchForm.addEventListener('submit', runSearch);
   el.searchQuery.addEventListener('input', function () {
@@ -2201,32 +3316,54 @@
   el.searchQuery.addEventListener('blur', function () {
     setTimeout(clearSuggestions, 120);
   });
+  el.providerChips.addEventListener('click', function (event) {
+    var target = event.target && event.target.closest ? event.target.closest('.chip') : null;
+    if (!target) return;
+    setProviderFilter(target.dataset.provider || 'all');
+  });
   el.searchSentinel.addEventListener('click', function () {
     void loadMoreResults();
   });
   initSearchObserver();
 
-  function castVote(choice) {
-    if (!state.snapshot || !state.snapshot.skip || !state.snapshot.skip.open) {
+  el.playerOpen.addEventListener('click', function () {
+    openSheet();
+  });
+  el.playerBar.addEventListener('click', function (event) {
+    var target = event.target;
+    if (target && target.closest && (target.closest('#bar-skip') || target.closest('#player-open'))) {
       return;
     }
-    if (!state.myParticipantId) {
-      showError('Join the party before voting.');
-      return;
-    }
-    if (sendMessage({ type: 'vote', choice: choice })) {
-      state.myVote = { playbackId: state.snapshot.skip.playback_id, choice: choice };
-      applySnapshot(state.snapshot);
-    }
-  }
-
-  el.voteYes.addEventListener('click', function () { castVote('yes'); });
+    openSheet();
+  });
+  el.barSkip.addEventListener('click', function (event) {
+    event.stopPropagation();
+    requestSkip();
+  });
+  el.voteYes.addEventListener('click', function () { requestSkip(); });
   el.voteNo.addEventListener('click', function () { castVote('no'); });
+  el.sheetSkipYes.addEventListener('click', function () { requestSkip(); });
+  el.sheetSkipNo.addEventListener('click', function () { castVote('no'); });
+  el.sheetClose.addEventListener('click', function () { closeSheet(true); });
+  el.sheetBackdrop.addEventListener('click', function () { closeSheet(true); });
+  document.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape' && state.sheetOpen) {
+      closeSheet(true);
+    }
+  });
 
   document.addEventListener('visibilitychange', function () {
     if (!document.hidden && state.sessionReady) {
       pollState();
+      if (state.view === 'home') {
+        fetchPlayback();
+        fetchPresence();
+      }
     }
+  });
+
+  window.addEventListener('resize', function () {
+    renderProgress();
   });
 
   start();

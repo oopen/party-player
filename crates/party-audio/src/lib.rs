@@ -30,5 +30,6 @@ pub use party_core::{TransitionDecision, TransitionEffect, TransitionStyle};
 pub use playback::{
     AudioError, AudioPlayer, PlaybackStatus, ReadSeek, StreamReader, StreamingInput,
     TransitionPhase, TransitionStatus, compute_waveform, compute_waveform_from_source,
+    compute_waveform_from_source_with_duration, compute_waveform_with_duration,
     probe_audio_duration,
 };

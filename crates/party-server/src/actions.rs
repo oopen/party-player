@@ -7,8 +7,8 @@
 
 use std::sync::MutexGuard;
 
-use party_core::SkipVoteChoice;
-use party_node::{MAX_PROPOSAL_TITLE_CHARS, PartyService, PartySnapshot};
+use party_core::{SkipVoteChoice, VoteError};
+use party_node::{MAX_PROPOSAL_TITLE_CHARS, PartyService, PartySnapshot, ServiceError};
 use serde::{Deserialize, Serialize};
 
 use crate::session::SessionId;
@@ -32,8 +32,16 @@ pub(crate) enum ActionOutcome {
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum ServerMessage {
-    Snapshot { data: Box<PartySnapshot> },
-    Error { message: String },
+    Snapshot {
+        data: Box<PartySnapshot>,
+    },
+    Error {
+        message: String,
+    },
+    Ping {
+        from: Option<String>,
+        message: String,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -87,6 +95,7 @@ pub(crate) fn handle_guest_message(
         "join" => handle_join(state, session_id, text),
         "submit_proposal" => handle_submit_proposal(state, session_id, text),
         "vote" => handle_vote(state, session_id, text),
+        "request_skip" => handle_request_skip(state, session_id),
         "refresh" => match state.snapshot() {
             Ok(snapshot) => ActionOutcome::Direct(Box::new(snapshot)),
             Err(message) => ActionOutcome::Error(message.to_owned()),
@@ -194,6 +203,15 @@ fn handle_submit_proposal(state: &AppState, session_id: &SessionId, text: &str) 
     }
 }
 
+fn vote_error(err: ServiceError) -> ActionOutcome {
+    match err {
+        ServiceError::Vote(VoteError::AlreadyVoted(_)) => {
+            ActionOutcome::Error("you already voted on this skip vote".to_owned())
+        }
+        other => ActionOutcome::Error(other.to_string()),
+    }
+}
+
 fn handle_vote(state: &AppState, session_id: &SessionId, text: &str) -> ActionOutcome {
     let Some(participant) = state.sessions.participant(&session_id.0) else {
         return ActionOutcome::Error("not joined".to_owned());
@@ -217,6 +235,73 @@ fn handle_vote(state: &AppState, session_id: &SessionId, text: &str) -> ActionOu
             drop(party);
             ActionOutcome::Broadcast(Box::new(snapshot))
         }
-        Err(err) => ActionOutcome::Error(err.to_string()),
+        Err(err) => vote_error(err),
+    }
+}
+
+fn handle_request_skip(state: &AppState, session_id: &SessionId) -> ActionOutcome {
+    let Some(participant) = state.sessions.participant(&session_id.0) else {
+        return ActionOutcome::Error("not joined".to_owned());
+    };
+    let elapsed = match state.playback.lock() {
+        Ok(playback) => playback.position_secs.unwrap_or(0.0),
+        Err(_) => return ActionOutcome::Error("playback is unavailable".to_owned()),
+    };
+    let mut party = match lock_party(state) {
+        Ok(party) => party,
+        Err(outcome) => return outcome,
+    };
+    let snapshot = party.snapshot();
+    if !snapshot
+        .members
+        .iter()
+        .any(|member| member.participant == participant)
+    {
+        let pending = snapshot
+            .pending_joins
+            .iter()
+            .any(|request| request.participant == participant);
+        let message = if pending {
+            "join request is still pending approval (not an approved member yet)".to_owned()
+        } else {
+            format!("participant is not an approved member: {participant}")
+        };
+        return ActionOutcome::Error(message);
+    }
+    let Some(playback) = snapshot.current_playback.as_ref() else {
+        return ActionOutcome::Error("no track is currently playing".to_owned());
+    };
+    let current_playback_id = &playback.playback_id;
+    if let Some(skip) = snapshot
+        .skip
+        .as_ref()
+        .filter(|skip| &skip.playback_id == current_playback_id)
+    {
+        if !skip.open {
+            return ActionOutcome::Error(format!(
+                "skip vote is already closed for this track ({:?}); the host can override",
+                skip.outcome
+            ));
+        }
+        return match party.cast_vote(&participant, SkipVoteChoice::Yes) {
+            Ok(_) => {
+                let snapshot = party.snapshot();
+                drop(party);
+                ActionOutcome::Broadcast(Box::new(snapshot))
+            }
+            Err(err) => vote_error(err),
+        };
+    }
+    if let Err(err) = party.open_skip_motion(elapsed) {
+        // Grace-period and party-rule errors are surfaced verbatim for the guest UI.
+        return ActionOutcome::Error(err.to_string());
+    }
+    match party.cast_vote(&participant, SkipVoteChoice::Yes) {
+        Ok(_) => {
+            let snapshot = party.snapshot();
+            drop(party);
+            ActionOutcome::Broadcast(Box::new(snapshot))
+        }
+        Err(err) => vote_error(err),
     }
 }
