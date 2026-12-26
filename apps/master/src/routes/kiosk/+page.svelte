@@ -350,6 +350,15 @@
 							>
 								Round {current.round}
 							</span>
+							<span
+								class="inline-flex h-9 items-center rounded-full border border-white/[0.08] bg-white/[0.04] px-3.5 text-sm font-semibold text-white/60"
+							>
+								{current.provider === 'soundcloud'
+									? 'SoundCloud'
+									: current.provider === 'youtube'
+										? 'YouTube'
+										: current.provider}
+							</span>
 						{/if}
 					</div>
 

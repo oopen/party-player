@@ -820,10 +820,10 @@
       <p id="skip-hint" class="hint" hidden></p>
     </section>
 
-    <section id="search-card" class="card" aria-label="Search YouTube">
+    <section id="search-card" class="card" aria-label="Search YouTube and SoundCloud">
       <p class="eyebrow">Add a track</p>
-      <h2 class="card-title">Search YouTube</h2>
-      <p class="muted">Find a song and drop it straight into the party queue.</p>
+      <h2 class="card-title">Search music</h2>
+      <p class="muted">Find a song on YouTube or SoundCloud and drop it straight into the party queue.</p>
       <form id="search-form" class="search-form" autocomplete="off" novalidate>
         <label for="search-query" class="brand-label" hidden>Song, artist or video</label>
         <div class="search-field">
@@ -1420,6 +1420,10 @@
       if (!title || !sourceId) {
         return;
       }
+      var provider = typeof result.provider === 'string' && result.provider
+        ? result.provider.toLowerCase()
+        : (/^\d+$/.test(sourceId) ? 'soundcloud' : 'youtube');
+      var providerLabel = provider === 'soundcloud' ? 'SoundCloud' : 'YouTube';
 
       var item = document.createElement('li');
       item.className = 'search-item';
@@ -1435,7 +1439,7 @@
       titleNode.textContent = title;
       main.appendChild(titleNode);
 
-      var metaParts = [];
+      var metaParts = [providerLabel];
       if (typeof result.author === 'string' && result.author) {
         metaParts.push(result.author);
       }
@@ -1456,7 +1460,7 @@
       queueButton.textContent = 'Queue';
       queueButton.setAttribute('aria-label', 'Queue ' + title);
       queueButton.addEventListener('click', function () {
-        queueResult(title, sourceId, queueButton);
+        queueResult(title, sourceId, provider, queueButton);
       });
 
       item.appendChild(rank);
@@ -1468,12 +1472,12 @@
     return shown;
   }
 
-  function queueResult(title, sourceId, button) {
+  function queueResult(title, sourceId, provider, button) {
     if (!state.isMember) {
       showError('You can queue tracks once the host admits you.');
       return;
     }
-    if (sendMessage({ type: 'submit_proposal', title: title, source_id: sourceId })) {
+    if (sendMessage({ type: 'submit_proposal', title: title, source_id: sourceId, provider: provider })) {
       button.disabled = true;
       button.classList.add('is-queued');
       button.textContent = 'Queued';
@@ -1894,7 +1898,7 @@
     el.searchButton.disabled = true;
     el.searchButton.classList.add('is-busy');
     el.searchButton.textContent = 'Searching…';
-    setSearchStatus('Searching YouTube…', false);
+    setSearchStatus('Searching YouTube & SoundCloud…', false);
     clearSearchResults();
     try {
       var response = await fetch('/api/search', {

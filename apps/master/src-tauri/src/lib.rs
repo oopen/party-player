@@ -549,9 +549,9 @@ fn resolve_audio_path(
     state: &AppState,
     provider: &str,
     source_id: &str,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, Option<f64>), String> {
     match provider {
-        "youtube" => download_youtube_audio(state, source_id),
+        "youtube" => download_youtube_audio(state, source_id).map(|path| (path, None)),
         "soundcloud" => {
             let cache_dir = state
                 .cache_dir
@@ -562,7 +562,7 @@ fn resolve_audio_path(
             let download = provider
                 .download_audio(source_id, &cache_dir, MAX_AUDIO_BYTES)
                 .map_err(|error| format!("audio download failed: {error}"))?;
-            Ok(download.path)
+            Ok((download.path, download.duration_secs))
         }
         other => Err(format!(
             "provider '{other}' has no playable audio source yet"
@@ -583,7 +583,7 @@ async fn fetch_and_play(state: &AppState, playback: &PlaybackView) -> Result<Pla
     let provider_name = playback.provider.clone();
     let source_id = playback.source_id.clone();
     let download_state = state.clone();
-    let path = tauri::async_runtime::spawn_blocking(move || {
+    let (path, duration_hint) = tauri::async_runtime::spawn_blocking(move || {
         resolve_audio_path(&download_state, &provider_name, &source_id)
     })
     .await
@@ -596,7 +596,7 @@ async fn fetch_and_play(state: &AppState, playback: &PlaybackView) -> Result<Pla
     let audio = state.audio.clone();
     let play_path = path.clone();
     let play_result = tauri::async_runtime::spawn_blocking(move || {
-        audio.play_file_with_fades(&play_path, 1.5, 2.0)
+        audio.play_file_with_fades_and_duration(&play_path, 1.5, 2.0, duration_hint)
     })
     .await
     .map_err(|error| format!("playback task failed: {error}"))?;

@@ -61,6 +61,8 @@ fn live_soundcloud_noauth_searches_and_downloads_a_track() {
                             .expect("cached download");
                         assert!(cached.cached);
                         assert_eq!(cached.summary, download.summary);
+                        assert_eq!(cached.duration_secs, download.duration_secs);
+                        assert!(download.duration_secs.is_some());
                         downloaded = Some(download);
                         break;
                     }

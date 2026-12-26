@@ -62,7 +62,7 @@ pub struct SoundCloudAnonStream {
 }
 
 /// Result of a completed (or reused) SoundCloud audio download.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SoundCloudAnonDownload {
     /// Local file path (`.m4a` for AAC/fMP4 or `.mp3` for MP3).
     pub path: PathBuf,
@@ -72,6 +72,8 @@ pub struct SoundCloudAnonDownload {
     pub summary: DownloadSummary,
     /// Whether an already cached file was reused without network access.
     pub cached: bool,
+    /// Track duration in seconds when known (from SoundCloud metadata or cache sidecar).
+    pub duration_secs: Option<f64>,
 }
 
 /// Parsed HLS media playlist with absolute HTTPS URLs.
@@ -224,11 +226,16 @@ impl SoundCloudAnonProvider {
             let _ = fs::remove_file(&temp_path);
             return Err(io_error(error));
         }
+        let duration_secs = stream.duration_secs.map(|seconds| seconds as f64);
+        if let Some(seconds) = duration_secs {
+            let _ = fs::write(duration_sidecar(cache_dir, track_id), seconds.to_string());
+        }
         Ok(SoundCloudAnonDownload {
             path: dest,
             mime_type: stream.mime_type,
             summary,
             cached: false,
+            duration_secs,
         })
     }
 
@@ -590,11 +597,19 @@ fn audio_extension_for_stream(stream: &SoundCloudAnonStream) -> &'static str {
     }
 }
 
+fn duration_sidecar(cache_dir: &Path, track_id: u64) -> PathBuf {
+    cache_dir.join(format!("soundcloud-{track_id}.duration"))
+}
+
 fn cached_file(
     cache_dir: &Path,
     track_id: u64,
     max_bytes: u64,
 ) -> Result<Option<SoundCloudAnonDownload>, MediaError> {
+    let duration_secs = fs::read_to_string(duration_sidecar(cache_dir, track_id))
+        .ok()
+        .and_then(|text| text.trim().parse::<f64>().ok())
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0);
     for (extension, mime_type) in [("m4a", "audio/mp4"), ("mp3", "audio/mpeg")] {
         let path = cache_dir.join(format!("soundcloud-{track_id}.{extension}"));
         let Ok(metadata) = fs::metadata(&path) else {
@@ -609,6 +624,7 @@ fn cached_file(
             mime_type: mime_type.to_owned(),
             summary,
             cached: true,
+            duration_secs,
         }));
     }
     Ok(None)
@@ -1123,6 +1139,34 @@ mod tests {
         let error = copy_bounded(&mut body, &mut file, &mut hasher, &mut total, 4).unwrap_err();
         assert!(matches!(error, MediaError::Upstream(_)));
         assert!(total > 4);
+    }
+
+    #[test]
+    fn cached_file_reads_duration_sidecar_and_ignores_invalid_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(cached_file(dir.path(), 42, 1_000).unwrap().is_none());
+
+        let audio_path = dir.path().join("soundcloud-42.m4a");
+        fs::write(&audio_path, b"audio-bytes").expect("write audio");
+        fs::write(duration_sidecar(dir.path(), 42), " 123.5 \n").expect("write sidecar");
+        let cached = cached_file(dir.path(), 42, 1_000)
+            .expect("cached lookup")
+            .expect("cached download");
+        assert!(cached.cached);
+        assert_eq!(cached.path, audio_path);
+        assert_eq!(cached.mime_type, "audio/mp4");
+        assert_eq!(cached.summary.bytes, 11);
+        assert_eq!(cached.duration_secs, Some(123.5));
+
+        // Oversized cached files are ignored.
+        assert!(cached_file(dir.path(), 42, 5).unwrap().is_none());
+
+        // Invalid sidecar values are ignored without failing the lookup.
+        fs::write(duration_sidecar(dir.path(), 42), "not-a-number").expect("write sidecar");
+        let cached = cached_file(dir.path(), 42, 1_000)
+            .expect("cached lookup")
+            .expect("cached download");
+        assert_eq!(cached.duration_secs, None);
     }
 
     #[test]

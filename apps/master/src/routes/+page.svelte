@@ -731,6 +731,15 @@
 								>
 									Round {current.round}
 								</span>
+								<span
+									class="inline-flex h-8 items-center rounded-full border border-white/[0.08] bg-white/[0.04] px-3 text-xs font-semibold text-white/60"
+								>
+									{current.provider === 'soundcloud'
+										? 'SoundCloud'
+										: current.provider === 'youtube'
+											? 'YouTube'
+											: current.provider}
+								</span>
 							{/if}
 						</div>
 
@@ -1018,7 +1027,7 @@
 									Scan the QR to propose the first track
 								</h2>
 								<p class="mt-4 max-w-md text-sm leading-relaxed text-white/55">
-									Guests join from their phone, search YouTube and drop a song in the queue.
+									Guests join from their phone, search YouTube or SoundCloud and drop a song in the queue.
 									Playback starts all by itself.
 								</p>
 								<div
