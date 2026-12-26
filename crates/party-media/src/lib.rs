@@ -9,6 +9,9 @@
 //! - [`InvidiousProvider`] is an optional provider, disabled by default and constructed only when
 //!   the Host explicitly configures an instance URL. It never rotates instances or consumes
 //!   public instance lists.
+//! - [`SoundCloudProvider`] uses the official SoundCloud API with OAuth 2.1 + PKCE, backed by an
+//!   injectable HTTP transport; downloads from resolved stream URLs need authenticated fetches
+//!   and are outside this module.
 //!
 //! Audio download, caching, loudness analysis and rhythm analysis are not part of this crate yet.
 //! The test suite is fully offline: provider network paths are isolated behind injectable
@@ -18,6 +21,7 @@ pub mod download;
 pub mod innertube;
 pub mod invidious;
 pub mod provider;
+pub mod soundcloud;
 pub mod yt_dlp;
 
 pub use download::{
@@ -33,5 +37,10 @@ pub use invidious::{
 pub use provider::{
     MAX_QUERY_CHARS, MAX_SEARCH_LIMIT, MIN_SEARCH_LIMIT, MediaError, MediaProvider, SearchRequest,
     SearchResult, ValidatedSearch,
+};
+pub use soundcloud::{
+    PkcePair, SoundCloudAuth, SoundCloudConfig, SoundCloudHttp, SoundCloudHttpRequest,
+    SoundCloudHttpResponse, SoundCloudProvider, SoundCloudStream, SoundCloudTokens,
+    UreqSoundCloudHttp,
 };
 pub use yt_dlp::{CommandOutput, CommandRunner, ProcessRunner, YtDlpProvider};
