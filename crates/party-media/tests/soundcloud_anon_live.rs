@@ -3,7 +3,7 @@
 //! Run with:
 //! `cargo test -p party-media --test soundcloud_anon_live -- --ignored --nocapture`
 
-use party_media::{MAX_AUDIO_BYTES, SearchRequest, SoundCloudAnonProvider};
+use party_media::{MAX_AUDIO_BYTES, MediaError, SearchRequest, SoundCloudAnonProvider};
 
 #[test]
 #[ignore = "requires outbound network access to SoundCloud"]
@@ -38,7 +38,19 @@ fn live_soundcloud_noauth_searches_and_downloads_a_track() {
                         .unwrap_or_default()
                 );
                 assert!(stream.url.starts_with("https://"));
-                match provider.download_audio(&result.source_id, dir.path(), MAX_AUDIO_BYTES) {
+                let mut saw_segments = false;
+                match provider.download_audio_with_progress(
+                    &result.source_id,
+                    dir.path(),
+                    MAX_AUDIO_BYTES,
+                    |progress| {
+                        if progress.segments_total > 0 {
+                            saw_segments = true;
+                            assert!(progress.segments_completed <= progress.segments_total);
+                        }
+                        true
+                    },
+                ) {
                     Ok(download) => {
                         println!(
                             "downloaded {} bytes sha256={} mime={} path={} cached={}",
@@ -49,6 +61,7 @@ fn live_soundcloud_noauth_searches_and_downloads_a_track() {
                             download.cached
                         );
                         assert!(download.summary.bytes > 50_000);
+                        assert!(saw_segments, "HLS downloads should report segment progress");
                         assert!(download.path.is_file());
                         let bytes = std::fs::read(&download.path).expect("read download");
                         assert_eq!(bytes.len() as u64, download.summary.bytes);
@@ -63,6 +76,26 @@ fn live_soundcloud_noauth_searches_and_downloads_a_track() {
                         assert_eq!(cached.summary, download.summary);
                         assert_eq!(cached.duration_secs, download.duration_secs);
                         assert!(download.duration_secs.is_some());
+
+                        // Cancellation returns MediaError::Cancelled and removes temporary files.
+                        let cancel_dir = tempfile::tempdir().expect("cancel tempdir");
+                        let error = provider
+                            .download_audio_with_progress(
+                                &result.source_id,
+                                cancel_dir.path(),
+                                MAX_AUDIO_BYTES,
+                                |progress| progress.bytes < 150_000,
+                            )
+                            .unwrap_err();
+                        assert!(matches!(error, MediaError::Cancelled), "got {error}");
+                        let leftovers: Vec<_> = std::fs::read_dir(cancel_dir.path())
+                            .expect("read cancel dir")
+                            .filter_map(Result::ok)
+                            .collect();
+                        assert!(
+                            leftovers.is_empty(),
+                            "cancelled download left files: {leftovers:?}"
+                        );
                         downloaded = Some(download);
                         break;
                     }

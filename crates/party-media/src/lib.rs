@@ -27,7 +27,8 @@ pub mod soundcloud_anon;
 pub mod yt_dlp;
 
 pub use download::{
-    DownloadSummary, MAX_AUDIO_BYTES, audio_file_extension, download_to_file, validate_download_url,
+    DownloadSummary, MAX_AUDIO_BYTES, audio_file_extension, cleanup_partial_downloads,
+    download_to_file, validate_download_url,
 };
 pub use innertube::{
     DownloadedAudio, InnertubeAudioStream, InnertubeProvider, normalize_video_id,
@@ -47,7 +48,7 @@ pub use soundcloud::{
     UreqSoundCloudHttp,
 };
 pub use soundcloud_anon::{
-    HlsPlaylist, SoundCloudAnonDownload, SoundCloudAnonProvider, SoundCloudAnonStream,
-    TranscodingKind,
+    DownloadProgress, HlsPlaylist, SoundCloudAnonDownload, SoundCloudAnonProvider,
+    SoundCloudAnonStream, TranscodingKind,
 };
 pub use yt_dlp::{CommandOutput, CommandRunner, ProcessRunner, YtDlpProvider};

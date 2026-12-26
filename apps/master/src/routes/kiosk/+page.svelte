@@ -76,8 +76,18 @@
 	const audioState = $derived.by<AudioState>(() => {
 		if (!current) return 'idle';
 		if (playback?.playing) return playback.paused ? 'paused' : 'playing';
-		if (awaitingAudio) return 'loading';
+		if (playback?.preparing || awaitingAudio) return 'loading';
 		return 'idle';
+	});
+
+	const preparingLabel = $derived.by(() => {
+		if (!playback?.preparing) return 'Starting audio…';
+		if (playback.prepare_progress != null) {
+			return `Preparing… ${Math.min(100, Math.max(0, Math.round(playback.prepare_progress * 100)))}%`;
+		}
+		const bytes = playback.prepare_bytes ?? 0;
+		if (bytes > 0) return `Preparing… ${(bytes / 1_048_576).toFixed(1)} MB`;
+		return 'Preparing…';
 	});
 
 	const elapsed = $derived.by<number | null>(() => {
@@ -462,6 +472,15 @@
 								>
 									{#if audioState === 'playing'}
 										<div class="progress-indeterminate"></div>
+									{:else if audioState === 'loading'}
+										{#if playback?.preparing && playback.prepare_progress != null}
+											<div
+												class="bg-accent-gradient absolute inset-y-0 left-0 rounded-full transition-[width] duration-300"
+												style="width: {Math.min(100, Math.max(0, playback.prepare_progress * 100))}%"
+											></div>
+										{:else}
+											<div class="progress-indeterminate"></div>
+										{/if}
 									{:else if audioState === 'paused'}
 										<div
 											class="bg-accent-gradient absolute inset-y-0 left-0 w-1/3 rounded-full opacity-45"
@@ -500,7 +519,7 @@
 											Paused
 										{:else if audioState === 'loading'}
 											<LoaderCircle class="h-4 w-4 animate-spin" />
-											Starting audio…
+											{preparingLabel}
 										{:else}
 											<span class="h-2 w-2 rounded-full bg-white/25"></span>
 											Audio idle
