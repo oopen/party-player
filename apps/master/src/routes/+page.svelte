@@ -50,6 +50,7 @@
 		getRuntimeStatus,
 		getSettings,
 		getSnapshot,
+		getTrackInsights,
 		hostAddTrack,
 		kickParticipant,
 		makeQrSvg,
@@ -82,6 +83,7 @@
 		type PendingProposalView,
 		type PlaybackStatus,
 		type RuntimeStatus,
+		type TrackInsight,
 		type Waveform as WaveformData
 	} from '../lib/api';
 	import { EYEBROW, ICON_TILE, buttonClass, clamp01 } from '../lib/ui';
@@ -91,6 +93,7 @@
 	import InviteCard from '../lib/components/InviteCard.svelte';
 	import NowPlayingBackdrop from '../lib/components/NowPlayingBackdrop.svelte';
 	import Toasts from '../lib/components/Toasts.svelte';
+	import TrackStatusBadges from '../lib/components/TrackStatusBadges.svelte';
 	import TrackThumb from '../lib/components/TrackThumb.svelte';
 	import VolumeControl from '../lib/components/VolumeControl.svelte';
 	import Waveform from '../lib/components/Waveform.svelte';
@@ -209,6 +212,9 @@
 	let searchWrapEl = $state<HTMLDivElement | null>(null);
 	let mainEl = $state<HTMLElement | null>(null);
 
+	// Per-track analysis/cache/transition insights (keyed provider:source_id)
+	let trackInsights = $state<Record<string, TrackInsight>>({});
+
 	// Room presence + moderation
 	let presence = $state<GuestPresence[]>([]);
 	let presenceAvailable = $state(true);
@@ -247,6 +253,9 @@
 
 	const partyName = $derived(snapshot?.party_name?.trim() || 'Party Player');
 	const current = $derived(snapshot?.current_playback ?? null);
+	const currentInsight = $derived(
+		current ? (trackInsights[`${current.provider}:${current.source_id}`] ?? null) : null
+	);
 	const members = $derived(snapshot?.members ?? []);
 	const pendingJoins = $derived(snapshot?.pending_joins ?? []);
 	const pendingProposals = $derived(snapshot?.pending_proposals ?? []);
@@ -517,6 +526,17 @@
 		return provider;
 	}
 
+	function insightFor(provider?: string | null, sourceId?: string | null): TrackInsight | null {
+		if (!provider || !sourceId) return null;
+		return trackInsights[`${provider}:${sourceId}`] ?? null;
+	}
+
+	function mergeInsights(list: TrackInsight[]): void {
+		const next: Record<string, TrackInsight> = {};
+		for (const item of list) next[item.key] = item;
+		trackInsights = next;
+	}
+
 	// -----------------------------------------------------------------------
 	// Lifecycle
 	// -----------------------------------------------------------------------
@@ -705,6 +725,10 @@
 						presence = next;
 						presenceAvailable = true;
 					},
+					onInsights: (next) => {
+						if (disposed) return;
+						mergeInsights(next);
+					},
 					onNotice: (notice) => {
 						if (disposed) return;
 						if (notice.level === 'error') toasts.push('error', notice.message);
@@ -741,17 +765,19 @@
 	async function bootstrap() {
 		booting = true;
 		try {
-			const [snap, audio, rt, settings] = await Promise.all([
+			const [snap, audio, rt, settings, insights] = await Promise.all([
 				getSnapshot(),
 				getPlaybackStatus(),
 				getRuntimeStatus(),
-				getSettings().catch(() => null)
+				getSettings().catch(() => null),
+				getTrackInsights().catch(() => null)
 			]);
 			if (disposed) return;
 			snapshot = snap;
 			applyPlayback(audio);
 			runtime = rt;
 			if (settings) appSettings = settings;
+			if (insights) mergeInsights(insights);
 			bootError = null;
 			void getAppInfo()
 				.then((info) => {
@@ -3089,6 +3115,13 @@
 															{#if audioState === 'playing'}Playing{:else if audioState === 'paused'}Paused{:else if audioState === 'loading'}{preparingLabel}{:else}Audio idle{/if}
 														</span>
 													</p>
+													<TrackStatusBadges
+														insight={currentInsight}
+														showMetrics
+														showTransition
+														compact
+														class="mt-1.5"
+													/>
 												</div>
 
 												<div class="flex shrink-0 items-center gap-1 sm:gap-1.5">
@@ -3497,17 +3530,13 @@
 												</p>
 												<p class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] text-white/45">
 													<span class="truncate">{proposal.display_name}</span>
-													{#if proposal.bpm}
-														<span class="shrink-0 text-white/25">·</span>
-														<span class="shrink-0 font-mono tabular-nums">
-															{Math.round(proposal.bpm)} BPM
-														</span>
-													{/if}
-													{#if proposal.style_tags && proposal.style_tags.length > 0}
-														<span class="shrink-0 text-white/25">·</span>
-														<span class="truncate">{proposal.style_tags[0]}</span>
-													{/if}
 												</p>
+												<TrackStatusBadges
+													insight={insightFor(proposal.provider, proposal.source_id)}
+													showMetrics
+													compact
+													class="mt-1.5"
+												/>
 												{#if groupIndex === 0 && itemIndex === 0}
 													<span
 														class="mt-1 inline-flex items-center gap-1 text-[10px] font-bold tracking-[0.12em] text-fuchsia-200 uppercase"
@@ -3770,6 +3799,17 @@
 								</span>
 							</span>
 						</div>
+						<TrackStatusBadges
+							insight={currentInsight}
+							showMetrics
+							showTransition
+							class="mt-3"
+						/>
+						{#if currentInsight?.transition?.reasons?.[0]}
+							<p class="mt-2 text-xs leading-relaxed text-white/45">
+								{currentInsight.transition.reasons.join(' · ')}
+							</p>
+						{/if}
 
 						<div class="mt-5">
 							{@render nowWaveform('lg')}

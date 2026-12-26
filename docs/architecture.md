@@ -457,7 +457,20 @@ recorded in [ADR 0001](adr/0001-foundation-decisions.md).
   using `party-audio`'s pure-Rust streaming Opus decoder for WebM/Ogg (YouTube) and Symphonia
   for MP3/AAC/M4A (SoundCloud), resampling to 32 kHz/22.05 kHz with bounded buffers before DSP,
   PANNs and Beat This! ONNX. The analysis worker recovers poisoned mutexes and converts panics
-  into per-track errors so a malformed track cannot freeze the app or block playback.
+  into per-track errors so a malformed track cannot freeze the app or block playback. Models are
+  warmed at startup in the background; cached audio is analyzed locally as soon as it lands,
+  ahead of ReccoBeats metadata lookups.
+- **Anticipatory preparation & real Auto-DJ**: the prefetch loop no longer depends on playback
+  playing/paused; it prioritizes current startup, then downloads pending tracks in queue order
+  (moving to the next uncached pending track once one completes). Smart/Smooth Auto-DJ plans are
+  computed as soon as the current and next tracks are cached and analyzed, then attached to the
+  playing single track via `AudioPlayer::start_tail_transition` (dynamic automation hook on the
+  live outgoing source + paused incoming deck). Tracker-based scheduling starts the incoming track
+  at `incoming_play_at_secs`, applies intro cues/fades/effects, stops outgoing at
+  `outgoing_end_secs`, and promotes the incoming deck to normal single playback so every following
+  transition chains without restarting audio. Queue changes cancel unstarted transitions; missing
+  readiness falls back to plain fades; `TrackInsightDto` over `party://insights` exposes cache,
+  analysis, BPM/style and transition plan details to Master badges.
 - **Guest/screen polish**: reconnect/offline banner, safe-area padding, remembered nickname,
   swipe-down/tap sheet dismissal and optional haptics; party-screen fullscreen controls with
   auto-hidden cursor. The TV page remains read-only public-style access via invite session.

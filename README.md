@@ -28,25 +28,34 @@ and presence across desktop, kiosk, TV and guest clients.
 >   late newcomer joins the active round before already queued future rounds; host moderation frees
 >   the removed slot. Titles inside each round are ordered by BPM/style/energy compatibility with an
 >   anchored chain from the previous round's last title, cascading re-sorts when a round's last
->   title changes. Up next renders `Round N` separators and BPM/style analysis badges.
+>   title changes. Up next renders `Round N` separators and BPM/style analysis badges plus live
+>   cache/analysis status badges; Now Playing and its expanded modal show BPM/style/confidence,
+>   cache state and the active transition plan/style/reasons (via `party://insights`).
 > - **Local analysis + ReccoBeats:** the `party-analysis` crate runs **Beat This! ONNX** (beats,
 >   downbeats, tempo, confidence) and **PANNs MobileNetV2 AudioSet ONNX** (style probabilities/tags)
 >   locally through pure-Rust `rten`, with a DSP fallback and validated `.analysis.v1` sidecars
 >   cached next to audio files. Audio is decoded once and streamed in bounded chunks: WebM/Ogg
 >   Opus goes through `party-audio`'s pure-Rust Opus decoder and is resampled to the model rates,
->   while MP3/AAC/M4A uses Symphonia. **ReccoBeats** keyless catalogue enrichment is enabled by
->   default, cached and failure-tolerant, and can be disabled in Settings. Model downloads are
+>   while MP3/AAC/M4A uses Symphonia. Models are warmed in the background at startup; prefetched
+>   files are analyzed locally as soon as they land in cache (before playback and ahead of
+>   ReccoBeats metadata). **ReccoBeats** keyless catalogue enrichment is enabled by default,
+>   cached and failure-tolerant, and can be disabled in Settings. Model downloads are
 >   SHA-256-verified; no audio is uploaded. Analysis runs off the UI thread with poison/panic
 >   recovery per track so a bad file never freezes the app or blocks playback.
-> - **Auto-DJ Smart mode:** `Off / Smooth / Smart` (Smart by default). Smart cuts long intros/outros
->   up to `min(60 s, 40 % of track duration)` on trusted downbeats, with BPM/style-aware transition
->   planning and fallback to plain fades when analysis is unavailable or the next track is not
->   ready. Cuts count as normal playback completion; no time-stretch is attempted.
-> - **Prefetch & progressive playback:** the next ranked track is prefetched while the current
->   one plays, and playback can start from a growing download file before the download
->   completes when the container supports streaming (Opus/WebM, fragmented MP4/AAC, MP3),
->   with automatic fallback to the complete-file path. Orphaned `.part` files are cleaned on
->   startup and the audio cache is pruned to 2 GiB.
+> - **Auto-DJ real transitions:** `Off / Smooth / Smart` (Smart by default). Smart cuts long
+>   intros/outros up to `min(60 s, 40 % of track duration)` on trusted downbeats and applies
+>   bass-swap/filter-sweep/downbeat-cut or bar-aligned crossfades on a dual-deck audio engine;
+>   Smooth allows fades/crossfades only; Off keeps plain single-track fades. When both tracks are
+>   analyzed and cached, the transition attaches to the playing track early, honors the planned
+>   timings/cues, promotes the incoming deck to normal playback at the handoff and can chain every
+>   following track without restarting audio. Missing analysis/next track falls back cleanly to
+>   plain fades; cuts count as normal playback completion; no time-stretch.
+> - **Anticipatory prefetch & progressive playback:** the prefetch worker runs independently from
+>   playback state, prioritizing current startup then downloading pending tracks round by round in
+>   queue order while the current track plays. Playback can start from a growing download file
+>   before the download completes when the container supports streaming (Opus/WebM, fragmented
+>   MP4/AAC, MP3), with automatic fallback to the complete-file path. Orphaned `.part` files are
+>   cleaned on startup and the audio cache is pruned to 2 GiB.
 > - **Audio reliability:** one persistent `MixerDeviceSink`, producer-thread buffered PCM
 >   decoding with prebuffering, larger output buffer and XRUN diagnostics; no decode work on
 >   the audio callback. 1.5 s fade-in, tail fade-out 2.0 s, pause/resume, volume, real
