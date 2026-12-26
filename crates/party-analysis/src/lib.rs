@@ -6,6 +6,7 @@
 //! - **ReccoBeats** optional/default enrichment (catalogue features) with cache and circuit breaker.
 //! - Validated `.analysis.v1` JSON sidecar cached next to the audio file.
 
+pub mod audio;
 pub mod dsp;
 pub mod reccobeats;
 
@@ -15,7 +16,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use beat_this::{BeatThis, Model, RtenRuntime, Runtime, Tensor, calculate_bpm, load_audio};
+use beat_this::{BeatThis, Model, RtenRuntime, Runtime, Tensor, calculate_bpm};
 use party_core::TrackFeatures;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -239,11 +240,14 @@ impl AnalysisEngine {
             return Ok(cached);
         }
 
-        let audio_32k = load_audio(path, 32_000)
-            .map_err(|error| format!("analysis decode 32k failed: {error}"))?;
+        let audio::LoadedAudio {
+            samples_32k: audio_32k,
+            samples_22k,
+        } = audio::load_audio(path, self.options.local_models_enabled)
+            .map_err(|error| format!("analysis decode failed: {error}"))?;
         let (base_duration, dsp_features, envelope_cues) = {
-            let features = dsp::analyze_mono(&audio_32k.samples, audio_32k.sample_rate);
-            let cues = dsp::heuristic_cues(&audio_32k.samples, audio_32k.sample_rate);
+            let features = dsp::analyze_mono(&audio_32k, audio::TARGET_SAMPLE_RATE);
+            let cues = dsp::heuristic_cues(&audio_32k, audio::TARGET_SAMPLE_RATE);
             (features.duration_secs, features, cues)
         };
 
@@ -273,7 +277,8 @@ impl AnalysisEngine {
         // Local ONNX models (Beat This! + PANNs AudioSet).
         if self.options.local_models_enabled {
             self.ensure_models();
-            if let Some(result) = self.run_local_models(path, &audio_32k.samples) {
+            let samples_22k = samples_22k.as_deref().unwrap_or(&[]);
+            if let Some(result) = self.run_local_models(&audio_32k, samples_22k) {
                 if let Some(bpm) = result.bpm {
                     data.bpm = Some(bpm);
                     data.bpm_confidence = result.bpm_confidence;
@@ -399,12 +404,14 @@ impl AnalysisEngine {
         }
     }
 
-    fn run_local_models(&mut self, path: &Path, samples_32k: &[f32]) -> Option<LocalResult> {
+    fn run_local_models(
+        &mut self,
+        samples_32k: &[f32],
+        samples_22k: &[f32],
+    ) -> Option<LocalResult> {
         let mut output = LocalResult::default();
         if let Some(engine) = self.beat_engine.as_mut() {
-            match load_audio(path, 22_050)
-                .and_then(|audio| engine.analyze_audio(&audio.samples, audio.sample_rate))
-            {
+            match engine.analyze_audio(samples_22k, audio::MODELS_SAMPLE_RATE) {
                 Ok(analysis) => {
                     let bpm = calculate_bpm(&analysis).map(f64::from);
                     let downbeats = analysis.downbeats;
@@ -418,7 +425,8 @@ impl AnalysisEngine {
                         0.35
                     };
                     if let Some(first_downbeat) = downbeats.first() {
-                        let (intro, outro) = dsp::heuristic_cues(samples_32k, 32_000);
+                        let (intro, outro) =
+                            dsp::heuristic_cues(samples_32k, audio::TARGET_SAMPLE_RATE);
                         output.intro_cue_secs = intro.map(|t| dsp::snap_to_grid(t, &downbeats));
                         output.outro_cue_secs = outro.map(|t| dsp::snap_to_grid(t, &downbeats));
                         let _ = first_downbeat;
@@ -462,7 +470,9 @@ type PannsOutput = (Vec<f32>, Vec<String>, [f32; 4], f32);
 
 fn run_panns(model: &mut RtenModel, samples: &[f32], labels: &[String]) -> Option<PannsOutput> {
     const WINDOW: usize = 160_000; // 10 s at 32 kHz
-    const MAX_WINDOWS: usize = 24;
+    // Style is averaged over evenly spaced excerpts: 8 windows (80 s of audio) are plenty for a
+    // stable tag vector while keeping CPU cost bounded on low-power ARM party devices.
+    const MAX_WINDOWS: usize = 8;
     if samples.is_empty() {
         return None;
     }
@@ -471,6 +481,11 @@ fn run_panns(model: &mut RtenModel, samples: &[f32], labels: &[String]) -> Optio
     let mut sums = vec![0.0_f32; labels.len()];
     let mut used = 0_usize;
     for window_index in 0..window_count {
+        if window_index > 0 {
+            // Cooperative pause between inference windows so the UI and audio threads stay
+            // responsive on single-core/low-power hosts.
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let start = if total_windows <= 1 {
             0
         } else {
@@ -747,6 +762,35 @@ mod tests {
         let data = engine.metadata_only("Track", Some("Artist"));
         assert_eq!(data.source, "none");
         assert_eq!(data.to_track_features().bpm, None);
+    }
+
+    #[test]
+    fn analyzes_webm_opus_fixture_without_local_models() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../party-audio/tests/fixtures/opus_stereo_tone.webm");
+        let audio_path = dir.path().join("opus_stereo_tone.webm");
+        fs::copy(&fixture, &audio_path).expect("copy fixture");
+        let mut engine = AnalysisEngine::new(AnalysisOptions {
+            models_dir: dir.path().join("models"),
+            reccobeats_enabled: false,
+            local_models_enabled: false,
+            allow_audio_upload: false,
+        });
+        let data = engine
+            .analyze_file(&audio_path, "Tone", None)
+            .expect("WebM Opus analysis should succeed");
+        assert!(
+            (data.duration_secs - 0.5).abs() < 0.1,
+            "expected ~0.5s, got {}s",
+            data.duration_secs
+        );
+        assert!(data.energy.is_some(), "energy should be present");
+        assert!(
+            data.energy.unwrap_or(0.0) > 0.0,
+            "energy should be non-zero"
+        );
+        assert_eq!(data.source, "dsp");
     }
 
     #[test]

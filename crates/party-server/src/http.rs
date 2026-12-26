@@ -11,6 +11,7 @@ use axum::{Json, Router};
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::actions::{ActionOutcome, ServerMessage, handle_guest_message};
@@ -19,7 +20,7 @@ use crate::search::{
     validate_source_id,
 };
 use crate::session::{SessionId, session_cookie_value, session_id_from_headers};
-use crate::state::{AppState, PresenceTracker, collect_presence};
+use crate::state::{AppState, collect_presence};
 
 /// Embedded self-contained guest page (HTML + CSS + JavaScript, no external assets).
 const GUEST_PAGE: &str = include_str!("guest/index.html");
@@ -105,6 +106,7 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .route("/api/me", get(api_me))
         .route("/api/playback", get(api_playback))
         .route("/api/presence", get(api_presence))
+        .route("/api/invite", get(api_invite))
         .route("/api/qr", get(api_qr))
         .route("/api/search", post(api_search))
         .route("/api/suggest", post(api_suggest))
@@ -134,6 +136,13 @@ pub(crate) fn build_router(state: AppState) -> Router {
 async fn security_headers(request: Request, next: Next) -> Response {
     let thumbnail_route = request.uri().path().starts_with("/api/thumbnail/");
     let mut response = next.run(request).await;
+    let cache_control = if thumbnail_route && response.status() == StatusCode::OK {
+        // Thumbnail URLs are immutable for a given provider/source id; caching them avoids
+        // re-downloading artwork on every WebSocket-driven list update.
+        HeaderValue::from_static("public, max-age=86400")
+    } else {
+        HeaderValue::from_static("no-store")
+    };
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
@@ -148,7 +157,7 @@ async fn security_headers(request: Request, next: Next) -> Response {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::CACHE_CONTROL, cache_control);
     headers.insert(
         header::HeaderName::from_static("cross-origin-resource-policy"),
         HeaderValue::from_static(if thumbnail_route {
@@ -284,12 +293,17 @@ async fn api_playback(State(state): State<AppState>) -> Response {
     }
 }
 
-/// Returns the lightweight presence list for all approved party members.
+/// Returns the lightweight presence list for all visible approved party members.
 async fn api_presence(State(state): State<AppState>) -> Response {
     Json(collect_presence(&state.party, &state.presence)).into_response()
 }
 
-/// Serves the invite QR code as a same-origin SVG image for the read-only TV screen.
+/// Returns the LAN/tunnel invite links and QR codes for the authenticated screen client.
+async fn api_invite(State(state): State<AppState>) -> Response {
+    Json(state.invite_view()).into_response()
+}
+
+/// Serves the LAN invite QR code as a same-origin SVG image.
 async fn api_qr(State(state): State<AppState>) -> Response {
     let mut response = state.qr_svg.as_ref().to_owned().into_response();
     response.headers_mut().insert(
@@ -452,53 +466,52 @@ async fn ws_handler(
 
 /// Tracks the presence registration of one live WebSocket connection.
 struct WsPresence {
-    tracker: PresenceTracker,
+    state: AppState,
     participant: Option<String>,
 }
 
 impl WsPresence {
     fn new(state: &AppState) -> Self {
         Self {
-            tracker: state.presence.clone(),
+            state: state.clone(),
             participant: None,
         }
     }
 
     /// Synchronizes the tracked participant with the session (joining sets it, re-joining after
     /// removal can change it) and refreshes `last_seen` on activity.
-    fn sync(&mut self, state: &AppState, session_id: &SessionId) {
-        let current = state
+    fn sync(&mut self, session_id: &SessionId) {
+        let current = self
+            .state
             .sessions
             .participant(&session_id.0)
             .map(|participant| participant.as_str().to_owned());
         if self.participant != current {
             if let Some(previous) = &self.participant {
-                self.tracker.ws_disconnected(previous);
+                self.state.presence.ws_disconnected(previous);
             }
             if let Some(next) = &current {
-                self.tracker.ws_connected(next);
+                self.state.presence.ws_connected(next);
             }
             self.participant = current;
+            self.state.broadcast_presence();
         } else if let Some(participant) = &self.participant {
-            self.tracker.touch(participant);
+            self.state.presence.touch(participant);
         }
     }
 
     fn touch(&self) {
         if let Some(participant) = &self.participant {
-            self.tracker.touch(participant);
+            self.state.presence.touch(participant);
         }
-    }
-
-    fn participant(&self) -> Option<&str> {
-        self.participant.as_deref()
     }
 }
 
 impl Drop for WsPresence {
     fn drop(&mut self) {
         if let Some(participant) = &self.participant {
-            self.tracker.ws_disconnected(participant);
+            self.state.presence.ws_disconnected(participant);
+            self.state.broadcast_presence();
         }
     }
 }
@@ -511,33 +524,100 @@ async fn send_server_message(
     sink.send(Message::Text(text.into())).await.map_err(|_| ())
 }
 
-/// Drives one guest WebSocket connection: initial snapshot, then a `select!` over incoming guest
-/// messages, snapshot broadcasts from other clients, targeted pings and server shutdown.
+async fn send_current_snapshot(
+    sink: &mut SplitSink<WebSocket, Message>,
+    state: &AppState,
+) -> Result<(), ()> {
+    match state.snapshot() {
+        Ok(snapshot) => {
+            send_server_message(
+                sink,
+                &ServerMessage::Snapshot {
+                    data: Box::new(snapshot),
+                },
+            )
+            .await
+        }
+        Err(message) => {
+            let _ = send_server_message(
+                sink,
+                &ServerMessage::Error {
+                    message: message.to_owned(),
+                },
+            )
+            .await;
+            Err(())
+        }
+    }
+}
+
+async fn send_current_playback(
+    sink: &mut SplitSink<WebSocket, Message>,
+    state: &AppState,
+) -> Result<(), ()> {
+    let playback = state
+        .playback
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    send_server_message(sink, &ServerMessage::Playback { data: playback }).await
+}
+
+async fn send_current_invite(
+    sink: &mut SplitSink<WebSocket, Message>,
+    state: &AppState,
+) -> Result<(), ()> {
+    send_server_message(
+        sink,
+        &ServerMessage::Invite {
+            data: state.invite_view(),
+        },
+    )
+    .await
+}
+
+async fn send_current_presence(
+    sink: &mut SplitSink<WebSocket, Message>,
+    state: &AppState,
+) -> Result<(), ()> {
+    let presence = collect_presence(&state.party, &state.presence);
+    send_server_message(sink, &ServerMessage::Presence { data: presence }).await
+}
+
+const PRESENCE_TICK: Duration = Duration::from_secs(2);
+const HEARTBEAT_TICKS: u32 = 10;
+const HEARTBEAT_STALE: Duration = Duration::from_secs(70);
+
+/// Drives one guest WebSocket connection: initial snapshot/playback/presence/invite, then a
+/// `select!` over incoming guest messages and real-time broadcasts (snapshots, playback, presence,
+/// invite) plus presence expiry ticks and connection heartbeats.
 async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId) {
     let (mut sink, mut stream) = socket.split();
     let mut shutdown = state.shutdown.subscribe();
     let mut updates = state.updates.subscribe();
-    let mut pings = state.pings.subscribe();
+    let mut playback_updates = state.playback_updates.subscribe();
+    let mut invite_updates = state.invite_updates.subscribe();
+    let mut presence_updates = state.presence_updates.subscribe();
     let mut ws_presence = WsPresence::new(&state);
-    ws_presence.sync(&state, &session_id);
+    ws_presence.sync(&session_id);
 
-    match state.snapshot() {
-        Ok(snapshot) => {
-            let initial = ServerMessage::Snapshot {
-                data: Box::new(snapshot),
-            };
-            if send_server_message(&mut sink, &initial).await.is_err() {
-                return;
-            }
-        }
-        Err(message) => {
-            let error = ServerMessage::Error {
-                message: message.to_owned(),
-            };
-            let _ = send_server_message(&mut sink, &error).await;
-            return;
-        }
+    if send_current_snapshot(&mut sink, &state).await.is_err() {
+        return;
     }
+    if send_current_playback(&mut sink, &state).await.is_err() {
+        return;
+    }
+    if send_current_presence(&mut sink, &state).await.is_err() {
+        return;
+    }
+    if send_current_invite(&mut sink, &state).await.is_err() {
+        return;
+    }
+
+    let mut ticker = tokio::time::interval(PRESENCE_TICK);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut heartbeat_ticks = 0u32;
+    let mut last_activity = std::time::Instant::now();
 
     loop {
         tokio::select! {
@@ -550,46 +630,68 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId
                 }
             }
             update = updates.recv() => {
-                match update {
+                let delivered = match update {
                     Ok(snapshot) => {
                         let message = ServerMessage::Snapshot {
                             data: Box::new(snapshot),
                         };
-                        if send_server_message(&mut sink, &message).await.is_err() {
-                            break;
-                        }
+                        send_server_message(&mut sink, &message).await
                     }
-                    Err(RecvError::Lagged(_)) => {
-                        let message = match state.snapshot() {
-                            Ok(snapshot) => ServerMessage::Snapshot {
-                                data: Box::new(snapshot),
-                            },
-                            Err(message) => ServerMessage::Error { message: message.to_owned() },
-                        };
-                        if send_server_message(&mut sink, &message).await.is_err() {
-                            break;
-                        }
-                    }
+                    Err(RecvError::Lagged(_)) => send_current_snapshot(&mut sink, &state).await,
                     Err(RecvError::Closed) => break,
+                };
+                if delivered.is_err() {
+                    break;
+                }
+                state.broadcast_presence();
+            }
+            playback = playback_updates.recv() => {
+                let delivered = match playback {
+                    Ok(view) => {
+                        send_server_message(&mut sink, &ServerMessage::Playback { data: view }).await
+                    }
+                    Err(RecvError::Lagged(_)) => send_current_playback(&mut sink, &state).await,
+                    Err(RecvError::Closed) => break,
+                };
+                if delivered.is_err() {
+                    break;
                 }
             }
-            ping = pings.recv() => {
-                match ping {
-                    Ok(event) => {
-                        if ws_presence.participant() == Some(event.participant.as_str()) {
-                            let message = ServerMessage::Ping {
-                                from: event.from,
-                                message: event.message,
-                            };
-                            if send_server_message(&mut sink, &message).await.is_err() {
-                                break;
-                            }
-                        }
+            invite = invite_updates.recv() => {
+                let delivered = match invite {
+                    Ok(view) => {
+                        send_server_message(&mut sink, &ServerMessage::Invite { data: view }).await
                     }
-                    Err(RecvError::Lagged(_)) => {
-                        // Pings are ephemeral; drop stale ones and keep the connection alive.
-                    }
+                    Err(RecvError::Lagged(_)) => send_current_invite(&mut sink, &state).await,
                     Err(RecvError::Closed) => break,
+                };
+                if delivered.is_err() {
+                    break;
+                }
+            }
+            presence = presence_updates.recv() => {
+                let delivered = match presence {
+                    Ok(list) => {
+                        send_server_message(&mut sink, &ServerMessage::Presence { data: list }).await
+                    }
+                    Err(RecvError::Lagged(_)) => send_current_presence(&mut sink, &state).await,
+                    Err(RecvError::Closed) => break,
+                };
+                if delivered.is_err() {
+                    break;
+                }
+            }
+            _ = ticker.tick() => {
+                state.broadcast_presence();
+                heartbeat_ticks = heartbeat_ticks.wrapping_add(1);
+                if heartbeat_ticks >= HEARTBEAT_TICKS {
+                    heartbeat_ticks = 0;
+                    if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
+                if last_activity.elapsed() > HEARTBEAT_STALE {
+                    break;
                 }
             }
             incoming = stream.next() => {
@@ -599,12 +701,13 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId
                 let Ok(message) = incoming else {
                     break;
                 };
+                last_activity = std::time::Instant::now();
                 match message {
                     Message::Text(text) => {
                         ws_presence.touch();
                         let outcome = handle_guest_message(&state, &session_id, text.as_str());
                         // A join message may have attached a participant to the session.
-                        ws_presence.sync(&state, &session_id);
+                        ws_presence.sync(&session_id);
                         match outcome {
                             ActionOutcome::Broadcast(snapshot) => {
                                 if let Err(tokio::sync::broadcast::error::SendError(snapshot)) =

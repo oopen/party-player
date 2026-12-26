@@ -22,7 +22,6 @@
 		RotateCw,
 		ScrollText,
 		Search,
-		Send,
 		Settings,
 		Share2,
 		ShieldCheck,
@@ -56,7 +55,6 @@
 		makeQrSvg,
 		openKioskWindow,
 		pausePlayback,
-		pingParticipant,
 		publicInviteUrl,
 		rejectJoin,
 		removePendingProposal,
@@ -214,7 +212,6 @@
 	// Room presence + moderation
 	let presence = $state<GuestPresence[]>([]);
 	let presenceAvailable = $state(true);
-	let pingBusy = $state<string | null>(null);
 	let confirmKick = $state<MemberView | null>(null);
 	let kickBusy = $state(false);
 
@@ -419,20 +416,52 @@
 	const auditEntries = $derived([...(snapshot?.audit ?? [])].reverse().slice(0, 60));
 
 	const presenceRows = $derived.by<PresenceRow[]>(() => {
-		const byId = new Map(presence.map((entry) => [entry.participant, entry]));
-		const rows: PresenceRow[] = members.map((member) => {
-			const isHost = Boolean(member.is_host);
-			const entry = presenceAvailable ? byId.get(member.participant) : undefined;
-			const online = isHost ? true : Boolean(entry?.online);
-			const lastSeen = entry?.last_seen_secs ?? null;
-			return {
-				member,
-				isHost,
-				online,
-				lastSeen,
-				statusLabel: presenceLabel(online, lastSeen)
-			};
-		});
+		const byId = new Map(members.map((member) => [member.participant, member]));
+		const rows: PresenceRow[] = [];
+		if (presenceAvailable) {
+			for (const entry of presence) {
+				const member: MemberView = byId.get(entry.participant) ?? {
+					participant: entry.participant,
+					display_name: entry.display_name,
+					pending_count: 0,
+					played_count: 0,
+					is_host: entry.participant === 'host'
+				};
+				const isHost = Boolean(member.is_host) || entry.participant === 'host';
+				const online = isHost ? true : Boolean(entry.online);
+				const lastSeen = isHost ? null : (entry.last_seen_secs ?? null);
+				rows.push({
+					member: { ...member, display_name: member.display_name || entry.display_name },
+					isHost,
+					online,
+					lastSeen,
+					statusLabel: presenceLabel(online, lastSeen)
+				});
+			}
+			if (!rows.some((row) => row.isHost)) {
+				const host = members.find((member) => member.is_host);
+				if (host) {
+					rows.unshift({
+						member: host,
+						isHost: true,
+						online: true,
+						lastSeen: null,
+						statusLabel: presenceLabel(true, null)
+					});
+				}
+			}
+		} else {
+			for (const member of members) {
+				const isHost = Boolean(member.is_host);
+				rows.push({
+					member,
+					isHost,
+					online: isHost,
+					lastSeen: null,
+					statusLabel: presenceLabel(isHost, null)
+				});
+			}
+		}
 		const hosts = rows.filter((row) => row.isHost);
 		const guests = rows
 			.filter((row) => !row.isHost)
@@ -461,7 +490,7 @@
 		if (publicScreenUrl) {
 			links.push({
 				key: 'public',
-				label: 'Public screen · OpenTunnel',
+				label: 'Tunnel screen · OpenTunnel',
 				url: publicScreenUrl,
 				qr: publicScreenQr?.url === publicScreenUrl ? publicScreenQr.svg : null,
 				qrError: publicScreenQr?.url === publicScreenUrl ? publicScreenQr.error : null
@@ -474,6 +503,7 @@
 		if (online) return 'Online';
 		if (lastSeen == null) return 'Offline';
 		const secs = Math.max(0, Math.round(lastSeen));
+		if (secs < 5) return 'Seen just now';
 		if (secs < 60) return `Seen ${secs}s ago`;
 		const mins = Math.floor(secs / 60);
 		if (mins < 60) return `Seen ${mins}m ago`;
@@ -544,7 +574,8 @@
 		loadSearchHistory();
 		void connect();
 		const pollTimer = setInterval(() => void pollPlayback(), 3000);
-		const presenceTimer = setInterval(() => void pollPresence(), 3000);
+		// Presence arrives over `party://presence`; this low-frequency poll is only a safety net.
+		const presenceTimer = setInterval(() => void pollPresence(), 5000);
 		void pollPresence();
 		const tickTimer = setInterval(() => {
 			if (anchorRunning) clockNow = Date.now();
@@ -668,6 +699,11 @@
 					},
 					onRuntime: (next) => {
 						if (!disposed) runtime = next;
+					},
+					onPresence: (next) => {
+						if (disposed) return;
+						presence = next;
+						presenceAvailable = true;
 					},
 					onNotice: (notice) => {
 						if (disposed) return;
@@ -882,7 +918,7 @@
 				if (err instanceof DOMException && err.name === 'AbortError') return;
 			}
 		}
-		await copyText(url, usingPublicInvite ? 'Public invite link' : 'Invite link');
+		await copyText(url, usingPublicInvite ? 'Tunnel invite link' : 'LAN invite link');
 	}
 
 	async function changeAutoDjProfile(profile: AutoDjProfile) {
@@ -1014,25 +1050,6 @@
 
 	function changePolicy(policy: JoinPolicy) {
 		void runSnapshotAction("Couldn't update who can join", () => setJoinPolicy(policy));
-	}
-
-	async function pingGuest(participant: string, name: string, online: boolean) {
-		if (pingBusy) return;
-		if (!online) {
-			toasts.info('Ping unavailable', `${name} is offline right now.`);
-			return;
-		}
-		pingBusy = participant;
-		try {
-			const sent = await pingParticipant(participant);
-			if (disposed) return;
-			if (sent) toasts.success('Ping sent', `Nudged ${name}.`);
-			else toasts.warning('Ping unavailable', `${name} could not be reached.`);
-		} catch (err) {
-			toasts.error("Couldn't ping that guest", err);
-		} finally {
-			pingBusy = null;
-		}
 	}
 
 	async function confirmKickAction() {
@@ -1549,7 +1566,11 @@
 </script>
 
 <svelte:head>
-	<title>{snapshot?.party_name ? `${snapshot.party_name} · Party Player` : 'Party Player'}</title>
+	<title
+		>{snapshot?.party_name && snapshot.party_name !== 'Party Player'
+			? `${snapshot.party_name} · Party Player`
+			: 'Party Player · Good music, fair turns'}</title
+	>
 	<meta
 		name="description"
 		content="Party Player host console — search music, invite guests, manage the room and keep the music flowing."
@@ -1602,7 +1623,7 @@
 				</div>
 				<div class="min-w-0 leading-tight">
 					<p class="hidden text-[10px] font-bold tracking-[0.2em] text-white/40 uppercase sm:block">
-						Party Player
+						Good music, fair turns
 					</p>
 					<h1
 						class="mt-0.5 truncate text-[15px] font-extrabold tracking-tight text-white"
@@ -2360,7 +2381,7 @@
 														{publicUrl}
 													</p>
 												{:else}
-													<p class="mt-0.5 text-[11px] text-white/45">Assigning public URL…</p>
+													<p class="mt-0.5 text-[11px] text-white/45">Assigning tunnel URL…</p>
 												{/if}
 											{:else if runtime?.tunnel?.error}
 												<p class="mt-0.5 text-[10.5px] leading-relaxed text-amber-100/70">
@@ -2369,7 +2390,7 @@
 											{:else}
 												<p class="mt-0.5 text-[10.5px] leading-relaxed text-white/40">
 													{runtime?.active
-														? 'No public route yet — guests on this Wi-Fi can still join.'
+														? 'No tunnel route yet — guests on this Wi-Fi can still join.'
 														: 'Starts with the party.'}
 												</p>
 											{/if}
@@ -2401,6 +2422,7 @@
 										type="button"
 										class={buttonClass('secondary', 'sm')}
 										onclick={() => void openKiosk()}
+										disabled={!guestInfo}
 										title="Open the read-only party screen in a second window"
 									>
 										<Monitor class="h-4 w-4" />
@@ -2460,7 +2482,7 @@
 															onclick={() =>
 																void copyText(
 																	link.url,
-																	link.key === 'public' ? 'Public TV link' : 'LAN TV link'
+																	link.key === 'public' ? 'Tunnel TV link' : 'LAN TV link'
 																)}
 															aria-label="Copy {link.label}"
 															title="Copy TV screen link"
@@ -2617,7 +2639,9 @@
 										>
 											In the room
 										</h3>
-										<p class="mt-0.5 text-xs text-white/45">Presence refreshes every few seconds.</p>
+										<p class="mt-0.5 text-xs text-white/45">
+											Live presence · disconnected guests disappear after 60s.
+										</p>
 									</div>
 								</div>
 
@@ -2682,28 +2706,8 @@
 														</span>
 													</div>
 												</div>
-												<div class="flex shrink-0 items-center gap-1.5">
-													<button
-														type="button"
-														class={buttonClass('secondary', 'sm', 'px-3')}
-														onclick={() =>
-															void pingGuest(
-																row.member.participant,
-																row.member.display_name,
-																row.online
-															)}
-														disabled={pingBusy === row.member.participant}
-														title={row.online ? 'Ping this guest' : 'Guest is offline'}
-														aria-label="Ping {row.member.display_name}"
-													>
-														{#if pingBusy === row.member.participant}
-															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-														{:else}
-															<Send class="h-3.5 w-3.5" />
-														{/if}
-														Ping
-													</button>
-													{#if !row.isHost}
+												{#if !row.isHost}
+													<div class="flex shrink-0 items-center gap-1.5">
 														<button
 															type="button"
 															class={buttonClass('danger', 'sm', 'px-3')}
@@ -2714,8 +2718,8 @@
 															<UserMinus class="h-3.5 w-3.5" />
 															Remove
 														</button>
-													{/if}
-												</div>
+													</div>
+												{/if}
 											</li>
 										{/each}
 									</ul>
@@ -2724,9 +2728,9 @@
 								<p
 									class="mt-4 rounded-2xl border border-white/[0.06] bg-white/[0.02] px-3.5 py-3 text-xs leading-relaxed text-white/45"
 								>
-									<span class="font-semibold text-white/70">Fair queue:</span> the queue re-ranks by
-									completed tracks — guests with fewer played tracks go first and newcomers jump ahead.
-									Only completed tracks count.
+									<span class="font-semibold text-white/70">Sliding rounds:</span> one title per
+									participant per round, ordered by BPM/style compatibility and anchored on the previous
+									round. Newcomers join the current round ahead of future rounds.
 								</p>
 							</section>
 						</div>

@@ -77,19 +77,6 @@
 			>
 				<button
 					type="button"
-					class="inline-flex h-7 items-center justify-center gap-1 rounded-lg text-[10px] font-semibold transition {usingPublic
-						? 'bg-accent-gradient text-white shadow-[0_6px_16px_-8px_rgba(217,70,239,0.8)]'
-						: 'text-white/50 hover:bg-white/[0.06] hover:text-white'}"
-					aria-pressed={usingPublic}
-					onclick={() => {
-						if (!usingPublic) ontoggle();
-					}}
-				>
-					<Globe class="h-3 w-3" />
-					Public
-				</button>
-				<button
-					type="button"
 					class="inline-flex h-7 items-center justify-center gap-1 rounded-lg text-[10px] font-semibold transition {!usingPublic
 						? 'bg-accent-gradient text-white shadow-[0_6px_16px_-8px_rgba(217,70,239,0.8)]'
 						: 'text-white/50 hover:bg-white/[0.06] hover:text-white'}"
@@ -100,6 +87,19 @@
 				>
 					<Wifi class="h-3 w-3" />
 					LAN
+				</button>
+				<button
+					type="button"
+					class="inline-flex h-7 items-center justify-center gap-1 rounded-lg text-[10px] font-semibold transition {usingPublic
+						? 'bg-accent-gradient text-white shadow-[0_6px_16px_-8px_rgba(217,70,239,0.8)]'
+						: 'text-white/50 hover:bg-white/[0.06] hover:text-white'}"
+					aria-pressed={usingPublic}
+					onclick={() => {
+						if (!usingPublic) ontoggle();
+					}}
+				>
+					<Globe class="h-3 w-3" />
+					Tunnel
 				</button>
 			</div>
 		{/if}

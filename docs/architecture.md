@@ -115,7 +115,7 @@ Context elements:
 
 | Component | Responsibility |
 |---|---|
-| `apps/master` | Tauri 2.13.1 desktop shell. Host UI (Svelte 5 + SvelteKit 3 static SPA, Vite 8.4.6, Tailwind CSS 4.3.5, shadcn-svelte 1.8.2, Bits UI 2.24.3), kiosk display (007), embedded guest SPA build. All host/admin actions are sent over Tauri IPC. |
+| `apps/master` | Tauri 2.13.1 desktop shell. Host UI (Svelte 5 + SvelteKit 3 static SPA, Vite 8.4.6, Tailwind CSS 4.3.5, shadcn-svelte 1.8.2, Bits UI 2.24.3); the party-screen window opens the embedded server's unified `/screen` page. All host/admin actions are sent over Tauri IPC. |
 | `packages/ui` | Shared Svelte components (shadcn-svelte / Bits UI / Tailwind v4), mobile-first and accessible; English default with externalized, i18n-ready strings. |
 | `packages/protocol` | Generated TypeScript contracts and guest client derived from the `party-protocol` JSON schema; covered by contract tests. |
 
@@ -376,7 +376,7 @@ recorded in [ADR 0001](adr/0001-foundation-decisions.md).
   every started playback in memory newest-first (capped at 50) with a Replay button that
   re-submits the title (truncated to 120 chars) and reuses cached audio when available. The left
   sidebar holds navigation plus a sticky-bottom Invite card with a large borderless QR code (no
-  displayed URL), Share/Copy link and Public/LAN toggle. The default fair queue has no pending
+  displayed URL), Share/Copy link and LAN/Tunnel toggle. The default fair queue has no pending
   cap per participant; every addition is accepted and immediately re-ranks pending proposals.
   Below `1024px` the console switches to a phone-first single-column layout: the top bar wraps
   the search input onto its own full-width row, a bottom workspace bar replaces the desktop
@@ -434,11 +434,32 @@ recorded in [ADR 0001](adr/0001-foundation-decisions.md).
   SoundCloud/YouTube titles). Both the Master and guest clients strip control characters and
   truncate to 119 Unicode scalar values plus an ellipsis before submitting; the server keeps
   its strict `1..=120` validation.
-- **Thumbnail embedding**: global responses keep `Cross-Origin-Resource-Policy: same-origin`
-  except `/api/thumbnail/{provider}/{source_id}` which returns `cross-origin`, allowing the Tauri
-  WebView (`tauri://localhost`) to display loopback thumbnails; `TrackThumb` and
-  `NowPlayingBackdrop` key load state by `src` without effect-reset races.
-- **Guest/TV polish**: guest reconnect/offline banner, safe-area padding, remembered nickname,
-  swipe-down/tap sheet dismissal and optional haptics; TV and kiosk fullscreen controls with
-  auto-hidden cursor. The TV page remains public read-only. Chromecast/DLNA/native casting stay
-  out of scope; Android SDK/NDK build remains blocked by the host environment.
+- **Thumbnail embedding & cache**: global responses keep
+  `Cross-Origin-Resource-Policy: same-origin` except `/api/thumbnail/{provider}/{source_id}` which
+  returns `cross-origin`, allowing the Tauri WebView (`tauri://localhost`) to display loopback
+  thumbnails; successful thumbnails also return `Cache-Control: public, max-age=86400`.
+  `TrackThumb` and `NowPlayingBackdrop` key load state by `src` without effect-reset races;
+  guest/screen images stay in layout (opacity transition) so lazy loading actually fetches them.
+- **Unified WebSocket-first party UI**: the authenticated `/ws` channel is the primary realtime
+  transport for guests and the party screen. The server sends initial `snapshot`, `playback`,
+  `presence` and `invite` messages, then broadcasts snapshots on party mutations, playback
+  updates from the Master, presence changes (with a 60-second disconnected grace period before
+  stale guests disappear) and invite updates (LAN + optional OpenTunnel QR). Clients only use
+  REST for session bootstrap, search/suggest and a fallback poll while the WebSocket is closed.
+  The Master's party-screen window opens the embedded server's loopback `/screen#token` URL; the
+  duplicate Svelte `/kiosk` route was removed. `/screen` mirrors the Master kiosk presentation
+  with a large QR, LAN/Tunnel selector, Copy/Share without displaying the URL, round separators,
+  BPM/style badges and fixed thumbnails. Thumbnail responses carry
+  `Cross-Origin-Resource-Policy: cross-origin` plus immutable browser caching; guest/screen
+  images fade in over fallbacks instead of starting `hidden` while lazy-loading. Ping was
+  removed entirely (UI, command and WebSocket message).
+- **Local analysis decoding & resilience**: `party-analysis` decodes each audio file once,
+  using `party-audio`'s pure-Rust streaming Opus decoder for WebM/Ogg (YouTube) and Symphonia
+  for MP3/AAC/M4A (SoundCloud), resampling to 32 kHz/22.05 kHz with bounded buffers before DSP,
+  PANNs and Beat This! ONNX. The analysis worker recovers poisoned mutexes and converts panics
+  into per-track errors so a malformed track cannot freeze the app or block playback.
+- **Guest/screen polish**: reconnect/offline banner, safe-area padding, remembered nickname,
+  swipe-down/tap sheet dismissal and optional haptics; party-screen fullscreen controls with
+  auto-hidden cursor. The TV page remains read-only public-style access via invite session.
+  Chromecast/DLNA/native casting stay out of scope; Android SDK/NDK build remains blocked by the
+  host environment.

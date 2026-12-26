@@ -491,8 +491,11 @@
     place-items: center;
     background: linear-gradient(135deg, rgba(139, 92, 246, 0.45), rgba(236, 72, 153, 0.4));
   }
-  .search-thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+  .search-thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; z-index: 2; opacity: 0; transition: opacity 0.18s ease; }
+  .search-thumb img.is-loaded { opacity: 1; }
   .search-rank {
+    position: relative;
+    z-index: 1;
     color: rgba(255, 255, 255, 0.82);
     font-family: var(--mono);
     font-size: 0.8rem;
@@ -611,6 +614,36 @@
   /* ---------- Queue ---------- */
   .queue-section { padding-top: 4px; }
   .queue-section .list { margin-top: 12px; }
+  .queue-round {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 2px 0;
+    list-style: none;
+  }
+  .queue-round:first-child { padding-top: 0; }
+  .round-line { flex: 1; height: 1px; background: rgba(255, 255, 255, 0.075); }
+  .round-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.035);
+    color: var(--faint);
+    font-size: 0.62rem;
+    font-weight: 800;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+  .round-pill.is-current {
+    border-color: rgba(232, 121, 249, 0.28);
+    background: rgba(217, 70, 239, 0.12);
+    color: #f5d0fe;
+  }
+  .round-count { font-family: var(--mono); letter-spacing: 0; opacity: 0.65; }
   .queue-item {
     display: flex;
     align-items: center;
@@ -651,8 +684,9 @@
     place-items: center;
     background: linear-gradient(135deg, rgba(139, 92, 246, 0.55), rgba(236, 72, 153, 0.45));
   }
-  .qthumb-fallback { font-size: 0.8rem; font-weight: 800; color: #fff; }
-  .qthumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+  .qthumb-fallback { position: relative; z-index: 1; font-size: 0.8rem; font-weight: 800; color: #fff; }
+  .qthumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; z-index: 2; opacity: 0; transition: opacity 0.18s ease; }
+  .qthumb img.is-loaded { opacity: 1; }
   .item-main { flex: 1; min-width: 0; }
   .queue-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
   .queue-title {
@@ -679,6 +713,23 @@
     text-transform: uppercase;
   }
   .item-meta { margin-top: 2px; color: var(--muted); font-size: 0.78rem; overflow-wrap: anywhere; }
+  .queue-badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+  .queue-badges:empty { display: none; }
+  .qbadge {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--muted);
+    font-size: 0.64rem;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+  .qbadge-bpm { border-color: rgba(196, 181, 253, 0.24); background: rgba(139, 92, 246, 0.12); color: #ddd6fe; font-family: var(--mono); }
+  .qbadge-style { border-color: rgba(125, 211, 252, 0.2); background: rgba(14, 165, 233, 0.09); color: #bae6fd; }
 
   /* ---------- Room / members ---------- */
   .online-count { margin-top: 8px; color: #a7f3d0; font-size: 0.82rem; font-weight: 650; }
@@ -720,7 +771,10 @@
     background: rgba(255, 255, 255, 0.25);
   }
   .member-row.is-online .presence-dot { background: var(--emerald); }
-  .member-name { min-width: 0; flex: 1; font-size: 0.9rem; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .member-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 1px; }
+  .member-name { font-size: 0.9rem; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .member-status { font-size: 0.68rem; color: var(--faint); }
+  .member-row.is-online .member-status { color: #a7f3d0; }
   .you, .host-badge {
     flex-shrink: 0;
     padding: 2px 7px;
@@ -801,7 +855,8 @@
     font-size: 1.15rem;
     font-weight: 800;
   }
-  .bar-art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+  .bar-art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; z-index: 2; opacity: 0; transition: opacity 0.18s ease; }
+  .bar-art img.is-loaded { opacity: 1; }
   .bar-art span { position: relative; z-index: 1; }
   .bar-art.has-art span { display: none; }
   .bar-art.is-idle { font-size: 1.05rem; background-image: linear-gradient(140deg, rgba(139, 92, 246, 0.35), rgba(26, 20, 40, 0.9)); }
@@ -930,7 +985,8 @@
     font-weight: 900;
     box-shadow: 0 18px 36px -16px rgba(0, 0, 0, 0.8), inset 0 1px 0 rgba(255, 255, 255, 0.3);
   }
-  .sheet-art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+  .sheet-art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; z-index: 2; opacity: 0; transition: opacity 0.18s ease; }
+  .sheet-art img.is-loaded { opacity: 1; }
   .sheet-art span { position: relative; z-index: 1; }
   .sheet-art.has-art span { display: none; }
   .sheet-art.is-idle { font-size: 1.9rem; background-image: linear-gradient(140deg, rgba(139, 92, 246, 0.35), rgba(26, 20, 40, 0.9)); }
@@ -1026,8 +1082,8 @@
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><circle cx="12" cy="12" r="2.4"/><path d="M12 2.5a9.5 9.5 0 0 1 9.5 9.5"/></svg>
       </span>
       <div class="brand-text">
-        <p class="brand-label">Party Player</p>
-        <h1 id="party-name">Loading party…</h1>
+        <p class="brand-label">Good music, fair turns</p>
+        <h1 id="party-name">Party Player</h1>
       </div>
     </div>
     <p id="connection-status" class="status" role="status" aria-live="polite">Connecting…</p>
@@ -1153,7 +1209,7 @@
         </div>
         <p id="room-online-count" class="online-count">0 online</p>
         <ul id="members-list" class="members-list"></ul>
-        <p id="members-empty" class="empty">No approved members yet.</p>
+        <p id="members-empty" class="empty">No one is online right now.</p>
       </section>
       <section class="card room-links" aria-label="TV screen and connection">
         <p class="eyebrow">Party screen</p>
@@ -1170,7 +1226,7 @@
 
   <footer class="foot">
     <span class="foot-mark" aria-hidden="true"></span>
-    Party Player · good music, fair turns
+    Party Player · Good music, fair turns
   </footer>
 </main>
 
@@ -1179,7 +1235,7 @@
   <div class="dock-inner">
     <div id="player-bar" class="player-bar" role="region" aria-label="Now playing">
       <button id="player-open" class="player-open" type="button" aria-label="Open player and skip vote">
-        <span id="np-art" class="bar-art is-idle" aria-hidden="true"><img id="np-art-img" alt="" hidden><span id="np-initial">♪</span></span>
+        <span id="np-art" class="bar-art is-idle" aria-hidden="true"><img id="np-art-img" alt=""><span id="np-initial">♪</span></span>
         <span class="bar-body">
           <span id="now-playing-title" class="bar-title">Nothing playing</span>
           <span id="now-playing-meta" class="bar-meta">Waiting for the first track</span>
@@ -1209,7 +1265,7 @@
       <button id="sheet-close" class="sheet-close" type="button" aria-label="Close player">Close</button>
     </div>
     <div class="sheet-now">
-      <div id="sheet-art" class="sheet-art is-idle" aria-hidden="true"><img id="sheet-art-img" alt="" hidden><span id="sheet-initial">♪</span></div>
+      <div id="sheet-art" class="sheet-art is-idle" aria-hidden="true"><img id="sheet-art-img" alt=""><span id="sheet-initial">♪</span></div>
       <div class="sheet-info">
         <h2 id="sheet-title" class="sheet-title">Nothing playing</h2>
         <p id="sheet-meta" class="track-meta"></p>
@@ -1249,9 +1305,7 @@
   var PARTICIPANT_KEY = 'party-player.participant-id';
   var NICKNAME_KEY = 'party-player.nickname';
   var MAX_PROPOSAL_TITLE_CHARS = 120;
-  var STATE_POLL_MS = 1500;
-  var PLAYBACK_POLL_MS = 1000;
-  var PRESENCE_POLL_MS = 3000;
+  var FALLBACK_POLL_MS = 5000;
   var SKIP_TIMEOUT_MS = 6000;
   var ART_GRADIENTS = [
     'linear-gradient(140deg, #7c3aed 0%, #d946ef 55%, #fb923c 115%)',
@@ -1372,6 +1426,7 @@
     presence: [],
     presenceLoaded: false,
     presenceFetching: false,
+    invite: null,
     view: 'setup',
     tab: 'search',
     providerFilter: 'all',
@@ -1392,11 +1447,11 @@
     ws: null,
     wsRetryMs: 1000,
     reconnectTimer: null,
-    pollTimer: null,
-    playbackTimer: null,
-    presenceTimer: null,
+    fallbackTimer: null,
     tickTimer: null,
     sessionReady: false,
+    queueNodes: new Map(),
+    memberNodes: new Map(),
     searchBusy: false,
     searchMoreBusy: false,
     nextCursor: null,
@@ -1515,6 +1570,47 @@
     return /^\d+$/.test(sourceId) ? 'soundcloud' : 'youtube';
   }
 
+  function thumbUrlFor(provider, sourceId) {
+    if (!sourceId) return '';
+    var safeProvider = provider || (/^\d+$/.test(sourceId) ? 'soundcloud' : 'youtube');
+    return '/api/thumbnail/' + encodeURIComponent(safeProvider) + '/' + encodeURIComponent(sourceId);
+  }
+
+  function bindThumbImage(img) {
+    img.addEventListener('load', function () {
+      if (img.dataset.thumbUrl && img.dataset.thumbUrl === img.getAttribute('src')) {
+        img.classList.add('is-loaded');
+      }
+    });
+    img.addEventListener('error', function () {
+      img.classList.remove('is-loaded');
+    });
+  }
+
+  function setThumbImage(img, provider, sourceId) {
+    var url = thumbUrlFor(provider, sourceId);
+    if (img.dataset.thumbUrl === url) return;
+    img.dataset.thumbUrl = url;
+    img.classList.remove('is-loaded');
+    if (!url) {
+      img.removeAttribute('src');
+      return;
+    }
+    img.src = url;
+    if (img.complete && img.naturalWidth > 0) {
+      img.classList.add('is-loaded');
+    }
+  }
+
+  function formatSeen(secs) {
+    if (typeof secs !== 'number' || !isFinite(secs)) return 'Offline';
+    var value = Math.max(0, Math.round(secs));
+    if (value < 5) return 'Seen just now';
+    if (value < 60) return 'Seen ' + value + 's ago';
+    var mins = Math.floor(value / 60);
+    return mins < 60 ? 'Seen ' + mins + 'm ago' : 'Seen ' + Math.floor(mins / 60) + 'h ago';
+  }
+
   /* ---------- Banners, views, tabs, connection pill ---------- */
 
   function showBanner(message, tone) {
@@ -1569,8 +1665,10 @@
     }
     if (changed && view === 'home') {
       renderProgress();
-      fetchPlayback();
-      fetchPresence();
+      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+        fetchPlayback();
+        fetchPresence();
+      }
     }
   }
 
@@ -1612,7 +1710,9 @@
       renderSkip();
     } else if (tab === 'room') {
       renderMembers();
-      fetchPresence();
+      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+        fetchPresence();
+      }
     } else if (tab === 'search') {
       updateSearchSentinel();
     }
@@ -1838,9 +1938,9 @@
       artEl.classList.add('is-idle');
       artEl.classList.remove('has-art');
       artEl.style.backgroundImage = 'linear-gradient(140deg, rgba(139,92,246,0.35), rgba(26,20,40,0.9))';
+      imgEl.classList.remove('is-loaded');
       imgEl.removeAttribute('src');
-      imgEl.dataset.key = '';
-      imgEl.hidden = true;
+      imgEl.dataset.thumbKey = '';
       if (el.sheetPanel) el.sheetPanel.style.backgroundImage = '';
       return;
     }
@@ -1849,31 +1949,37 @@
     artEl.style.backgroundImage = artGradient(owner + '|' + (playback.title || ''));
     var provider = typeof playback.provider === 'string' ? playback.provider : '';
     var sourceId = typeof playback.source_id === 'string' ? playback.source_id : '';
-    if (provider && sourceId) {
-      var thumbUrl = '/api/thumbnail/' + encodeURIComponent(provider) + '/' + encodeURIComponent(sourceId);
+    var thumbUrl = thumbUrlFor(provider, sourceId);
+    if (thumbUrl) {
       var artKey = provider + ':' + sourceId;
       if (el.sheetPanel) {
         el.sheetPanel.style.backgroundImage =
           'linear-gradient(180deg, rgba(23,16,33,0.84) 0%, rgba(11,9,18,0.95) 100%), url("' + thumbUrl + '")';
       }
-      if (imgEl.dataset.key !== artKey) {
-        imgEl.dataset.key = artKey;
-        imgEl.hidden = true;
+      if (imgEl.dataset.thumbKey !== artKey) {
+        imgEl.dataset.thumbKey = artKey;
+        imgEl.classList.remove('is-loaded');
         artEl.classList.remove('has-art');
         imgEl.onload = function () {
-          imgEl.hidden = false;
+          if (imgEl.dataset.thumbKey !== artKey) return;
+          imgEl.classList.add('is-loaded');
           artEl.classList.add('has-art');
         };
         imgEl.onerror = function () {
-          imgEl.hidden = true;
+          if (imgEl.dataset.thumbKey !== artKey) return;
+          imgEl.classList.remove('is-loaded');
           artEl.classList.remove('has-art');
         };
         imgEl.src = thumbUrl;
+        if (imgEl.complete && imgEl.naturalWidth > 0) {
+          imgEl.classList.add('is-loaded');
+          artEl.classList.add('has-art');
+        }
       }
     } else {
+      imgEl.classList.remove('is-loaded');
       imgEl.removeAttribute('src');
-      imgEl.dataset.key = '';
-      imgEl.hidden = true;
+      imgEl.dataset.thumbKey = '';
       artEl.classList.remove('has-art');
       if (el.sheetPanel) el.sheetPanel.style.backgroundImage = '';
     }
@@ -1897,10 +2003,12 @@
     var title = playback.title ? String(playback.title) : 'Untitled';
     var provider = typeof playback.provider === 'string' ? playback.provider : '';
     var providerLabel = provider === 'soundcloud' ? 'SoundCloud' : provider === 'youtube' ? 'YouTube' : (provider || 'media');
+    var round = typeof playback.round === 'number' ? playback.round : null;
+    var roundLabel = round != null ? ' · Round ' + round : '';
     el.nowPlayingTitle.textContent = title;
-    el.nowPlayingMeta.textContent = 'Proposed by ' + owner;
+    el.nowPlayingMeta.textContent = 'Proposed by ' + owner + roundLabel;
     el.sheetTitle.textContent = title;
-    el.sheetMeta.textContent = 'Proposed by ' + owner + ' · ' + providerLabel;
+    el.sheetMeta.textContent = 'Proposed by ' + owner + ' · ' + providerLabel + roundLabel;
     paintArt(el.barArt, el.barArtImg, el.barInitial, playback, owner);
     paintArt(el.sheetArt, el.sheetArtImg, el.sheetInitial, playback, owner);
     renderProgress();
@@ -2097,26 +2205,29 @@
       ? data.current_round.number
       : null;
     var myIndex = -1;
+    var mine = null;
     for (var i = 0; i < queue.length; i += 1) {
       if (queue[i] && queue[i].participant === state.myParticipantId) {
         myIndex = i;
+        mine = queue[i];
         break;
       }
     }
 
     var title;
     var sub;
-    if (myIndex === 0) {
+    if (myIndex === 0 && mine) {
       title = "You're next!";
       sub = playback
         ? 'Your track starts automatically when the current one ends.'
         : 'Your track starts automatically in a moment.';
-    } else if (myIndex > 0) {
-      title = "You're #" + (myIndex + 1) + ' in line';
-      sub = myIndex + (myIndex === 1 ? ' track' : ' tracks') + ' ahead of you this round.';
+    } else if (mine) {
+      var myRound = typeof mine.round === 'number' ? mine.round : round;
+      title = myRound != null ? "You're in Round " + myRound : "You're in the mix";
+      sub = myIndex + (myIndex === 1 ? ' track' : ' tracks') + ' ahead of yours in the queue.';
     } else if (playback) {
       title = round != null ? 'Round ' + round + ' is rolling' : 'The party is rolling';
-      sub = "Queue a song and you'll get your turn in the line.";
+      sub = 'Queue a song to join the next round.';
     } else if (queue.length > 0) {
       title = 'Setting up the first track';
       sub = "Queue a track now and you'll be right up.";
@@ -2137,141 +2248,292 @@
     }
   }
 
+  function createQueueRoundNode() {
+    var item = document.createElement('li');
+    item.className = 'queue-round';
+    item.setAttribute('role', 'separator');
+    var before = document.createElement('span');
+    before.className = 'round-line';
+    var pill = document.createElement('span');
+    pill.className = 'round-pill';
+    var after = document.createElement('span');
+    after.className = 'round-line';
+    item.appendChild(before);
+    item.appendChild(pill);
+    item.appendChild(after);
+    item._pill = pill;
+    return item;
+  }
+
+  function updateQueueRoundNode(node, row, currentRound) {
+    var pill = node._pill;
+    var isCurrent = currentRound != null && row.round === currentRound;
+    node.setAttribute('aria-label', 'Round ' + row.round);
+    pill.className = 'round-pill' + (isCurrent ? ' is-current' : '');
+    clearChildren(pill);
+    pill.appendChild(document.createTextNode(
+      'Round ' + row.round + (isCurrent ? ' · current' : '')
+    ));
+    var count = document.createElement('span');
+    count.className = 'round-count';
+    count.textContent = String(row.count);
+    pill.appendChild(count);
+  }
+
+  function createQueueItemNode() {
+    var item = document.createElement('li');
+    item.className = 'queue-item';
+    var rank = document.createElement('span');
+    rank.className = 'rank';
+    var thumb = document.createElement('span');
+    thumb.className = 'qthumb';
+    var fallback = document.createElement('span');
+    fallback.className = 'qthumb-fallback';
+    var img = document.createElement('img');
+    img.alt = '';
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    bindThumbImage(img);
+    thumb.appendChild(fallback);
+    thumb.appendChild(img);
+    var main = document.createElement('div');
+    main.className = 'item-main';
+    var titleRow = document.createElement('div');
+    titleRow.className = 'queue-title-row';
+    var title = document.createElement('span');
+    title.className = 'queue-title';
+    var next = document.createElement('span');
+    next.className = 'q-next';
+    next.textContent = 'up next';
+    titleRow.appendChild(title);
+    titleRow.appendChild(next);
+    var meta = document.createElement('div');
+    meta.className = 'item-meta';
+    var badges = document.createElement('div');
+    badges.className = 'queue-badges';
+    main.appendChild(titleRow);
+    main.appendChild(meta);
+    main.appendChild(badges);
+    item.appendChild(rank);
+    item.appendChild(thumb);
+    item.appendChild(main);
+    item._parts = { rank: rank, fallback: fallback, img: img, title: title, next: next, meta: meta, badges: badges };
+    return item;
+  }
+
+  function updateQueueItemNode(node, row, currentRound) {
+    var proposal = row.proposal;
+    var parts = node._parts;
+    var isMine = Boolean(proposal.participant && proposal.participant === state.myParticipantId);
+    node.className = 'queue-item' + (isMine ? ' is-mine' : '');
+    var isUpNext = row.groupIndex === 0 && row.itemIndex === 0;
+    parts.rank.className = 'rank' + (isUpNext ? ' rank-next' : '');
+    parts.rank.textContent = (row.itemIndex + 1 < 10 ? '0' : '') + (row.itemIndex + 1);
+    parts.title.textContent = proposal.title ? String(proposal.title) : 'Untitled';
+    parts.next.hidden = !isUpNext;
+    var owner = proposal.display_name ? String(proposal.display_name) : 'Guest';
+    if (isMine) owner += ' (you)';
+    parts.meta.textContent = 'Proposed by ' + owner;
+    parts.fallback.textContent = initialFor(proposal.title || '♪');
+    setThumbImage(parts.img, providerFor(proposal), typeof proposal.source_id === 'string' ? proposal.source_id : '');
+
+    clearChildren(parts.badges);
+    if (typeof proposal.bpm === 'number' && isFinite(proposal.bpm) && proposal.bpm > 0) {
+      var bpm = document.createElement('span');
+      bpm.className = 'qbadge qbadge-bpm';
+      bpm.textContent = Math.round(proposal.bpm) + ' BPM';
+      parts.badges.appendChild(bpm);
+    }
+    var tags = Array.isArray(proposal.style_tags) ? proposal.style_tags : [];
+    var shown = 0;
+    for (var i = 0; i < tags.length && shown < 2; i += 1) {
+      var label = String(tags[i] || '').replace(/_/g, ' ').trim();
+      if (!label) continue;
+      var tag = document.createElement('span');
+      tag.className = 'qbadge qbadge-style';
+      tag.textContent = label;
+      parts.badges.appendChild(tag);
+      shown += 1;
+    }
+  }
+
   function renderQueue(queue) {
-    clearChildren(el.queueList);
     var count = queue.length;
     el.queueCount.textContent = count + (count === 1 ? ' track' : ' tracks');
     setHidden(el.queueCount, count === 0);
     el.navQueueBadge.textContent = count > 0 ? String(count) : '';
     setHidden(el.navQueueBadge, count === 0);
-    if (count === 0) {
-      el.queueEmpty.hidden = false;
-      return;
-    }
-    el.queueEmpty.hidden = true;
+    el.queueEmpty.hidden = count > 0;
+
+    var groupOrder = [];
+    var groups = {};
     queue.forEach(function (proposal, index) {
       if (!proposal) return;
-      var isMine = Boolean(proposal.participant && proposal.participant === state.myParticipantId);
-      var item = document.createElement('li');
-      item.className = 'queue-item' + (isMine ? ' is-mine' : '');
-
-      var rank = document.createElement('span');
-      rank.className = 'rank' + (index === 0 ? ' rank-next' : '');
-      rank.textContent = (index + 1 < 10 ? '0' : '') + (index + 1);
-
-      var provider = providerFor(proposal);
-      var sourceId = typeof proposal.source_id === 'string' ? proposal.source_id : '';
-      var thumb = document.createElement('span');
-      thumb.className = 'qthumb';
-      var fallback = document.createElement('span');
-      fallback.className = 'qthumb-fallback';
-      fallback.textContent = initialFor(proposal.title || '♪');
-      var img = document.createElement('img');
-      img.alt = '';
-      img.loading = 'lazy';
-      img.decoding = 'async';
-      img.hidden = true;
-      img.addEventListener('load', function () { img.hidden = false; fallback.hidden = true; });
-      img.addEventListener('error', function () { img.hidden = true; fallback.hidden = false; });
-      if (sourceId) {
-        img.src = '/api/thumbnail/' + encodeURIComponent(provider) + '/' + encodeURIComponent(sourceId);
+      var round = typeof proposal.round === 'number' ? proposal.round : 1;
+      if (!groups[round]) {
+        groups[round] = { round: round, items: [] };
+        groupOrder.push(round);
       }
-      thumb.appendChild(fallback);
-      thumb.appendChild(img);
-
-      var main = document.createElement('div');
-      main.className = 'item-main';
-      var titleRow = document.createElement('div');
-      titleRow.className = 'queue-title-row';
-      var title = document.createElement('span');
-      title.className = 'queue-title';
-      title.textContent = proposal.title ? String(proposal.title) : 'Untitled';
-      titleRow.appendChild(title);
-      if (index === 0) {
-        var next = document.createElement('span');
-        next.className = 'q-next';
-        next.textContent = 'up next';
-        titleRow.appendChild(next);
-      }
-      var meta = document.createElement('div');
-      meta.className = 'item-meta';
-      var owner = proposal.display_name ? String(proposal.display_name) : 'Guest';
-      if (isMine) owner += ' (you)';
-      var plays = typeof proposal.played_count === 'number' ? proposal.played_count : 0;
-      meta.textContent = 'Proposed by ' + owner + ' · played ' + plays + (plays === 1 ? ' times' : ' times');
-      main.appendChild(titleRow);
-      main.appendChild(meta);
-
-      item.appendChild(rank);
-      item.appendChild(thumb);
-      item.appendChild(main);
-      el.queueList.appendChild(item);
+      groups[round].items.push({ proposal: proposal, sourceIndex: index });
     });
+
+    var currentRound = state.snapshot && state.snapshot.current_round && typeof state.snapshot.current_round.number === 'number'
+      ? state.snapshot.current_round.number
+      : null;
+    if (currentRound == null && groupOrder.length > 0) currentRound = groupOrder[0];
+
+    var rows = [];
+    groupOrder.forEach(function (roundNumber, groupIndex) {
+      var group = groups[roundNumber];
+      rows.push({
+        kind: 'round',
+        key: 'round:' + roundNumber,
+        round: roundNumber,
+        count: group.items.length
+      });
+      group.items.forEach(function (entry, itemIndex) {
+        var proposal = entry.proposal;
+        var key = proposal.proposal_id
+          ? 'item:' + proposal.proposal_id
+          : 'item:' + proposal.participant + ':' + roundNumber + ':' + (proposal.submitted_seq != null ? proposal.submitted_seq : entry.sourceIndex);
+        rows.push({
+          kind: 'item',
+          key: key,
+          proposal: proposal,
+          round: roundNumber,
+          groupIndex: groupIndex,
+          itemIndex: itemIndex
+        });
+      });
+    });
+
+    var desired = {};
+    rows.forEach(function (row) {
+      desired[row.key] = true;
+      var node = state.queueNodes.get(row.key);
+      if (!node) {
+        node = row.kind === 'round' ? createQueueRoundNode() : createQueueItemNode();
+        state.queueNodes.set(row.key, node);
+      }
+      if (row.kind === 'round') updateQueueRoundNode(node, row, currentRound);
+      else updateQueueItemNode(node, row, currentRound);
+      el.queueList.appendChild(node);
+    });
+
+    var stale = [];
+    state.queueNodes.forEach(function (_node, key) {
+      if (!desired[key]) stale.push(key);
+    });
+    stale.forEach(function (key) {
+      var node = state.queueNodes.get(key);
+      if (node && node.parentNode) node.parentNode.removeChild(node);
+      state.queueNodes.delete(key);
+    });
+  }
+
+  function createMemberNode() {
+    var row = document.createElement('li');
+    row.className = 'member-row';
+    var avatarWrap = document.createElement('span');
+    avatarWrap.className = 'member-avatar-wrap';
+    var avatar = document.createElement('span');
+    avatar.className = 'avatar';
+    var dot = document.createElement('span');
+    dot.className = 'presence-dot';
+    avatarWrap.appendChild(avatar);
+    avatarWrap.appendChild(dot);
+    var main = document.createElement('span');
+    main.className = 'member-main';
+    var name = document.createElement('span');
+    name.className = 'member-name';
+    var status = document.createElement('span');
+    status.className = 'member-status';
+    main.appendChild(name);
+    main.appendChild(status);
+    var you = document.createElement('span');
+    you.className = 'you';
+    you.textContent = 'you';
+    var host = document.createElement('span');
+    host.className = 'host-badge';
+    host.textContent = 'Host';
+    row.appendChild(avatarWrap);
+    row.appendChild(main);
+    row.appendChild(you);
+    row.appendChild(host);
+    row._parts = { avatar: avatar, dot: dot, name: name, status: status, you: you, host: host };
+    return row;
   }
 
   function renderMembers() {
     var data = state.snapshot || {};
     var members = Array.isArray(data.members) ? data.members : [];
-    var presenceById = {};
-    (state.presence || []).forEach(function (entry) {
-      if (entry && typeof entry.participant === 'string') {
-        presenceById[entry.participant] = entry;
-      }
+    var memberById = {};
+    members.forEach(function (member) {
+      if (member && member.participant) memberById[member.participant] = member;
     });
-    clearChildren(el.membersList);
-    var onlineCount = 0;
-    el.membersCount.textContent = members.length + (members.length === 1 ? ' member' : ' members');
-    setHidden(el.membersCount, members.length === 0);
-    if (members.length === 0) {
-      el.membersEmpty.hidden = false;
-      el.roomOnlineCount.textContent = '0 online';
+    var entries = (Array.isArray(state.presence) ? state.presence : []).filter(function (entry) {
+      return entry && typeof entry.participant === 'string';
+    });
+    entries.sort(function (left, right) {
+      var lh = left.participant === 'host' || (memberById[left.participant] && memberById[left.participant].is_host);
+      var rh = right.participant === 'host' || (memberById[right.participant] && memberById[right.participant].is_host);
+      if (lh !== rh) return lh ? -1 : 1;
+      if (Boolean(left.online) !== Boolean(right.online)) return left.online ? -1 : 1;
+      return String(left.display_name || '').toLowerCase().localeCompare(String(right.display_name || '').toLowerCase());
+    });
+    var onlineCount = entries.filter(function (entry) { return Boolean(entry.online); }).length;
+    el.roomOnlineCount.textContent = onlineCount + ' online';
+    el.membersCount.textContent = entries.length + (entries.length === 1 ? ' member' : ' members');
+    setHidden(el.membersCount, entries.length === 0);
+    el.membersEmpty.hidden = entries.length > 0;
+    if (entries.length === 0) {
+      var staleEmpty = [];
+      state.memberNodes.forEach(function (_node, key) { staleEmpty.push(key); });
+      staleEmpty.forEach(function (key) {
+        var node = state.memberNodes.get(key);
+        if (node && node.parentNode) node.parentNode.removeChild(node);
+        state.memberNodes.delete(key);
+      });
       return;
     }
-    el.membersEmpty.hidden = true;
-    members.forEach(function (member) {
-      if (!member) return;
-      var name = member.display_name ? String(member.display_name) : 'Guest';
-      var isMe = Boolean(state.myParticipantId && member.participant === state.myParticipantId);
-      var entry = presenceById[member.participant];
-      var online = entry ? Boolean(entry.online) : Boolean(member.is_host);
-      if (online) onlineCount += 1;
 
-      var row = document.createElement('li');
-      row.className = 'member-row' + (isMe ? ' is-me' : '') + (online ? ' is-online' : '');
-
-      var avatarWrap = document.createElement('span');
-      avatarWrap.className = 'member-avatar-wrap';
-      var avatar = document.createElement('span');
-      avatar.className = 'avatar';
-      avatar.textContent = initialFor(name);
-      avatar.style.backgroundImage = avatarGradient(name);
-      var dot = document.createElement('span');
-      dot.className = 'presence-dot';
-      dot.setAttribute('aria-label', online ? 'Online' : 'Offline');
-      dot.title = online ? 'Online' : 'Offline';
-      avatarWrap.appendChild(avatar);
-      avatarWrap.appendChild(dot);
-
-      var label = document.createElement('span');
-      label.className = 'member-name';
-      label.textContent = name;
-      row.appendChild(avatarWrap);
-      row.appendChild(label);
-      if (isMe) {
-        var you = document.createElement('span');
-        you.className = 'you';
-        you.textContent = 'you';
-        row.appendChild(you);
+    var desired = {};
+    entries.forEach(function (entry) {
+      var key = entry.participant;
+      desired[key] = true;
+      var node = state.memberNodes.get(key);
+      if (!node) {
+        node = createMemberNode();
+        state.memberNodes.set(key, node);
       }
-      if (member.is_host) {
-        var host = document.createElement('span');
-        host.className = 'host-badge';
-        host.textContent = 'Host';
-        row.appendChild(host);
-      }
-      el.membersList.appendChild(row);
+      var parts = node._parts;
+      var member = memberById[key];
+      var name = entry.display_name || (member && member.display_name) || 'Guest';
+      var isMe = Boolean(state.myParticipantId && key === state.myParticipantId);
+      var isHost = key === 'host' || Boolean(member && member.is_host);
+      var online = Boolean(entry.online) || isHost;
+      var statusText = online ? 'Online' : formatSeen(entry.last_seen_secs);
+      node.className = 'member-row' + (isMe ? ' is-me' : '') + (online ? ' is-online' : '');
+      parts.avatar.textContent = initialFor(name);
+      parts.avatar.style.backgroundImage = avatarGradient(name);
+      parts.dot.setAttribute('aria-label', statusText);
+      parts.dot.title = statusText;
+      parts.name.textContent = name;
+      parts.status.textContent = statusText;
+      parts.you.hidden = !isMe;
+      parts.host.hidden = !isHost;
+      el.membersList.appendChild(node);
     });
-    el.roomOnlineCount.textContent = onlineCount + ' online';
+
+    var stale = [];
+    state.memberNodes.forEach(function (_node, key) {
+      if (!desired[key]) stale.push(key);
+    });
+    stale.forEach(function (key) {
+      var node = state.memberNodes.get(key);
+      if (node && node.parentNode) node.parentNode.removeChild(node);
+      state.memberNodes.delete(key);
+    });
   }
 
   /* ---------- Search ---------- */
@@ -2455,12 +2717,8 @@
       img.alt = '';
       img.loading = 'lazy';
       img.decoding = 'async';
-      img.hidden = true;
-      img.addEventListener('load', function () { img.hidden = false; fallback.hidden = true; });
-      img.addEventListener('error', function () { img.hidden = true; fallback.hidden = false; });
-      if (sourceId) {
-        img.src = '/api/thumbnail/' + encodeURIComponent(provider) + '/' + encodeURIComponent(sourceId);
-      }
+      bindThumbImage(img);
+      setThumbImage(img, provider, sourceId);
       thumb.appendChild(fallback);
       thumb.appendChild(img);
 
@@ -2780,9 +3038,11 @@
       state.myVote = null;
     }
 
-    var partyName = typeof data.party_name === 'string' && data.party_name ? data.party_name : 'Party';
+    var partyName = typeof data.party_name === 'string' && data.party_name ? data.party_name : 'Party Player';
     el.partyName.textContent = partyName;
-    document.title = partyName + ' · Party Player';
+    document.title = partyName === 'Party Player'
+      ? 'Party Player · Good music, fair turns'
+      : partyName + ' · Party Player';
     updateRoomConnection();
 
     if (isPending) {
@@ -2800,7 +3060,7 @@
 
     if (state.sessionReady) {
       refreshView();
-      if (state.view === 'home') {
+      if (state.view === 'home' && (!state.ws || state.ws.readyState !== WebSocket.OPEN)) {
         fetchPresence();
       }
     }
@@ -2830,7 +3090,7 @@
     return '';
   }
 
-  /* ---------- Presence & playback polling ---------- */
+  /* ---------- WebSocket realtime stream + REST fallback ---------- */
 
   async function fetchState() {
     try {
@@ -2929,16 +3189,20 @@
       }
       if (!response.ok) return;
       var data = await response.json();
-      state.presence = Array.isArray(data) ? data.filter(function (entry) {
-        return entry && typeof entry === 'object' && typeof entry.participant === 'string';
-      }) : [];
-      state.presenceLoaded = true;
-      renderMembers();
+      applyPresence(data);
     } catch (err) {
       /* Ignore transient presence failures. */
     } finally {
       state.presenceFetching = false;
     }
+  }
+
+  function applyPresence(list) {
+    state.presence = Array.isArray(list) ? list.filter(function (entry) {
+      return entry && typeof entry === 'object' && typeof entry.participant === 'string';
+    }) : [];
+    state.presenceLoaded = true;
+    renderMembers();
   }
 
   function stopSession(message) {
@@ -2950,18 +3214,7 @@
     state.myVote = null;
     state.presence = [];
     state.presenceLoaded = false;
-    if (state.pollTimer) {
-      clearInterval(state.pollTimer);
-      state.pollTimer = null;
-    }
-    if (state.playbackTimer) {
-      clearInterval(state.playbackTimer);
-      state.playbackTimer = null;
-    }
-    if (state.presenceTimer) {
-      clearInterval(state.presenceTimer);
-      state.presenceTimer = null;
-    }
+    stopFallbackPolling();
     if (state.tickTimer) {
       clearInterval(state.tickTimer);
       state.tickTimer = null;
@@ -3005,30 +3258,32 @@
   }
 
   function startPolling() {
-    if (state.pollTimer) {
-      clearInterval(state.pollTimer);
-    }
-    if (state.playbackTimer) {
-      clearInterval(state.playbackTimer);
-    }
-    if (state.presenceTimer) {
-      clearInterval(state.presenceTimer);
-    }
     if (state.tickTimer) {
       clearInterval(state.tickTimer);
     }
-    state.pollTimer = setInterval(pollState, STATE_POLL_MS);
-    state.playbackTimer = setInterval(function () {
-      if (state.sessionReady && state.view === 'home' && !document.hidden) {
-        fetchPlayback();
-      }
-    }, PLAYBACK_POLL_MS);
-    state.presenceTimer = setInterval(function () {
-      if (state.sessionReady && state.view === 'home' && !document.hidden) {
-        fetchPresence();
-      }
-    }, PRESENCE_POLL_MS);
     state.tickTimer = setInterval(tickPlayback, 250);
+  }
+
+  function refreshFromRest() {
+    if (!state.sessionReady || document.hidden) return;
+    pollState();
+    if (state.view === 'home') {
+      fetchPlayback();
+      fetchPresence();
+    }
+  }
+
+  function startFallbackPolling() {
+    if (state.fallbackTimer || !state.sessionReady) return;
+    // REST polling only runs while the real-time WebSocket is unavailable.
+    state.fallbackTimer = setInterval(refreshFromRest, FALLBACK_POLL_MS);
+  }
+
+  function stopFallbackPolling() {
+    if (state.fallbackTimer) {
+      clearInterval(state.fallbackTimer);
+      state.fallbackTimer = null;
+    }
   }
 
   function scheduleReconnect() {
@@ -3133,18 +3388,15 @@
     socket.onopen = function () {
       if (state.ws === socket) {
         state.wsRetryMs = 1000;
+        stopFallbackPolling();
         setConnectionStatus(true);
         if (state.connectionLost) {
           state.connectionLost = false;
           showBanner('Back online', 'info');
         }
-        // Replay queued actions (such as an early Join click) before requesting a fresh snapshot.
+        // Replay queued actions (such as an early Join click). The server sends the initial
+        // snapshot, playback, presence and invite messages on every new connection.
         flushOutbound();
-        try {
-          socket.send(JSON.stringify({ type: 'refresh' }));
-        } catch (err) {
-          /* The next snapshot or poll will catch us up. */
-        }
         if (state.pendingJoinName) {
           updateJoinForm();
         }
@@ -3164,23 +3416,21 @@
         var initialHomeView = state.view === 'home';
         applySnapshot(message.data);
         if (initialHomeView) flushOutbound();
+      } else if (message.type === 'playback' && message.data) {
+        applyPlayback(message.data);
+      } else if (message.type === 'presence' && message.data) {
+        applyPresence(message.data);
+      } else if (message.type === 'invite') {
+        state.invite = message.data || null;
       } else if (message.type === 'joined') {
         if (typeof message.participant === 'string' && message.participant) {
           storeParticipant(message.participant);
           clearJoinWait();
           updateJoinForm();
-          // Pull the authoritative snapshot (membership/pending role) immediately.
-          fetchState().then(function (result) {
-            if (result.status === 'ok') applySnapshot(result.data);
-          });
+          // The broadcast snapshot follows immediately on the same socket.
         }
       } else if (message.type === 'error') {
         handleServerError(typeof message.message === 'string' ? message.message : '');
-      } else if (message.type === 'ping') {
-        var pingText = typeof message.message === 'string' && message.message.trim()
-          ? message.message
-          : "👋 The host pinged you";
-        showBanner(pingText, 'info');
       }
     };
     socket.onclose = function () {
@@ -3188,6 +3438,7 @@
         state.ws = null;
         if (state.sessionReady) {
           setConnectionStatus(false);
+          startFallbackPolling();
           if (!state.connectionLost) {
             state.connectionLost = true;
             showBanner('Connection lost — reconnecting…', 'info');
@@ -3247,10 +3498,6 @@
     refreshView();
     startPolling();
     connectWebSocket();
-    if (state.view === 'home') {
-      fetchPlayback();
-      fetchPresence();
-    }
   }
 
   async function exchangeToken(token) {
@@ -3561,11 +3808,10 @@
 
   document.addEventListener('visibilitychange', function () {
     if (!document.hidden && state.sessionReady) {
-      pollState();
-      if (state.view === 'home') {
-        fetchPlayback();
-        fetchPresence();
+      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+        refreshFromRest();
       }
+      renderProgress();
     }
   });
 

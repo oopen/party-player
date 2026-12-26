@@ -9,7 +9,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::session::{InviteToken, SessionStore};
 use crate::{
-    GuestPlaybackView, GuestPresence,
+    GuestInviteView, GuestPlaybackView, GuestPresence,
     search::{GuestSearchProvider, GuestThumbnailProvider, SearchGate},
 };
 
@@ -24,49 +24,55 @@ pub type SharedParty = Arc<Mutex<PartyService>>;
 /// fresh snapshot instead of an event backlog.
 pub(crate) const SNAPSHOT_CHANNEL_CAPACITY: usize = 64;
 
-/// Capacity of the lightweight ping broadcast channel.
-pub(crate) const PING_CHANNEL_CAPACITY: usize = 16;
+/// Capacity of the playback broadcast channel.
+pub(crate) const PLAYBACK_CHANNEL_CAPACITY: usize = 16;
+
+/// Capacity of the invite (LAN/tunnel QR) broadcast channel.
+pub(crate) const INVITE_CHANNEL_CAPACITY: usize = 8;
+
+/// Capacity of the presence broadcast channel.
+pub(crate) const PRESENCE_CHANNEL_CAPACITY: usize = 16;
 
 /// Presence time-to-live: a guest seen within this window is considered online.
 pub(crate) const PRESENCE_TTL: Duration = Duration::from_secs(20);
 
+/// Visibility grace period: a disconnected guest stays listed as "seen recently" for this long
+/// before disappearing from the room until they reconnect.
+pub(crate) const PRESENCE_VISIBLE_TTL: Duration = Duration::from_secs(60);
+
 /// Reserved stable participant identifier of the party host.
 const HOST_PARTICIPANT_ID: &str = "host";
-
-/// A lightweight ping forwarded to one guest WebSocket connection.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PingEvent {
-    pub(crate) participant: String,
-    pub(crate) from: Option<String>,
-    pub(crate) message: String,
-}
 
 #[derive(Debug, Default)]
 struct PresenceState {
     last_seen: HashMap<String, Instant>,
     ws_connections: HashMap<String, usize>,
+    ws_disconnected_at: HashMap<String, Instant>,
 }
 
 /// Tracks lightweight per-participant presence for the guest server.
 ///
 /// Activity (authenticated HTTP requests and WebSocket messages) updates `last_seen`; open
-/// WebSocket connections are counted so that a participant stays online while connected and is
-/// marked offline immediately when their last socket disconnects (until the next HTTP request).
+/// WebSocket connections are counted so that a participant stays online while connected. When
+/// the last socket closes, the participant becomes offline but keeps a fresh `last_seen` so the
+/// UI can show a grace-period "seen" status before the entry disappears.
 #[derive(Clone, Debug)]
 pub(crate) struct PresenceTracker {
     inner: Arc<Mutex<PresenceState>>,
     ttl: Duration,
+    visible_ttl: Duration,
 }
 
 impl PresenceTracker {
     pub(crate) fn new() -> Self {
-        Self::with_ttl(PRESENCE_TTL)
+        Self::with_ttls(PRESENCE_TTL, PRESENCE_VISIBLE_TTL)
     }
 
-    pub(crate) fn with_ttl(ttl: Duration) -> Self {
+    pub(crate) fn with_ttls(ttl: Duration, visible_ttl: Duration) -> Self {
         Self {
             inner: Arc::new(Mutex::new(PresenceState::default())),
             ttl,
+            visible_ttl,
         }
     }
 
@@ -80,6 +86,7 @@ impl PresenceTracker {
             return;
         }
         let mut guard = self.lock();
+        guard.ws_disconnected_at.remove(participant);
         guard
             .last_seen
             .insert(participant.to_owned(), Instant::now());
@@ -95,13 +102,14 @@ impl PresenceTracker {
             .ws_connections
             .entry(participant.to_owned())
             .or_insert(0) += 1;
+        guard.ws_disconnected_at.remove(participant);
         guard
             .last_seen
             .insert(participant.to_owned(), Instant::now());
     }
 
     /// Unregisters one WebSocket connection and marks the participant offline when it was their
-    /// last open socket.
+    /// last open socket, while keeping the disconnect time for the visibility grace period.
     pub(crate) fn ws_disconnected(&self, participant: &str) {
         if participant.is_empty() {
             return;
@@ -114,20 +122,15 @@ impl PresenceTracker {
         }
         if remove {
             guard.ws_connections.remove(participant);
-            guard.last_seen.remove(participant);
+            let now = Instant::now();
+            guard.ws_disconnected_at.insert(participant.to_owned(), now);
+            guard.last_seen.insert(participant.to_owned(), now);
         }
     }
 
-    /// Returns `true` when at least one WebSocket is currently registered for `participant`.
-    pub(crate) fn has_ws_connection(&self, participant: &str) -> bool {
-        self.lock()
-            .ws_connections
-            .get(participant)
-            .is_some_and(|count| *count > 0)
-    }
-
-    /// Computes `(online, seconds_since_last_seen)` relative to `now`.
-    pub(crate) fn status_at(&self, participant: &str, now: Instant) -> (bool, Option<u64>) {
+    /// Computes `(online, seconds_since_last_seen)` relative to `now`, or `None` when the guest
+    /// should no longer be visible in the room (never seen, or offline past the grace period).
+    pub(crate) fn status_at(&self, participant: &str, now: Instant) -> Option<(bool, Option<u64>)> {
         let guard = self.lock();
         let connected = guard
             .ws_connections
@@ -137,45 +140,60 @@ impl PresenceTracker {
             .last_seen
             .get(participant)
             .map(|seen| now.saturating_duration_since(*seen));
-        let fresh = age.is_some_and(|age| age <= self.ttl);
-        (connected || fresh, age.map(|age| age.as_secs()))
+        let Some(age) = age else {
+            return connected.then_some((true, None));
+        };
+        if !connected && age > self.visible_ttl {
+            return None;
+        }
+        let disconnected = !connected && guard.ws_disconnected_at.contains_key(participant);
+        let online = connected || (!disconnected && age <= self.ttl);
+        Some((online, Some(age.as_secs())))
     }
 }
 
-/// Builds the public presence list for all approved members of the current party snapshot.
+/// Builds the public presence list for visible approved members of the current party snapshot.
 ///
 /// Host entries are always reported online (`last_seen_secs = None`) so the Master can display
-/// the host without the guest server tracking the host UI. Guests are ordered online first, then
-/// by display name and participant id.
+/// the host without the guest server tracking the host UI. Stale disconnected guests are omitted
+/// until they reconnect. Entries are ordered online first, then by display name and participant
+/// id.
 pub(crate) fn collect_presence(
     party: &SharedParty,
     presence: &PresenceTracker,
+) -> Vec<GuestPresence> {
+    collect_presence_at(party, presence, Instant::now())
+}
+
+fn collect_presence_at(
+    party: &SharedParty,
+    presence: &PresenceTracker,
+    now: Instant,
 ) -> Vec<GuestPresence> {
     let snapshot = match party.lock() {
         Ok(party) => party.snapshot(),
         Err(_) => return Vec::new(),
     };
-    let now = Instant::now();
     let mut entries: Vec<GuestPresence> = snapshot
         .members
         .into_iter()
-        .map(|member| {
+        .filter_map(|member| {
             let participant = member.participant.as_str().to_owned();
             if member.is_host || participant == HOST_PARTICIPANT_ID {
-                GuestPresence {
+                Some(GuestPresence {
                     participant,
                     display_name: member.display_name,
                     online: true,
                     last_seen_secs: None,
-                }
+                })
             } else {
-                let (online, last_seen_secs) = presence.status_at(&participant, now);
-                GuestPresence {
+                let (online, last_seen_secs) = presence.status_at(&participant, now)?;
+                Some(GuestPresence {
                     participant,
                     display_name: member.display_name,
                     online,
                     last_seen_secs,
-                }
+                })
             }
         })
         .collect();
@@ -201,9 +219,13 @@ pub(crate) struct AppState {
     pub(crate) invite_token: InviteToken,
     pub(crate) qr_svg: Arc<str>,
     pub(crate) updates: broadcast::Sender<PartySnapshot>,
-    pub(crate) pings: broadcast::Sender<PingEvent>,
+    pub(crate) playback_updates: broadcast::Sender<GuestPlaybackView>,
+    pub(crate) invite_updates: broadcast::Sender<GuestInviteView>,
+    pub(crate) presence_updates: broadcast::Sender<Vec<GuestPresence>>,
+    pub(crate) last_presence: Arc<Mutex<Vec<GuestPresence>>>,
     pub(crate) presence: PresenceTracker,
     pub(crate) playback: Arc<Mutex<GuestPlaybackView>>,
+    pub(crate) invite: Arc<Mutex<GuestInviteView>>,
     pub(crate) shutdown: watch::Sender<bool>,
     pub(crate) search: Option<Arc<dyn GuestSearchProvider>>,
     pub(crate) thumbnails: Option<Arc<dyn GuestThumbnailProvider>>,
@@ -228,6 +250,38 @@ impl AppState {
             |party| party.party_name().to_owned(),
         )
     }
+
+    /// Returns the current invite view (LAN + optional tunnel QR codes).
+    pub(crate) fn invite_view(&self) -> GuestInviteView {
+        self.invite
+            .lock()
+            .map(|invite| invite.clone())
+            .unwrap_or_else(|_| GuestInviteView {
+                lan_invite_url: String::new(),
+                public_invite_url: None,
+                lan_qr_svg: String::new(),
+                public_qr_svg: None,
+            })
+    }
+
+    /// Recomputes the presence list and broadcasts it only when it changed.
+    pub(crate) fn broadcast_presence(&self) {
+        let entries = collect_presence(&self.party, &self.presence);
+        let changed = match self.last_presence.lock() {
+            Ok(mut last) => {
+                if *last == entries {
+                    false
+                } else {
+                    *last = entries.clone();
+                    true
+                }
+            }
+            Err(_) => false,
+        };
+        if changed {
+            let _ = self.presence_updates.send(entries);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -235,46 +289,79 @@ mod tests {
     use super::*;
 
     #[test]
-    fn presence_tracks_touch_ws_and_expiry() {
-        let tracker = PresenceTracker::with_ttl(Duration::from_secs(20));
+    fn presence_tracks_touch_ws_expiry_and_visibility_grace() {
+        let tracker = PresenceTracker::with_ttls(Duration::from_secs(20), Duration::from_secs(60));
         let start = Instant::now();
 
-        assert_eq!(tracker.status_at("p-1", start), (false, None));
+        assert_eq!(tracker.status_at("p-1", start), None);
 
         tracker.touch("p-1");
-        let now = Instant::now();
-        let (online, age) = tracker.status_at("p-1", now);
-        assert!(online);
-        assert_eq!(age, Some(0));
-
-        // Activity older than the TTL is offline, but still reports its age.
         let seen = tracker
             .lock()
             .last_seen
             .get("p-1")
             .copied()
             .expect("last seen recorded");
+        assert_eq!(tracker.status_at("p-1", seen), Some((true, Some(0))));
+
+        // Recent HTTP activity keeps the guest online.
+        assert_eq!(
+            tracker.status_at("p-1", seen + Duration::from_secs(10)),
+            Some((true, Some(10)))
+        );
+        // Activity older than the online TTL is offline, but still visible during the grace period.
         assert_eq!(
             tracker.status_at("p-1", seen + Duration::from_secs(21)),
-            (false, Some(21))
+            Some((false, Some(21)))
+        );
+        // Past the visibility grace period the guest disappears from the room.
+        assert_eq!(
+            tracker.status_at("p-1", seen + Duration::from_secs(61)),
+            None
         );
 
-        // An open WebSocket keeps the participant online and disconnecting marks them offline.
+        // An open WebSocket keeps the participant online; disconnecting marks them offline while
+        // keeping their disconnect time for the grace period.
         tracker.ws_connected("p-2");
-        assert!(tracker.has_ws_connection("p-2"));
-        assert!(tracker.status_at("p-2", Instant::now()).0);
+        assert_eq!(
+            tracker
+                .status_at("p-2", Instant::now())
+                .map(|status| status.0),
+            Some(true)
+        );
         tracker.ws_disconnected("p-2");
-        assert!(!tracker.has_ws_connection("p-2"));
-        assert_eq!(tracker.status_at("p-2", Instant::now()), (false, None));
+        let disconnected = tracker
+            .lock()
+            .last_seen
+            .get("p-2")
+            .copied()
+            .expect("disconnect time recorded");
+        assert_eq!(
+            tracker.status_at("p-2", disconnected),
+            Some((false, Some(0)))
+        );
+        assert_eq!(
+            tracker.status_at("p-2", disconnected + Duration::from_secs(61)),
+            None
+        );
 
         // Multiple sockets keep the participant online until the last one closes.
         tracker.ws_connected("p-3");
         tracker.ws_connected("p-3");
         tracker.ws_disconnected("p-3");
-        assert!(tracker.has_ws_connection("p-3"));
-        assert!(tracker.status_at("p-3", Instant::now()).0);
+        assert_eq!(
+            tracker
+                .status_at("p-3", Instant::now())
+                .map(|status| status.0),
+            Some(true)
+        );
         tracker.ws_disconnected("p-3");
-        assert!(!tracker.status_at("p-3", Instant::now()).0);
+        assert_eq!(
+            tracker
+                .status_at("p-3", Instant::now())
+                .map(|status| status.0),
+            Some(false)
+        );
     }
 
     #[test]
@@ -283,12 +370,11 @@ mod tests {
         tracker.touch("");
         tracker.ws_connected("");
         tracker.ws_disconnected("");
-        assert!(!tracker.has_ws_connection(""));
-        assert_eq!(tracker.status_at("", Instant::now()), (false, None));
+        assert_eq!(tracker.status_at("", Instant::now()), None);
     }
 
     #[test]
-    fn collect_presence_marks_host_online_and_orders_online_first() {
+    fn collect_presence_marks_host_online_orders_online_first_and_hides_stale_guests() {
         let party = Arc::new(Mutex::new(PartyService::new_with_policy(
             "Test Party",
             party_core::JoinPolicy::ApprovalRequired,
@@ -327,6 +413,8 @@ mod tests {
 
         let tracker = PresenceTracker::new();
         tracker.touch(alice.as_str());
+        tracker.ws_connected(bob.as_str());
+        tracker.ws_disconnected(bob.as_str());
 
         let entries = collect_presence(&party, &tracker);
         assert_eq!(entries.len(), 3);
@@ -348,9 +436,10 @@ mod tests {
         let bob_entry = entries
             .iter()
             .find(|entry| entry.participant == bob.as_str())
-            .expect("bob presence");
+            .expect("recently disconnected guest stays visible");
         assert!(!bob_entry.online);
-        assert_eq!(bob_entry.last_seen_secs, None);
+        assert_eq!(bob_entry.last_seen_secs, Some(0));
+
         // Online entries are sorted before offline entries, then by display name.
         let first_offline = entries
             .iter()
@@ -365,5 +454,13 @@ mod tests {
         let mut sorted_names = online_names.clone();
         sorted_names.sort_by_key(|name| name.to_lowercase());
         assert_eq!(online_names, sorted_names);
+
+        // Once past the visibility grace period, disconnected guests disappear entirely; the host
+        // remains listed so the room is never empty.
+        let future = Instant::now() + PRESENCE_VISIBLE_TTL + Duration::from_secs(5);
+        let hidden = collect_presence_at(&party, &tracker, future);
+        assert_eq!(hidden.len(), 1);
+        assert_eq!(hidden[0].participant, "host");
+        assert!(hidden[0].online);
     }
 }

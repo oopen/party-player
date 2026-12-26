@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::session::SessionId;
 use crate::state::AppState;
+use crate::{GuestInviteView, GuestPlaybackView, GuestPresence};
 
 /// Maximum accepted external media source identifier length (Unicode scalar values).
 const MAX_SOURCE_ID_CHARS: usize = 256;
@@ -41,11 +42,16 @@ pub(crate) enum ServerMessage {
     Snapshot {
         data: Box<PartySnapshot>,
     },
-    Error {
-        message: String,
+    Playback {
+        data: GuestPlaybackView,
     },
-    Ping {
-        from: Option<String>,
+    Presence {
+        data: Vec<GuestPresence>,
+    },
+    Invite {
+        data: GuestInviteView,
+    },
+    Error {
         message: String,
     },
     /// Direct join acknowledgement carrying the authoritative participant identity and role so

@@ -1989,7 +1989,9 @@ version = "0.1.0"
 dependencies = [
  "beat-this",
  "hex",
+ "party-audio",
  "party-core",
+ "rubato",
  "serde",
  "serde_json",
  "sha2",

@@ -150,6 +150,7 @@ struct MonitorState {
     last_snapshot: Option<PartySnapshot>,
     last_playback: Option<PlaybackStatusDto>,
     last_runtime: Option<RuntimeStatusDto>,
+    last_presence: Option<Vec<GuestPresence>>,
     last_playback_emit: Option<std::time::Instant>,
 }
 
@@ -280,7 +281,7 @@ enum PlayOutcome {
 
 impl AppState {
     fn new() -> Self {
-        let mut service = PartyService::new("Friday Night Party");
+        let mut service = PartyService::new("Party Player");
         let host_participant = service
             .ensure_host_member("Host")
             .unwrap_or_else(|_| ParticipantId::new("host"));
@@ -350,8 +351,28 @@ impl AppState {
 
     fn publish_runtime(&self) {
         if let Ok(status) = runtime_status(self) {
+            self.sync_guest_invite(status.public_invite_url.as_deref());
             self.emit_event("party://runtime", &status);
         }
+    }
+
+    fn sync_guest_invite(&self, public_invite_url: Option<&str>) {
+        if let Ok(guard) = self.guest_server.lock()
+            && let Some(handle) = guard.as_ref()
+        {
+            handle.set_public_invite_url(public_invite_url.map(str::to_owned));
+        }
+    }
+
+    fn publish_presence(&self) {
+        let presence = current_presence(self);
+        if let Ok(mut monitor) = self.monitor.lock() {
+            if monitor.last_presence.as_ref() == Some(&presence) {
+                return;
+            }
+            monitor.last_presence = Some(presence.clone());
+        }
+        self.emit_event("party://presence", &presence);
     }
 
     fn publish_guest_playback(&self, status: &PlaybackStatusDto) {
@@ -739,6 +760,15 @@ fn current_playback_id(state: &AppState) -> Option<String> {
 
 fn playback_is_current(state: &AppState, playback_id: &str) -> bool {
     current_playback_id(state).as_deref() == Some(playback_id)
+}
+
+fn current_presence(state: &AppState) -> Vec<GuestPresence> {
+    state
+        .guest_server
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(GuestServerHandle::presence))
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2118,11 +2148,19 @@ async fn analysis_loop(state: AppState) {
                 let task_state = state.clone();
                 let task_title = title.clone();
                 let result = tauri::async_runtime::spawn_blocking(move || {
-                    let mut engine = task_state
-                        .analysis
-                        .lock()
-                        .map_err(|_| "analysis engine lock poisoned".to_owned())?;
-                    engine.analyze_file(&path, &task_title, None)
+                    // A malformed track or model crash must never poison the engine for the rest
+                    // of the party: recover poisoned mutexes and turn panics into per-track errors.
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut engine = task_state
+                            .analysis
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        engine.analyze_file(&path, &task_title, None)
+                    }));
+                    match outcome {
+                        Ok(result) => result,
+                        Err(_) => Err("local analysis panicked".to_owned()),
+                    }
                 })
                 .await;
                 if let Ok(mut inflight) = state.analysis_inflight.lock() {
@@ -2169,11 +2207,14 @@ async fn analysis_loop(state: AppState) {
             let task_state = state.clone();
             let task_title = title.clone();
             let result = tauri::async_runtime::spawn_blocking(move || {
-                let mut engine = task_state
-                    .analysis
-                    .lock()
-                    .map_err(|_| "analysis engine lock poisoned".to_owned())?;
-                Ok::<TrackAnalysisData, String>(engine.metadata_only(&task_title, None))
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut engine = task_state
+                        .analysis
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    engine.metadata_only(&task_title, None)
+                }));
+                Ok::<TrackAnalysisData, String>(outcome.unwrap_or_default())
             })
             .await;
             if let Ok(Ok(data)) = result
@@ -2516,6 +2557,7 @@ async fn monitor_loop(state: AppState) {
             state.publish_guest_playback(&playback);
             state.emit_event("party://playback", &playback);
         }
+        state.publish_presence();
         media_controls::sync_media_controls(&state);
 
         if let Ok(runtime) = runtime_status(&state) {
@@ -2531,6 +2573,7 @@ async fn monitor_loop(state: AppState) {
                 Err(_) => false,
             };
             if should_emit_runtime {
+                state.sync_guest_invite(runtime.public_invite_url.as_deref());
                 state.emit_event("party://runtime", &runtime);
             }
         }
@@ -2752,18 +2795,6 @@ fn get_presence(state: State<'_, AppState>) -> Result<Vec<GuestPresence>, String
 }
 
 #[tauri::command]
-fn ping_participant(state: State<'_, AppState>, participant: String) -> Result<bool, String> {
-    let guard = state
-        .guest_server
-        .lock()
-        .map_err(|_| "guest server lock is poisoned".to_owned())?;
-    match guard.as_ref() {
-        Some(handle) => handle.ping_participant(&participant),
-        None => Ok(false),
-    }
-}
-
-#[tauri::command]
 fn host_vote_skip(state: State<'_, AppState>, choice: String) -> Result<PartySnapshot, String> {
     let choice = match choice.trim().to_ascii_lowercase().as_str() {
         "yes" | "skip" => SkipVoteChoice::Yes,
@@ -2843,16 +2874,42 @@ async fn kick_participant(
     Ok(snapshot)
 }
 
-/// Opens (or focuses) the read-only kiosk / party screen window.
+/// Builds the loopback party-screen URL (with the invite token fragment) served by the embedded
+/// guest server, so the Master window displays the exact same `/screen` page as TVs and clients.
+fn local_party_screen_url(info: &GuestServerInfo) -> Result<tauri::Url, String> {
+    let fragment = info
+        .invite_url
+        .split_once('#')
+        .map(|(_, fragment)| fragment)
+        .unwrap_or("");
+    let raw = format!("{}/screen#{}", info.local_url.trim_end_matches('/'), fragment);
+    raw.parse::<tauri::Url>()
+        .map_err(|error| format!("invalid party screen URL: {error}"))
+}
+
+/// Opens (or focuses) the unique read-only party screen served by the embedded guest server.
 #[tauri::command]
-fn open_kiosk_window(app: tauri::AppHandle) -> Result<(), String> {
+fn open_kiosk_window(state: State<'_, AppState>, app: tauri::AppHandle) -> Result<(), String> {
+    let screen_url = {
+        let guard = state
+            .guest_server
+            .lock()
+            .map_err(|_| "guest server lock is poisoned".to_owned())?;
+        let handle = guard
+            .as_ref()
+            .ok_or_else(|| "Start the party to open the party screen.".to_owned())?;
+        local_party_screen_url(handle.info())?
+    };
     if let Some(existing) = app.get_webview_window("kiosk") {
+        existing
+            .navigate(screen_url)
+            .map_err(|error| format!("failed to refresh party screen window: {error}"))?;
         let _ = existing.unminimize();
         let _ = existing.show();
         let _ = existing.set_focus();
         return Ok(());
     }
-    WebviewWindowBuilder::new(&app, "kiosk", WebviewUrl::App("kiosk".into()))
+    WebviewWindowBuilder::new(&app, "kiosk", WebviewUrl::External(screen_url))
         .title("Party Player — Party screen")
         .inner_size(1280.0, 800.0)
         .min_inner_size(960.0, 600.0)
@@ -2936,7 +2993,11 @@ fn set_reccobeats_enabled(
         settings.reccobeats_enabled = enabled;
         settings.clone()
     };
-    if let Ok(mut engine) = state.analysis.lock() {
+    {
+        let mut engine = state
+            .analysis
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         engine.set_reccobeats_enabled(enabled);
     }
     if enabled && let Ok(mut attempted) = state.analysis_meta_attempted.lock() {
@@ -3029,7 +3090,6 @@ pub fn run() {
             search_music_suggestions,
             make_qr_svg,
             get_presence,
-            ping_participant,
             host_vote_skip,
             set_join_policy,
             kick_participant,
@@ -3135,5 +3195,22 @@ mod tests {
         assert!(valid_waveform_peaks(&third.peaks));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_party_screen_url_uses_loopback_and_preserves_invite_fragment() {
+        let info = GuestServerInfo {
+            base_url: "http://192.168.1.20:43123".to_owned(),
+            local_url: "http://127.0.0.1:43123".to_owned(),
+            invite_url: "http://192.168.1.20:43123/join#abcdef".to_owned(),
+            screen_url: "http://192.168.1.20:43123/screen#abcdef".to_owned(),
+            qr_svg: "<svg/>".to_owned(),
+            port: 43123,
+            mdns_service_name: None,
+            mdns_host: None,
+            mdns_error: None,
+        };
+        let url = local_party_screen_url(&info).expect("screen URL");
+        assert_eq!(url.as_str(), "http://127.0.0.1:43123/screen#abcdef");
     }
 }
