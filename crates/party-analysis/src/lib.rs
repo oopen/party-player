@@ -201,6 +201,15 @@ impl AnalysisEngine {
         self.panns_model = None;
     }
 
+    /// Downloads/loads local ONNX models ahead of time so the first queued track does not pay
+    /// model bootstrap latency. Safe to call from a background thread; errors remain non-fatal
+    /// and are reported through [`Self::models_error`].
+    pub fn warm_models(&mut self) {
+        if self.options.local_models_enabled {
+            self.ensure_models();
+        }
+    }
+
     /// Fetches ReccoBeats features for metadata (cache/circuit-breaker protected).
     pub fn recco_lookup(&mut self, title: &str, artist: Option<&str>) -> Option<ReccoFeatures> {
         if !self.options.reccobeats_enabled {

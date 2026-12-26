@@ -99,6 +99,38 @@ export interface PartySnapshot {
 	audit: AuditEntry[];
 }
 
+export interface TransitionInsight {
+	next_key: string;
+	next_title: string | null;
+	style: string;
+	attached: boolean;
+	failed: boolean;
+	overlap_secs: number;
+	outgoing_start_secs: number;
+	outgoing_end_secs: number;
+	incoming_start_secs: number;
+	reasons: string[];
+}
+
+export interface TrackInsight {
+	key: string;
+	provider: string;
+	source_id: string;
+	title: string;
+	cache_state: 'cached' | 'prefetching' | 'missing' | 'failed';
+	cache_bytes: number | null;
+	prefetch_progress: number | null;
+	prefetch_bytes: number | null;
+	analysis_state: 'pending' | 'analyzing' | 'done' | 'failed';
+	analysis_source: string;
+	bpm: number | null;
+	bpm_confidence: number | null;
+	style_tags: string[];
+	confidence: number;
+	error: string | null;
+	transition: TransitionInsight | null;
+}
+
 export interface PlaybackStatus {
 	playing: boolean;
 	paused: boolean;
@@ -197,6 +229,7 @@ export interface PartyNotice {
 
 export const getSnapshot = () => invoke<PartySnapshot>('get_snapshot');
 export const getPlaybackStatus = () => invoke<PlaybackStatus>('get_playback_status');
+export const getTrackInsights = () => invoke<TrackInsight[]>('get_track_insights');
 export const getRuntimeStatus = () => invoke<RuntimeStatus>('get_runtime_status');
 export const startParty = () => invoke<RuntimeStatus>('start_party');
 export const stopParty = () => invoke<RuntimeStatus>('stop_party');
@@ -244,6 +277,7 @@ export const setReccobeatsEnabled = (enabled: boolean) =>
 export const PARTY_EVENT = {
 	state: 'party://state',
 	playback: 'party://playback',
+	insights: 'party://insights',
 	presence: 'party://presence',
 	runtime: 'party://runtime',
 	notice: 'party://notice',
@@ -266,6 +300,10 @@ export function onPartyPresence(handler: (presence: GuestPresence[]) => void): P
 	return listen<GuestPresence[]>(PARTY_EVENT.presence, (event) => handler(event.payload));
 }
 
+export function onPartyInsights(handler: (insights: TrackInsight[]) => void): Promise<UnlistenFn> {
+	return listen<TrackInsight[]>(PARTY_EVENT.insights, (event) => handler(event.payload));
+}
+
 export function onPartyNotice(handler: (notice: PartyNotice) => void): Promise<UnlistenFn> {
 	return listen<PartyNotice>(PARTY_EVENT.notice, (event) => handler(event.payload));
 }
@@ -279,6 +317,7 @@ export interface PartyEventHandlers {
 	onPlayback?: (status: PlaybackStatus) => void;
 	onRuntime?: (runtime: RuntimeStatus) => void;
 	onPresence?: (presence: GuestPresence[]) => void;
+	onInsights?: (insights: TrackInsight[]) => void;
 	onNotice?: (notice: PartyNotice) => void;
 	onWaveform?: (waveform: Waveform) => void;
 }
@@ -293,6 +332,7 @@ export async function subscribePartyEvents(handlers: PartyEventHandlers): Promis
 		handlers.onPlayback ? onPartyPlayback(handlers.onPlayback) : Promise.resolve(null),
 		handlers.onRuntime ? onPartyRuntime(handlers.onRuntime) : Promise.resolve(null),
 		handlers.onPresence ? onPartyPresence(handlers.onPresence) : Promise.resolve(null),
+		handlers.onInsights ? onPartyInsights(handlers.onInsights) : Promise.resolve(null),
 		handlers.onNotice ? onPartyNotice(handlers.onNotice) : Promise.resolve(null),
 		handlers.onWaveform ? onPartyWaveform(handlers.onWaveform) : Promise.resolve(null)
 	]);

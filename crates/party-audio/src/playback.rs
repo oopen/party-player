@@ -77,6 +77,10 @@ pub enum AudioError {
     /// Internal state lock was poisoned.
     #[error("playback state is unavailable")]
     StatePoisoned,
+
+    /// No compatible Auto-DJ transition can be attached or promoted right now.
+    #[error("transition failed: {0}")]
+    Transition(String),
 }
 
 impl AudioError {
@@ -1058,6 +1062,26 @@ impl Source for BufferedSource {
     }
 }
 
+fn spawn_buffered_faded_source_with_hook(
+    raw: Box<dyn Source<Item = f32> + Send>,
+    fade_in_secs: f64,
+    fade_out_secs: f64,
+    duration_hint_secs: Option<f64>,
+    start_secs: f64,
+    hook: AutomationHook,
+) -> Result<(BufferedSource, PlaybackTracker), AudioError> {
+    let automated = AutomationDeckSource::new(raw, start_secs, None, 0.0, hook);
+    let faded = TailFadeSource::with_fades(
+        Box::new(automated),
+        fade_in_secs,
+        fade_out_secs,
+        duration_hint_secs,
+        start_secs,
+    );
+    BufferedSource::spawn(Box::new(faded))
+}
+
+#[cfg(test)]
 fn spawn_buffered_faded_source(
     raw: Box<dyn Source<Item = f32> + Send>,
     fade_in_secs: f64,
@@ -1065,14 +1089,53 @@ fn spawn_buffered_faded_source(
     duration_hint_secs: Option<f64>,
     start_secs: f64,
 ) -> Result<(BufferedSource, PlaybackTracker), AudioError> {
-    let faded = TailFadeSource::with_fades(
+    spawn_buffered_faded_source_with_hook(
         raw,
         fade_in_secs,
         fade_out_secs,
         duration_hint_secs,
         start_secs,
+        new_automation_hook(),
+    )
+}
+
+/// Opens/seeks/prebuffers an incoming Auto-DJ deck with its fade-in/bass-swap automation already
+/// attached and a fresh outgoing-automation hook reserved for its own future transition.
+fn prepare_incoming_transition_source(
+    path: &Path,
+    automation: &TransitionAutomation,
+    hook: AutomationHook,
+) -> Result<(BufferedSource, PlaybackTracker, u32, Option<f64>), AudioError> {
+    let mut raw = open_raw_source(path)?;
+    let duration_secs = effective_duration_secs(raw.total_duration(), None);
+    let sample_rate = raw.sample_rate().get();
+    let channel_count = raw.channels();
+    let incoming_start = automation.incoming_start_secs();
+    if incoming_start > 0.0 {
+        let cue = Duration::try_from_secs_f64(incoming_start)
+            .map_err(|error| AudioError::decode(path, format!("invalid incoming cue: {error}")))?;
+        raw.try_seek(cue).map_err(|error| {
+            AudioError::decode(
+                path,
+                format!("cannot seek incoming deck to {incoming_start:.3}s: {error}"),
+            )
+        })?;
+    }
+    let incoming_end_timeline_secs = automation.incoming_play_at_secs()
+        + automation.fade_in_secs().max(automation.overlap_secs())
+        + 0.05;
+    let processor =
+        DeckProcessor::new(automation, Deck::Incoming, sample_rate, channel_count.get());
+    let automated = AutomationDeckSource::new(
+        raw,
+        incoming_start,
+        Some(processor),
+        incoming_end_timeline_secs,
+        hook,
     );
-    BufferedSource::spawn(Box::new(faded))
+    let faded = TailFadeSource::with_fades(Box::new(automated), 0.0, 2.0, None, incoming_start);
+    let (buffered, tracker) = BufferedSource::spawn(Box::new(faded))?;
+    Ok((buffered, tracker, sample_rate, duration_secs))
 }
 
 /// Builds the cpal stream error callback: XRUN errors are counted atomically and logged only
@@ -1241,8 +1304,190 @@ impl Source for TransitionDeckSource {
     }
 }
 
+/// Shared automation hook allowing outgoing transition automation to be attached to (or removed
+/// from) an already playing track source without restarting it.
+#[derive(Clone, Debug)]
+enum AutomationHookValue {
+    None,
+    Active(TransitionAutomation),
+    Disabled,
+}
+
+type AutomationHook = Arc<Mutex<AutomationHookValue>>;
+
+fn new_automation_hook() -> AutomationHook {
+    Arc::new(Mutex::new(AutomationHookValue::None))
+}
+
+/// Decoded track source that can start with an incoming-transition fade/effect schedule and later
+/// receive outgoing-transition automation at its current absolute track position. Every frame is
+/// processed on the producer thread, never on the audio callback.
+struct AutomationDeckSource {
+    inner: Box<dyn Source<Item = f32> + Send>,
+    channels: usize,
+    channel_count: ChannelCount,
+    sample_rate: SampleRate,
+    /// Absolute file position corresponding to source frame 0 (seek/cue start).
+    base_secs: f64,
+    frames_emitted: u64,
+    frame: Vec<f32>,
+    sample_in_frame: usize,
+    finished: bool,
+    incoming_processor: Option<DeckProcessor>,
+    incoming_end_timeline_secs: f64,
+    outgoing_hook: AutomationHook,
+    outgoing_processor: Option<DeckProcessor>,
+    hook_check_countdown: u32,
+}
+
+impl AutomationDeckSource {
+    fn new(
+        inner: Box<dyn Source<Item = f32> + Send>,
+        base_secs: f64,
+        incoming_processor: Option<DeckProcessor>,
+        incoming_end_timeline_secs: f64,
+        outgoing_hook: AutomationHook,
+    ) -> Self {
+        let channel_count = inner.channels();
+        let channels = usize::from(channel_count.get()).max(1);
+        let sample_rate = inner.sample_rate();
+        Self {
+            inner,
+            channels,
+            channel_count,
+            sample_rate,
+            base_secs: if base_secs.is_finite() && base_secs > 0.0 {
+                base_secs
+            } else {
+                0.0
+            },
+            frames_emitted: 0,
+            frame: vec![0.0; channels],
+            sample_in_frame: channels,
+            finished: false,
+            incoming_processor,
+            incoming_end_timeline_secs,
+            outgoing_hook,
+            outgoing_processor: None,
+            hook_check_countdown: 1,
+        }
+    }
+
+    fn absolute_position_secs(&self) -> f64 {
+        let rate = f64::from(self.sample_rate.get()).max(1.0);
+        self.base_secs + self.frames_emitted as f64 / rate
+    }
+
+    fn refresh_outgoing_hook(&mut self) {
+        self.hook_check_countdown = self.hook_check_countdown.saturating_sub(1);
+        if self.hook_check_countdown > 0 {
+            return;
+        }
+        self.hook_check_countdown = 8;
+        let state = self.outgoing_hook.lock().ok().map(|guard| guard.clone());
+        match state {
+            Some(AutomationHookValue::Active(automation)) if self.outgoing_processor.is_none() => {
+                let origin = self.absolute_position_secs();
+                self.outgoing_processor = Some(DeckProcessor::new_at_timeline(
+                    &automation,
+                    Deck::Outgoing,
+                    self.sample_rate.get(),
+                    self.channel_count.get(),
+                    origin,
+                ));
+            }
+            Some(AutomationHookValue::Disabled) => {
+                self.outgoing_processor = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn fill_frame(&mut self) -> bool {
+        if self.finished {
+            return false;
+        }
+        if self
+            .incoming_processor
+            .as_ref()
+            .is_some_and(|processor| processor.timeline_secs() >= self.incoming_end_timeline_secs)
+        {
+            self.incoming_processor = None;
+        }
+        let mut frame = std::mem::take(&mut self.frame);
+        for slot in &mut frame {
+            match self.inner.next() {
+                Some(sample) => *slot = sample,
+                None => {
+                    self.finished = true;
+                    self.frame = frame;
+                    return false;
+                }
+            }
+        }
+        if let Some(processor) = self.incoming_processor.as_mut()
+            && !processor.process_frame(&mut frame)
+        {
+            self.incoming_processor = None;
+        }
+        self.refresh_outgoing_hook();
+        if let Some(processor) = self.outgoing_processor.as_mut() {
+            if !processor.process_frame(&mut frame) {
+                self.finished = true;
+                self.frame = frame;
+                return false;
+            }
+        }
+        self.frames_emitted = self.frames_emitted.saturating_add(1);
+        self.frame = frame;
+        self.sample_in_frame = 0;
+        true
+    }
+}
+
+impl Iterator for AutomationDeckSource {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.sample_in_frame >= self.channels && !self.fill_frame() {
+            return None;
+        }
+        let sample = self.frame.get(self.sample_in_frame).copied()?;
+        self.sample_in_frame += 1;
+        Some(sample)
+    }
+}
+
+impl Source for AutomationDeckSource {
+    fn current_span_len(&self) -> Option<usize> {
+        if self.finished {
+            Some(0)
+        } else {
+            self.inner.current_span_len()
+        }
+    }
+
+    fn channels(&self) -> ChannelCount {
+        self.channel_count
+    }
+
+    fn sample_rate(&self) -> SampleRate {
+        self.sample_rate
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+
+    fn try_seek(&mut self, _pos: Duration) -> Result<(), SeekError> {
+        Err(SeekError::NotSupported {
+            underlying_source: std::any::type_name::<Self>(),
+        })
+    }
+}
+
 struct SingleActive {
-    player: Player,
+    player: Arc<Player>,
     /// Mixer handle of the shared persistent sink, reused when seeking.
     mixer: Mixer,
     spec: RawSourceSpec,
@@ -1254,6 +1499,7 @@ struct SingleActive {
     fade_out_secs: f64,
     duration_hint_secs: Option<f64>,
     generation: u64,
+    outgoing_hook: AutomationHook,
 }
 
 #[derive(Clone)]
@@ -1278,12 +1524,20 @@ impl TransitionFlags {
 struct TransitionActive {
     outgoing_player: Arc<Player>,
     incoming_player: Arc<Player>,
+    /// Mixer handle used to create the incoming player and later promote it to single playback.
+    mixer: Mixer,
     outgoing_path: PathBuf,
     incoming_path: PathBuf,
     outgoing_duration_secs: Option<f64>,
     incoming_duration_secs: Option<f64>,
     outgoing_tracker: PlaybackTracker,
     incoming_tracker: PlaybackTracker,
+    outgoing_base_secs: f64,
+    incoming_base_secs: f64,
+    outgoing_sample_rate: u32,
+    incoming_sample_rate: u32,
+    outgoing_hook: Option<AutomationHook>,
+    incoming_hook: Option<AutomationHook>,
     automation: TransitionAutomation,
     flags: TransitionFlags,
     cancel_tx: Sender<()>,
@@ -1526,15 +1780,17 @@ impl AudioPlayer {
             previous.stop_immediate();
         }
         let mixer = self.shared_mixer()?;
-        let (buffered, tracker) = spawn_buffered_faded_source(
+        let hook = new_automation_hook();
+        let (buffered, tracker) = spawn_buffered_faded_source_with_hook(
             raw,
             fade_in_secs,
             fade_out_secs,
             duration_hint_secs,
             start_secs,
+            Arc::clone(&hook),
         )?;
         let sample_rate = buffered.sample_rate().get();
-        let player = Player::connect_new(&mixer);
+        let player = Arc::new(Player::connect_new(&mixer));
         player.set_volume(volume);
         player.append(buffered);
 
@@ -1550,6 +1806,7 @@ impl AudioPlayer {
             fade_out_secs,
             duration_hint_secs,
             generation,
+            outgoing_hook: hook,
         }));
         Ok(())
     }
@@ -1633,6 +1890,8 @@ impl AudioPlayer {
         // and move decoding/DSP onto producer threads feeding bounded PCM channels.
         let outgoing_source = TransitionDeckSource::new(outgoing_raw, Deck::Outgoing, &automation);
         let incoming_source = TransitionDeckSource::new(incoming_raw, Deck::Incoming, &automation);
+        let outgoing_sample_rate = outgoing_source.sample_rate().get();
+        let incoming_sample_rate = incoming_source.sample_rate().get();
         let (outgoing_buffered, outgoing_tracker) =
             BufferedSource::spawn(Box::new(outgoing_source))?;
         let (incoming_buffered, incoming_tracker) =
@@ -1659,11 +1918,15 @@ impl AudioPlayer {
         let scheduler_outgoing = Arc::clone(&outgoing_player);
         let scheduler_incoming = Arc::clone(&incoming_player);
         let scheduler_flags = flags.clone();
+        let scheduler_outgoing_tracker = outgoing_tracker.clone();
         let incoming_play_at = automation.incoming_play_at_secs();
         let scheduler = thread::spawn(move || {
             run_transition_scheduler(
                 &scheduler_outgoing,
                 &scheduler_incoming,
+                &scheduler_outgoing_tracker,
+                0.0,
+                outgoing_sample_rate,
                 incoming_play_at,
                 &scheduler_flags,
                 &cancel_rx,
@@ -1673,16 +1936,277 @@ impl AudioPlayer {
         *guard = Some(Active::Transition(TransitionActive {
             outgoing_player,
             incoming_player,
+            mixer,
             outgoing_path: outgoing_path.to_path_buf(),
             incoming_path: incoming_path.to_path_buf(),
             outgoing_duration_secs,
             incoming_duration_secs,
             outgoing_tracker,
             incoming_tracker,
+            outgoing_base_secs: 0.0,
+            incoming_base_secs: automation.incoming_start_secs(),
+            outgoing_sample_rate,
+            incoming_sample_rate,
+            outgoing_hook: None,
+            incoming_hook: None,
             automation,
             flags,
             cancel_tx,
             _scheduler: scheduler,
+        }));
+        Ok(())
+    }
+
+    /// Attaches an Auto-DJ transition (incoming deck + outgoing automation) to the currently
+    /// playing single track without restarting it.
+    ///
+    /// The decision timeline is relative to the outgoing file start; outgoing automation is
+    /// installed on the live source at its current absolute position, and the incoming deck is
+    /// seeked to `incoming_start_secs` and started at `incoming_play_at_secs`. The outgoing deck
+    /// stops itself at `outgoing_end_secs`; the incoming deck continues and can be promoted to a
+    /// normal single track with [`Self::promote_incoming_to_single`] to chain further transitions.
+    pub fn start_tail_transition(
+        &self,
+        incoming_path: &Path,
+        decision: &party_core::TransitionDecision,
+    ) -> Result<(), AudioError> {
+        let automation = TransitionAutomation::new(decision);
+        let volume = *self.volume.lock().map_err(|_| AudioError::StatePoisoned)?;
+        let expected_generation = {
+            let guard = self.active.lock().map_err(|_| AudioError::StatePoisoned)?;
+            match guard.as_ref() {
+                Some(Active::Single(active)) => {
+                    if active.player.empty() {
+                        return Err(AudioError::Transition(
+                            "outgoing playback already finished".to_owned(),
+                        ));
+                    }
+                    let position = active
+                        .tracker
+                        .position_secs(active.base_secs, active.sample_rate);
+                    if position >= (automation.outgoing_end_secs() - 0.02).max(0.0) {
+                        return Err(AudioError::Transition(format!(
+                            "transition window already passed ({position:.2}s >= {:.2}s)",
+                            automation.outgoing_end_secs()
+                        )));
+                    }
+                    active.generation
+                }
+                Some(Active::Transition(_)) => {
+                    return Err(AudioError::Transition(
+                        "a transition is already active".to_owned(),
+                    ));
+                }
+                None => {
+                    return Err(AudioError::Transition(
+                        "no active track to transition from".to_owned(),
+                    ));
+                }
+            }
+        };
+        if self.generation.load(Ordering::SeqCst) != expected_generation {
+            return Err(AudioError::Transition(
+                "playback changed while preparing transition".to_owned(),
+            ));
+        }
+        let incoming_hook = new_automation_hook();
+        let (incoming_buffered, incoming_tracker, incoming_sample_rate, incoming_duration_secs) =
+            prepare_incoming_transition_source(
+                incoming_path,
+                &automation,
+                Arc::clone(&incoming_hook),
+            )?;
+
+        let mut guard = self.active.lock().map_err(|_| AudioError::StatePoisoned)?;
+        if self.generation.load(Ordering::SeqCst) != expected_generation {
+            return Err(AudioError::Transition(
+                "playback changed while preparing transition".to_owned(),
+            ));
+        }
+        let taken = guard.take();
+        let single = match taken {
+            Some(Active::Single(active)) if active.generation == expected_generation => active,
+            Some(other) => {
+                *guard = Some(other);
+                return Err(AudioError::Transition(
+                    "active playback changed while preparing transition".to_owned(),
+                ));
+            }
+            None => {
+                return Err(AudioError::Transition(
+                    "active playback disappeared while preparing transition".to_owned(),
+                ));
+            }
+        };
+        let position = single
+            .tracker
+            .position_secs(single.base_secs, single.sample_rate);
+        if position >= (automation.outgoing_end_secs() - 0.02).max(0.0) {
+            *guard = Some(Active::Single(single));
+            return Err(AudioError::Transition(format!(
+                "transition window already passed ({position:.2}s >= {:.2}s)",
+                automation.outgoing_end_secs()
+            )));
+        }
+        if let Ok(mut hook) = single.outgoing_hook.lock() {
+            *hook = AutomationHookValue::Active(automation.clone());
+        }
+
+        let mixer = single.mixer.clone();
+        let incoming_player = Arc::new(Player::connect_new(&mixer));
+        incoming_player.set_volume(volume);
+        incoming_player.pause();
+        incoming_player.append(incoming_buffered);
+
+        let flags = TransitionFlags::new();
+        let (cancel_tx, cancel_rx) = mpsc::channel::<()>();
+        let scheduler_outgoing = Arc::clone(&single.player);
+        let scheduler_incoming = Arc::clone(&incoming_player);
+        let scheduler_tracker = single.tracker.clone();
+        let scheduler_flags = flags.clone();
+        let outgoing_base_secs = single.base_secs;
+        let outgoing_sample_rate = single.sample_rate;
+        let incoming_play_at = automation.incoming_play_at_secs();
+        let scheduler = thread::spawn(move || {
+            run_transition_scheduler(
+                &scheduler_outgoing,
+                &scheduler_incoming,
+                &scheduler_tracker,
+                outgoing_base_secs,
+                outgoing_sample_rate,
+                incoming_play_at,
+                &scheduler_flags,
+                &cancel_rx,
+            );
+        });
+
+        let transition = TransitionActive {
+            outgoing_player: single.player,
+            incoming_player,
+            mixer,
+            outgoing_path: single.spec.path,
+            incoming_path: incoming_path.to_path_buf(),
+            outgoing_duration_secs: single.duration_secs,
+            incoming_duration_secs,
+            outgoing_tracker: single.tracker,
+            incoming_tracker,
+            outgoing_base_secs: single.base_secs,
+            incoming_base_secs: automation.incoming_start_secs(),
+            outgoing_sample_rate: single.sample_rate,
+            incoming_sample_rate,
+            outgoing_hook: Some(single.outgoing_hook),
+            incoming_hook: Some(incoming_hook),
+            automation,
+            flags,
+            cancel_tx,
+            _scheduler: scheduler,
+        };
+        *guard = Some(Active::Transition(transition));
+        Ok(())
+    }
+
+    /// Converts an active transition (after the outgoing deck reached silence) back into a normal
+    /// single-track playback of the already playing incoming deck, so further tail transitions
+    /// can be attached seamlessly.
+    pub fn promote_incoming_to_single(&self) -> Result<(), AudioError> {
+        let mut guard = self.active.lock().map_err(|_| AudioError::StatePoisoned)?;
+        let Some(Active::Transition(active)) = guard.take() else {
+            return Err(AudioError::Transition(
+                "no active transition to promote".to_owned(),
+            ));
+        };
+        if !active.outgoing_player.empty() {
+            *guard = Some(Active::Transition(active));
+            return Err(AudioError::Transition(
+                "outgoing deck is still active".to_owned(),
+            ));
+        }
+        if !active.flags.incoming_started.load(Ordering::SeqCst) || active.incoming_player.empty() {
+            *guard = Some(Active::Transition(active));
+            return Err(AudioError::Transition(
+                "incoming deck is not playing".to_owned(),
+            ));
+        }
+        active.flags.cancelled.store(true, Ordering::SeqCst);
+        let _ = active.cancel_tx.send(());
+        active.outgoing_player.stop();
+        let TransitionActive {
+            incoming_player,
+            mixer,
+            incoming_path,
+            incoming_duration_secs,
+            incoming_tracker,
+            incoming_base_secs,
+            incoming_sample_rate,
+            incoming_hook,
+            ..
+        } = active;
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        *guard = Some(Active::Single(SingleActive {
+            player: incoming_player,
+            mixer,
+            spec: RawSourceSpec::from_path(&incoming_path),
+            tracker: incoming_tracker,
+            sample_rate: incoming_sample_rate,
+            base_secs: incoming_base_secs,
+            duration_secs: incoming_duration_secs,
+            fade_in_secs: 0.0,
+            fade_out_secs: 2.0,
+            duration_hint_secs: None,
+            generation,
+            outgoing_hook: incoming_hook.unwrap_or_else(new_automation_hook),
+        }));
+        Ok(())
+    }
+
+    /// Cancels an attached transition whose incoming deck has not started yet, restoring normal
+    /// single-track playback of the outgoing track.
+    pub fn cancel_pending_transition(&self) -> Result<(), AudioError> {
+        let mut guard = self.active.lock().map_err(|_| AudioError::StatePoisoned)?;
+        let Some(Active::Transition(active)) = guard.take() else {
+            return Err(AudioError::Transition(
+                "no active transition to cancel".to_owned(),
+            ));
+        };
+        if active.flags.incoming_started.load(Ordering::SeqCst) || active.outgoing_player.empty() {
+            *guard = Some(Active::Transition(active));
+            return Err(AudioError::Transition(
+                "transition already started".to_owned(),
+            ));
+        }
+        active.flags.cancelled.store(true, Ordering::SeqCst);
+        let _ = active.cancel_tx.send(());
+        active.incoming_player.stop();
+        if let Some(hook) = &active.outgoing_hook
+            && let Ok(mut value) = hook.lock()
+        {
+            *value = AutomationHookValue::Disabled;
+        }
+        let TransitionActive {
+            outgoing_player,
+            mixer,
+            outgoing_path,
+            outgoing_duration_secs,
+            outgoing_tracker,
+            outgoing_base_secs,
+            outgoing_sample_rate,
+            outgoing_hook,
+            ..
+        } = active;
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        *guard = Some(Active::Single(SingleActive {
+            player: outgoing_player,
+            mixer,
+            spec: RawSourceSpec::from_path(&outgoing_path),
+            tracker: outgoing_tracker,
+            sample_rate: outgoing_sample_rate,
+            base_secs: outgoing_base_secs,
+            duration_secs: outgoing_duration_secs,
+            fade_in_secs: 0.0,
+            fade_out_secs: 2.0,
+            duration_hint_secs: None,
+            generation,
+            outgoing_hook: outgoing_hook.unwrap_or_else(new_automation_hook),
         }));
         Ok(())
     }
@@ -1772,12 +2296,14 @@ impl AudioPlayer {
                 ))
             })?;
         }
-        let (buffered, tracker) = spawn_buffered_faded_source(
+        let hook = new_automation_hook();
+        let (buffered, tracker) = spawn_buffered_faded_source_with_hook(
             raw,
             fade_in_secs,
             fade_out_secs,
             duration_hint_secs,
             target_secs,
+            Arc::clone(&hook),
         )?;
         let sample_rate = buffered.sample_rate().get();
         let volume = *self.volume.lock().map_err(|_| AudioError::StatePoisoned)?;
@@ -1796,7 +2322,7 @@ impl AudioPlayer {
         if let Some(previous) = guard.take() {
             previous.stop_immediate();
         }
-        let player = Player::connect_new(&mixer);
+        let player = Arc::new(Player::connect_new(&mixer));
         player.set_volume(volume);
         if was_paused {
             player.pause();
@@ -1814,6 +2340,7 @@ impl AudioPlayer {
             fade_out_secs,
             duration_hint_secs,
             generation: token,
+            outgoing_hook: hook,
         }));
         Ok(())
     }
@@ -1947,19 +2474,22 @@ impl AudioPlayer {
                 let incoming_started = active.flags.incoming_started.load(Ordering::SeqCst);
                 let incoming_active = incoming_started && !active.incoming_player.empty();
                 let playing = !finished && (outgoing_active || incoming_active);
+                let outgoing_position = active
+                    .outgoing_tracker
+                    .position_secs(active.outgoing_base_secs, active.outgoing_sample_rate);
+                let incoming_position = active
+                    .incoming_tracker
+                    .position_secs(active.incoming_base_secs, active.incoming_sample_rate);
                 let (path, position_secs, duration_secs) = if outgoing_active {
                     (
                         Some(active.outgoing_path.display().to_string()),
-                        Some(active.outgoing_player.get_pos().as_secs_f64()),
+                        Some(outgoing_position),
                         active.outgoing_duration_secs,
                     )
                 } else if incoming_started {
                     (
                         Some(active.incoming_path.display().to_string()),
-                        Some(
-                            active.automation.incoming_start_secs()
-                                + active.incoming_player.get_pos().as_secs_f64(),
-                        ),
+                        Some(incoming_position),
                         active.incoming_duration_secs,
                     )
                 } else {
@@ -2019,20 +2549,18 @@ impl AudioPlayer {
         } else {
             TransitionPhase::OutgoingOnly
         };
-        let outgoing_position_secs = active.outgoing_player.get_pos().as_secs_f64();
-        let incoming_position_secs = if incoming_started {
-            Some(
-                active.automation.incoming_start_secs()
-                    + active.incoming_player.get_pos().as_secs_f64(),
-            )
-        } else {
-            None
-        };
+        let outgoing_position_secs = active
+            .outgoing_tracker
+            .position_secs(active.outgoing_base_secs, active.outgoing_sample_rate);
+        let incoming_absolute_position = active
+            .incoming_tracker
+            .position_secs(active.incoming_base_secs, active.incoming_sample_rate);
+        let incoming_position_secs = incoming_started.then_some(incoming_absolute_position);
         let timeline_secs = if outgoing_active {
             outgoing_position_secs
         } else if incoming_started {
             active.automation.incoming_play_at_secs()
-                + active.incoming_player.get_pos().as_secs_f64()
+                + (incoming_absolute_position - active.incoming_base_secs).max(0.0)
         } else {
             outgoing_position_secs
         };
@@ -2055,18 +2583,22 @@ impl AudioPlayer {
 fn run_transition_scheduler(
     outgoing_player: &Player,
     incoming_player: &Player,
+    outgoing_tracker: &PlaybackTracker,
+    outgoing_base_secs: f64,
+    outgoing_sample_rate: u32,
     incoming_play_at_secs: f64,
     flags: &TransitionFlags,
     cancel_rx: &mpsc::Receiver<()>,
 ) {
     let wait_timeout = Duration::from_millis(2);
-    // Wait on the outgoing deck's rendered position so pausing/seeking/stalls keep both decks
+    // Wait on the outgoing deck's rendered frame clock so pausing/stalls keep both decks
     // synchronized without relying on wall-clock sleeps.
     loop {
         if flags.cancelled.load(Ordering::SeqCst) {
             return;
         }
-        let outgoing_position = outgoing_player.get_pos().as_secs_f64();
+        let outgoing_position =
+            outgoing_tracker.position_secs(outgoing_base_secs, outgoing_sample_rate);
         let outgoing_empty = outgoing_player.empty();
         if incoming_play_at_secs <= 0.0
             || outgoing_empty
@@ -2532,7 +3064,7 @@ mod tests {
         {
             let mut guard = player.active.lock().expect("active");
             *guard = Some(Active::Single(SingleActive {
-                player: rodio_player,
+                player: Arc::new(rodio_player),
                 mixer,
                 spec,
                 tracker,
@@ -2543,6 +3075,7 @@ mod tests {
                 fade_out_secs: 0.0,
                 duration_hint_secs: None,
                 generation: 0,
+                outgoing_hook: new_automation_hook(),
             }));
         }
         let before = player.status();
@@ -2589,7 +3122,7 @@ mod tests {
         {
             let mut guard = player.active.lock().expect("active");
             *guard = Some(Active::Single(SingleActive {
-                player: rodio_player,
+                player: Arc::new(rodio_player),
                 mixer,
                 spec: RawSourceSpec::from_path(&wav_path),
                 tracker,
@@ -2600,6 +3133,7 @@ mod tests {
                 fade_out_secs: 0.0,
                 duration_hint_secs: None,
                 generation: 0,
+                outgoing_hook: new_automation_hook(),
             }));
         }
         assert_eq!(player.status().duration_secs, None);
@@ -2637,7 +3171,7 @@ mod tests {
         {
             let mut guard = player.active.lock().expect("active");
             *guard = Some(Active::Single(SingleActive {
-                player: rodio_player,
+                player: Arc::new(rodio_player),
                 mixer,
                 spec: RawSourceSpec::from_path(&wav_path),
                 tracker,
@@ -2648,6 +3182,7 @@ mod tests {
                 fade_out_secs: 0.0,
                 duration_hint_secs: Some(0.1),
                 generation: 0,
+                outgoing_hook: new_automation_hook(),
             }));
         }
         assert!(player.status().seekable, "local file should be seekable");
@@ -3144,7 +3679,7 @@ mod tests {
         {
             let mut guard = player.active.lock().expect("active lock");
             *guard = Some(Active::Single(SingleActive {
-                player: rodio_player,
+                player: Arc::new(rodio_player),
                 mixer,
                 spec: RawSourceSpec::from_path(&wav_path),
                 tracker,
@@ -3155,6 +3690,7 @@ mod tests {
                 fade_out_secs: 0.02,
                 duration_hint_secs: Some(0.2),
                 generation: 0,
+                outgoing_hook: new_automation_hook(),
             }));
         }
         let initial = player.status();
@@ -3250,6 +3786,171 @@ mod tests {
     }
 
     #[test]
+    fn automation_deck_source_applies_dynamic_outgoing_hook_and_stops_at_end() {
+        let source = rodio::buffer::SamplesBuffer::new(
+            ChannelCount::new(1).expect("mono"),
+            SampleRate::new(1_000).expect("rate"),
+            vec![1.0_f32; 5_000],
+        );
+        let hook = new_automation_hook();
+        let decision = TransitionDecision {
+            style: TransitionStyle::FadeOutIn,
+            outgoing_start_secs: 1.0,
+            outgoing_end_secs: 2.0,
+            incoming_play_at_secs: 2.0,
+            incoming_start_secs: 0.0,
+            overlap_secs: 0.0,
+            fade_in_secs: 1.0,
+            fade_out_secs: 1.0,
+            crossfade_bars: None,
+            effects: Vec::new(),
+            score: 0,
+            reasons: Vec::new(),
+        };
+        *hook.lock().expect("hook") =
+            AutomationHookValue::Active(TransitionAutomation::new(&decision));
+        let mut deck = AutomationDeckSource::new(Box::new(source), 0.0, None, 0.0, hook);
+        let samples: Vec<f32> = std::iter::from_fn(|| deck.next()).collect();
+        assert_eq!(samples.len(), 2_000, "outgoing stops at outgoing_end");
+        assert!(samples[500].abs() > 0.99, "pre-fade gain stays unity");
+        assert!(
+            samples[1_500] > 0.2 && samples[1_500] < 0.8,
+            "mid fade sample {}",
+            samples[1_500]
+        );
+        assert!(samples[1_999].abs() < 0.05, "tail approaches silence");
+    }
+
+    #[test]
+    fn tail_transition_attaches_to_playing_single_and_promotes_incoming() {
+        let outgoing_bytes = wav_bytes_with(32_000, 0.8, 0.05);
+        let incoming_bytes = wav_bytes_with(32_000, 0.7, 0.07);
+        let (_out_dir, outgoing_path) = write_temp("outgoing.wav", &outgoing_bytes);
+        let (_in_dir, incoming_path) = write_temp("incoming.wav", &incoming_bytes);
+        let (mixer, mut mixer_source) = rodio::mixer::mixer(
+            ChannelCount::new(2).expect("stereo"),
+            SampleRate::new(48_000).expect("rate"),
+        );
+        let player = AudioPlayer::new();
+        let hook = new_automation_hook();
+        let raw = open_raw_source(&outgoing_path).expect("open outgoing");
+        let automated = AutomationDeckSource::new(raw, 0.0, None, 0.0, hook.clone());
+        let faded = TailFadeSource::with_fades(Box::new(automated), 0.0, 0.0, Some(4.0), 0.0);
+        let (buffered, tracker) = BufferedSource::spawn(Box::new(faded)).expect("buffer outgoing");
+        let sample_rate = buffered.sample_rate().get();
+        let rodio_player = Player::connect_new(&mixer);
+        rodio_player.append(buffered);
+        {
+            let mut guard = player.active.lock().expect("active");
+            *guard = Some(Active::Single(SingleActive {
+                player: Arc::new(rodio_player),
+                mixer: mixer.clone(),
+                spec: RawSourceSpec::from_path(&outgoing_path),
+                tracker,
+                sample_rate,
+                base_secs: 0.0,
+                duration_secs: Some(4.0),
+                fade_in_secs: 0.0,
+                fade_out_secs: 0.0,
+                duration_hint_secs: Some(4.0),
+                generation: 0,
+                outgoing_hook: hook,
+            }));
+        }
+        let decision = TransitionDecision {
+            style: TransitionStyle::CrossfadeBarAligned,
+            outgoing_start_secs: 2.0,
+            outgoing_end_secs: 3.0,
+            incoming_play_at_secs: 2.0,
+            incoming_start_secs: 0.5,
+            overlap_secs: 1.0,
+            fade_in_secs: 1.0,
+            fade_out_secs: 1.0,
+            crossfade_bars: Some(1),
+            effects: Vec::new(),
+            score: 0,
+            reasons: Vec::new(),
+        };
+        player
+            .start_tail_transition(&incoming_path, &decision)
+            .expect("attach tail transition");
+        let initial = player.transition_status().expect("transition status");
+        assert_eq!(initial.phase, TransitionPhase::OutgoingOnly);
+        assert_eq!(initial.incoming_path, incoming_path.display().to_string());
+
+        let mut pulled = 0_usize;
+        let mut saw_overlap = false;
+        let mut saw_incoming_only = false;
+        for _ in 0..500_000 {
+            let _ = mixer_source.next();
+            pulled += 1;
+            if pulled.is_multiple_of(2_000) {
+                if let Some(status) = player.transition_status() {
+                    if status.phase == TransitionPhase::Overlapping {
+                        saw_overlap = true;
+                    }
+                    if status.phase == TransitionPhase::IncomingOnly {
+                        saw_incoming_only = true;
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(saw_overlap, "crossfade should expose an overlapping phase");
+        assert!(
+            saw_incoming_only,
+            "outgoing should finish while incoming continues"
+        );
+        let transition = player.transition_status().expect("transition");
+        assert!(
+            transition.incoming_position_secs.unwrap_or(0.0) >= 0.5,
+            "incoming cue applied: {transition:?}"
+        );
+        player
+            .promote_incoming_to_single()
+            .expect("promote incoming");
+        assert!(player.transition_status().is_none());
+        let status = player.status();
+        assert!(status.playing);
+        assert_eq!(
+            status.path.as_deref(),
+            Some(incoming_path.display().to_string().as_str())
+        );
+        assert_eq!(status.duration_secs, Some(4.0));
+        assert!(status.position_secs.unwrap_or(0.0) >= 0.5);
+
+        // Chained handoff: the promoted incoming track can immediately receive its own tail
+        // transition without restarting playback.
+        let third_bytes = wav_bytes_with(32_000, 0.6, 0.09);
+        let (_third_dir, third_path) = write_temp("third.wav", &third_bytes);
+        let chained = TransitionDecision {
+            style: TransitionStyle::FadeOutIn,
+            outgoing_start_secs: 2.5,
+            outgoing_end_secs: 3.5,
+            incoming_play_at_secs: 3.5,
+            incoming_start_secs: 0.0,
+            overlap_secs: 0.0,
+            fade_in_secs: 1.0,
+            fade_out_secs: 1.0,
+            crossfade_bars: None,
+            effects: Vec::new(),
+            score: 0,
+            reasons: Vec::new(),
+        };
+        player
+            .start_tail_transition(&third_path, &chained)
+            .expect("attach chained tail transition");
+        let chained_status = player.transition_status().expect("chained transition");
+        assert_eq!(
+            chained_status.incoming_path,
+            third_path.display().to_string()
+        );
+        assert_eq!(chained_status.phase, TransitionPhase::OutgoingOnly);
+        player.stop_immediate();
+    }
+
+    #[test]
     fn seek_during_transition_returns_clear_error() {
         let (mixer, _mixer_source) = rodio::mixer::mixer(
             ChannelCount::new(2).expect("stereo"),
@@ -3268,12 +3969,19 @@ mod tests {
             *guard = Some(Active::Transition(TransitionActive {
                 outgoing_player: Arc::new(Player::connect_new(&mixer)),
                 incoming_player: Arc::new(Player::connect_new(&mixer)),
+                mixer: mixer.clone(),
                 outgoing_path: PathBuf::from("outgoing.webm"),
                 incoming_path: PathBuf::from("incoming.webm"),
                 outgoing_duration_secs: Some(2.5),
                 incoming_duration_secs: Some(3.0),
                 outgoing_tracker: PlaybackTracker::new(),
                 incoming_tracker: PlaybackTracker::new(),
+                outgoing_base_secs: 0.0,
+                incoming_base_secs: 0.0,
+                outgoing_sample_rate: 48_000,
+                incoming_sample_rate: 48_000,
+                outgoing_hook: None,
+                incoming_hook: None,
                 automation,
                 flags,
                 cancel_tx,

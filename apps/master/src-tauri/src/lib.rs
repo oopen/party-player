@@ -11,10 +11,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use party_analysis::{AnalysisEngine, AnalysisOptions, TrackAnalysisData};
-use party_audio::{AudioPlayer, PlaybackStatus, StreamingInput};
+use party_audio::{AudioPlayer, PlaybackStatus, StreamingInput, TransitionPhase};
 use party_core::{
     AutoDjDirector, AutoDjProfile, AutoDjSettings, BeatGrid, CuePoint, JoinPolicy, ParticipantId,
     PlaybackId, ProposalId, SkipVoteChoice, TrackAnalysis, TransitionDecision, VoteOutcome,
@@ -65,10 +65,10 @@ struct AppState {
     analysis_meta_attempted: Arc<Mutex<HashSet<String>>>,
     analysis_local_done: Arc<Mutex<HashSet<String>>>,
     analysis_inflight: Arc<Mutex<HashSet<String>>>,
+    analysis_errors: Arc<Mutex<HashMap<String, String>>>,
     settings: Arc<Mutex<AppSettings>>,
     settings_path: Arc<OnceLock<PathBuf>>,
     planned_mixes: Arc<Mutex<HashMap<String, PlannedMix>>>,
-    pending_intro_cuts: Arc<Mutex<HashMap<(String, String), f64>>>,
     app: Arc<OnceLock<tauri::AppHandle>>,
 }
 
@@ -92,9 +92,10 @@ impl Default for AppSettings {
 #[derive(Clone, Debug)]
 struct PlannedMix {
     next_key: (String, String),
-    outgoing_start_secs: f64,
-    outgoing_end_secs: f64,
+    next_path: PathBuf,
     decision: TransitionDecision,
+    attached: bool,
+    failed: bool,
 }
 
 fn track_key(provider: &str, source_id: &str) -> String {
@@ -142,7 +143,6 @@ struct ControllerState {
     busy: bool,
     handled_playback_id: Option<String>,
     active_playback_id: Option<String>,
-    next_start_after: Option<Instant>,
 }
 
 #[derive(Debug, Default)]
@@ -151,7 +151,42 @@ struct MonitorState {
     last_playback: Option<PlaybackStatusDto>,
     last_runtime: Option<RuntimeStatusDto>,
     last_presence: Option<Vec<GuestPresence>>,
+    last_insights: Option<Vec<TrackInsightDto>>,
     last_playback_emit: Option<std::time::Instant>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+struct TransitionInsightDto {
+    next_key: String,
+    next_title: Option<String>,
+    style: String,
+    attached: bool,
+    failed: bool,
+    overlap_secs: f64,
+    outgoing_start_secs: f64,
+    outgoing_end_secs: f64,
+    incoming_start_secs: f64,
+    reasons: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+struct TrackInsightDto {
+    key: String,
+    provider: String,
+    source_id: String,
+    title: String,
+    cache_state: String,
+    cache_bytes: Option<u64>,
+    prefetch_progress: Option<f64>,
+    prefetch_bytes: Option<u64>,
+    analysis_state: String,
+    analysis_source: String,
+    bpm: Option<f64>,
+    bpm_confidence: Option<f32>,
+    style_tags: Vec<String>,
+    confidence: f32,
+    error: Option<String>,
+    transition: Option<TransitionInsightDto>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -312,10 +347,10 @@ impl AppState {
             analysis_meta_attempted: Arc::new(Mutex::new(HashSet::new())),
             analysis_local_done: Arc::new(Mutex::new(HashSet::new())),
             analysis_inflight: Arc::new(Mutex::new(HashSet::new())),
+            analysis_errors: Arc::new(Mutex::new(HashMap::new())),
             settings: Arc::new(Mutex::new(AppSettings::default())),
             settings_path: Arc::new(OnceLock::new()),
             planned_mixes: Arc::new(Mutex::new(HashMap::new())),
-            pending_intro_cuts: Arc::new(Mutex::new(HashMap::new())),
             app: Arc::new(OnceLock::new()),
         }
     }
@@ -771,6 +806,167 @@ fn current_presence(state: &AppState) -> Vec<GuestPresence> {
         .unwrap_or_default()
 }
 
+fn build_track_insights(state: &AppState, snapshot: &PartySnapshot) -> Vec<TrackInsightDto> {
+    let mut tracks: Vec<(String, String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    if let Some(current) = snapshot.current_playback.as_ref() {
+        let key = track_key(&current.provider, &current.source_id);
+        if seen.insert(key.clone()) {
+            tracks.push((current.provider.clone(), current.source_id.clone(), current.title.clone()));
+        }
+    }
+    for proposal in &snapshot.pending_proposals {
+        let key = track_key(&proposal.provider, &proposal.source_id);
+        if seen.insert(key) {
+            tracks.push((
+                proposal.provider.clone(),
+                proposal.source_id.clone(),
+                proposal.title.clone(),
+            ));
+        }
+    }
+    let current_playback_id = snapshot
+        .current_playback
+        .as_ref()
+        .map(|playback| playback.playback_id.to_string());
+    let next_title = snapshot
+        .pending_proposals
+        .first()
+        .map(|proposal| proposal.title.clone());
+    let current_plan = current_playback_id
+        .as_deref()
+        .and_then(|playback_id| current_auto_dj_plan(state, playback_id));
+    let transition = current_plan.as_ref().map(|plan| TransitionInsightDto {
+        next_key: track_key(&plan.next_key.0, &plan.next_key.1),
+        next_title: next_title.clone(),
+        style: serde_json::to_value(plan.decision.style)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "fade_out_in".to_owned()),
+        attached: plan.attached,
+        failed: plan.failed,
+        overlap_secs: plan.decision.overlap_secs,
+        outgoing_start_secs: plan.decision.outgoing_start_secs,
+        outgoing_end_secs: plan.decision.outgoing_end_secs,
+        incoming_start_secs: plan.decision.incoming_start_secs,
+        reasons: plan.decision.reasons.clone(),
+    });
+
+    let prefetch_snapshot = state
+        .prefetch
+        .lock()
+        .ok()
+        .map(|prefetch| {
+            (
+                prefetch.in_flight.clone(),
+                prefetch.failed.clone(),
+                prefetch.progress,
+                prefetch.bytes,
+            )
+        })
+        .unwrap_or_default();
+    let records = state
+        .analysis_records
+        .lock()
+        .ok()
+        .map(|records| records.clone())
+        .unwrap_or_default();
+    let inflight = state
+        .analysis_inflight
+        .lock()
+        .ok()
+        .map(|inflight| inflight.clone())
+        .unwrap_or_default();
+    let errors = state
+        .analysis_errors
+        .lock()
+        .ok()
+        .map(|errors| errors.clone())
+        .unwrap_or_default();
+
+    tracks
+        .into_iter()
+        .map(|(provider, source_id, title)| {
+            let key = track_key(&provider, &source_id);
+            let is_current_track = snapshot.current_playback.as_ref().is_some_and(|playback| {
+                playback.provider == provider && playback.source_id == source_id
+            });
+            let cached = cached_audio_path(state, &provider, &source_id);
+            let cache_bytes = cached
+                .as_ref()
+                .and_then(|path| fs::metadata(path).ok())
+                .map(|metadata| metadata.len());
+            let prefetching = prefetch_snapshot
+                .0
+                .as_ref()
+                .is_some_and(|active| active == &(provider.clone(), source_id.clone()));
+            let prefetch_failed = prefetch_snapshot
+                .1
+                .iter()
+                .any(|failed| failed == &(provider.clone(), source_id.clone()));
+            let cache_state = if cached.is_some() {
+                "cached"
+            } else if prefetching {
+                "prefetching"
+            } else if prefetch_failed {
+                "failed"
+            } else {
+                "missing"
+            }
+            .to_owned();
+            let record = records.get(&key);
+            let analysis_state = if record.is_some() {
+                "done"
+            } else if inflight.contains(&key) {
+                "analyzing"
+            } else if errors.contains_key(&key) {
+                "failed"
+            } else {
+                "pending"
+            }
+            .to_owned();
+            let error = errors.get(&key).cloned().or_else(|| {
+                prefetch_failed
+                    .then_some("Audio prefetch failed".to_owned())
+            });
+            TrackInsightDto {
+                key: key.clone(),
+                provider,
+                source_id,
+                title,
+                cache_state,
+                cache_bytes,
+                prefetch_progress: if prefetching {
+                    prefetch_snapshot.2
+                } else {
+                    None
+                },
+                prefetch_bytes: if prefetching {
+                    Some(prefetch_snapshot.3)
+                } else {
+                    None
+                },
+                analysis_state,
+                analysis_source: record
+                    .map(|record| record.source.clone())
+                    .unwrap_or_default(),
+                bpm: record.and_then(|record| record.bpm),
+                bpm_confidence: record
+                    .filter(|record| record.bpm.is_some())
+                    .map(|record| record.bpm_confidence),
+                style_tags: record
+                    .map(|record| record.style_tags.clone())
+                    .unwrap_or_default(),
+                confidence: record.map_or(0.0, |record| record.confidence),
+                error,
+                transition: is_current_track
+                    .then(|| transition.clone())
+                    .flatten(),
+            }
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------------------------
 // Party runtime (guest server + mDNS + QR + OpenTunnel)
 // ---------------------------------------------------------------------------------------------
@@ -871,6 +1067,7 @@ fn start_party_sync(state: &AppState) -> Result<RuntimeStatusDto, String> {
             return Err(error);
         }
     };
+    clear_auto_dj_plans(state);
     if let Ok(mut guard) = state.prefetch_cancel.lock() {
         *guard = None;
     }
@@ -903,6 +1100,7 @@ async fn stop_party_inner(state: &AppState) -> Result<RuntimeStatusDto, String> 
     cancel_prefetch(state);
     cancel_active_download(state);
     clear_loading(state);
+    clear_auto_dj_plans(state);
     state.audio.stop_with_fade(0.5);
     {
         let mut controller = state.controller.lock().await;
@@ -1706,12 +1904,7 @@ async fn fetch_and_play(
     let provider_name = playback.provider.clone();
     let source_id = playback.source_id.clone();
     let playback_id = playback.playback_id.as_str().to_owned();
-    let start_secs = state
-        .pending_intro_cuts
-        .lock()
-        .ok()
-        .and_then(|cuts| cuts.get(&(provider_name.clone(), source_id.clone())).copied())
-        .unwrap_or(0.0);
+    let start_secs = smart_intro_cut_secs(state, playback);
     let prefetch_key = (provider_name.clone(), source_id.clone());
     loop {
         if cancel.load(Ordering::SeqCst)
@@ -1900,6 +2093,7 @@ fn complete_and_advance_party(
     state: &AppState,
     completed_playback_id: &str,
 ) -> Result<PartySnapshot, String> {
+    remove_auto_dj_plan(state, completed_playback_id);
     let snapshot = {
         let mut party = state
             .party
@@ -1932,6 +2126,7 @@ fn skip_and_advance(state: &AppState, from_host: bool) -> Result<PartySnapshot, 
         party.auto_advance().map_err(|error| error.to_string())?;
         party.snapshot()
     };
+    clear_auto_dj_plans(state);
     state.audio.stop_with_fade(0.8);
     state.publish_snapshot(&snapshot);
     Ok(snapshot)
@@ -1992,35 +2187,58 @@ async fn play_and_record(state: AppState, playback: PlaybackView, cancel: Arc<At
 
 async fn prefetch_loop(state: AppState) {
     loop {
-        tokio::time::sleep(Duration::from_millis(750)).await;
+        // Run independently from playback state so upcoming tracks are downloaded (and can then
+        // be analyzed) as early as possible, even while paused or before a track starts.
+        tokio::time::sleep(Duration::from_millis(350)).await;
         if !runtime_active(&state) {
             continue;
         }
-        let audio = state.audio.status();
-        if !audio.playing || audio.paused {
-            continue;
-        }
-        let next = state
-            .party
-            .lock()
-            .ok()
-            .and_then(|party| party.next_pending_track());
-        let Some((provider, source_id)) = next else {
+        let Ok(snapshot) = current_party_snapshot(&state) else {
             continue;
         };
-        if provider != "youtube" && provider != "soundcloud" {
+        let Some(current_playback) = snapshot.current_playback.as_ref() else {
+            continue;
+        };
+        // Prioritize the current track's initial audio preparation; once it is playing (or
+        // paused), prefetch follows the queue order round by round.
+        if state
+            .loading
+            .lock()
+            .map(|loading| loading.playback_id.is_some())
+            .unwrap_or(false)
+        {
             continue;
         }
-        let current_source = current_party_snapshot(&state)
-            .ok()
-            .and_then(|snapshot| snapshot.current_playback)
-            .map(|playback| (playback.provider, playback.source_id));
-        if current_source == Some((provider.clone(), source_id.clone())) {
-            continue;
+        let current_source = (
+            current_playback.provider.as_str(),
+            current_playback.source_id.as_str(),
+        );
+        let mut candidate = None;
+        for proposal in &snapshot.pending_proposals {
+            if proposal.provider != "youtube" && proposal.provider != "soundcloud" {
+                continue;
+            }
+            if (proposal.provider.as_str(), proposal.source_id.as_str()) == current_source {
+                continue;
+            }
+            if cached_audio_usable(&state, &proposal.provider, &proposal.source_id) {
+                continue;
+            }
+            let key = (proposal.provider.clone(), proposal.source_id.clone());
+            let failed = state
+                .prefetch
+                .lock()
+                .map(|prefetch| prefetch.failed.contains(&key) || prefetch.in_flight.is_some())
+                .unwrap_or(true);
+            if failed {
+                continue;
+            }
+            candidate = Some(key);
+            break;
         }
-        if cached_audio_usable(&state, &provider, &source_id) {
+        let Some((provider, source_id)) = candidate else {
             continue;
-        }
+        };
         let key = (provider.clone(), source_id.clone());
         {
             let Ok(mut prefetch) = state.prefetch.lock() else {
@@ -2127,15 +2345,16 @@ async fn analysis_loop(state: AppState) {
             }
         }
 
+        // Phase 1: local ONNX/DSP analysis for any already-cached track (no network wait).
         let mut worked = false;
-        for (provider, source_id, title) in candidates {
-            let key = track_key(&provider, &source_id);
+        'local: for (provider, source_id, title) in &candidates {
+            let key = track_key(provider, source_id);
             let has_local = state
                 .analysis_local_done
                 .lock()
                 .map(|done| done.contains(&key))
                 .unwrap_or(false);
-            let cached = cached_audio_path(&state, &provider, &source_id);
+            let cached = cached_audio_path(&state, provider, source_id);
             if let Some(path) = cached.filter(|_| !has_local) {
                 let inserted = state
                     .analysis_inflight
@@ -2174,23 +2393,39 @@ async fn analysis_loop(state: AppState) {
                         if let Ok(mut attempted) = state.analysis_meta_attempted.lock() {
                             attempted.insert(key.clone());
                         }
+                        if let Ok(mut errors) = state.analysis_errors.lock() {
+                            errors.remove(&key);
+                        }
                         store_analysis_record(&state, &key, &data);
-                        apply_analysis_features(&state, &provider, &source_id, &data);
+                        apply_analysis_features(&state, provider, source_id, &data);
                     }
                     Ok(Err(error)) => {
                         eprintln!("local analysis failed for {key}: {error}");
                         if let Ok(mut done) = state.analysis_local_done.lock() {
                             done.insert(key.clone());
                         }
+                        if let Ok(mut errors) = state.analysis_errors.lock() {
+                            errors.insert(key.clone(), error);
+                        }
                     }
                     Err(error) => {
                         eprintln!("analysis task failed for {key}: {error}");
+                        if let Ok(mut errors) = state.analysis_errors.lock() {
+                            errors.insert(key.clone(), format!("analysis task failed: {error}"));
+                        }
                     }
                 }
                 worked = true;
-                break;
+                break 'local;
             }
+        }
+        if worked {
+            continue;
+        }
 
+        // Phase 2: catalogue metadata (ReccoBeats) for tracks not cached yet.
+        for (provider, source_id, title) in &candidates {
+            let key = track_key(provider, source_id);
             let attempted = state
                 .analysis_meta_attempted
                 .lock()
@@ -2221,13 +2456,9 @@ async fn analysis_loop(state: AppState) {
                 && data.source != "none"
             {
                 store_analysis_record(&state, &key, &data);
-                apply_analysis_features(&state, &provider, &source_id, &data);
+                apply_analysis_features(&state, provider, source_id, &data);
             }
-            worked = true;
             break;
-        }
-        if !worked {
-            continue;
         }
     }
 }
@@ -2263,135 +2494,129 @@ fn analysis_record_to_track(record: &TrackAnalysisData) -> TrackAnalysis {
     }
 }
 
-fn ensure_auto_dj_plan(state: &AppState, playback: &PlaybackView, snapshot: &PartySnapshot) {
-    let settings = state
+/// Returns the trusted Smart intro cut for single-track fallback playback, or 0.0.
+fn smart_intro_cut_secs(state: &AppState, playback: &PlaybackView) -> f64 {
+    let profile = state
         .settings
         .lock()
-        .map(|settings| settings.clone())
+        .map(|settings| settings.auto_dj_profile)
         .unwrap_or_default();
-    if settings.auto_dj_profile != AutoDjProfile::Smart {
-        return;
+    if profile != AutoDjProfile::Smart {
+        return 0.0;
     }
-    let Some(next) = snapshot.pending_proposals.first() else {
-        return;
+    let Some(record) = state
+        .analysis_records
+        .lock()
+        .ok()
+        .and_then(|records| records.get(&track_key(&playback.provider, &playback.source_id)).cloned())
+    else {
+        return 0.0;
     };
-    let next_key = (next.provider.clone(), next.source_id.clone());
-    if cached_audio_path(state, &next.provider, &next.source_id).is_none() {
-        return;
+    let Some(cue) = record.intro_cue_secs else {
+        return 0.0;
+    };
+    let max_cut = 60.0_f64.min(record.duration_secs * 0.4);
+    let quantized = record
+        .downbeats
+        .iter()
+        .any(|downbeat| (f64::from(*downbeat) - cue).abs() <= 0.05);
+    if record.duration_secs > 1.0
+        && cue.is_finite()
+        && cue > 0.0
+        && cue <= max_cut
+        && record.downbeats.len() >= 2
+        && quantized
+    {
+        cue
+    } else {
+        0.0
     }
+}
+
+fn current_auto_dj_plan(state: &AppState, playback_id: &str) -> Option<PlannedMix> {
+    state
+        .planned_mixes
+        .lock()
+        .ok()
+        .and_then(|plans| plans.get(playback_id).cloned())
+}
+
+fn store_auto_dj_plan(state: &AppState, playback_id: &str, plan: PlannedMix) {
+    if let Ok(mut plans) = state.planned_mixes.lock() {
+        plans.insert(playback_id.to_owned(), plan);
+    }
+}
+
+fn remove_auto_dj_plan(state: &AppState, playback_id: &str) {
+    if let Ok(mut plans) = state.planned_mixes.lock() {
+        plans.remove(playback_id);
+    }
+}
+
+fn clear_auto_dj_plans(state: &AppState) {
+    if let Ok(mut plans) = state.planned_mixes.lock() {
+        plans.clear();
+    }
+}
+
+fn compute_auto_dj_plan(
+    state: &AppState,
+    playback: &PlaybackView,
+    snapshot: &PartySnapshot,
+) -> Option<PlannedMix> {
+    let profile = state
+        .settings
+        .lock()
+        .map(|settings| settings.auto_dj_profile)
+        .unwrap_or_default();
+    if profile == AutoDjProfile::Off {
+        return None;
+    }
+    let next = snapshot.pending_proposals.first()?;
+    let next_key = (next.provider.clone(), next.source_id.clone());
+    let next_path = cached_audio_path(state, &next.provider, &next.source_id)?;
     let current_key = track_key(&playback.provider, &playback.source_id);
     let next_record_key = track_key(&next.provider, &next.source_id);
     let (current_record, next_record) = {
-        let Ok(records) = state.analysis_records.lock() else {
-            return;
-        };
-        let Some(current) = records.get(&current_key).cloned() else {
-            return;
-        };
-        let Some(next_record) = records.get(&next_record_key).cloned() else {
-            return;
-        };
-        (current, next_record)
+        let records = state.analysis_records.lock().ok()?;
+        (
+            records.get(&current_key)?.clone(),
+            records.get(&next_record_key)?.clone(),
+        )
     };
     let outgoing = analysis_record_to_track(&current_record);
     let incoming = analysis_record_to_track(&next_record);
     if outgoing.duration_secs <= 1.0 || incoming.duration_secs <= 1.0 {
-        return;
+        return None;
     }
     let auto_settings = AutoDjSettings {
-        profile: AutoDjProfile::Smart,
-        intro_cut_enabled: true,
+        profile,
+        intro_cut_enabled: profile == AutoDjProfile::Smart,
         ..AutoDjSettings::default()
     };
     let decision = AutoDjDirector::plan(&outgoing, &incoming, &auto_settings);
-    let intro_cut = decision.incoming_start_secs > 0.25;
-    let early_outro = decision.outgoing_end_secs + 0.5 < outgoing.duration_secs;
-    if !intro_cut && !early_outro {
-        return;
-    }
-    if let Ok(mut cuts) = state.pending_intro_cuts.lock() {
-        if intro_cut {
-            cuts.insert(next_key.clone(), decision.incoming_start_secs);
-        } else {
-            cuts.remove(&next_key);
-        }
-    }
-    let plan = PlannedMix {
+    Some(PlannedMix {
         next_key,
-        outgoing_start_secs: decision.outgoing_start_secs,
-        outgoing_end_secs: decision.outgoing_end_secs,
+        next_path,
         decision,
-    };
-    if let Ok(mut mixes) = state.planned_mixes.lock() {
-        mixes.insert(playback.playback_id.to_string(), plan);
-    }
+        attached: false,
+        failed: false,
+    })
 }
 
-fn maybe_apply_auto_dj_cut(
-    state: &AppState,
-    playback: &PlaybackView,
-    snapshot: &PartySnapshot,
-    position_secs: Option<f64>,
-) -> bool {
-    let settings = state
+fn next_matches_plan(snapshot: &PartySnapshot, plan: &PlannedMix) -> bool {
+    snapshot.pending_proposals.first().is_some_and(|next| {
+        (next.provider.as_str(), next.source_id.as_str())
+            == (plan.next_key.0.as_str(), plan.next_key.1.as_str())
+    })
+}
+
+fn auto_dj_enabled(state: &AppState) -> bool {
+    state
         .settings
         .lock()
-        .map(|settings| settings.clone())
-        .unwrap_or_default();
-    if settings.auto_dj_profile != AutoDjProfile::Smart {
-        return false;
-    }
-    let plan = state
-        .planned_mixes
-        .lock()
-        .ok()
-        .and_then(|mixes| mixes.get(playback.playback_id.as_str()).cloned());
-    let Some(plan) = plan else {
-        ensure_auto_dj_plan(state, playback, snapshot);
-        return false;
-    };
-    let still_same_next = snapshot
-        .pending_proposals
-        .first()
-        .is_some_and(|next| (next.provider.as_str(), next.source_id.as_str()) == (plan.next_key.0.as_str(), plan.next_key.1.as_str()));
-    if !still_same_next {
-        if let Ok(mut mixes) = state.planned_mixes.lock() {
-            mixes.remove(playback.playback_id.as_str());
-        }
-        return false;
-    }
-    if cached_audio_path(state, &plan.next_key.0, &plan.next_key.1).is_none() {
-        return false;
-    }
-    let Some(position) = position_secs else {
-        return false;
-    };
-    let duration = state
-        .analysis_records
-        .lock()
-        .ok()
-        .and_then(|records| {
-            records
-                .get(&track_key(&playback.provider, &playback.source_id))
-                .map(|record| record.duration_secs)
-        })
-        .unwrap_or(0.0);
-    let early_outro = duration > 1.0 && plan.outgoing_end_secs + 0.5 < duration;
-    if !early_outro {
-        return false;
-    }
-    if position + 0.05 < plan.outgoing_start_secs {
-        return false;
-    }
-    if let Ok(mut mixes) = state.planned_mixes.lock() {
-        mixes.remove(playback.playback_id.as_str());
-    }
-    let _ = plan.decision;
-    if complete_and_advance_party(state, playback.playback_id.as_str()).is_ok() {
-        state.audio.stop_with_fade(0.6);
-        return true;
-    }
-    false
+        .map(|settings| settings.auto_dj_profile != AutoDjProfile::Off)
+        .unwrap_or(false)
 }
 
 async fn controller_tick(state: AppState) {
@@ -2405,12 +2630,6 @@ async fn controller_tick(state: AppState) {
 
     let step = {
         let mut controller = state.controller.lock().await;
-        if let Some(until) = controller.next_start_after {
-            if Instant::now() < until {
-                return;
-            }
-            controller.next_start_after = None;
-        }
         if controller.busy {
             return;
         }
@@ -2455,19 +2674,177 @@ async fn controller_tick(state: AppState) {
         let audio = state.audio.status();
 
         if controller.active_playback_id.as_deref() == Some(playback.playback_id.as_str()) {
+            // 1. An Auto-DJ transition is active for this playback: follow its phase.
+            if let Some(transition) = state.audio.transition_status() {
+                match transition.phase {
+                    TransitionPhase::OutgoingOnly => {
+                        let plan_ok = current_auto_dj_plan(&state, playback.playback_id.as_str())
+                            .is_some_and(|plan| {
+                                next_matches_plan(&snapshot, &plan) && auto_dj_enabled(&state)
+                            });
+                        if !plan_ok {
+                            if let Err(error) = state.audio.cancel_pending_transition() {
+                                eprintln!(
+                                    "auto-dj cancel pending transition failed for {}: {error}",
+                                    playback.playback_id
+                                );
+                            }
+                            remove_auto_dj_plan(&state, playback.playback_id.as_str());
+                        }
+                        return;
+                    }
+                    TransitionPhase::Overlapping => return,
+                    TransitionPhase::IncomingOnly => {
+                        let planned_next = current_auto_dj_plan(
+                            &state,
+                            playback.playback_id.as_str(),
+                        )
+                        .map(|plan| plan.next_key);
+                        if let Err(error) = state.audio.promote_incoming_to_single() {
+                            eprintln!(
+                                "auto-dj promote incoming failed for {}: {error}",
+                                playback.playback_id
+                            );
+                            return;
+                        }
+                        let old_id = playback.playback_id.as_str().to_owned();
+                        remove_auto_dj_plan(&state, &old_id);
+                        let incoming_path = PathBuf::from(&transition.incoming_path);
+                        match complete_and_advance_party(&state, &old_id) {
+                            Ok(next_snapshot) => {
+                                if let Some(next) = next_snapshot.current_playback {
+                                    let next_key =
+                                        (next.provider.clone(), next.source_id.clone());
+                                    if planned_next.as_ref() == Some(&next_key) {
+                                        let next_id = next.playback_id.to_string();
+                                        controller.active_playback_id = Some(next_id.clone());
+                                        controller.handled_playback_id = Some(next_id.clone());
+                                        let duration_hint = state
+                                            .analysis_records
+                                            .lock()
+                                            .ok()
+                                            .and_then(|records| {
+                                                records
+                                                    .get(&track_key(
+                                                        &next.provider,
+                                                        &next.source_id,
+                                                    ))
+                                                    .map(|record| record.duration_secs)
+                                            })
+                                            .filter(|duration| {
+                                                duration.is_finite() && *duration > 0.0
+                                            });
+                                        reset_waveform(&state, &next_id);
+                                        spawn_waveform_task(
+                                            &state,
+                                            &incoming_path,
+                                            &next_id,
+                                            duration_hint,
+                                        );
+                                    } else {
+                                        // Queue changed during the overlap: stop the now-stale
+                                        // incoming deck and let the controller start the new next.
+                                        state.audio.stop_with_fade(0.2);
+                                        controller.active_playback_id = None;
+                                        controller.handled_playback_id = None;
+                                    }
+                                } else {
+                                    state.audio.stop_with_fade(0.3);
+                                    controller.active_playback_id = None;
+                                    controller.handled_playback_id = None;
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!("auto-advance after transition failed: {error}");
+                                state.audio.stop_with_fade(0.2);
+                                controller.active_playback_id = None;
+                                controller.handled_playback_id = None;
+                            }
+                        }
+                        return;
+                    }
+                    TransitionPhase::Finished => {
+                        // Both decks ended before the promotion tick (very short incoming):
+                        // complete the current playback; the next tick handles the incoming one.
+                        remove_auto_dj_plan(&state, playback.playback_id.as_str());
+                        controller.active_playback_id = None;
+                        controller.handled_playback_id = None;
+                        if let Err(error) =
+                            complete_and_advance_party(&state, playback.playback_id.as_str())
+                        {
+                            eprintln!("auto-advance after finished transition failed: {error}");
+                        }
+                        return;
+                    }
+                }
+            }
+
             if audio.playing || audio.paused {
-                if maybe_apply_auto_dj_cut(&state, &playback, &snapshot, audio.position_secs) {
-                    controller.active_playback_id = None;
-                    controller.handled_playback_id = None;
-                    controller.busy = false;
-                    controller.next_start_after =
-                        Some(Instant::now() + Duration::from_millis(550));
+                // 2. Single-track playback: attach the prepared Auto-DJ transition as early as
+                // possible so outgoing/incoming automation can settle before the handoff.
+                if auto_dj_enabled(&state) {
+                    let mut plan = current_auto_dj_plan(&state, playback.playback_id.as_str());
+                    if plan
+                        .as_ref()
+                        .is_some_and(|plan| !next_matches_plan(&snapshot, plan))
+                    {
+                        remove_auto_dj_plan(&state, playback.playback_id.as_str());
+                        plan = None;
+                    }
+                    if plan.is_none()
+                        && let Some(computed) =
+                            compute_auto_dj_plan(&state, &playback, &snapshot)
+                    {
+                        store_auto_dj_plan(
+                            &state,
+                            playback.playback_id.as_str(),
+                            computed.clone(),
+                        );
+                        plan = Some(computed);
+                    }
+                    if let Some(mut plan) = plan {
+                        if !plan.attached && !plan.failed {
+                            match state.audio.start_tail_transition(
+                                &plan.next_path,
+                                &plan.decision,
+                            ) {
+                                Ok(()) => {
+                                    plan.attached = true;
+                                    store_auto_dj_plan(
+                                        &state,
+                                        playback.playback_id.as_str(),
+                                        plan,
+                                    );
+                                }
+                                Err(error) => {
+                                    plan.failed = true;
+                                    let next_key = plan.next_key.clone();
+                                    store_auto_dj_plan(
+                                        &state,
+                                        playback.playback_id.as_str(),
+                                        plan,
+                                    );
+                                    eprintln!(
+                                        "auto-dj transition unavailable for {} (next {}:{}): {error}",
+                                        playback.playback_id, next_key.0, next_key.1
+                                    );
+                                }
+                            }
+                        } else if plan.attached {
+                            // Transition disappeared unexpectedly without promotion; clear it so
+                            // the next tick can rebuild/fallback cleanly.
+                            remove_auto_dj_plan(&state, playback.playback_id.as_str());
+                        }
+                    }
                 }
                 return;
             }
-            // The active track finished on its own: count it as played, then advance.
+
+            // The active track finished on its own (no attached transition): count it as played,
+            // then advance.
             controller.active_playback_id = None;
             controller.handled_playback_id = None;
+            remove_auto_dj_plan(&state, playback.playback_id.as_str());
             match complete_and_advance_party(&state, playback.playback_id.as_str()) {
                 Ok(next_snapshot) => match next_snapshot.current_playback {
                     Some(next) => {
@@ -2560,6 +2937,24 @@ async fn monitor_loop(state: AppState) {
         state.publish_presence();
         media_controls::sync_media_controls(&state);
 
+        if let Ok(snapshot) = current_party_snapshot(&state) {
+            let insights = build_track_insights(&state, &snapshot);
+            let should_emit_insights = match state.monitor.lock() {
+                Ok(mut monitor) => {
+                    if monitor.last_insights.as_ref() != Some(&insights) {
+                        monitor.last_insights = Some(insights.clone());
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Err(_) => false,
+            };
+            if should_emit_insights {
+                state.emit_event("party://insights", &insights);
+            }
+        }
+
         if let Ok(runtime) = runtime_status(&state) {
             let should_emit_runtime = match state.monitor.lock() {
                 Ok(mut monitor) => {
@@ -2599,6 +2994,12 @@ fn get_snapshot(state: State<'_, AppState>) -> Result<PartySnapshot, String> {
 #[tauri::command]
 fn get_playback_status(state: State<'_, AppState>) -> PlaybackStatusDto {
     playback_status(&state)
+}
+
+#[tauri::command]
+fn get_track_insights(state: State<'_, AppState>) -> Result<Vec<TrackInsightDto>, String> {
+    let snapshot = current_party_snapshot(&state)?;
+    Ok(build_track_insights(&state, &snapshot))
 }
 
 #[tauri::command]
@@ -2968,23 +3369,24 @@ fn set_auto_dj_profile(
         settings.auto_dj_profile = parsed;
         settings.clone()
     };
-    if parsed != AutoDjProfile::Smart {
-        if let Ok(mut mixes) = state.planned_mixes.lock() {
-            mixes.clear();
-        }
-        if let Ok(mut cuts) = state.pending_intro_cuts.lock() {
-            cuts.clear();
-        }
+    clear_auto_dj_plans(&state);
+    if state
+        .audio
+        .transition_status()
+        .is_some_and(|status| status.phase == TransitionPhase::OutgoingOnly)
+    {
+        let _ = state.audio.cancel_pending_transition();
     }
     persist_settings(&state);
     Ok(updated)
 }
 
 #[tauri::command]
-fn set_reccobeats_enabled(
+async fn set_reccobeats_enabled(
     state: State<'_, AppState>,
     enabled: bool,
 ) -> Result<AppSettings, String> {
+    let state = state.inner().clone();
     let updated = {
         let mut settings = state
             .settings
@@ -2993,17 +3395,19 @@ fn set_reccobeats_enabled(
         settings.reccobeats_enabled = enabled;
         settings.clone()
     };
-    {
-        let mut engine = state
-            .analysis
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        engine.set_reccobeats_enabled(enabled);
-    }
     if enabled && let Ok(mut attempted) = state.analysis_meta_attempted.lock() {
         attempted.clear();
     }
     persist_settings(&state);
+    let analysis = Arc::clone(&state.analysis);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut engine = analysis
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        engine.set_reccobeats_enabled(enabled);
+    })
+    .await
+    .map_err(|error| format!("settings task failed: {error}"))?;
     Ok(updated)
 }
 
@@ -3058,6 +3462,20 @@ pub fn run() {
             let _ = state.cache_dir.set(cache_dir);
             let _ = state.thumbnail_dir.set(thumbnail_dir);
 
+            // Warm Beat This!/PANNs models in the background as soon as the app starts so the
+            // first queued track does not pay model download/load latency.
+            let warm_state = state.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    let mut engine = warm_state
+                        .analysis
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    engine.warm_models();
+                })
+                .await;
+            });
+
             if let Err(error) = start_party_sync(&state) {
                 eprintln!("party auto-start failed: {error}");
                 state.emit_notice(
@@ -3074,6 +3492,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
             get_playback_status,
+            get_track_insights,
             get_runtime_status,
             start_party,
             stop_party,
@@ -3194,6 +3613,71 @@ mod tests {
         assert_eq!(third.peaks, first.peaks);
         assert!(valid_waveform_peaks(&third.peaks));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_dj_plan_handles_off_smooth_smart_and_smart_intro_cut() {
+        let state = AppState::new();
+        let dir = temp_dir("auto-dj-plan");
+        state
+            .cache_dir
+            .set(dir.clone())
+            .expect("cache dir once");
+        fs::write(dir.join("aaaaaaaaaaa.webm"), b"a").expect("outgoing cache");
+        fs::write(dir.join("bbbbbbbbbbb.webm"), b"b").expect("incoming cache");
+        let (snapshot, playback) = {
+            let mut party = state.party.lock().expect("party");
+            let host = state.host_participant.clone();
+            party
+                .submit_external_proposal(&host, "Outgoing", "youtube", "aaaaaaaaaaa")
+                .expect("outgoing proposal");
+            party.auto_advance().expect("advance").expect("turn");
+            party
+                .submit_external_proposal(&host, "Incoming", "youtube", "bbbbbbbbbbb")
+                .expect("incoming proposal");
+            let snapshot = party.snapshot();
+            let playback = snapshot.current_playback.clone().expect("current");
+            (snapshot, playback)
+        };
+        let make_record = |bpm: f64, intro: f64| TrackAnalysisData {
+            duration_secs: 120.0,
+            bpm: Some(bpm),
+            bpm_confidence: 0.85,
+            beats: (0..240).map(|index| index as f32 * 0.5).collect(),
+            downbeats: (0..60).map(|index| (index * 2) as f32).collect(),
+            intro_cue_secs: Some(intro),
+            energy: Some(0.6),
+            low_band_energy: 0.5,
+            confidence: 0.8,
+            source: "local".to_owned(),
+            ..TrackAnalysisData::default()
+        };
+        {
+            let mut records = state.analysis_records.lock().expect("records");
+            records.insert(
+                "youtube:aaaaaaaaaaa".to_owned(),
+                make_record(120.0, 2.0),
+            );
+            records.insert(
+                "youtube:bbbbbbbbbbb".to_owned(),
+                make_record(122.0, 0.0),
+            );
+        }
+
+        assert_eq!(smart_intro_cut_secs(&state, &playback), 2.0);
+        let smart = compute_auto_dj_plan(&state, &playback, &snapshot).expect("smart plan");
+        assert!(smart.decision.style != party_core::TransitionStyle::FadeOutIn);
+        assert!((smart.decision.outgoing_end_secs - 120.0).abs() < 60.0);
+
+        state.settings.lock().expect("settings").auto_dj_profile = AutoDjProfile::Smooth;
+        assert_eq!(smart_intro_cut_secs(&state, &playback), 0.0);
+        let smooth = compute_auto_dj_plan(&state, &playback, &snapshot).expect("smooth plan");
+        assert_eq!(smooth.decision.incoming_start_secs, 0.0);
+        assert!(smooth.decision.effects.is_empty());
+
+        state.settings.lock().expect("settings").auto_dj_profile = AutoDjProfile::Off;
+        assert!(compute_auto_dj_plan(&state, &playback, &snapshot).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 

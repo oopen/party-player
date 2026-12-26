@@ -397,12 +397,38 @@ impl DeckProcessor {
         sample_rate: u32,
         channels: u16,
     ) -> Self {
-        let sample_rate = sample_rate.max(1);
-        let channel_count = usize::from(channels.max(1));
         let timeline_origin_secs = match deck {
             Deck::Outgoing => 0.0,
             Deck::Incoming => automation.incoming_play_at_secs,
         };
+        Self::new_at_timeline(
+            automation,
+            deck,
+            sample_rate,
+            channels,
+            timeline_origin_secs,
+        )
+    }
+
+    /// Creates a processor whose first processed frame maps to `timeline_origin_secs` on the
+    /// outgoing-track timeline. Used when outgoing automation is attached to an already playing
+    /// deck at its current absolute track position.
+    #[must_use]
+    pub fn new_at_timeline(
+        automation: &TransitionAutomation,
+        deck: Deck,
+        sample_rate: u32,
+        channels: u16,
+        timeline_origin_secs: f64,
+    ) -> Self {
+        let sample_rate = sample_rate.max(1);
+        let channel_count = usize::from(channels.max(1));
+        let timeline_origin_secs =
+            if timeline_origin_secs.is_finite() && timeline_origin_secs >= 0.0 {
+                timeline_origin_secs
+            } else {
+                0.0
+            };
         let initial_shelf_db = automation.bass_swap_db(deck, timeline_origin_secs);
         let shelf_hz = automation
             .bass_swap

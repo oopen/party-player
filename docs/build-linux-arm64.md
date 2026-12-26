@@ -41,14 +41,14 @@ Notes:
 
 ## Produced artifacts
 
-006 realtime UI + unified screen + Opus analysis fix build (2026-12-26 16:46), copied to
+007 anticipatory analysis + real Auto-DJ transitions build (2026-12-26 17:21), copied to
 `dist/linux-arm64/` (git-ignored):
 
 | Artifact | Size | Notes |
 |---|---|---|
-| `party-player-master` | 52.5 MiB (55,059,640 B) | ELF 64-bit ARM aarch64 PIE, dynamically linked (includes local ONNX runtime/models support) |
-| `party-player-master_0.1.0_arm64.deb` | 19.0 MiB (19,877,068 B) | Debian/Ubuntu arm64 package |
-| `party-player-master-0.1.0-1.aarch64.rpm` | 19.0 MiB (19,881,637 B) | Fedora/RHEL aarch64 package |
+| `party-player-master` | 52.7 MiB (55,307,544 B) | ELF 64-bit ARM aarch64 PIE, dynamically linked (includes local ONNX runtime/models support) |
+| `party-player-master_0.1.0_arm64.deb` | 19.0 MiB (19,949,422 B) | Debian/Ubuntu arm64 package |
+| `party-player-master-0.1.0-1.aarch64.rpm` | 19.0 MiB (19,954,070 B) | Fedora/RHEL aarch64 package |
 | `SHA256SUMS` | — | Checksums for all three files |
 
 At build time the Tauri release compiled `tauri 2.13.1`, `innertube-rs 0.15.0`,
@@ -58,23 +58,23 @@ At build time the Tauri release compiled `tauri 2.13.1`, `innertube-rs 0.15.0`,
 `party-server` and `party-tunnel` for aarch64. `party-toolchain` is no longer linked into the
 Master app.
 
-Current `SHA256SUMS` — 006 build (2026-12-26: WebSocket-first guest/screen realtime channel,
-unified `/screen` presentation with large LAN/Tunnel QR + Copy/Share, fixed guest/TV thumbnails
-with HTTP cache, Ping removal + 60 s presence grace expiry, Party Player / Good music, fair turns
-branding, streaming Opus WebM/Ogg analysis decode + UI-freeze hardening, plus all prior
-003/004/005 features):
+Current `SHA256SUMS` — 007 build (2026-12-26: anticipatory multi-track prefetch independent from
+playback, startup model warmup, local analysis ahead of metadata, real dual-deck Auto-DJ tail
+transitions with cut/crossfade/effects and seamless chained promotion of incoming tracks,
+Smart/Smooth/Off profile behavior, `party://insights` cache/analysis/BPM/style/transition badges
+in Master, plus all prior 003/004/005/006 features):
 
 ```text
-b81aaaffee7efd3abeda143aa3f7eda77e737469148d44326c591bef44e8779c  party-player-master
-1df4de92e91490a2877d71aa22fa1342ca3bc07de2ef48f8dc3c8a3990ebe155  party-player-master_0.1.0_arm64.deb
-d04d04c59755fa8bb7f69b0368f85b3f773af9db2a94151fb2acc42854f43556  party-player-master-0.1.0-1.aarch64.rpm
+b04d8013ee18a8c6c15dc915bc42ddd495a00c8ccba010747b6068046847094d  party-player-master
+b15d78dea241e6a7959aa99bc64483fb3d7c736638cd4537f6a16aed7478725b  party-player-master_0.1.0_arm64.deb
+e1e1b390aeaf32f8a7029133eba48ca9240184bf0c72e7f48f0272d9924481e7  party-player-master-0.1.0-1.aarch64.rpm
 ```
 
 ## Smoke check
 
 - `./dist/linux-arm64/party-player-master` launched on the host stayed alive with no crash:
-  it auto-started the guest server on an ephemeral `0.0.0.0:<port>` (observed `46275` in the
-  006 build smoke run).
+  it auto-started the guest server on an ephemeral `0.0.0.0:<port>` (observed `34033` in the
+  007 build smoke run).
   - `GET /` -> HTTP 200, `content-type: text/html; charset=utf-8`,
     `cross-origin-resource-policy: same-origin`, 137,509 B; body contains the WebSocket-first
     guest page (`bindThumbImage`, `queue-round`, `/ws`, round/badge UI, **Show TV screen**,
@@ -121,11 +121,13 @@ d04d04c59755fa8bb7f69b0368f85b3f773af9db2a94151fb2acc42854f43556  party-player-m
   screen markers, Opus WebM fixture analysis regression, JS syntax checks and lock-free seek
   tests; ignored tests are the live provider/streaming probes + local ONNX probe).
   `cargo clippy --workspace --all-targets -- -D warnings`: clean; Tauri crate `cargo clippy
-  --all-targets -- -D warnings`: clean; Tauri lib unit tests **3 passed** (waveform peak
-  validation + `.waveform.v3` cache validation/regeneration + loopback party-screen URL).
-- `party-audio` with `--features rodio --lib`: **51 passed, 0 failed, 2 ignored** (buffered
+  --all-targets -- -D warnings`: clean; Tauri lib unit tests **4 passed** (waveform peak
+  validation + `.waveform.v3` cache validation/regeneration + loopback party-screen URL +
+  Smart/Smooth/Off Auto-DJ plan and intro-cut).
+- `party-audio` with `--features rodio --lib`: **53 passed, 0 failed, 2 ignored** (buffered
   decoding, lock-free seek responsiveness/stale cancellation, waveform decoded duration,
-  streaming reader-backed WebM/WAV tests). Live progressive checks:
+  streaming reader-backed WebM/WAV tests, dynamic automation source + attach/promote/chained
+  tail transition tests). Live progressive checks:
   SoundCloud HLS fMP4/AAC and YouTube WebM/Opus both decoded samples from the growing file before
   download completion; `streaming_live` verified byte publishing and cancellation cleanup;
   `innertube_live` and `soundcloud_anon_live` passed (Opus 5,216,064 B SHA-256 `f8093d5e...c0518c3b8`,
@@ -194,15 +196,27 @@ On launch the Master app starts the party automatically without any activation s
   events/polling to reduce CPU.
 - **Auto-DJ & analysis**: `Off / Smooth / Smart` (Smart default) with persisted Settings and
   ReccoBeats toggle; Smart allows intro/outro cuts up to `min(60 s, 40 % duration)` on trusted
-  downbeats and falls back to plain fades when analysis or the next cached track is unavailable.
-  Local `party-analysis` runs Beat This! (small ONNX, MIT) + PANNs MobileNetV2 AudioSet ONNX
-  (CC BY 4.0) via pure-Rust `rten` with SHA-256 model downloads and `.analysis.v1` sidecars; DSP
-  and keyless ReccoBeats enrichment (enabled by default, cached/circuit-broken) provide graceful
-  fallback. Audio is decoded once per analysis: WebM/Ogg Opus via `party-audio` streaming
-  decoder + bounded resampling (32 kHz / 22.05 kHz), MP3/AAC/M4A via Symphonia; the analysis
-  worker recovers poisoned mutexes and turns panics into per-track errors, and PANNs samples at
-  most 8 evenly spaced 10 s windows with cooperative pauses to keep CPU/battery usage bounded on
-  ARM devices. No audio uploads and no time-stretch.
+  downbeats and attaches real dual-deck tail transitions to the playing track (bar/bass-swap/
+  filter-sweep crossfade, downbeat cut or beat-aligned/plain fades); Smooth uses fades/crossfades
+  only without cuts/effects, Off keeps standard single-track fades. When both current and next
+  tracks are cached/analyzed, the transition is scheduled early with exact cues/timings, the
+  incoming deck starts at `incoming_play_at_secs` with its intro cut, the outgoing deck stops at
+  `outgoing_end_secs`, and the incoming deck is promoted to normal playback so every following
+  transition chains without restarting audio. Missing readiness or queue changes cancel/fallback
+  to plain fades safely. Prefetch runs independently from playback state and downloads pending
+  tracks round-by-round in queue order (prioritizing current startup); models warm at startup and
+  cached audio is analyzed locally before ReccoBeats metadata. Local `party-analysis` runs Beat
+  This! (small ONNX, MIT) + PANNs MobileNetV2 AudioSet ONNX (CC BY 4.0) via pure-Rust `rten` with
+  SHA-256 model downloads and `.analysis.v1` sidecars; DSP and keyless ReccoBeats enrichment
+  (enabled by default, cached/circuit-broken) provide graceful fallback. Audio is decoded once
+  per analysis: WebM/Ogg Opus via `party-audio` streaming decoder + bounded resampling (32 kHz /
+  22.05 kHz), MP3/AAC/M4A via Symphonia; the analysis worker recovers poisoned mutexes and turns
+  panics into per-track errors, and PANNs samples at most 8 evenly spaced 10 s windows with
+  cooperative pauses to keep CPU/battery usage bounded on ARM devices. No audio uploads and no
+  time-stretch.
+- **Track insights**: Tauri emits `party://insights` (`TrackInsightDto`) with per-track cache
+  state/progress, analysis state/source/confidence, BPM/style and the active transition
+  plan/style/reasons; Master Up next, Now Playing dock and the expanded modal show live badges.
 - **Skip voting**: a guest Skip click is an automatic **Yes** vote (opens or joins the vote) and
   Keep is **No**; absence counts as keep. Passing requires a strict majority of eligible voters
   (`yes > eligible/2`), with one final vote per member and one motion per track. The host keeps
@@ -330,8 +344,8 @@ On launch the Master app starts the party automatically without any activation s
 - **Lobby**: open by default (instant join/propose), approval-required and closed available in
   Room; host can kick an approved member (removes their turn/proposals, clears current
   playback if theirs, logs audit event).
-- **Tests**: Rust workspace tests (**328 passed / 8 ignored**), rodio library tests (**51
-  passed / 2 ignored**), Tauri lib tests (**3 passed**), `svelte-check` (0 errors/warnings),
+- **Tests**: Rust workspace tests (**328 passed / 8 ignored**), rodio library tests (**53
+  passed / 2 ignored**), Tauri lib tests (**4 passed**), `svelte-check` (0 errors/warnings),
   `vite build`, release build and final smoke (guest/screen pages, thumbnail CORP/cache,
   `/api/invite` 401, node `--check`, MPRIS), local ONNX probe on Opus WebM fixture (BPM 130.4,
   beats/downbeats, models loaded), live waveform probe (1225.01 s decoded duration / 128 peaks),
