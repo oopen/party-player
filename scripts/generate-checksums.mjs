@@ -1,16 +1,17 @@
 #!/usr/bin/env node
 // Recursively hash release files in a directory and write SHA256SUMS.
-// Usage: node scripts/generate-checksums.mjs <dir>
+// Usage: node scripts/generate-checksums.mjs <dir> [output-name]
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 const root = path.resolve(process.argv[2] ?? 'dist');
+const outputName = process.argv[3] ?? 'SHA256SUMS';
 const files = [];
 
 function walk(dir, prefix = '') {
 	for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-		if (entry.name === 'SHA256SUMS') continue;
+		if (entry.name.startsWith('SHA256SUMS')) continue;
 		const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
 		const full = path.join(dir, entry.name);
 		if (entry.isDirectory()) walk(full, rel);
@@ -27,5 +28,5 @@ const lines = files.map((rel) => {
 		.digest('hex');
 	return `${hash}  ${rel}`;
 });
-fs.writeFileSync(path.join(root, 'SHA256SUMS'), `${lines.join('\n')}\n`);
-console.log(`Wrote ${path.join(root, 'SHA256SUMS')} (${files.length} files)`);
+fs.writeFileSync(path.join(root, outputName), `${lines.join('\n')}\n`);
+console.log(`Wrote ${path.join(root, outputName)} (${files.length} files)`);

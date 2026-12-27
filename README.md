@@ -258,8 +258,11 @@ The GitHub Actions release workflow publishes binaries only. The build matrix co
 amd64 and arm64 (standalone binary + AppImage), Windows x64 and arm64 (standalone `.exe`), and
 Android APKs per ABI (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`). Apple builds are skipped for
 now; deb/rpm/msi/nsis/dmg packages are deferred. A manual `workflow_dispatch` validates the full
-matrix without publishing; pushing tag `v0.1.0` publishes the GitHub release with per-artifact
-checksums and CycloneDX SBOMs.
+matrix without publishing and suffixes artifacts with `g<short-sha>`; pushing a version tag
+suffixes every binary, checksum file, SBOM and manifest with the tag (for example `-v0.1.0`).
+The release publishes `SHA256SUMS-<tag>`, `sbom-<tag>.cdx.json` and
+`party-player-<tag>-release.json` (tag, commit, build names, sizes, SHA-256 hashes and links)
+for the oOpen app page.
 
 ## License and source
 
