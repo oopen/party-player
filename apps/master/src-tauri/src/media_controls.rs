@@ -273,13 +273,16 @@ pub(crate) fn sync_media_controls(state: &AppState) {
         };
         let _ = service.controls.set_playback(playback);
     }
-    let volume_changed = previous
-        .as_ref()
-        .is_none_or(|previous| previous.volume_milli != next.volume_milli);
-    if volume_changed {
-        let _ = service
-            .controls
-            .set_volume(f64::from(next.volume_milli) / 1000.0);
+    #[cfg(target_os = "linux")]
+    {
+        let volume_changed = previous
+            .as_ref()
+            .is_none_or(|previous| previous.volume_milli != next.volume_milli);
+        if volume_changed {
+            let _ = service
+                .controls
+                .set_volume(f64::from(next.volume_milli) / 1000.0);
+        }
     }
     service.last = Some(next);
 }

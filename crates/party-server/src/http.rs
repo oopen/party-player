@@ -16,8 +16,8 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::actions::{ActionOutcome, ServerMessage, handle_guest_message};
 use crate::search::{
-    GuestSearchItem, SEARCH_RESULT_LIMIT, sanitize_provider_error, validate_query,
-    validate_source_id,
+    GuestSearchDurationFilter, GuestSearchItem, SEARCH_RESULT_LIMIT, sanitize_provider_error,
+    validate_query, validate_source_id,
 };
 use crate::session::{SessionId, session_cookie_value, session_id_from_headers};
 use crate::state::{AppState, collect_presence};
@@ -72,6 +72,8 @@ struct SearchRequest {
 struct SearchResponse {
     results: Vec<GuestSearchItem>,
     next_cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_filter: Option<GuestSearchDurationFilter>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -380,6 +382,7 @@ async fn api_search(
     let Some(provider) = state.search.clone() else {
         return error_response(StatusCode::SERVICE_UNAVAILABLE, "search is not configured");
     };
+    let duration_filter = provider.duration_filter();
     let Some(_permit) = state.search_gate.try_acquire(&session_id.0) else {
         return error_response(
             StatusCode::TOO_MANY_REQUESTS,
@@ -397,6 +400,7 @@ async fn api_search(
             Json(SearchResponse {
                 results: page.results,
                 next_cursor: page.next_cursor,
+                duration_filter,
             })
             .into_response()
         }

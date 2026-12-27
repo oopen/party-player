@@ -84,7 +84,8 @@ pub use error::ServerError;
 pub use lyrics::{GuestLyrics, GuestLyricsLine, GuestLyricsProvider};
 pub use qr::qr_svg;
 pub use search::{
-    GuestSearchItem, GuestSearchPage, GuestSearchProvider, GuestThumbnail, GuestThumbnailProvider,
+    GuestSearchDurationFilter, GuestSearchItem, GuestSearchPage, GuestSearchProvider,
+    GuestThumbnail, GuestThumbnailProvider,
 };
 pub use state::SharedParty;
 

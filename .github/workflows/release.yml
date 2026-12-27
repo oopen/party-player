@@ -167,18 +167,26 @@ jobs:
           - name: android-arm64
             tauri_target: aarch64
             rust_target: aarch64-linux-android
+            clang_target: aarch64-linux-android26
+            android_include: aarch64-linux-android
             abi: arm64-v8a
           - name: android-armv7
             tauri_target: armv7
             rust_target: armv7-linux-androideabi
+            clang_target: armv7a-linux-androideabi26
+            android_include: arm-linux-androideabi
             abi: armeabi-v7a
           - name: android-x86_64
             tauri_target: x86_64
             rust_target: x86_64-linux-android
+            clang_target: x86_64-linux-android26
+            android_include: x86_64-linux-android
             abi: x86_64
           - name: android-x86
             tauri_target: i686
             rust_target: i686-linux-android
+            clang_target: i686-linux-android26
+            android_include: i686-linux-android
             abi: x86
     steps:
       - uses: actions/checkout@v4
@@ -236,8 +244,16 @@ jobs:
         shell: bash
         env:
           TAURI_TARGET: ${{ matrix.tauri_target }}
+          CLANG_TARGET: ${{ matrix.clang_target }}
+          ANDROID_INCLUDE: ${{ matrix.android_include }}
         run: |
           set -euo pipefail
+          # rquickjs-sys generates Android bindings with bindgen; point libclang at the
+          # versioned NDK target + sysroot so host glibc headers are not picked up.
+          NDK_DIR="$(find "$HOME/Android/Sdk/ndk" -mindepth 1 -maxdepth 1 -type d | head -1)"
+          NDK_PREBUILT="$(find "$NDK_DIR/toolchains/llvm/prebuilt" -mindepth 1 -maxdepth 1 -type d | head -1)"
+          SYSROOT="$NDK_PREBUILT/sysroot"
+          export BINDGEN_EXTRA_CLANG_ARGS="--target=$CLANG_TARGET --sysroot=$SYSROOT -I$SYSROOT/usr/include -I$SYSROOT/usr/include/$ANDROID_INCLUDE"
           if [ -n "${ANDROID_KEYSTORE_PATH:-}" ]; then
             scripts/build-android-apk.sh --release --target "$TAURI_TARGET"
           else

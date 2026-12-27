@@ -50,6 +50,15 @@ pub struct GuestSearchPage {
     pub next_cursor: Option<String>,
 }
 
+/// Host search duration filter configuration returned with guest search responses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestSearchDurationFilter {
+    /// Whether the duration filter is enabled (default on in Master Settings).
+    pub enabled: bool,
+    /// Maximum duration in minutes; results must be strictly shorter and have a known duration.
+    pub minutes: u32,
+}
+
 /// A thumbnail returned by a host-provided thumbnail proxy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuestThumbnail {
@@ -92,6 +101,11 @@ pub trait GuestSearchProvider: Send + Sync {
     /// Returns autocomplete suggestions for a partially typed query.
     fn suggestions(&self, _query: &str, _limit: usize) -> Result<Vec<String>, String> {
         Ok(Vec::new())
+    }
+
+    /// Returns the host-configured duration filter to apply client-side to search results.
+    fn duration_filter(&self) -> Option<GuestSearchDurationFilter> {
+        None
     }
 }
 

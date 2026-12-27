@@ -79,6 +79,7 @@
 		setJoinPolicy,
 		setPlaybackVolume,
 		setReccobeatsEnabled,
+		setSearchDurationFilter,
 		setTransitionOverride,
 		startParty,
 		stopParty,
@@ -271,7 +272,6 @@
 	let loadMoreError = $state<string | null>(null);
 	let searchError = $state<string | null>(null);
 	const MAX_SEARCH_RESULTS = 120;
-	const SEARCH_DURATION_FILTER_KEY = 'party-player.search-duration-filter.v1';
 	const DEFAULT_SEARCH_DURATION_MINUTES = 8;
 	const MAX_SEARCH_DURATION_MINUTES = 240;
 	const LOAD_MORE_SCROLL_THRESHOLD = 240;
@@ -280,8 +280,6 @@
 	let loadMoreTimer: ReturnType<typeof setTimeout> | undefined;
 	let lastLoadMoreAt = 0;
 	let providerFilter = $state<ProviderFilter>('all');
-	let searchDurationFilterEnabled = $state(true);
-	let searchDurationFilterMinutes = $state(8);
 	let suggestions = $state<string[]>([]);
 	let activeSuggestion = $state(-1);
 	let suggestionsOpen = $state(false);
@@ -735,8 +733,11 @@
 		return 'One title per person per round';
 	});
 
+	const searchDurationFilterEnabled = $derived(
+		appSettings?.search_duration_filter_enabled ?? true
+	);
 	const normalizedSearchDurationMinutes = $derived(
-		normalizeSearchDurationMinutes(searchDurationFilterMinutes)
+		normalizeSearchDurationMinutes(appSettings?.search_duration_filter_minutes ?? 8)
 	);
 	const durationFilteredResults = $derived.by(() => {
 		if (!searchDurationFilterEnabled) return results;
@@ -1420,7 +1421,6 @@
 		};
 		document.addEventListener('pointerdown', handleOutsidePointerDown, true);
 		loadSearchHistory();
-		loadSearchDurationFilter();
 		void connect();
 		const pollTimer = setInterval(() => void pollPlayback(), 3000);
 		// Presence arrives over `party://presence`; this low-frequency poll is only a safety net.
@@ -2163,6 +2163,46 @@
 		}
 	}
 
+	async function updateSearchDurationFilter(enabled: boolean, minutes: number) {
+		if (settingsBusy || !appSettings) return;
+		const normalized = normalizeSearchDurationMinutes(minutes);
+		settingsBusy = true;
+		try {
+			appSettings = await setSearchDurationFilter(enabled, normalized);
+			toasts.success(
+				'Search filter updated',
+				appSettings.search_duration_filter_enabled
+					? `Tracks ${normalized} min or longer and results with unknown duration are hidden.`
+					: 'Duration filter disabled — all search results are shown.'
+			);
+		} catch (err) {
+			toasts.error("Couldn't update search filter", err);
+		} finally {
+			settingsBusy = false;
+		}
+	}
+
+	function toggleSearchDurationFilter() {
+		if (!appSettings || settingsBusy) return;
+		void updateSearchDurationFilter(
+			!(appSettings.search_duration_filter_enabled ?? true),
+			appSettings.search_duration_filter_minutes ?? 8
+		);
+	}
+
+	function changeSearchDurationFilterMinutes(event: Event) {
+		const input = event.currentTarget as HTMLInputElement;
+		const parsed = Number(input.value);
+		if (input.value.trim() === '' || !Number.isFinite(parsed)) {
+			input.value = String(appSettings?.search_duration_filter_minutes ?? 8);
+			return;
+		}
+		void updateSearchDurationFilter(
+			appSettings?.search_duration_filter_enabled ?? true,
+			parsed
+		);
+	}
+
 	async function toggleReccoBeats() {
 		if (settingsBusy || !appSettings) return;
 		settingsBusy = true;
@@ -2732,52 +2772,6 @@
 	function normalizeSearchDurationMinutes(value: number): number {
 		if (!Number.isFinite(value)) return DEFAULT_SEARCH_DURATION_MINUTES;
 		return Math.min(MAX_SEARCH_DURATION_MINUTES, Math.max(1, Math.round(value)));
-	}
-
-	function loadSearchDurationFilter() {
-		try {
-			const raw = localStorage.getItem(SEARCH_DURATION_FILTER_KEY);
-			if (!raw) return;
-			const parsed = JSON.parse(raw);
-			if (parsed && typeof parsed === 'object') {
-				if (typeof parsed.enabled === 'boolean') searchDurationFilterEnabled = parsed.enabled;
-				if (typeof parsed.minutes === 'number') {
-					searchDurationFilterMinutes = normalizeSearchDurationMinutes(parsed.minutes);
-				}
-			}
-		} catch {
-			// Keep defaults (enabled, 8 minutes) when storage is unavailable/corrupt.
-		}
-	}
-
-	function persistSearchDurationFilter() {
-		try {
-			localStorage.setItem(
-				SEARCH_DURATION_FILTER_KEY,
-				JSON.stringify({
-					enabled: searchDurationFilterEnabled,
-					minutes: normalizeSearchDurationMinutes(searchDurationFilterMinutes)
-				})
-			);
-		} catch {
-			// Filter preference is a convenience only.
-		}
-	}
-
-	function updateSearchDurationFilterEnabled(enabled: boolean) {
-		searchDurationFilterEnabled = enabled;
-		persistSearchDurationFilter();
-	}
-
-	function updateSearchDurationFilterMinutes(value: number) {
-		if (!Number.isFinite(value)) return;
-		searchDurationFilterMinutes = value;
-		persistSearchDurationFilter();
-	}
-
-	function normalizeSearchDurationFilterMinutes() {
-		searchDurationFilterMinutes = normalizeSearchDurationMinutes(searchDurationFilterMinutes);
-		persistSearchDurationFilter();
 	}
 
 	function loadSearchHistory() {
@@ -3748,48 +3742,6 @@
 									{/if}
 								</header>
 
-								<div
-									class="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-2xl border border-white/[0.07] bg-white/[0.03] px-3 py-2 text-[11px] text-white/60 sm:mt-4 sm:text-xs"
-									role="group"
-									aria-label="Filter results by duration"
-								>
-									<label class="inline-flex cursor-pointer items-center gap-2 font-semibold text-white/80">
-										<input
-											type="checkbox"
-											class="h-3.5 w-3.5 accent-fuchsia-500"
-											checked={searchDurationFilterEnabled}
-											onchange={(event) =>
-												updateSearchDurationFilterEnabled(event.currentTarget.checked)}
-											aria-label="Filter tracks by duration"
-										/>
-										<span>Max track length</span>
-									</label>
-									<label class="inline-flex items-center gap-1.5">
-										<input
-											type="number"
-											min="1"
-											max={MAX_SEARCH_DURATION_MINUTES}
-											step="1"
-											class="w-16 rounded-lg border border-white/10 bg-black/30 px-2 py-1 text-center font-mono text-[11px] text-white outline-none focus:border-fuchsia-300/60 disabled:opacity-40"
-											bind:value={searchDurationFilterMinutes}
-											disabled={!searchDurationFilterEnabled}
-											oninput={(event) =>
-												updateSearchDurationFilterMinutes(Number(event.currentTarget.value))}
-											onchange={normalizeSearchDurationFilterMinutes}
-											aria-label="Maximum track duration in minutes"
-										/>
-										<span>min</span>
-									</label>
-									<span class="text-white/40">Hides lives and unknown durations</span>
-									{#if searchDurationFilterEnabled && durationHiddenResultCount > 0}
-										<span
-											class="ml-auto rounded-full bg-fuchsia-500/10 px-2 py-0.5 font-mono text-[10px] text-fuchsia-100"
-										>
-											{durationHiddenResultCount} hidden
-										</span>
-									{/if}
-								</div>
-
 								{#if providerBannerVisible}
 									<div
 										role="status"
@@ -4755,6 +4707,56 @@
 													: 'left-1'}"
 											></span>
 										</button>
+									</div>
+								</div>
+								<div
+									class="mt-2.5 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:mt-3 sm:p-4"
+								>
+									<div class="flex flex-wrap items-center justify-between gap-3">
+										<div class="min-w-0">
+											<p class="text-sm font-semibold text-white/90">Search duration filter</p>
+											<p class="mt-0.5 text-[11px] leading-relaxed text-white/50 sm:mt-1 sm:text-xs">
+												Hide search results that are {normalizedSearchDurationMinutes} min or longer,
+												plus results with unknown duration (lives). Applies to Master and guest
+												searches. Default: on, 8 min.
+											</p>
+										</div>
+										<div class="flex shrink-0 items-center gap-2.5">
+											<label class="inline-flex items-center gap-1.5 text-xs text-white/60">
+												<input
+													type="number"
+													min="1"
+													max={MAX_SEARCH_DURATION_MINUTES}
+													step="1"
+													class="w-16 rounded-lg border border-white/10 bg-black/30 px-2 py-1.5 text-center font-mono text-xs text-white outline-none focus:border-fuchsia-300/60 disabled:opacity-40"
+													value={normalizedSearchDurationMinutes}
+													disabled={settingsBusy ||
+														!appSettings ||
+														!searchDurationFilterEnabled}
+													onchange={changeSearchDurationFilterMinutes}
+													aria-label="Maximum search result duration in minutes"
+												/>
+												<span>min</span>
+											</label>
+											<button
+												type="button"
+												role="switch"
+												aria-checked={searchDurationFilterEnabled}
+												aria-label="Search duration filter"
+												class="relative h-7 w-12 shrink-0 rounded-full border transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 {searchDurationFilterEnabled
+													? 'border-emerald-300/30 bg-emerald-400/30'
+													: 'border-white/10 bg-white/[0.06]'}"
+												disabled={settingsBusy || !appSettings}
+												onclick={toggleSearchDurationFilter}
+												title="Enable or disable the search duration filter"
+											>
+												<span
+													class="absolute top-1/2 h-5 w-5 -translate-y-1/2 rounded-full bg-white shadow transition-all {searchDurationFilterEnabled
+														? 'left-6'
+														: 'left-1'}"
+												></span>
+											</button>
+										</div>
 									</div>
 								</div>
 							</section>
