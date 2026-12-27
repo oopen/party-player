@@ -63,8 +63,9 @@ and presence across desktop, kiosk, TV and guest clients.
 >   shown across Now Playing/queue/history/screen), persistent history with outcomes (`completed`,
 >   `skipped_by_vote` with vote tally, `skipped_by_host`, `failed`) and like counts, guest Now
 >   Playing lyrics synced to playback, immediate skip-vote opening (no grace period), visible
->   Auto-DJ On/Off toggle, seek allowed until the overlap starts, and Auto-DJ mix markers on the
->   waveform. Analysis runs in bounded lanes (2 desktop / 1 Android) prioritized to current track,
+>   Auto-DJ On/Off toggle, seeking in every Auto-DJ transition phase (interrupts the mix and
+>   replans from the new position), and Auto-DJ mix markers on the waveform. Analysis runs in
+>   bounded lanes (2 desktop / 1 Android) prioritized to current track,
 >   active round and new additions for continuous re-ranking; cached sidecars preload instantly
 >   and a watchdog/retry prevents stuck jobs; waveform decoding is isolated from analysis CPU
 >   permits with a bounded timeout and linear fallback.
@@ -167,6 +168,12 @@ and presence across desktop, kiosk, TV and guest clients.
 >   only Share/Copy); the party screen adds the same LAN/Tunnel selector with a large QR and
 >   Copy/Share. Share exposes LAN + OpenTunnel TV screen links with QR/copy and the party-screen
 >   window.
+> - **Search duration filter:** Master Settings offers **Search duration filter**, enabled by
+>   default with an 8-minute threshold and a 1–240 minute input. When enabled it hides search
+>   results whose known duration is at or above the threshold and results with unknown duration
+>   (lives). The setting is persisted in Master `settings.json` and applies to both Master and
+>   guest searches; guest search responses carry the filter configuration and guests have no
+>   filter controls.
 > - **Thumbnails & search:** high-resolution thumbnails everywhere with fallback and a v2
 >   on-disk cache through the validated `/api/thumbnail/{provider}/{source_id}` proxy; that
 >   route alone carries `Cross-Origin-Resource-Policy: cross-origin` and immutable browser
@@ -245,11 +252,20 @@ scripts/dev-linux-arm64.sh
 scripts/build-linux-arm64.sh
 ```
 
+## Releases
+
+The GitHub Actions release workflow publishes binaries only. The build matrix covers Linux
+amd64 and arm64 (standalone binary + AppImage), Windows x64 and arm64 (standalone `.exe`), and
+Android APKs per ABI (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`). Apple builds are skipped for
+now; deb/rpm/msi/nsis/dmg packages are deferred. A manual `workflow_dispatch` validates the full
+matrix without publishing; pushing tag `v0.1.0` publishes the GitHub release with per-artifact
+checksums and CycloneDX SBOMs.
+
 ## License and source
 
 Party Player is free software licensed under the **GNU Affero General Public License v3.0 or
 later** (`AGPL-3.0-or-later`). See [`LICENSE`](LICENSE) and
-[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). Source code and releases:
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). Public source code and releases:
 <https://github.com/oOpen/party-player>. The Master app's Settings → App information panel
 links to the source repository and shows the license notice.
 
