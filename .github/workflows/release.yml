@@ -1,0 +1,329 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.101.0"
+  NODE_VERSION: "26.15.1"
+  PNPM_VERSION: "12.30.1"
+
+jobs:
+  desktop:
+    name: Desktop (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-amd64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            bundle: appimage
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            bundle: appimage
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundle: none
+          - name: windows-arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            bundle: none
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}-${{ env.RUST_TOOLCHAIN }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - name: Install Linux/Tauri and AppImage build dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl wget file pkg-config patchelf desktop-file-utils \
+            libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev librsvg2-dev libasound2-dev \
+            libxdo-dev libayatana-appindicator3-dev
+          sudo apt-get install -y --no-install-recommends libfuse2t64 || \
+            sudo apt-get install -y --no-install-recommends libfuse2
+      - run: pnpm install --frozen-lockfile
+      - name: Build binary and AppImage
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "true"
+        run: |
+          set -euo pipefail
+          pnpm --dir apps/master tauri build \
+            --target "${{ matrix.target }}" \
+            --bundles appimage \
+            --ci
+      - name: Build standalone binary
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --dir apps/master tauri build \
+            --target "${{ matrix.target }}" \
+            --no-bundle \
+            --ci
+      - name: Stage artifacts, checksums and SBOM
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="staging/${{ matrix.name }}"
+          mkdir -p "$stage"
+          release_dir="target/${{ matrix.target }}/release"
+          if [ -f "$release_dir/party-player-master.exe" ]; then
+            cp "$release_dir/party-player-master.exe" "$stage/party-player-master-${{ matrix.name }}.exe"
+          elif [ -f "$release_dir/party-player-master" ]; then
+            cp "$release_dir/party-player-master" "$stage/party-player-master-${{ matrix.name }}"
+            chmod +x "$stage/party-player-master-${{ matrix.name }}"
+          else
+            echo "No release binary found under $release_dir" >&2
+            exit 1
+          fi
+          if [ "${{ matrix.bundle }}" = "appimage" ]; then
+            found_appimage=0
+            for appimage in "$release_dir"/bundle/appimage/*.AppImage; do
+              if [ -f "$appimage" ]; then
+                cp "$appimage" "$stage/party-player-master-${{ matrix.name }}.AppImage"
+                found_appimage=1
+              fi
+            done
+            if [ "$found_appimage" -ne 1 ]; then
+              echo "No AppImage produced under $release_dir/bundle/appimage" >&2
+              exit 1
+            fi
+          fi
+          node scripts/generate-sbom.mjs > "$stage/sbom.cdx.json"
+          node scripts/generate-checksums.mjs "$stage"
+          find "$stage" -maxdepth 2 -type f | sort
+      - uses: actions/upload-artifact@v4
+        with:
+          name: party-player-${{ matrix.name }}
+          path: staging/${{ matrix.name }}
+          if-no-files-found: error
+          retention-days: 14
+
+  android-sdk:
+    name: Prepare Android SDK/NDK cache
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Cache Android SDK, NDK and Gradle caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Android/Sdk
+            ~/.cache/party-player/gradle
+          key: android-sdk-${{ runner.os }}-${{ hashFiles('scripts/android-env.sh', 'apps/master/src-tauri/gen/android/app/build.gradle.kts') }}
+          restore-keys: |
+            android-sdk-${{ runner.os }}-
+      - name: Bootstrap Android SDK and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          source scripts/android-env.sh
+
+  android:
+    name: Android APK (${{ matrix.name }})
+    needs: android-sdk
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: android-arm64
+            tauri_target: aarch64
+            rust_target: aarch64-linux-android
+            abi: arm64-v8a
+          - name: android-armv7
+            tauri_target: armv7
+            rust_target: armv7-linux-androideabi
+            abi: armeabi-v7a
+          - name: android-x86_64
+            tauri_target: x86_64
+            rust_target: x86_64-linux-android
+            abi: x86_64
+          - name: android-x86
+            tauri_target: i686
+            rust_target: i686-linux-android
+            abi: x86
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          targets: ${{ matrix.rust_target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.name }}-${{ env.RUST_TOOLCHAIN }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - name: Restore Android SDK, NDK and Gradle caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Android/Sdk
+            ~/.cache/party-player/gradle
+          key: android-sdk-${{ runner.os }}-${{ hashFiles('scripts/android-env.sh', 'apps/master/src-tauri/gen/android/app/build.gradle.kts') }}
+          restore-keys: |
+            android-sdk-${{ runner.os }}-
+      - run: pnpm install --frozen-lockfile
+      - name: Configure Android release signing (optional)
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/android-release.keystore"
+            chmod 600 "$RUNNER_TEMP/android-release.keystore"
+            {
+              echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/android-release.keystore"
+              echo "ANDROID_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+              echo "ANDROID_KEY_ALIAS=$KEY_ALIAS"
+              echo "ANDROID_KEY_PASSWORD=$KEY_PASSWORD"
+            } >> "$GITHUB_ENV"
+            echo "Android release signing: enabled"
+          else
+            echo "Android release signing: secrets not configured; using debug-sign fallback"
+          fi
+      - name: Build Android release APK
+        shell: bash
+        env:
+          TAURI_TARGET: ${{ matrix.tauri_target }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ANDROID_KEYSTORE_PATH:-}" ]; then
+            scripts/build-android-apk.sh --release --target "$TAURI_TARGET"
+          else
+            scripts/build-android-apk.sh --release --debug-sign --target "$TAURI_TARGET"
+          fi
+      - name: Stage artifact, checksums and SBOM
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="staging/${{ matrix.name }}"
+          mkdir -p "$stage"
+          found_apk=0
+          for apk in dist/android/*.apk; do
+            if [ -f "$apk" ]; then
+              cp "$apk" "$stage/party-player-master-${{ matrix.name }}.apk"
+              found_apk=1
+            fi
+          done
+          if [ "$found_apk" -ne 1 ]; then
+            echo "No APK produced for ${{ matrix.name }}" >&2
+            exit 1
+          fi
+          node scripts/generate-sbom.mjs > "$stage/sbom.cdx.json"
+          node scripts/generate-checksums.mjs "$stage"
+          find "$stage" -maxdepth 2 -type f | sort
+      - uses: actions/upload-artifact@v4
+        with:
+          name: party-player-${{ matrix.name }}
+          path: staging/${{ matrix.name }}
+          if-no-files-found: error
+          retention-days: 14
+
+  sbom:
+    name: SBOM
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Generate CycloneDX SBOM
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p staging/sbom
+          node scripts/generate-sbom.mjs > staging/sbom/sbom.cdx.json
+          node scripts/generate-checksums.mjs staging/sbom
+      - uses: actions/upload-artifact@v4
+        with:
+          name: party-player-sbom
+          path: staging/sbom
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [desktop, android, sbom]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Merge checksums for release
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f dist/ALL-SHA256SUMS
+          find dist -type f ! -name SHA256SUMS -print0 \
+            | sort -z \
+            | xargs -0 sha256sum > dist/ALL-SHA256SUMS
+      - name: Create or update GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --title "Party Player $tag" --generate-notes
+          fi
+          while IFS= read -r -d '' file; do
+            gh release upload "$tag" "$file" --clobber
+          done < <(find dist -type f -print0)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: party-player-release-checksums
+          path: dist/ALL-SHA256SUMS
+          if-no-files-found: error

@@ -1,0 +1,32 @@
+[package]
+name = "party-audio"
+description = "Playback engine primitives: fades, Opus/WebM decoding, Auto-DJ automation and optional rodio output"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Enables the real audio output backend (requires a working audio backend at build/run time).
+rodio = ["dep:rodio"]
+
+[dependencies]
+party-core = { path = "../party-core" }
+serde.workspace = true
+thiserror.workspace = true
+biquad.workspace = true
+opus-decoder.workspace = true
+symphonia.workspace = true
+rodio = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+# Only used by the ignored live YouTube/WebM verification test.
+party-media = { path = "../party-media" }
+
+[lints]
+workspace = true

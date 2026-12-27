@@ -1,0 +1,3283 @@
+//! Stateful party orchestration built on `party-core`.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use party_core::{
+    AuditEntry, AuditEvent, AuditLog, CoreError, FairTurnScheduler, GraceWindow, HostOverride,
+    JoinOutcome, JoinPolicy, JoinRequest, Lobby, LobbyError, MAX_DISPLAY_NAME_CHARS, ParticipantId,
+    PlaybackId, Proposal, ProposalId, Round, SkipMotion, SkipVoteChoice, TrackFeatures, TrackRef,
+    Turn, VoteError, VoteOutcome,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Maximum accepted proposal title length (Unicode scalar values).
+pub const MAX_PROPOSAL_TITLE_CHARS: usize = 120;
+
+/// Maximum number of playback history entries retained in memory (newest first).
+pub const MAX_PLAYBACK_HISTORY_ENTRIES: usize = 50;
+
+/// Reserved stable participant identifier of the party host.
+pub const HOST_PARTICIPANT_ID: &str = "host";
+
+/// Final outcome of a playback tracked in the in-memory history.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaybackOutcome {
+    /// Playback is still in progress (or ended without a recorded outcome).
+    #[default]
+    Playing,
+    /// The track played to completion.
+    Completed,
+    /// The track was skipped by a passed skip vote.
+    SkippedByVote,
+    /// The track was skipped by the host or another forced clear.
+    SkippedByHost,
+    /// The track could not be played.
+    Failed,
+}
+
+/// Errors returned by the party service.
+#[derive(Debug, Error)]
+pub enum ServiceError {
+    /// Lobby rule violation.
+    #[error(transparent)]
+    Lobby(#[from] LobbyError),
+
+    /// Scheduler rule violation.
+    #[error(transparent)]
+    Core(#[from] CoreError),
+
+    /// Skip-vote rule violation.
+    #[error(transparent)]
+    Vote(#[from] VoteError),
+
+    /// Display name is already used by a pending or approved participant.
+    #[error("display name is already in use: {0}")]
+    DisplayNameTaken(String),
+
+    /// Provider key or source identifier is invalid.
+    #[error("invalid media source: {0}")]
+    InvalidSource(String),
+
+    /// Participant is not an approved member of the party.
+    #[error("participant is not an approved member: {0}")]
+    NotApproved(ParticipantId),
+
+    /// Proposal title is empty or too long.
+    #[error("proposal title must contain 1..={MAX_PROPOSAL_TITLE_CHARS} characters")]
+    InvalidTitle,
+
+    /// A skip motion was requested while no track is playing.
+    #[error("no track is currently playing")]
+    NoCurrentPlayback,
+
+    /// A skip motion is already open for the current playback.
+    #[error("a skip motion is already open for the current track")]
+    MotionAlreadyOpen,
+
+    /// A vote was requested without an open motion.
+    #[error("no skip motion is open")]
+    NoActiveMotion,
+
+    /// A host moderation action referenced a proposal that is not pending.
+    #[error("pending proposal not found: {0}")]
+    ProposalNotFound(ProposalId),
+
+    /// A skip vote request targeted a motion that is already closed for the current playback.
+    #[error(
+        "skip vote is already closed for this track ({0:?}); use Remove / Moderate to force-skip"
+    )]
+    SkipVoteClosed(VoteOutcome),
+}
+
+/// Result of a guest join request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinResult {
+    /// Generated party-scoped participant id.
+    pub participant: ParticipantId,
+    /// Trimmed display name.
+    pub display_name: String,
+    /// Whether the guest was admitted immediately or is pending host approval.
+    pub outcome: JoinOutcome,
+}
+
+/// Pending lobby request view.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingJoinView {
+    /// Requesting participant id.
+    pub participant: ParticipantId,
+    /// Display name.
+    pub display_name: String,
+    /// Arrival sequence.
+    pub sequence: u64,
+}
+
+/// Approved member view.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberView {
+    /// Participant id.
+    pub participant: ParticipantId,
+    /// Display name.
+    pub display_name: String,
+    /// Number of pending proposals for this member.
+    pub pending_count: usize,
+    /// Number of tracks completed normally by this member.
+    pub played_count: u64,
+    /// Whether this member is the reserved party host.
+    pub is_host: bool,
+}
+
+/// Pending proposal view.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PendingProposalView {
+    /// Participant who submitted the proposal.
+    pub participant: ParticipantId,
+    /// Display name of the participant.
+    pub display_name: String,
+    /// Proposal id.
+    pub proposal_id: ProposalId,
+    /// Title shown in the UI.
+    pub title: String,
+    /// Submission sequence.
+    pub submitted_seq: u64,
+    /// Media provider key (`youtube`, `manual`, ...).
+    pub provider: String,
+    /// Provider-specific source identifier (video id, manual title, ...).
+    pub source_id: String,
+    /// Proposer's completed-play count at snapshot time.
+    pub played_count: u64,
+    /// Sliding round assigned to this proposal (one title per participant per round).
+    pub round: u32,
+    /// Estimated BPM when analysis is available.
+    #[serde(default)]
+    pub bpm: Option<f64>,
+    /// Broad style tags when analysis is available.
+    #[serde(default)]
+    pub style_tags: Vec<String>,
+    /// Global analysis confidence `0.0..=1.0`.
+    #[serde(default)]
+    pub analysis_confidence: f32,
+}
+
+/// Currently playing track view.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybackView {
+    /// Playback instance identifier (scopes skip motions).
+    pub playback_id: PlaybackId,
+    /// Turn/cycle in which the playback was granted.
+    pub round: u32,
+    /// Participant whose proposal is playing.
+    pub participant: ParticipantId,
+    /// Display name of the participant.
+    pub display_name: Option<String>,
+    /// Human-readable track title.
+    pub title: String,
+    /// Media provider key (`youtube`, `manual`, ...).
+    pub provider: String,
+    /// Provider-specific source identifier (video id, manual title, ...).
+    pub source_id: String,
+    /// Proposer's completed-play count at snapshot time.
+    pub played_count: u64,
+    /// Number of participants who liked this track.
+    #[serde(default)]
+    pub like_count: u32,
+    /// Sorted participant identifiers of participants who liked this track.
+    #[serde(default)]
+    pub liked_by: Vec<String>,
+}
+
+/// One in-memory playback history entry, newest first in the snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybackHistoryEntry {
+    /// Playback instance identifier.
+    pub playback_id: PlaybackId,
+    /// Turn/cycle in which the playback was granted.
+    pub round: u32,
+    /// Participant whose proposal started playing.
+    pub participant: ParticipantId,
+    /// Display name of the proposer at playback time.
+    pub display_name: Option<String>,
+    /// Human-readable track title.
+    pub title: String,
+    /// Media provider key (`youtube`, `soundcloud`, ...).
+    pub provider: String,
+    /// Provider-specific source identifier.
+    pub source_id: String,
+    /// Final outcome of this playback.
+    #[serde(default)]
+    pub outcome: PlaybackOutcome,
+    /// Yes votes recorded when a skip vote passed.
+    #[serde(default)]
+    pub skip_yes: Option<u32>,
+    /// No votes recorded when a skip vote passed.
+    #[serde(default)]
+    pub skip_no: Option<u32>,
+    /// Eligible voter count when a skip vote passed.
+    #[serde(default)]
+    pub skip_eligible: Option<u32>,
+}
+
+/// Skip motion view.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkipView {
+    /// Playback the motion is scoped to.
+    pub playback_id: PlaybackId,
+    /// Current outcome.
+    pub outcome: VoteOutcome,
+    /// Number of eligible voters.
+    pub eligible_voters: usize,
+    /// Yes votes cast.
+    pub yes_votes: usize,
+    /// No votes cast.
+    pub no_votes: usize,
+    /// Votes cast so far.
+    pub votes_cast: usize,
+    /// Whether the motion is still open.
+    pub open: bool,
+    /// Ballot cast by the reserved host participant, if any.
+    #[serde(default)]
+    pub host_vote: Option<SkipVoteChoice>,
+}
+
+/// Serializable snapshot of the party sent to the UI.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PartySnapshot {
+    /// Party display name.
+    pub party_name: String,
+    /// Current admission policy.
+    pub join_policy: JoinPolicy,
+    /// Pending join requests, in arrival order.
+    pub pending_joins: Vec<PendingJoinView>,
+    /// Approved members in admission order.
+    pub members: Vec<MemberView>,
+    /// Pending proposals across all members, in dynamic fair-queue priority order.
+    pub pending_proposals: Vec<PendingProposalView>,
+    /// Current turn/cycle view.
+    ///
+    /// Populated with the current turn/cycle number and the ranked participants that still have
+    /// pending proposals whenever the queue is non-empty. When no pending proposals remain it
+    /// falls back to the explicitly active scheduler round, if any (otherwise `None`).
+    pub current_round: Option<Round>,
+    /// Currently playing track, if any.
+    pub current_playback: Option<PlaybackView>,
+    /// In-memory playback history (newest first), used to replay tracks with their cached media.
+    pub history: Vec<PlaybackHistoryEntry>,
+    /// Skip motion, if any.
+    pub skip: Option<SkipView>,
+    /// Append-only audit log (chronological).
+    pub audit: Vec<AuditEntry>,
+}
+
+#[derive(Clone, Debug)]
+struct PlaybackState {
+    playback_id: PlaybackId,
+    round: u32,
+    proposal: Proposal,
+}
+
+/// In-memory party orchestration service.
+#[derive(Debug)]
+pub struct PartyService {
+    party_name: String,
+    lobby: Lobby,
+    scheduler: FairTurnScheduler,
+    display_names: BTreeMap<ParticipantId, String>,
+    proposal_titles: BTreeMap<ProposalId, String>,
+    track_artists: BTreeMap<(String, String), String>,
+    audit: AuditLog,
+    host_participant: Option<ParticipantId>,
+    next_participant_seq: u64,
+    next_proposal_seq: u64,
+    next_playback_seq: u64,
+    current_playback: Option<PlaybackState>,
+    history: VecDeque<PlaybackHistoryEntry>,
+    track_features: BTreeMap<(String, String), TrackFeatures>,
+    likes: BTreeMap<(String, String), BTreeSet<ParticipantId>>,
+    skip: Option<SkipMotion>,
+}
+
+impl PartyService {
+    /// Creates a new party with an empty queue and an open lobby.
+    ///
+    /// Under the default [`JoinPolicy::Open`] lobby, guests are admitted immediately and can
+    /// submit proposals without waiting for host approval. Use
+    /// [`PartyService::new_with_policy`] to start in approval-required or closed mode.
+    #[must_use]
+    pub fn new(party_name: impl Into<String>) -> Self {
+        Self::new_with_policy(party_name, JoinPolicy::Open)
+    }
+
+    /// Creates a new party with an empty queue and the given lobby admission policy.
+    #[must_use]
+    pub fn new_with_policy(party_name: impl Into<String>, policy: JoinPolicy) -> Self {
+        let name = party_name.into();
+        let trimmed = name.trim();
+        let party_name = if trimmed.is_empty() {
+            "Party".to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+        Self {
+            party_name,
+            lobby: Lobby::new(policy),
+            scheduler: FairTurnScheduler::default(),
+            display_names: BTreeMap::new(),
+            proposal_titles: BTreeMap::new(),
+            track_artists: BTreeMap::new(),
+            audit: AuditLog::new(),
+            host_participant: None,
+            next_participant_seq: 0,
+            next_proposal_seq: 0,
+            next_playback_seq: 0,
+            current_playback: None,
+            history: VecDeque::new(),
+            track_features: BTreeMap::new(),
+            likes: BTreeMap::new(),
+            skip: None,
+        }
+    }
+
+    /// Returns the party display name.
+    #[must_use]
+    pub fn party_name(&self) -> &str {
+        &self.party_name
+    }
+
+    /// Returns the current join policy.
+    #[must_use]
+    pub fn join_policy(&self) -> JoinPolicy {
+        self.lobby.policy()
+    }
+
+    /// Changes the lobby admission policy.
+    pub fn set_join_policy(&mut self, policy: JoinPolicy) {
+        self.lobby.set_policy(policy);
+    }
+
+    /// Returns the audit log.
+    #[must_use]
+    pub fn audit(&self) -> &AuditLog {
+        &self.audit
+    }
+
+    /// Returns the active explicitly-started round, if any.
+    ///
+    /// The serializable [`PartyService::snapshot`] additionally exposes a live `current_round`
+    /// derived from ranked participants whenever proposals are pending, even without an
+    /// explicit round.
+    #[must_use]
+    pub fn current_round(&self) -> Option<&Round> {
+        self.scheduler.current_round()
+    }
+
+    /// Returns the current playback, if any.
+    #[must_use]
+    pub fn current_playback(&self) -> Option<&Proposal> {
+        self.current_playback
+            .as_ref()
+            .map(|playback| &playback.proposal)
+    }
+
+    /// Returns the highest-priority pending proposal in the dynamic fair queue.
+    ///
+    /// This is the proposal that the next granted turn would play, without mutating state.
+    #[must_use]
+    pub fn peek_next_turn(&self) -> Option<Proposal> {
+        self.scheduler.next_pending_proposal()
+    }
+
+    /// Returns the `(provider, source_id)` of the highest-priority pending proposal, used to
+    /// prefetch the next track while the current one is playing.
+    ///
+    /// This is a best-effort hint: fairness order is computed from the state at call time, and
+    /// the cached file is simply reused when that track eventually reaches playback.
+    #[must_use]
+    pub fn next_pending_track(&self) -> Option<(String, String)> {
+        self.peek_next_turn().map(|proposal| {
+            (
+                proposal.track.provider.clone(),
+                proposal.track.source_id.clone(),
+            )
+        })
+    }
+
+    /// Ensures the reserved Host participant exists as an approved party member.
+    ///
+    /// The host always uses the stable [`HOST_PARTICIPANT_ID`] (`"host"`) participant id and
+    /// is admitted even when the lobby policy is `ApprovalRequired` or `Closed`. The display
+    /// name is trimmed; an empty name defaults to `"Host"`. A name already taken by another
+    /// pending or approved participant returns [`ServiceError::DisplayNameTaken`].
+    ///
+    /// This method is idempotent: once created, subsequent calls return the existing host id
+    /// without changing its display name. The host is a normal fairness participant (it can
+    /// propose tracks and accumulates a played count) while keeping all host moderation powers.
+    pub fn ensure_host_member(
+        &mut self,
+        display_name: impl Into<String>,
+    ) -> Result<ParticipantId, ServiceError> {
+        if let Some(host) = &self.host_participant {
+            return Ok(host.clone());
+        }
+
+        let raw = display_name.into();
+        let trimmed = raw.trim();
+        let chosen = if trimmed.is_empty() { "Host" } else { trimmed };
+        if chosen.chars().count() > MAX_DISPLAY_NAME_CHARS {
+            return Err(LobbyError::DisplayNameTooLong {
+                max: MAX_DISPLAY_NAME_CHARS,
+            }
+            .into());
+        }
+        if self.display_name_taken(chosen) {
+            return Err(ServiceError::DisplayNameTaken(chosen.to_owned()));
+        }
+
+        let host = ParticipantId::new(HOST_PARTICIPANT_ID);
+        let request = self.lobby.add_approved(host.clone(), chosen)?;
+        self.scheduler.add_participant(host.clone())?;
+        self.display_names
+            .insert(host.clone(), request.display_name);
+        self.host_participant = Some(host.clone());
+        self.audit.record(AuditEvent::JoinAdmitted {
+            participant: host.clone(),
+        });
+        Ok(host)
+    }
+
+    /// Returns the reserved host participant id once the host has been created.
+    #[must_use]
+    pub fn host_participant(&self) -> Option<&ParticipantId> {
+        self.host_participant.as_ref()
+    }
+
+    fn display_name_taken(&self, candidate: &str) -> bool {
+        let lowered = candidate.to_lowercase();
+        self.lobby
+            .pending_requests()
+            .iter()
+            .chain(self.lobby.approved_members())
+            .any(|request| request.display_name.to_lowercase() == lowered)
+    }
+
+    /// Registers a guest join request, generating a party-scoped participant id.
+    pub fn request_join(
+        &mut self,
+        display_name: impl AsRef<str>,
+    ) -> Result<JoinResult, ServiceError> {
+        let trimmed = display_name.as_ref().trim();
+        if trimmed.is_empty() {
+            return Err(LobbyError::EmptyDisplayName.into());
+        }
+        if trimmed.chars().count() > MAX_DISPLAY_NAME_CHARS {
+            return Err(LobbyError::DisplayNameTooLong {
+                max: MAX_DISPLAY_NAME_CHARS,
+            }
+            .into());
+        }
+        if self.display_name_taken(trimmed) {
+            return Err(ServiceError::DisplayNameTaken(trimmed.to_owned()));
+        }
+
+        let participant = ParticipantId::new(format!("p-{}", self.next_participant_seq));
+        self.next_participant_seq += 1;
+        let outcome = self.lobby.request_join(participant.clone(), trimmed)?;
+        self.display_names
+            .insert(participant.clone(), trimmed.to_owned());
+        self.audit.record(AuditEvent::JoinRequested {
+            participant: participant.clone(),
+        });
+
+        if outcome == JoinOutcome::Admitted {
+            self.scheduler.add_participant(participant.clone())?;
+            self.audit.record(AuditEvent::JoinAdmitted {
+                participant: participant.clone(),
+            });
+        }
+
+        Ok(JoinResult {
+            participant,
+            display_name: trimmed.to_owned(),
+            outcome,
+        })
+    }
+
+    /// Approves a pending join request and adds the participant to the rotation.
+    pub fn approve_join(
+        &mut self,
+        participant: &ParticipantId,
+    ) -> Result<JoinRequest, ServiceError> {
+        let request = self.lobby.approve(participant)?;
+        self.scheduler
+            .add_participant(request.participant.clone())?;
+        self.audit.record(AuditEvent::JoinAdmitted {
+            participant: request.participant.clone(),
+        });
+        Ok(request)
+    }
+
+    /// Rejects a pending join request.
+    pub fn reject_join(
+        &mut self,
+        participant: &ParticipantId,
+    ) -> Result<JoinRequest, ServiceError> {
+        let request = self.lobby.reject(participant)?;
+        self.display_names.remove(participant);
+        self.audit.record(AuditEvent::JoinRejected {
+            participant: request.participant.clone(),
+        });
+        Ok(request)
+    }
+
+    /// Submits a manual proposal (title only) for an approved member.
+    pub fn submit_proposal(
+        &mut self,
+        participant: &ParticipantId,
+        title: impl AsRef<str>,
+    ) -> Result<Proposal, ServiceError> {
+        let trimmed = title.as_ref().trim();
+        self.submit_external_proposal(participant, trimmed, "manual", trimmed)
+    }
+
+    /// Submits a proposal referencing an external media source for an approved member.
+    ///
+    /// `title` is the human-readable label shown in the UI; `provider` and `source_id` describe
+    /// how the playback layer can resolve the media (for example `youtube` + a video id).
+    pub fn submit_external_proposal(
+        &mut self,
+        participant: &ParticipantId,
+        title: impl AsRef<str>,
+        provider: impl AsRef<str>,
+        source_id: impl AsRef<str>,
+    ) -> Result<Proposal, ServiceError> {
+        if !self.lobby.is_approved(participant) {
+            return Err(ServiceError::NotApproved(participant.clone()));
+        }
+        let trimmed_title = title.as_ref().trim();
+        let title_len = trimmed_title.chars().count();
+        if title_len == 0 || title_len > MAX_PROPOSAL_TITLE_CHARS {
+            return Err(ServiceError::InvalidTitle);
+        }
+        let provider = provider.as_ref().trim();
+        let source_id = source_id.as_ref().trim();
+        if provider.is_empty()
+            || provider.chars().count() > 32
+            || source_id.is_empty()
+            || source_id.chars().count() > 256
+            || source_id.chars().any(char::is_control)
+        {
+            return Err(ServiceError::InvalidSource(
+                "provider/source id must be non-empty, bounded and free of control characters"
+                    .to_owned(),
+            ));
+        }
+
+        let proposal_id = ProposalId::new(format!("proposal-{}", self.next_proposal_seq));
+        self.next_proposal_seq += 1;
+        let track = TrackRef::new(provider, source_id);
+        let proposal = self
+            .scheduler
+            .submit_proposal(participant, proposal_id, track)?;
+        self.proposal_titles
+            .insert(proposal.id.clone(), trimmed_title.to_owned());
+        if let Some(features) = self.track_features.get(&(
+            proposal.track.provider.clone(),
+            proposal.track.source_id.clone(),
+        )) {
+            self.scheduler
+                .set_proposal_features(&proposal.id, features.clone());
+        }
+        self.audit.record(AuditEvent::ProposalSubmitted {
+            participant: participant.clone(),
+            proposal: proposal.id.clone(),
+        });
+        Ok(proposal)
+    }
+
+    /// Submits an external proposal together with optional provider artist/channel metadata.
+    ///
+    /// The artist is kept in an in-memory track metadata map keyed by provider/source id (used by
+    /// lyrics lookup and persisted history replay) and does not alter the public proposal view.
+    pub fn submit_external_proposal_with_artist(
+        &mut self,
+        participant: &ParticipantId,
+        title: impl AsRef<str>,
+        provider: impl AsRef<str>,
+        source_id: impl AsRef<str>,
+        artist: Option<&str>,
+    ) -> Result<Proposal, ServiceError> {
+        let proposal = self.submit_external_proposal(participant, title, provider, source_id)?;
+        if let Some(artist) = artist {
+            self.set_track_artist(&proposal.track.provider, &proposal.track.source_id, artist);
+        }
+        Ok(proposal)
+    }
+
+    /// Stores bounded artist/channel metadata for a track key.
+    pub fn set_track_artist(&mut self, provider: &str, source_id: &str, artist: &str) {
+        let provider = provider.trim().to_ascii_lowercase();
+        let source_id = source_id.trim();
+        let artist = artist.trim();
+        if provider.is_empty()
+            || source_id.is_empty()
+            || artist.is_empty()
+            || artist.chars().count() > 200
+            || artist.chars().any(char::is_control)
+        {
+            return;
+        }
+        self.track_artists
+            .insert((provider, source_id.to_owned()), artist.to_owned());
+    }
+
+    /// Returns stored artist/channel metadata for a track key, when known.
+    #[must_use]
+    pub fn track_artist(&self, provider: &str, source_id: &str) -> Option<&str> {
+        let key = (
+            provider.trim().to_ascii_lowercase(),
+            source_id.trim().to_owned(),
+        );
+        self.track_artists.get(&key).map(String::as_str)
+    }
+
+    /// Returns a snapshot of all known track artist metadata (used when persisting history).
+    #[must_use]
+    pub fn track_artists_snapshot(&self) -> BTreeMap<(String, String), String> {
+        self.track_artists.clone()
+    }
+
+    /// Updates analysis features for a media track and re-sorts affected rounds.
+    pub fn set_track_features(&mut self, provider: &str, source_id: &str, features: TrackFeatures) {
+        self.track_features.insert(
+            (provider.to_owned(), source_id.to_owned()),
+            features.clone(),
+        );
+        self.scheduler
+            .set_track_features(provider, source_id, features);
+    }
+
+    /// Returns cached analysis features for a media track.
+    #[must_use]
+    pub fn track_features(&self, provider: &str, source_id: &str) -> Option<&TrackFeatures> {
+        self.track_features
+            .get(&(provider.to_owned(), source_id.to_owned()))
+    }
+
+    fn validate_track_key(
+        provider: &str,
+        source_id: &str,
+    ) -> Result<(String, String), ServiceError> {
+        let provider = provider.trim();
+        let source_id = source_id.trim();
+        if provider.is_empty()
+            || provider.chars().count() > 32
+            || source_id.is_empty()
+            || source_id.chars().count() > 256
+            || source_id.chars().any(char::is_control)
+        {
+            return Err(ServiceError::InvalidSource(
+                "provider/source id must be non-empty, bounded and free of control characters"
+                    .to_owned(),
+            ));
+        }
+        Ok((provider.to_owned(), source_id.to_owned()))
+    }
+
+    /// Toggles a participant's like on a track.
+    ///
+    /// Requires an approved member or the host participant. Returns `true` when the participant
+    /// liked the track now and `false` when the like was removed. Provider and source identifier
+    /// are trimmed and validated.
+    pub fn toggle_track_like(
+        &mut self,
+        participant: &ParticipantId,
+        provider: &str,
+        source_id: &str,
+    ) -> Result<bool, ServiceError> {
+        if !self.lobby.is_approved(participant)
+            && self.host_participant.as_ref() != Some(participant)
+        {
+            return Err(ServiceError::NotApproved(participant.clone()));
+        }
+        let (provider, source_id) = Self::validate_track_key(provider, source_id)?;
+        let key = (provider, source_id);
+        let likers = self.likes.entry(key.clone()).or_default();
+        let now_liked = if likers.contains(participant) {
+            likers.remove(participant);
+            false
+        } else {
+            likers.insert(participant.clone());
+            true
+        };
+        if !now_liked && likers.is_empty() {
+            self.likes.remove(&key);
+        }
+        Ok(now_liked)
+    }
+
+    /// Replaces the current like table from `"provider:source_id"` keys to participant id lists.
+    pub fn seed_track_likes(&mut self, likes: impl IntoIterator<Item = (String, Vec<String>)>) {
+        self.likes.clear();
+        for (key, participant_ids) in likes {
+            let Some((provider, source_id)) = key.split_once(':') else {
+                continue;
+            };
+            let provider = provider.trim();
+            let source_id = source_id.trim();
+            if provider.is_empty() || source_id.is_empty() {
+                continue;
+            }
+            let likers: BTreeSet<ParticipantId> = participant_ids
+                .into_iter()
+                .filter(|participant| !participant.trim().is_empty())
+                .map(ParticipantId::new)
+                .collect();
+            self.likes
+                .insert((provider.to_owned(), source_id.to_owned()), likers);
+        }
+    }
+
+    /// Returns all track likes as a deterministic map of `"provider:source_id"` to sorted
+    /// participant id strings.
+    #[must_use]
+    pub fn all_track_likes(&self) -> BTreeMap<String, Vec<String>> {
+        self.likes
+            .iter()
+            .map(|((provider, source_id), likers)| {
+                (
+                    format!("{provider}:{source_id}"),
+                    likers
+                        .iter()
+                        .map(|participant| participant.as_str().to_owned())
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// Returns the number of participants who liked a track.
+    #[must_use]
+    pub fn like_count(&self, provider: &str, source_id: &str) -> u32 {
+        let provider = provider.trim();
+        let source_id = source_id.trim();
+        let count = self
+            .likes
+            .get(&(provider.to_owned(), source_id.to_owned()))
+            .map_or(0, BTreeSet::len);
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
+    /// Returns the sorted participant identifiers that liked a track.
+    #[must_use]
+    pub fn track_likers(&self, provider: &str, source_id: &str) -> Vec<ParticipantId> {
+        let provider = provider.trim();
+        let source_id = source_id.trim();
+        self.likes
+            .get(&(provider.to_owned(), source_id.to_owned()))
+            .map(|likers| likers.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Host moderation: removes a pending proposal from the queue.
+    ///
+    /// The proposer's played count and fairness priority are unchanged, and the remaining queue is
+    /// immediately re-ranked. Returns the removed proposal; fails with
+    /// [`ServiceError::ProposalNotFound`] if the proposal is no longer pending.
+    pub fn remove_pending_proposal(
+        &mut self,
+        proposal_id: &ProposalId,
+    ) -> Result<Proposal, ServiceError> {
+        let proposal = self
+            .scheduler
+            .remove_proposal(proposal_id)
+            .ok_or_else(|| ServiceError::ProposalNotFound(proposal_id.clone()))?;
+        self.proposal_titles.remove(proposal_id);
+        self.audit.record(AuditEvent::ProposalRemoved {
+            participant: proposal.participant.clone(),
+            proposal: proposal_id.clone(),
+        });
+        Ok(proposal)
+    }
+
+    /// Starts the next logical fairness round/cycle.
+    ///
+    /// The returned `eligible_order` is the current dynamic priority ranking of participants
+    /// with pending proposals; the scheduler grants turns by that live ranking.
+    pub fn start_next_round(&mut self) -> Result<Round, ServiceError> {
+        Ok(self.scheduler.start_next_round()?)
+    }
+
+    /// Expires any skip motion still attached to the current playback.
+    ///
+    /// An open motion is expired and audited; an already resolved motion is simply dropped.
+    fn expire_skip_motion(&mut self) {
+        if let Some(mut motion) = self.skip.take() {
+            let playback = motion.playback_id().clone();
+            let was_open = motion.is_open();
+            let _ = motion.expire();
+            if was_open {
+                self.audit.record(AuditEvent::MotionExpired { playback });
+            }
+        }
+    }
+
+    /// Makes a granted turn the current playback with a fresh playback identifier.
+    ///
+    /// Starting a new playback expires any still-open skip motion from the previous track.
+    fn begin_playback(&mut self, turn: &Turn) {
+        self.expire_skip_motion();
+        self.next_playback_seq += 1;
+        let playback_id = PlaybackId::new(format!("playback-{}", self.next_playback_seq));
+        let title = self
+            .proposal_titles
+            .get(&turn.proposal.id)
+            .cloned()
+            .unwrap_or_else(|| turn.proposal.track.source_id.clone());
+        let display_name = self.display_names.get(&turn.proposal.participant).cloned();
+        self.history.push_front(PlaybackHistoryEntry {
+            playback_id: playback_id.clone(),
+            round: turn.round,
+            participant: turn.proposal.participant.clone(),
+            display_name,
+            title,
+            provider: turn.proposal.track.provider.clone(),
+            source_id: turn.proposal.track.source_id.clone(),
+            outcome: PlaybackOutcome::Playing,
+            skip_yes: None,
+            skip_no: None,
+            skip_eligible: None,
+        });
+        self.history.truncate(MAX_PLAYBACK_HISTORY_ENTRIES);
+        self.current_playback = Some(PlaybackState {
+            playback_id,
+            round: turn.round,
+            proposal: turn.proposal.clone(),
+        });
+    }
+
+    /// Grants the next turn using the dynamic priority ranking and makes it the current
+    /// playback, if any proposal is pending.
+    ///
+    /// Works whether or not a round was explicitly started. Starting a new playback expires any
+    /// still-open skip motion from the previous track and assigns a fresh playback identifier.
+    pub fn next_turn(&mut self) -> Result<Option<Turn>, ServiceError> {
+        let next = self.scheduler.next_turn()?;
+        if let Some(turn) = &next {
+            self.begin_playback(turn);
+        }
+        Ok(next)
+    }
+
+    /// Marks the current playback as completed normally and counts it as a played track for its
+    /// proposer.
+    ///
+    /// Returns `true` when `playback_id` matches the current playback: the scheduler increments
+    /// the proposer's played count (immediately re-ranking their remaining proposals), a
+    /// [`AuditEvent::TrackCompleted`] entry is recorded, and the current playback is left in
+    /// place. Returns `false` when there is no current playback or the identifier does not
+    /// match. Skipped or failed playbacks must not call this method, so they never count as
+    /// played.
+    pub fn mark_playback_completed(
+        &mut self,
+        playback_id: &PlaybackId,
+    ) -> Result<bool, ServiceError> {
+        let Some(playback) = self.current_playback.as_ref() else {
+            return Ok(false);
+        };
+        if &playback.playback_id != playback_id {
+            return Ok(false);
+        }
+        let participant = playback.proposal.participant.clone();
+        if !self.scheduler.record_play_completed(&participant) {
+            return Ok(false);
+        }
+        self.set_history_outcome(playback_id, PlaybackOutcome::Completed);
+        self.audit.record(AuditEvent::TrackCompleted {
+            playback: playback_id.clone(),
+            participant,
+        });
+        Ok(true)
+    }
+
+    fn set_history_outcome(&mut self, playback_id: &PlaybackId, outcome: PlaybackOutcome) -> bool {
+        if let Some(entry) = self
+            .history
+            .iter_mut()
+            .find(|entry| &entry.playback_id == playback_id)
+        {
+            entry.outcome = outcome;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Marks the playback history entry matching `playback_id` as failed.
+    ///
+    /// Returns `true` when an entry was found and updated. Failed playbacks never increment a
+    /// proposer's completed-play count.
+    pub fn mark_playback_failed(&mut self, playback_id: &PlaybackId) -> bool {
+        self.set_history_outcome(playback_id, PlaybackOutcome::Failed)
+    }
+
+    /// Drives the queue automatically without external `start_next_round` / `next_turn` calls.
+    ///
+    /// Pops the highest-priority pending proposal from the dynamically ranked fair queue,
+    /// expires any still-open skip motion from the previous track, and makes the granted turn
+    /// the current playback with a fresh playback identifier. Turn/cycle numbers stay
+    /// monotonic. When nothing is pending, expires any open skip motion, clears the current
+    /// playback and returns `Ok(None)` so the controller knows the party is idle.
+    ///
+    /// Popping a proposal into playback does not count it as played; playback completion is
+    /// recorded separately through [`PartyService::mark_playback_completed`].
+    pub fn auto_advance(&mut self) -> Result<Option<Turn>, ServiceError> {
+        match self.scheduler.next_turn()? {
+            Some(turn) => {
+                self.begin_playback(&turn);
+                Ok(Some(turn))
+            }
+            None => {
+                self.expire_skip_motion();
+                self.current_playback = None;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Opens a skip motion for the current playback immediately (no grace period).
+    ///
+    /// `elapsed_secs` is supplied by the caller (playback engine in the real app, a test or
+    /// demo value in the console UI).
+    pub fn open_skip_motion(&mut self, elapsed_secs: f64) -> Result<(), ServiceError> {
+        let playback = self
+            .current_playback
+            .as_ref()
+            .ok_or(ServiceError::NoCurrentPlayback)?;
+        if self.skip.as_ref().is_some_and(SkipMotion::is_open) {
+            return Err(ServiceError::MotionAlreadyOpen);
+        }
+        let eligible_voters = self
+            .lobby
+            .approved_members()
+            .into_iter()
+            .map(|request| request.participant.clone())
+            .collect();
+        let motion = SkipMotion::open(
+            playback.playback_id.clone(),
+            elapsed_secs,
+            None,
+            eligible_voters,
+            GraceWindow::default(),
+        )?;
+        self.audit.record(AuditEvent::VoteOpened {
+            playback: playback.playback_id.clone(),
+            eligible_voters: motion.eligible_count(),
+        });
+        self.skip = Some(motion);
+        Ok(())
+    }
+
+    /// Requests a skip vote as an approved participant, mirroring the guest `request_skip` flow.
+    ///
+    /// - If no motion exists for the current playback, opens one using `elapsed_secs` (the
+    ///   grace period is disabled, so it opens immediately) and casts a `Yes` ballot for `voter`.
+    /// - If an open motion exists for the current playback, casts `voter`'s `Yes` ballot.
+    /// - If the motion for the current playback is already closed, returns
+    ///   [`ServiceError::SkipVoteClosed`] without reopening it.
+    pub fn request_skip_vote(
+        &mut self,
+        voter: &ParticipantId,
+        elapsed_secs: f64,
+    ) -> Result<VoteOutcome, ServiceError> {
+        if !self.lobby.is_approved(voter) {
+            return Err(ServiceError::NotApproved(voter.clone()));
+        }
+        let playback_id = self
+            .current_playback
+            .as_ref()
+            .map(|playback| playback.playback_id.clone())
+            .ok_or(ServiceError::NoCurrentPlayback)?;
+        if let Some(motion) = self
+            .skip
+            .as_ref()
+            .filter(|motion| motion.playback_id() == &playback_id)
+        {
+            if !motion.is_open() {
+                return Err(ServiceError::SkipVoteClosed(motion.outcome()));
+            }
+        } else {
+            self.open_skip_motion(elapsed_secs)?;
+        }
+        self.cast_vote(voter, SkipVoteChoice::Yes)
+    }
+
+    /// Casts a final skip-vote ballot for an approved participant.
+    ///
+    /// Kicked participants are no longer approved members and are rejected here even if they
+    /// were part of the voter snapshot of an already-open motion.
+    pub fn cast_vote(
+        &mut self,
+        voter: &ParticipantId,
+        choice: SkipVoteChoice,
+    ) -> Result<VoteOutcome, ServiceError> {
+        if !self.lobby.is_approved(voter) {
+            return Err(ServiceError::NotApproved(voter.clone()));
+        }
+        let playback = self
+            .current_playback
+            .as_ref()
+            .map(|playback| playback.playback_id.clone())
+            .ok_or(ServiceError::NoCurrentPlayback)?;
+        let motion = self.skip.as_mut().ok_or(ServiceError::NoActiveMotion)?;
+        if motion.playback_id() != &playback {
+            return Err(ServiceError::NoActiveMotion);
+        }
+        let outcome = motion.cast_vote(voter, choice)?;
+        self.audit.record(AuditEvent::VoteCast {
+            playback: playback.clone(),
+            voter: voter.clone(),
+            choice,
+        });
+        if outcome != VoteOutcome::Open {
+            self.audit
+                .record(AuditEvent::VoteResolved { playback, outcome });
+        }
+        Ok(outcome)
+    }
+
+    /// Ends the current playback after its skip motion passed, without recording a host override.
+    ///
+    /// The vote resolution has already been audited by [`PartyService::cast_vote`]; this clears
+    /// the resolved motion and the current playback so the playback controller can advance.
+    pub fn consume_passed_skip(&mut self) -> Result<(), ServiceError> {
+        let playback = self
+            .current_playback
+            .as_ref()
+            .map(|playback| playback.playback_id.clone())
+            .ok_or(ServiceError::NoCurrentPlayback)?;
+        let Some(motion) = self.skip.as_ref() else {
+            return Err(ServiceError::NoActiveMotion);
+        };
+        if motion.playback_id() != &playback
+            || motion.is_open()
+            || motion.outcome() != VoteOutcome::Passed
+        {
+            return Err(ServiceError::NoActiveMotion);
+        }
+        let skip_yes = u32::try_from(motion.yes_votes()).unwrap_or(u32::MAX);
+        let skip_no = u32::try_from(motion.no_votes()).unwrap_or(u32::MAX);
+        let skip_eligible = u32::try_from(motion.eligible_count()).unwrap_or(u32::MAX);
+        if let Some(entry) = self
+            .history
+            .iter_mut()
+            .find(|entry| entry.playback_id == playback)
+        {
+            entry.outcome = PlaybackOutcome::SkippedByVote;
+            entry.skip_yes = Some(skip_yes);
+            entry.skip_no = Some(skip_no);
+            entry.skip_eligible = Some(skip_eligible);
+        }
+        self.skip = None;
+        self.current_playback = None;
+        Ok(())
+    }
+
+    /// Host override: ends the current playback immediately (the UI/playback layer applies the
+    /// fade-out) and expires any open skip motion.
+    pub fn host_skip_current(&mut self) -> Result<(), ServiceError> {
+        let Some(playback_id) = self
+            .current_playback
+            .as_ref()
+            .map(|playback| playback.playback_id.clone())
+        else {
+            return Err(ServiceError::NoCurrentPlayback);
+        };
+        self.expire_skip_motion();
+        self.audit.record(AuditEvent::HostOverride {
+            action: HostOverride::SkipCurrent,
+        });
+        self.set_history_outcome(&playback_id, PlaybackOutcome::SkippedByHost);
+        self.current_playback = None;
+        Ok(())
+    }
+
+    /// Host moderation: removes an approved participant from the party.
+    ///
+    /// The participant is removed from the lobby, the scheduler rotation and pending queues, and
+    /// the display-name table; the action is recorded as [`HostOverride::Kick`] in the audit log.
+    /// If the participant owns the current playback, any open skip motion expires (and is audited)
+    /// and the current playback is cleared.
+    ///
+    /// An already-open skip motion keeps its voter eligibility snapshot unchanged; however the
+    /// kicked participant is no longer approved, so [`PartyService::cast_vote`] rejects their
+    /// ballot. The reserved Host participant cannot be kicked and is rejected with
+    /// [`ServiceError::NotApproved`]. Returns [`ServiceError::NotApproved`] if the participant
+    /// is not an approved member.
+    pub fn kick_participant(&mut self, participant: &ParticipantId) -> Result<(), ServiceError> {
+        if self
+            .host_participant
+            .as_ref()
+            .is_some_and(|host| host == participant)
+            || !self.lobby.is_approved(participant)
+        {
+            return Err(ServiceError::NotApproved(participant.clone()));
+        }
+        self.lobby.remove_approved(participant)?;
+        self.scheduler.remove_participant(participant);
+        self.display_names.remove(participant);
+        self.audit.record(AuditEvent::HostOverride {
+            action: HostOverride::Kick {
+                participant: participant.clone(),
+            },
+        });
+        if self
+            .current_playback
+            .as_ref()
+            .is_some_and(|playback| &playback.proposal.participant == participant)
+        {
+            let playback_id = self
+                .current_playback
+                .as_ref()
+                .map(|playback| playback.playback_id.clone());
+            self.expire_skip_motion();
+            if let Some(playback_id) = playback_id {
+                self.set_history_outcome(&playback_id, PlaybackOutcome::SkippedByHost);
+            }
+            self.current_playback = None;
+        }
+        Ok(())
+    }
+
+    /// Returns a serializable snapshot of the whole party state.
+    #[must_use]
+    pub fn snapshot(&self) -> PartySnapshot {
+        let pending_joins = self
+            .lobby
+            .pending_requests()
+            .iter()
+            .map(|request| PendingJoinView {
+                participant: request.participant.clone(),
+                display_name: request.display_name.clone(),
+                sequence: request.sequence,
+            })
+            .collect();
+
+        let approved = self.lobby.approved_members();
+        let members = approved
+            .iter()
+            .map(|request| MemberView {
+                participant: request.participant.clone(),
+                display_name: request.display_name.clone(),
+                pending_count: self
+                    .scheduler
+                    .pending_count(&request.participant)
+                    .unwrap_or(0),
+                played_count: self
+                    .scheduler
+                    .played_count(&request.participant)
+                    .unwrap_or(0),
+                is_host: self.host_participant.as_ref() == Some(&request.participant),
+            })
+            .collect();
+
+        let pending_proposals = self
+            .scheduler
+            .ranked_pending_with_round()
+            .into_iter()
+            .map(|(round_number, proposal)| {
+                let display_name = self
+                    .display_names
+                    .get(&proposal.participant)
+                    .cloned()
+                    .unwrap_or_default();
+                let title = self
+                    .proposal_titles
+                    .get(&proposal.id)
+                    .cloned()
+                    .unwrap_or_else(|| proposal.track.source_id.clone());
+                let features = self.scheduler.proposal_features(&proposal.id).or_else(|| {
+                    self.track_features.get(&(
+                        proposal.track.provider.clone(),
+                        proposal.track.source_id.clone(),
+                    ))
+                });
+                PendingProposalView {
+                    played_count: self
+                        .scheduler
+                        .played_count(&proposal.participant)
+                        .unwrap_or(0),
+                    participant: proposal.participant.clone(),
+                    display_name,
+                    proposal_id: proposal.id.clone(),
+                    title,
+                    submitted_seq: proposal.submitted_seq,
+                    provider: proposal.track.provider.clone(),
+                    source_id: proposal.track.source_id.clone(),
+                    round: round_number,
+                    bpm: features.and_then(|features| features.bpm),
+                    style_tags: features
+                        .map(|features| features.style_tags.clone())
+                        .unwrap_or_default(),
+                    analysis_confidence: features.map_or(0.0, |features| features.confidence),
+                }
+            })
+            .collect();
+
+        let current_round = self.scheduler.current_round().cloned();
+        let current_playback = self.current_playback.as_ref().map(|playback| {
+            let provider = playback.proposal.track.provider.clone();
+            let source_id = playback.proposal.track.source_id.clone();
+            let liked_by: Vec<String> = self
+                .track_likers(&provider, &source_id)
+                .into_iter()
+                .map(|participant| participant.as_str().to_owned())
+                .collect();
+            let like_count = u32::try_from(liked_by.len()).unwrap_or(u32::MAX);
+            PlaybackView {
+                playback_id: playback.playback_id.clone(),
+                round: playback.round,
+                participant: playback.proposal.participant.clone(),
+                display_name: self
+                    .display_names
+                    .get(&playback.proposal.participant)
+                    .cloned(),
+                title: self
+                    .proposal_titles
+                    .get(&playback.proposal.id)
+                    .cloned()
+                    .unwrap_or_else(|| playback.proposal.track.source_id.clone()),
+                provider,
+                source_id,
+                played_count: self
+                    .scheduler
+                    .played_count(&playback.proposal.participant)
+                    .unwrap_or(0),
+                like_count,
+                liked_by,
+            }
+        });
+        let skip = self.skip.as_ref().map(|motion| SkipView {
+            playback_id: motion.playback_id().clone(),
+            outcome: motion.outcome(),
+            eligible_voters: motion.eligible_count(),
+            yes_votes: motion.yes_votes(),
+            no_votes: motion.no_votes(),
+            votes_cast: motion.votes_cast(),
+            open: motion.is_open(),
+            host_vote: self
+                .host_participant
+                .as_ref()
+                .and_then(|host| motion.vote_of(host)),
+        });
+
+        PartySnapshot {
+            party_name: self.party_name.clone(),
+            join_policy: self.lobby.policy(),
+            pending_joins,
+            members,
+            pending_proposals,
+            current_round,
+            current_playback,
+            history: self.history.iter().cloned().collect(),
+            skip,
+            audit: self.audit.entries().to_vec(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approved_service(names: &[&str]) -> PartyService {
+        let mut service = PartyService::new_with_policy("Test Party", JoinPolicy::ApprovalRequired);
+        for name in names {
+            let join = service.request_join(*name).expect("request");
+            service.approve_join(&join.participant).expect("approve");
+        }
+        service
+    }
+
+    #[test]
+    fn join_requests_require_approval_and_names_are_unique() {
+        let mut service = PartyService::new_with_policy("Friday", JoinPolicy::ApprovalRequired);
+        let alice = service.request_join("  Alice  ").expect("request");
+        assert_eq!(alice.outcome, JoinOutcome::Pending);
+        assert_eq!(alice.display_name, "Alice");
+
+        let duplicate = service.request_join("alice").unwrap_err();
+        assert!(matches!(duplicate, ServiceError::DisplayNameTaken(_)));
+
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.pending_joins.len(), 1);
+        assert!(snapshot.members.is_empty());
+
+        service.approve_join(&alice.participant).expect("approve");
+        let snapshot = service.snapshot();
+        assert!(snapshot.pending_joins.is_empty());
+        assert_eq!(snapshot.members.len(), 1);
+        assert_eq!(snapshot.members[0].display_name, "Alice");
+
+        let bob = service.request_join("Bob").expect("request");
+        service.reject_join(&bob.participant).expect("reject");
+        // Rejected guests can request again and the name is free again.
+        let bob_again = service.request_join("Bob").expect("re-request");
+        assert_eq!(bob_again.outcome, JoinOutcome::Pending);
+    }
+
+    #[test]
+    fn open_lobby_is_default_and_admits_immediately() {
+        let mut service = PartyService::new("Open Party");
+        assert_eq!(service.join_policy(), JoinPolicy::Open);
+        let join = service.request_join("Alice").expect("join");
+        assert_eq!(join.outcome, JoinOutcome::Admitted);
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.join_policy, JoinPolicy::Open);
+        assert_eq!(snapshot.members.len(), 1);
+        assert_eq!(snapshot.current_playback, None);
+
+        // An admitted guest can propose immediately without host approval.
+        let proposal = service
+            .submit_proposal(&join.participant, "First track")
+            .expect("proposal");
+        assert_eq!(proposal.participant, join.participant);
+        assert_eq!(service.snapshot().pending_proposals.len(), 1);
+    }
+
+    #[test]
+    fn new_with_policy_supports_approval_and_closed_lobbies() {
+        let mut approval =
+            PartyService::new_with_policy("Approval Party", JoinPolicy::ApprovalRequired);
+        assert_eq!(approval.join_policy(), JoinPolicy::ApprovalRequired);
+        let join = approval.request_join("Alice").expect("request");
+        assert_eq!(join.outcome, JoinOutcome::Pending);
+        assert!(matches!(
+            approval
+                .submit_proposal(&join.participant, "Too early")
+                .unwrap_err(),
+            ServiceError::NotApproved(_)
+        ));
+        approval.approve_join(&join.participant).expect("approve");
+        approval
+            .submit_proposal(&join.participant, "Now allowed")
+            .expect("proposal");
+
+        let mut closed = PartyService::new_with_policy("Closed Party", JoinPolicy::Closed);
+        assert_eq!(closed.join_policy(), JoinPolicy::Closed);
+        assert!(matches!(
+            closed.request_join("Bob").unwrap_err(),
+            ServiceError::Lobby(LobbyError::LobbyClosed)
+        ));
+    }
+
+    #[test]
+    fn proposals_flow_through_rounds_and_re_rank_after_completion() {
+        let mut service = approved_service(&["alice", "bob", "carol"]);
+        let ids: Vec<ParticipantId> = service
+            .snapshot()
+            .members
+            .iter()
+            .map(|member| member.participant.clone())
+            .collect();
+        service
+            .submit_proposal(&ids[0], "Track A1")
+            .expect("proposal");
+        service
+            .submit_proposal(&ids[0], "Track A2")
+            .expect("proposal");
+        service
+            .submit_proposal(&ids[1], "Track B1")
+            .expect("proposal");
+
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.pending_proposals.len(), 3);
+        let titles: Vec<&str> = snapshot
+            .pending_proposals
+            .iter()
+            .map(|proposal| proposal.title.as_str())
+            .collect();
+        assert_eq!(titles, vec!["Track A1", "Track B1", "Track A2"]);
+        assert!(snapshot.pending_proposals.iter().all(|proposal| {
+            proposal.provider == "manual"
+                && proposal.played_count == 0
+                && proposal.source_id == proposal.title
+        }));
+        assert_eq!(snapshot.current_playback, None);
+
+        let round = service.start_next_round().expect("round");
+        assert_eq!(round.number, 1);
+        assert_eq!(round.eligible_order, vec![ids[0].clone(), ids[1].clone()]);
+
+        let first = service.next_turn().expect("turn").expect("first turn");
+        assert_eq!(first.proposal.track.source_id, "Track A1");
+        let snapshot = service.snapshot();
+        assert_eq!(
+            snapshot.current_playback.as_ref().unwrap().title,
+            "Track A1"
+        );
+        assert_eq!(
+            snapshot
+                .current_playback
+                .as_ref()
+                .unwrap()
+                .display_name
+                .as_deref(),
+            Some("alice")
+        );
+        assert_eq!(snapshot.pending_proposals.len(), 2);
+
+        let playback_id = snapshot
+            .current_playback
+            .as_ref()
+            .unwrap()
+            .playback_id
+            .clone();
+        assert!(service.mark_playback_completed(&playback_id).unwrap());
+        let snapshot = service.snapshot();
+        // Completion does not clear the current playback, increments the count and re-ranks.
+        assert_eq!(
+            snapshot
+                .current_playback
+                .as_ref()
+                .expect("playback stays current")
+                .playback_id,
+            playback_id
+        );
+        assert_eq!(
+            snapshot
+                .current_playback
+                .as_ref()
+                .expect("playback")
+                .played_count,
+            1
+        );
+        let alice_member = snapshot
+            .members
+            .iter()
+            .find(|member| member.participant == ids[0])
+            .expect("alice member");
+        assert_eq!(alice_member.played_count, 1);
+        let titles: Vec<&str> = snapshot
+            .pending_proposals
+            .iter()
+            .map(|proposal| proposal.title.as_str())
+            .collect();
+        assert_eq!(titles, vec!["Track B1", "Track A2"]);
+        assert_eq!(
+            snapshot
+                .pending_proposals
+                .iter()
+                .map(|proposal| (proposal.title.as_str(), proposal.played_count))
+                .collect::<Vec<_>>(),
+            vec![("Track B1", 0), ("Track A2", 1)]
+        );
+        assert_eq!(
+            snapshot.current_round.expect("live round").eligible_order,
+            vec![ids[0].clone(), ids[1].clone()]
+        );
+
+        let second = service.next_turn().expect("turn").expect("second turn");
+        assert_eq!(second.proposal.track.source_id, "Track B1");
+        let second_playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        assert!(service.mark_playback_completed(&second_playback).unwrap());
+
+        let third = service.next_turn().expect("turn").expect("third turn");
+        assert_eq!(third.participant, ids[0]);
+        assert_eq!(third.proposal.track.source_id, "Track A2");
+        assert!(service.next_turn().expect("turn").is_none());
+        assert!(service.snapshot().current_round.is_none());
+    }
+
+    #[test]
+    fn external_proposals_keep_title_and_media_source() {
+        let mut service = approved_service(&["alice"]);
+        let alice = service.snapshot().members[0].participant.clone();
+        let proposal = service
+            .submit_external_proposal(
+                &alice,
+                "Daft Punk - One More Time",
+                "youtube",
+                "A2VpR8HahKc",
+            )
+            .expect("external proposal");
+        assert_eq!(proposal.track.provider, "youtube");
+        assert_eq!(proposal.track.source_id, "A2VpR8HahKc");
+        let snapshot = service.snapshot();
+        assert_eq!(
+            snapshot.pending_proposals[0].title,
+            "Daft Punk - One More Time"
+        );
+
+        service.start_next_round().expect("round");
+        service.next_turn().expect("turn").expect("turn exists");
+        let playback = service.snapshot().current_playback.expect("playback");
+        assert_eq!(playback.title, "Daft Punk - One More Time");
+        assert_eq!(playback.provider, "youtube");
+        assert_eq!(playback.source_id, "A2VpR8HahKc");
+
+        assert!(matches!(
+            service
+                .submit_external_proposal(&alice, "Title", "", "id")
+                .unwrap_err(),
+            ServiceError::InvalidSource(_)
+        ));
+        assert!(matches!(
+            service
+                .submit_external_proposal(&alice, "Title", "youtube", "bad\nid")
+                .unwrap_err(),
+            ServiceError::InvalidSource(_)
+        ));
+    }
+
+    #[test]
+    fn proposals_are_validated() {
+        let mut service = approved_service(&["alice"]);
+        let alice = service.snapshot().members[0].participant.clone();
+        assert!(matches!(
+            service.submit_proposal(&alice, "   ").unwrap_err(),
+            ServiceError::InvalidTitle
+        ));
+        let too_long = "x".repeat(MAX_PROPOSAL_TITLE_CHARS + 1);
+        assert!(matches!(
+            service.submit_proposal(&alice, too_long).unwrap_err(),
+            ServiceError::InvalidTitle
+        ));
+        let stranger = ParticipantId::new("stranger");
+        assert!(matches!(
+            service.submit_proposal(&stranger, "Track").unwrap_err(),
+            ServiceError::NotApproved(_)
+        ));
+    }
+
+    #[test]
+    fn skip_vote_opens_immediately_and_requires_strict_majority() {
+        let mut service = approved_service(&["alice", "bob", "carol"]);
+        let ids: Vec<ParticipantId> = service
+            .snapshot()
+            .members
+            .iter()
+            .map(|member| member.participant.clone())
+            .collect();
+        assert!(matches!(
+            service.open_skip_motion(60.0).unwrap_err(),
+            ServiceError::NoCurrentPlayback
+        ));
+
+        service
+            .submit_proposal(&ids[0], "Track A")
+            .expect("proposal");
+        service.start_next_round().expect("round");
+        service.next_turn().expect("turn").expect("turn exists");
+
+        service
+            .open_skip_motion(0.0)
+            .expect("motion opens immediately at elapsed zero");
+        assert!(matches!(
+            service.open_skip_motion(60.0).unwrap_err(),
+            ServiceError::MotionAlreadyOpen
+        ));
+
+        assert_eq!(
+            service.cast_vote(&ids[0], SkipVoteChoice::Yes).unwrap(),
+            VoteOutcome::Open
+        );
+        assert_eq!(
+            service.cast_vote(&ids[1], SkipVoteChoice::Yes).unwrap(),
+            VoteOutcome::Passed
+        );
+        let snapshot = service.snapshot();
+        let skip = snapshot.skip.expect("skip view");
+        assert_eq!(skip.outcome, VoteOutcome::Passed);
+        assert_eq!(skip.yes_votes, 2);
+        assert_eq!(skip.eligible_voters, 3);
+        assert!(!skip.open);
+
+        // Voting is closed after the motion passed.
+        assert!(matches!(
+            service.cast_vote(&ids[2], SkipVoteChoice::No).unwrap_err(),
+            ServiceError::Vote(VoteError::MotionClosed(VoteOutcome::Passed))
+        ));
+        // The audit log contains the opened, cast and resolved events.
+        let events: Vec<String> = snapshot
+            .audit
+            .iter()
+            .map(|entry| serde_json::to_value(&entry.event).unwrap().to_string())
+            .collect();
+        assert!(events.iter().any(|event| event.contains("vote_opened")));
+        assert!(events.iter().any(|event| event.contains("vote_resolved")));
+    }
+
+    #[test]
+    fn request_skip_vote_opens_casts_host_yes_and_rejects_closed_or_duplicate() {
+        let mut service = PartyService::new("Host Skip Party");
+        let host = service.ensure_host_member("Host").expect("host");
+        let alice = service.request_join("Alice").expect("join").participant;
+        service.submit_proposal(&host, "Track A").expect("proposal");
+        service.auto_advance().expect("advance").expect("turn");
+
+        // Host is an ordinary voter: 1 yes out of 2 eligible does not pass yet, and voting
+        // opens immediately at elapsed zero.
+        assert_eq!(
+            service.request_skip_vote(&host, 0.0).expect("vote"),
+            VoteOutcome::Open
+        );
+        let skip = service.snapshot().skip.expect("skip view");
+        assert!(skip.open);
+        assert_eq!(skip.yes_votes, 1);
+        assert_eq!(skip.eligible_voters, 2);
+        assert_eq!(skip.host_vote, Some(SkipVoteChoice::Yes));
+
+        let duplicate = service.request_skip_vote(&host, 60.0).unwrap_err();
+        assert!(matches!(
+            duplicate,
+            ServiceError::Vote(VoteError::AlreadyVoted(_))
+        ));
+        assert_eq!(
+            service
+                .cast_vote(&alice, SkipVoteChoice::Yes)
+                .expect("alice vote"),
+            VoteOutcome::Passed
+        );
+        let closed = service.request_skip_vote(&host, 60.0).unwrap_err();
+        assert!(matches!(
+            closed,
+            ServiceError::SkipVoteClosed(VoteOutcome::Passed)
+        ));
+        assert_eq!(
+            service.snapshot().skip.expect("skip view").outcome,
+            VoteOutcome::Passed
+        );
+
+        // The passed motion is consumed without a host override audit entry.
+        service.consume_passed_skip().expect("consume passed");
+        let audit = serde_json::to_string(&service.snapshot().audit).unwrap();
+        assert!(!audit.contains("host_override"));
+    }
+
+    #[test]
+    fn request_skip_vote_rejects_closed_without_host_ballot_and_solo_host_passes() {
+        let mut service = PartyService::new("Closed Skip Party");
+        let host = service.ensure_host_member("Host").expect("host");
+        let alice = service.request_join("Alice").expect("join").participant;
+        let bob = service.request_join("Bob").expect("join").participant;
+        service
+            .submit_proposal(&alice, "Track B")
+            .expect("proposal");
+        service.auto_advance().expect("advance").expect("turn");
+
+        assert_eq!(
+            service.request_skip_vote(&alice, 60.0).expect("alice"),
+            VoteOutcome::Open
+        );
+        assert_eq!(
+            service.request_skip_vote(&bob, 60.0).expect("bob"),
+            VoteOutcome::Passed
+        );
+        let closed = service.request_skip_vote(&host, 60.0).unwrap_err();
+        assert!(matches!(
+            closed,
+            ServiceError::SkipVoteClosed(VoteOutcome::Passed)
+        ));
+        assert_eq!(service.snapshot().skip.expect("skip view").host_vote, None);
+
+        // With only the host eligible, the ordinary strict-majority rule passes immediately.
+        let mut solo = PartyService::new("Solo Host Party");
+        let solo_host = solo.ensure_host_member("Host").expect("host");
+        solo.submit_proposal(&solo_host, "Solo").expect("proposal");
+        solo.auto_advance().expect("advance").expect("turn");
+        assert_eq!(
+            solo.request_skip_vote(&solo_host, 60.0).expect("solo vote"),
+            VoteOutcome::Passed
+        );
+        let skip = solo.snapshot().skip.expect("skip view");
+        assert_eq!(skip.host_vote, Some(SkipVoteChoice::Yes));
+        assert!(!skip.open);
+    }
+
+    #[test]
+    fn next_turn_expires_open_skip_motion() {
+        let mut service = approved_service(&["alice", "bob"]);
+        let ids: Vec<ParticipantId> = service
+            .snapshot()
+            .members
+            .iter()
+            .map(|member| member.participant.clone())
+            .collect();
+        service.submit_proposal(&ids[0], "A").expect("proposal");
+        service.submit_proposal(&ids[1], "B").expect("proposal");
+        service.start_next_round().expect("round");
+        service.next_turn().expect("turn").expect("turn exists");
+        let first_playback = service.snapshot().current_playback.unwrap().playback_id;
+        service.open_skip_motion(60.0).expect("motion opens");
+        service.cast_vote(&ids[0], SkipVoteChoice::Yes).unwrap();
+
+        service.next_turn().expect("turn").expect("next turn");
+        let snapshot = service.snapshot();
+        assert!(snapshot.skip.is_none());
+        assert_ne!(
+            snapshot.current_playback.unwrap().playback_id,
+            first_playback
+        );
+        let expired = snapshot.audit.iter().any(|entry| {
+            matches!(
+                &entry.event,
+                AuditEvent::MotionExpired { playback } if playback == &first_playback
+            )
+        });
+        assert!(expired, "the open motion must expire and be audited");
+    }
+
+    #[test]
+    fn host_override_skip_clears_playback_and_audits() {
+        let mut service = approved_service(&["alice"]);
+        let alice = service.snapshot().members[0].participant.clone();
+        service.submit_proposal(&alice, "Track").expect("proposal");
+        service.start_next_round().expect("round");
+        service.next_turn().expect("turn").expect("turn exists");
+        service.open_skip_motion(60.0).expect("motion opens");
+
+        service.host_skip_current().expect("host skip");
+        let snapshot = service.snapshot();
+        assert!(snapshot.current_playback.is_none());
+        assert!(snapshot.skip.is_none());
+        let audit_text = serde_json::to_string(&snapshot.audit).unwrap();
+        assert!(audit_text.contains("host_override"));
+        assert!(audit_text.contains("motion_expired"));
+
+        assert!(matches!(
+            service.host_skip_current().unwrap_err(),
+            ServiceError::NoCurrentPlayback
+        ));
+    }
+
+    #[test]
+    fn next_pending_track_and_peek_follow_dynamic_priority() {
+        let mut service = PartyService::new("Prefetch Party");
+        assert_eq!(service.next_pending_track(), None);
+        assert_eq!(service.peek_next_turn(), None);
+        let alice = service.request_join("Alice").expect("join").participant;
+        let bob = service.request_join("Bob").expect("join").participant;
+        service
+            .submit_external_proposal(&alice, "First", "youtube", "video-a")
+            .expect("proposal");
+        service
+            .submit_external_proposal(&bob, "Second", "soundcloud", "12345")
+            .expect("proposal");
+        // Submission order defines the FIFO order inside round 1 without analysis features.
+        assert_eq!(
+            service
+                .peek_next_turn()
+                .map(|proposal| proposal.track.source_id),
+            Some("video-a".to_owned())
+        );
+        assert_eq!(
+            service.next_pending_track(),
+            Some(("youtube".to_owned(), "video-a".to_owned()))
+        );
+        let first = service.auto_advance().expect("advance").expect("turn");
+        assert_eq!(first.participant, alice);
+        let first_playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        assert!(service.mark_playback_completed(&first_playback).unwrap());
+        assert_eq!(
+            service.next_pending_track(),
+            Some(("soundcloud".to_owned(), "12345".to_owned()))
+        );
+        let second = service.auto_advance().expect("advance").expect("turn");
+        assert_eq!(second.participant, bob);
+        let second_playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        assert!(service.mark_playback_completed(&second_playback).unwrap());
+        assert_eq!(service.next_pending_track(), None);
+
+        // Alice and Bob both have one play; a newcomer with zero plays jumps ahead.
+        let carol = service.request_join("Carol").expect("join").participant;
+        service
+            .submit_external_proposal(&carol, "Third", "youtube", "video-c")
+            .expect("proposal");
+        service
+            .submit_external_proposal(&alice, "Fourth", "youtube", "video-d")
+            .expect("proposal");
+        assert_eq!(
+            service
+                .peek_next_turn()
+                .map(|proposal| proposal.participant),
+            Some(carol.clone())
+        );
+        assert_eq!(
+            service.next_pending_track(),
+            Some(("youtube".to_owned(), "video-c".to_owned()))
+        );
+    }
+
+    #[test]
+    fn consume_passed_skip_clears_playback_without_host_override() {
+        let mut service = PartyService::new("Skip Party");
+        let alice = service.request_join("Alice").expect("join");
+        service
+            .submit_proposal(&alice.participant, "Track A")
+            .expect("proposal");
+        service.auto_advance().expect("turn").expect("first turn");
+        service.open_skip_motion(60.0).expect("open skip");
+        assert!(matches!(
+            service.consume_passed_skip().unwrap_err(),
+            ServiceError::NoActiveMotion
+        ));
+        assert_eq!(
+            service
+                .cast_vote(&alice.participant, SkipVoteChoice::Yes)
+                .expect("vote"),
+            VoteOutcome::Passed
+        );
+        service.consume_passed_skip().expect("consume passed skip");
+        let snapshot = service.snapshot();
+        assert!(snapshot.current_playback.is_none());
+        assert!(snapshot.skip.is_none());
+        let audit = serde_json::to_string(&snapshot.audit).unwrap();
+        assert!(!audit.contains("host_override"));
+    }
+
+    #[test]
+    fn auto_advance_auto_starts_first_turn() {
+        let mut service = PartyService::new("Auto Party");
+        let alice = service.request_join("Alice").expect("join");
+        assert_eq!(alice.outcome, JoinOutcome::Admitted);
+        service
+            .submit_proposal(&alice.participant, "Track A")
+            .expect("proposal");
+
+        let turn = service
+            .auto_advance()
+            .expect("advance")
+            .expect("first turn");
+        assert_eq!(turn.round, 1);
+        assert_eq!(turn.participant, alice.participant);
+        assert_eq!(turn.proposal.track.source_id, "Track A");
+
+        let snapshot = service.snapshot();
+        let playback = snapshot.current_playback.expect("current playback");
+        assert_eq!(playback.title, "Track A");
+        assert_eq!(playback.display_name.as_deref(), Some("Alice"));
+        assert_eq!(playback.round, 1);
+        assert_eq!(playback.played_count, 0);
+        assert!(snapshot.pending_proposals.is_empty());
+        assert!(snapshot.current_round.is_none());
+    }
+
+    #[test]
+    fn auto_advance_re_ranks_dynamically_after_completions_and_clears_when_idle() {
+        let mut service = PartyService::new("Auto Party");
+        let alice = service.request_join("Alice").expect("join").participant;
+        let bob = service.request_join("Bob").expect("join").participant;
+        service.submit_proposal(&alice, "A1").expect("proposal");
+        service.submit_proposal(&alice, "A2").expect("proposal");
+        service.submit_proposal(&bob, "B1").expect("proposal");
+        service.submit_proposal(&bob, "B2").expect("proposal");
+
+        let first = service
+            .auto_advance()
+            .expect("advance")
+            .expect("first turn");
+        assert_eq!((first.round, first.participant.clone()), (1, alice.clone()));
+        assert_eq!(first.proposal.track.source_id, "A1");
+        let first_playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        // Until completion is recorded, Alice's remaining A2 still shares her priority.
+        assert_eq!(
+            service
+                .peek_next_turn()
+                .map(|proposal| proposal.track.source_id),
+            Some("B1".to_owned())
+        );
+        assert!(service.mark_playback_completed(&first_playback).unwrap());
+        assert_eq!(
+            service
+                .peek_next_turn()
+                .map(|proposal| proposal.track.source_id),
+            Some("B1".to_owned())
+        );
+
+        let second = service
+            .auto_advance()
+            .expect("advance")
+            .expect("second turn");
+        assert_eq!((second.round, second.participant.clone()), (1, bob.clone()));
+        assert_eq!(second.proposal.track.source_id, "B1");
+        let second_playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        assert_ne!(first_playback, second_playback);
+        assert!(service.mark_playback_completed(&second_playback).unwrap());
+
+        // Both have one completed play; Alice completed earlier so she is least recently played.
+        let third = service
+            .auto_advance()
+            .expect("advance")
+            .expect("third turn");
+        assert_eq!((third.round, third.participant.clone()), (2, alice.clone()));
+        assert_eq!(third.proposal.track.source_id, "A2");
+        let third_playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        assert_ne!(second_playback, third_playback);
+        assert!(service.mark_playback_completed(&third_playback).unwrap());
+
+        // Alice now has 2 plays against Bob's 1, so Bob's remaining B2 goes next.
+        let fourth = service
+            .auto_advance()
+            .expect("advance")
+            .expect("fourth turn");
+        assert_eq!((fourth.round, fourth.participant.clone()), (2, bob.clone()));
+        assert_eq!(fourth.proposal.track.source_id, "B2");
+        let fourth_playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        assert!(service.mark_playback_completed(&fourth_playback).unwrap());
+
+        let snapshot = service.snapshot();
+        assert_eq!(
+            snapshot
+                .members
+                .iter()
+                .map(|member| (member.display_name.as_str(), member.played_count))
+                .collect::<Vec<_>>(),
+            vec![("Alice", 2), ("Bob", 2)]
+        );
+        assert!(snapshot.pending_proposals.is_empty());
+        assert!(snapshot.current_round.is_none());
+
+        assert!(service.auto_advance().expect("advance").is_none());
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.current_playback, None);
+        assert_eq!(snapshot.current_round, None);
+        assert!(snapshot.pending_proposals.is_empty());
+        assert!(service.auto_advance().expect("advance").is_none());
+    }
+
+    #[test]
+    fn auto_advance_returns_none_when_empty() {
+        let mut service = PartyService::new("Empty Party");
+        assert!(service.auto_advance().expect("advance").is_none());
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.current_playback, None);
+        assert_eq!(snapshot.current_round, None);
+        assert_eq!(snapshot.skip, None);
+
+        let alice = service.request_join("Alice").expect("join").participant;
+        assert!(service.auto_advance().expect("advance").is_none());
+        assert_eq!(service.snapshot().current_playback, None);
+        assert_eq!(
+            service
+                .submit_proposal(&alice, "Track")
+                .expect("proposal")
+                .participant,
+            alice
+        );
+    }
+
+    #[test]
+    fn auto_advance_expires_open_skip_motion_on_next_turn() {
+        let mut service = PartyService::new("Auto Skip Party");
+        let alice = service.request_join("Alice").expect("join").participant;
+        let bob = service.request_join("Bob").expect("join").participant;
+        service.submit_proposal(&alice, "A").expect("proposal");
+        service.submit_proposal(&bob, "B").expect("proposal");
+
+        service
+            .auto_advance()
+            .expect("advance")
+            .expect("first turn");
+        let first_playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        service.open_skip_motion(60.0).expect("motion opens");
+        service
+            .cast_vote(&alice, SkipVoteChoice::Yes)
+            .expect("vote");
+
+        let next = service
+            .auto_advance()
+            .expect("advance")
+            .expect("second turn");
+        assert_eq!(next.participant, bob);
+        let snapshot = service.snapshot();
+        assert!(snapshot.skip.is_none());
+        assert_ne!(
+            snapshot.current_playback.expect("playback").playback_id,
+            first_playback
+        );
+        assert!(snapshot.audit.iter().any(|entry| matches!(
+            &entry.event,
+            AuditEvent::MotionExpired { playback } if playback == &first_playback
+        )));
+    }
+
+    #[test]
+    fn auto_advance_idle_expires_open_skip_and_clears_playback() {
+        let mut service = PartyService::new("Auto Idle Party");
+        let alice = service.request_join("Alice").expect("join").participant;
+        service
+            .submit_proposal(&alice, "Only track")
+            .expect("proposal");
+        service
+            .auto_advance()
+            .expect("advance")
+            .expect("first turn");
+        let playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        service.open_skip_motion(60.0).expect("motion opens");
+        assert!(service.snapshot().skip.expect("skip view").open);
+
+        assert!(service.auto_advance().expect("advance").is_none());
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.current_playback, None);
+        assert!(snapshot.skip.is_none());
+        assert_eq!(snapshot.current_round, None);
+        assert!(snapshot.audit.iter().any(|entry| matches!(
+            &entry.event,
+            AuditEvent::MotionExpired { playback: expired } if expired == &playback
+        )));
+    }
+
+    #[test]
+    fn kick_requires_approved_member() {
+        let mut service = PartyService::new_with_policy("Kick Party", JoinPolicy::ApprovalRequired);
+        let pending = service.request_join("Pending").expect("request");
+        assert!(matches!(
+            service.kick_participant(&pending.participant).unwrap_err(),
+            ServiceError::NotApproved(participant) if participant == pending.participant
+        ));
+        let stranger = ParticipantId::new("stranger");
+        assert!(matches!(
+            service.kick_participant(&stranger).unwrap_err(),
+            ServiceError::NotApproved(participant) if participant == stranger
+        ));
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.pending_joins.len(), 1);
+        assert!(!snapshot.audit.iter().any(|entry| matches!(
+            &entry.event,
+            AuditEvent::HostOverride {
+                action: HostOverride::Kick { .. }
+            }
+        )));
+    }
+
+    #[test]
+    fn kick_removes_pending_proposals_and_rotation() {
+        let mut service = PartyService::new("Kick Party");
+        let alice = service.request_join("Alice").expect("join").participant;
+        let bob = service.request_join("Bob").expect("join").participant;
+        let carol = service.request_join("Carol").expect("join").participant;
+        service.submit_proposal(&alice, "A1").expect("proposal");
+        service.submit_proposal(&alice, "A2").expect("proposal");
+        service.submit_proposal(&bob, "B1").expect("proposal");
+        service.submit_proposal(&carol, "C1").expect("proposal");
+
+        service.kick_participant(&bob).expect("kick");
+        let snapshot = service.snapshot();
+        let member_ids: Vec<&ParticipantId> = snapshot
+            .members
+            .iter()
+            .map(|member| &member.participant)
+            .collect();
+        assert_eq!(member_ids, vec![&alice, &carol]);
+        let titles: Vec<&str> = snapshot
+            .pending_proposals
+            .iter()
+            .map(|proposal| proposal.title.as_str())
+            .collect();
+        assert_eq!(titles, vec!["A1", "C1", "A2"]);
+        assert!(snapshot.audit.iter().any(|entry| matches!(
+            &entry.event,
+            AuditEvent::HostOverride {
+                action: HostOverride::Kick { participant }
+            } if participant == &bob
+        )));
+        assert!(matches!(
+            service.submit_proposal(&bob, "Late").unwrap_err(),
+            ServiceError::NotApproved(participant) if participant == bob
+        ));
+
+        let first = service
+            .auto_advance()
+            .expect("advance")
+            .expect("first turn");
+        assert_eq!(first.participant, alice);
+        assert_eq!(
+            service
+                .snapshot()
+                .current_round
+                .expect("live round")
+                .eligible_order,
+            vec![alice.clone(), carol.clone()]
+        );
+        let first_playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        assert!(service.mark_playback_completed(&first_playback).unwrap());
+
+        let mut turns = vec![(
+            first.round,
+            first.participant,
+            first.proposal.track.source_id,
+        )];
+        while let Some(turn) = service.auto_advance().expect("advance") {
+            let playback = service
+                .snapshot()
+                .current_playback
+                .expect("playback")
+                .playback_id;
+            assert!(service.mark_playback_completed(&playback).unwrap());
+            turns.push((turn.round, turn.participant, turn.proposal.track.source_id));
+        }
+        assert_eq!(
+            turns,
+            vec![
+                (1, alice.clone(), "A1".to_owned()),
+                (1, carol.clone(), "C1".to_owned()),
+                (2, alice.clone(), "A2".to_owned()),
+            ]
+        );
+        assert!(turns.iter().all(|(_, participant, _)| participant != &bob));
+
+        // The kicked display name is freed.
+        let rejoined = service.request_join("Bob").expect("name is free again");
+        assert_eq!(rejoined.outcome, JoinOutcome::Admitted);
+    }
+
+    #[test]
+    fn kick_current_owner_clears_playback_and_expires_skip() {
+        let mut service = PartyService::new("Kick Current Party");
+        let alice = service.request_join("Alice").expect("join").participant;
+        let bob = service.request_join("Bob").expect("join").participant;
+        service.submit_proposal(&alice, "A").expect("proposal");
+        service.submit_proposal(&bob, "B").expect("proposal");
+
+        let turn = service
+            .auto_advance()
+            .expect("advance")
+            .expect("first turn");
+        assert_eq!(turn.participant, alice);
+        let first_round = turn.round;
+        assert_eq!(first_round, 1);
+        let playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        service.open_skip_motion(60.0).expect("motion opens");
+
+        service.kick_participant(&alice).expect("kick");
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.current_playback, None);
+        assert!(snapshot.skip.is_none());
+        assert_eq!(snapshot.members.len(), 1);
+        assert_eq!(snapshot.members[0].participant, bob);
+        assert!(snapshot.audit.iter().any(|entry| matches!(
+            &entry.event,
+            AuditEvent::HostOverride {
+                action: HostOverride::Kick { participant }
+            } if participant == &alice
+        )));
+        assert!(snapshot.audit.iter().any(|entry| matches!(
+            &entry.event,
+            AuditEvent::MotionExpired { playback: expired } if expired == &playback
+        )));
+        assert!(matches!(
+            service.cast_vote(&alice, SkipVoteChoice::Yes).unwrap_err(),
+            ServiceError::NotApproved(participant) if participant == alice
+        ));
+
+        // The remaining participant still gets the next turn in the sliding round.
+        let next = service.auto_advance().expect("advance").expect("next turn");
+        assert_eq!(next.round, first_round);
+        assert_eq!(next.participant, bob);
+        assert_eq!(next.proposal.track.source_id, "B");
+    }
+
+    #[test]
+    fn kick_non_owner_preserves_playback_and_open_skip() {
+        let mut service = PartyService::new("Kick Other Party");
+        let alice = service.request_join("Alice").expect("join").participant;
+        let bob = service.request_join("Bob").expect("join").participant;
+        service.submit_proposal(&alice, "A").expect("proposal");
+        service.submit_proposal(&bob, "B").expect("proposal");
+
+        service
+            .auto_advance()
+            .expect("advance")
+            .expect("first turn");
+        let playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        service.open_skip_motion(60.0).expect("motion opens");
+
+        service.kick_participant(&bob).expect("kick");
+        let snapshot = service.snapshot();
+        assert_eq!(
+            snapshot.current_playback.expect("playback").playback_id,
+            playback
+        );
+        assert!(snapshot.skip.expect("skip view").open);
+        assert!(
+            snapshot
+                .audit
+                .iter()
+                .all(|entry| !matches!(&entry.event, AuditEvent::MotionExpired { .. }))
+        );
+        assert!(matches!(
+            service.cast_vote(&bob, SkipVoteChoice::Yes).unwrap_err(),
+            ServiceError::NotApproved(participant) if participant == bob
+        ));
+
+        // Bob's pending proposal was removed, so the queue empties after the active round ends.
+        assert!(service.auto_advance().expect("advance").is_none());
+        assert_eq!(service.snapshot().current_playback, None);
+    }
+
+    #[test]
+    fn host_member_is_idempotent_flagged_and_cannot_be_kicked() {
+        let mut service = PartyService::new_with_policy("Host Party", JoinPolicy::Closed);
+        assert_eq!(service.host_participant(), None);
+
+        let host = service.ensure_host_member("  DJ Host  ").expect("host");
+        assert_eq!(host, ParticipantId::new(HOST_PARTICIPANT_ID));
+        assert_eq!(service.host_participant(), Some(&host));
+
+        // Idempotent: a second call returns the same id and keeps the original display name.
+        let again = service
+            .ensure_host_member("Different Name")
+            .expect("idempotent host");
+        assert_eq!(again, host);
+
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.members.len(), 1);
+        let member = &snapshot.members[0];
+        assert_eq!(member.participant, host);
+        assert_eq!(member.display_name, "DJ Host");
+        assert!(member.is_host);
+        assert_eq!(member.played_count, 0);
+        assert_eq!(member.pending_count, 0);
+
+        assert!(matches!(
+            service.kick_participant(&host).unwrap_err(),
+            ServiceError::NotApproved(participant) if participant == host
+        ));
+        assert_eq!(service.snapshot().members.len(), 1);
+        assert!(service.submit_proposal(&host, "Host Track").is_ok());
+        assert_eq!(service.snapshot().pending_proposals[0].played_count, 0);
+        assert!(matches!(
+            service.request_join("Guest").unwrap_err(),
+            ServiceError::Lobby(LobbyError::LobbyClosed)
+        ));
+
+        // An empty display name defaults to "Host".
+        let mut default_service = PartyService::new("Default Host Party");
+        let default_host = default_service.ensure_host_member("   ").expect("host");
+        assert_eq!(default_host, ParticipantId::new(HOST_PARTICIPANT_ID));
+        assert_eq!(default_service.snapshot().members[0].display_name, "Host");
+        assert!(default_service.snapshot().members[0].is_host);
+
+        let mut long_service = PartyService::new("Long Host Name");
+        let too_long = "x".repeat(MAX_DISPLAY_NAME_CHARS + 1);
+        assert!(matches!(
+            long_service.ensure_host_member(too_long).unwrap_err(),
+            ServiceError::Lobby(LobbyError::DisplayNameTooLong { .. })
+        ));
+        assert_eq!(long_service.host_participant(), None);
+    }
+
+    #[test]
+    fn host_name_collision_with_guest_is_rejected() {
+        let mut service = PartyService::new("Collision Party");
+        let _guest = service
+            .request_join("Host")
+            .expect("guest join")
+            .participant;
+        assert!(matches!(
+            service.ensure_host_member(" host ").unwrap_err(),
+            ServiceError::DisplayNameTaken(name) if name == "host"
+        ));
+        assert_eq!(service.host_participant(), None);
+        assert!(
+            service
+                .snapshot()
+                .members
+                .iter()
+                .all(|member| !member.is_host)
+        );
+
+        let host = service.ensure_host_member("Boss").expect("other host name");
+        assert_eq!(service.host_participant(), Some(&host));
+        assert_eq!(service.snapshot().members.len(), 2);
+        assert!(matches!(
+            service.request_join("boss").unwrap_err(),
+            ServiceError::DisplayNameTaken(_)
+        ));
+
+        // Pending join requests also reserve their display name.
+        let mut approval =
+            PartyService::new_with_policy("Pending Collision", JoinPolicy::ApprovalRequired);
+        approval.request_join("Desk").expect("pending join");
+        assert!(matches!(
+            approval.ensure_host_member("desk").unwrap_err(),
+            ServiceError::DisplayNameTaken(_)
+        ));
+        assert_eq!(approval.host_participant(), None);
+    }
+
+    #[test]
+    fn host_is_counted_fairly_and_can_propose() {
+        let mut service = PartyService::new("Host Fair Party");
+        let alice = service.request_join("Alice").expect("join").participant;
+        service.submit_proposal(&alice, "A1").expect("proposal");
+        service.submit_proposal(&alice, "A2").expect("proposal");
+
+        let first = service
+            .auto_advance()
+            .expect("advance")
+            .expect("first turn");
+        assert_eq!(first.proposal.track.source_id, "A1");
+        let first_playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        assert!(service.mark_playback_completed(&first_playback).unwrap());
+
+        // The host joins late with zero plays and immediately outranks one-play Alice.
+        let host = service.ensure_host_member("Host").expect("host");
+        service
+            .submit_proposal(&host, "Host Track")
+            .expect("host proposal");
+        let snapshot = service.snapshot();
+        let titles: Vec<&str> = snapshot
+            .pending_proposals
+            .iter()
+            .map(|proposal| proposal.title.as_str())
+            .collect();
+        assert_eq!(titles, vec!["Host Track", "A2"]);
+        assert_eq!(
+            snapshot
+                .pending_proposals
+                .iter()
+                .map(|proposal| (proposal.display_name.as_str(), proposal.played_count))
+                .collect::<Vec<_>>(),
+            vec![("Host", 0), ("Alice", 1)]
+        );
+        assert_eq!(
+            snapshot.current_round.expect("live round").eligible_order,
+            vec![alice.clone(), host.clone()]
+        );
+        let host_member = snapshot
+            .members
+            .iter()
+            .find(|member| member.participant == host)
+            .expect("host member");
+        assert!(host_member.is_host);
+        assert_eq!(host_member.played_count, 0);
+        assert_eq!(host_member.pending_count, 1);
+        let alice_member = snapshot
+            .members
+            .iter()
+            .find(|member| member.participant == alice)
+            .expect("alice member");
+        assert!(!alice_member.is_host);
+        assert_eq!(alice_member.played_count, 1);
+        assert_eq!(alice_member.pending_count, 1);
+
+        let host_turn = service.auto_advance().expect("advance").expect("host turn");
+        assert_eq!(host_turn.participant, host);
+        assert_eq!(host_turn.round, 1);
+        assert_eq!(host_turn.proposal.track.source_id, "Host Track");
+        let host_playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        assert!(service.mark_playback_completed(&host_playback).unwrap());
+
+        let snapshot = service.snapshot();
+        let host_member = snapshot
+            .members
+            .iter()
+            .find(|member| member.participant == host)
+            .expect("host member");
+        assert_eq!(host_member.played_count, 1);
+        assert_eq!(host_member.pending_count, 0);
+        // Host's completion does not allow kicking the host either.
+        assert!(matches!(
+            service.kick_participant(&host).unwrap_err(),
+            ServiceError::NotApproved(participant) if participant == host
+        ));
+
+        let alice_turn = service
+            .auto_advance()
+            .expect("advance")
+            .expect("alice turn");
+        assert_eq!(alice_turn.participant, alice);
+        assert_eq!(alice_turn.round, 2);
+        assert_eq!(alice_turn.proposal.track.source_id, "A2");
+    }
+
+    #[test]
+    fn mark_playback_completed_validates_current_playback_and_audits() {
+        let mut service = PartyService::new("Completion Party");
+        let alice = service.request_join("Alice").expect("join").participant;
+        let bob = service.request_join("Bob").expect("join").participant;
+        service.submit_proposal(&alice, "A").expect("proposal");
+        service.submit_proposal(&bob, "B").expect("proposal");
+
+        let missing = PlaybackId::new("missing");
+        assert!(!service.mark_playback_completed(&missing).unwrap());
+        assert!(
+            !service
+                .snapshot()
+                .audit
+                .iter()
+                .any(|entry| matches!(entry.event, AuditEvent::TrackCompleted { .. }))
+        );
+
+        let first = service
+            .auto_advance()
+            .expect("advance")
+            .expect("first turn");
+        assert_eq!(first.proposal.track.source_id, "A");
+        let first_playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+
+        let wrong = PlaybackId::new("other-playback");
+        assert!(!service.mark_playback_completed(&wrong).unwrap());
+        let snapshot = service.snapshot();
+        assert_eq!(
+            snapshot
+                .members
+                .iter()
+                .find(|member| member.participant == alice)
+                .expect("alice")
+                .played_count,
+            0
+        );
+        assert!(
+            !snapshot
+                .audit
+                .iter()
+                .any(|entry| matches!(entry.event, AuditEvent::TrackCompleted { .. }))
+        );
+
+        assert!(service.mark_playback_completed(&first_playback).unwrap());
+        let snapshot = service.snapshot();
+        // The current playback is intentionally kept after completion.
+        let playback = snapshot.current_playback.expect("current playback kept");
+        assert_eq!(playback.playback_id, first_playback);
+        assert_eq!(playback.played_count, 1);
+        assert_eq!(
+            snapshot
+                .members
+                .iter()
+                .find(|member| member.participant == alice)
+                .expect("alice")
+                .played_count,
+            1
+        );
+        assert!(snapshot.audit.iter().any(|entry| matches!(
+            &entry.event,
+            AuditEvent::TrackCompleted { playback, participant }
+                if playback == &first_playback && participant == &alice
+        )));
+        assert_eq!(
+            snapshot
+                .audit
+                .iter()
+                .filter(|entry| matches!(entry.event, AuditEvent::TrackCompleted { .. }))
+                .count(),
+            1
+        );
+
+        let second = service
+            .auto_advance()
+            .expect("advance")
+            .expect("second turn");
+        assert_eq!(second.participant, bob);
+        let second_playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+
+        // A stale id from the previous playback no longer matches the current one.
+        assert!(!service.mark_playback_completed(&first_playback).unwrap());
+        let snapshot = service.snapshot();
+        assert_eq!(
+            snapshot
+                .members
+                .iter()
+                .find(|member| member.participant == alice)
+                .expect("alice")
+                .played_count,
+            1
+        );
+        assert_eq!(
+            snapshot
+                .audit
+                .iter()
+                .filter(|entry| matches!(entry.event, AuditEvent::TrackCompleted { .. }))
+                .count(),
+            1
+        );
+
+        assert!(service.mark_playback_completed(&second_playback).unwrap());
+        assert!(service.auto_advance().expect("advance").is_none());
+        assert!(!service.mark_playback_completed(&second_playback).unwrap());
+        assert_eq!(
+            service
+                .snapshot()
+                .members
+                .iter()
+                .find(|member| member.participant == bob)
+                .expect("bob")
+                .played_count,
+            1
+        );
+    }
+
+    #[test]
+    fn skipped_and_failed_playbacks_do_not_increment_played_count() {
+        let mut service = PartyService::new("Skip Count Party");
+        let alice = service.request_join("Alice").expect("join").participant;
+        let bob = service.request_join("Bob").expect("join").participant;
+        service.submit_proposal(&alice, "A1").expect("proposal");
+        service.submit_proposal(&alice, "A2").expect("proposal");
+        service.submit_proposal(&bob, "B1").expect("proposal");
+
+        let first = service
+            .auto_advance()
+            .expect("advance")
+            .expect("first turn");
+        assert_eq!(first.proposal.track.source_id, "A1");
+        let first_playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        service.open_skip_motion(60.0).expect("motion opens");
+        service
+            .cast_vote(&alice, SkipVoteChoice::Yes)
+            .expect("alice vote");
+        assert_eq!(
+            service
+                .cast_vote(&bob, SkipVoteChoice::Yes)
+                .expect("bob vote"),
+            VoteOutcome::Passed
+        );
+        service.consume_passed_skip().expect("consume passed skip");
+        assert!(!service.mark_playback_completed(&first_playback).unwrap());
+
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.current_playback, None);
+        // Skipping consumed Alice's round-1 slot, so Bob's round-1 title is next.
+        assert_eq!(
+            snapshot
+                .pending_proposals
+                .iter()
+                .map(|proposal| proposal.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["B1", "A2"]
+        );
+        assert_eq!(
+            snapshot
+                .members
+                .iter()
+                .find(|member| member.participant == alice)
+                .expect("alice")
+                .played_count,
+            0
+        );
+        assert!(
+            !snapshot
+                .audit
+                .iter()
+                .any(|entry| matches!(entry.event, AuditEvent::TrackCompleted { .. }))
+        );
+
+        // Host skip ends the current playback without counting it as played.
+        let second = service
+            .auto_advance()
+            .expect("advance")
+            .expect("second turn");
+        assert_eq!(second.proposal.track.source_id, "B1");
+        assert_eq!(second.participant, bob);
+        service.host_skip_current().expect("host skip");
+        assert_eq!(
+            service
+                .snapshot()
+                .members
+                .iter()
+                .find(|member| member.participant == alice)
+                .expect("alice")
+                .played_count,
+            0
+        );
+
+        // Advancing without a completion callback also leaves Alice's count untouched.
+        let third = service
+            .auto_advance()
+            .expect("advance")
+            .expect("third turn");
+        assert_eq!(third.participant, alice);
+        assert_eq!(third.proposal.track.source_id, "A2");
+        assert!(service.auto_advance().expect("advance").is_none());
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.current_playback, None);
+        assert_eq!(
+            snapshot
+                .members
+                .iter()
+                .map(|member| (member.display_name.as_str(), member.played_count))
+                .collect::<Vec<_>>(),
+            vec![("Alice", 0), ("Bob", 0)]
+        );
+        assert!(
+            !snapshot
+                .audit
+                .iter()
+                .any(|entry| matches!(entry.event, AuditEvent::TrackCompleted { .. }))
+        );
+    }
+
+    #[test]
+    fn snapshot_pending_order_and_live_round_match_dynamic_ranking() {
+        let mut service = PartyService::new("Snapshot Party");
+        let alice = service.request_join("Alice").expect("join").participant;
+        let bob = service.request_join("Bob").expect("join").participant;
+        let carol = service.request_join("Carol").expect("join").participant;
+        service
+            .submit_external_proposal(&alice, "A1", "youtube", "a1-src")
+            .expect("proposal");
+        service
+            .submit_external_proposal(&alice, "A2", "youtube", "a2-src")
+            .expect("proposal");
+        service
+            .submit_external_proposal(&bob, "B1", "soundcloud", "b-src")
+            .expect("proposal");
+        service.submit_proposal(&carol, "C1").expect("proposal");
+
+        let snapshot = service.snapshot();
+        assert_eq!(
+            snapshot
+                .pending_proposals
+                .iter()
+                .map(|proposal| proposal.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["A1", "B1", "C1", "A2"]
+        );
+        assert_eq!(
+            snapshot
+                .pending_proposals
+                .iter()
+                .map(|proposal| (
+                    proposal.display_name.as_str(),
+                    proposal.provider.as_str(),
+                    proposal.source_id.as_str(),
+                    proposal.played_count,
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Alice", "youtube", "a1-src", 0),
+                ("Bob", "soundcloud", "b-src", 0),
+                ("Carol", "manual", "C1", 0),
+                ("Alice", "youtube", "a2-src", 0),
+            ]
+        );
+        let round = snapshot.current_round.expect("live round");
+        assert_eq!(round.number, 1);
+        assert_eq!(
+            round.eligible_order,
+            vec![alice.clone(), bob.clone(), carol.clone()]
+        );
+        assert_eq!(
+            service.peek_next_turn().map(|proposal| proposal.id),
+            Some(snapshot.pending_proposals[0].proposal_id.clone())
+        );
+        assert_eq!(
+            service.next_pending_track(),
+            Some(("youtube".to_owned(), "a1-src".to_owned()))
+        );
+
+        let first = service
+            .auto_advance()
+            .expect("advance")
+            .expect("first turn");
+        assert_eq!(first.proposal.track.source_id, "a1-src");
+        let playback = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        assert!(service.mark_playback_completed(&playback).unwrap());
+
+        let snapshot = service.snapshot();
+        assert_eq!(
+            snapshot
+                .pending_proposals
+                .iter()
+                .map(|proposal| (proposal.title.as_str(), proposal.played_count))
+                .collect::<Vec<_>>(),
+            vec![("B1", 0), ("C1", 0), ("A2", 1)]
+        );
+        let round = snapshot.current_round.expect("live round");
+        assert_eq!(round.number, 1);
+        assert_eq!(
+            round.eligible_order,
+            vec![alice.clone(), bob.clone(), carol.clone()]
+        );
+        assert_eq!(snapshot.current_playback.expect("playback").played_count, 1);
+
+        let expected_turns = [
+            (1u32, bob.clone(), "b-src"),
+            (1, carol.clone(), "C1"),
+            (2, alice.clone(), "a2-src"),
+        ];
+        for (round_number, participant, source) in expected_turns {
+            let turn = service
+                .auto_advance()
+                .expect("advance")
+                .expect("turn exists");
+            assert_eq!(turn.round, round_number);
+            assert_eq!(turn.participant, participant);
+            assert_eq!(turn.proposal.track.source_id, source);
+            let playback = service
+                .snapshot()
+                .current_playback
+                .expect("playback")
+                .playback_id;
+            assert!(service.mark_playback_completed(&playback).unwrap());
+        }
+        assert!(service.auto_advance().expect("advance").is_none());
+        let snapshot = service.snapshot();
+        assert!(snapshot.pending_proposals.is_empty());
+        assert_eq!(snapshot.current_round, None);
+    }
+
+    #[test]
+    fn service_accepts_unlimited_additions_and_reranks_on_every_addition() {
+        let mut service = PartyService::new("Unlimited Party");
+        let alice = service.request_join("Alice").expect("join").participant;
+        for index in 0..5 {
+            service
+                .submit_proposal(&alice, format!("Alice {index}"))
+                .expect("unlimited pending proposals");
+        }
+        assert_eq!(service.snapshot().members[0].pending_count, 5);
+
+        let first = service
+            .auto_advance()
+            .expect("advance")
+            .expect("first turn");
+        assert_eq!(first.proposal.track.source_id, "Alice 0");
+        let playback_id = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        assert!(
+            service
+                .mark_playback_completed(&playback_id)
+                .expect("complete")
+        );
+
+        let bob = service.request_join("Bob").expect("join").participant;
+        service
+            .submit_external_proposal(&bob, "Bob 0", "youtube", "bob-0")
+            .expect("bob add");
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.pending_proposals[0].title, "Bob 0");
+        assert_eq!(
+            snapshot.current_round.expect("live round").eligible_order,
+            vec![alice.clone(), bob.clone()]
+        );
+
+        let before = snapshot.pending_proposals.len();
+        service
+            .submit_proposal(&alice, "Alice 5")
+            .expect("sixth addition accepted");
+        let after = service.snapshot();
+        assert_eq!(after.pending_proposals.len(), before + 1);
+        assert_eq!(after.pending_proposals[0].title, "Bob 0");
+        assert_eq!(
+            after
+                .members
+                .iter()
+                .find(|member| member.participant == alice)
+                .expect("alice member")
+                .pending_count,
+            5
+        );
+    }
+
+    #[test]
+    fn remove_pending_proposal_removes_track_audits_and_reranks() {
+        let mut service = PartyService::new("Moderation Party");
+        let alice = service.request_join("Alice").expect("join").participant;
+        let bob = service.request_join("Bob").expect("join").participant;
+        service
+            .submit_external_proposal(&alice, "A1", "youtube", "a1")
+            .expect("a1");
+        service
+            .submit_external_proposal(&alice, "A2", "youtube", "a2")
+            .expect("a2");
+        service
+            .submit_external_proposal(&bob, "B1", "youtube", "b1")
+            .expect("b1");
+        let snapshot = service.snapshot();
+        let target = snapshot
+            .pending_proposals
+            .iter()
+            .find(|proposal| proposal.title == "A1")
+            .expect("A1 queued")
+            .proposal_id
+            .clone();
+        let removed = service
+            .remove_pending_proposal(&target)
+            .expect("host removes pending proposal");
+        assert_eq!(removed.id, target);
+
+        let after = service.snapshot();
+        assert!(
+            after
+                .pending_proposals
+                .iter()
+                .all(|proposal| proposal.proposal_id != target)
+        );
+        assert_eq!(after.pending_proposals.len(), 2);
+        assert!(after.audit.iter().any(|entry| matches!(
+            &entry.event,
+            AuditEvent::ProposalRemoved { proposal, participant }
+                if proposal == &target && participant == &alice
+        )));
+        assert_eq!(
+            after
+                .members
+                .iter()
+                .find(|member| member.participant == alice)
+                .expect("alice member")
+                .pending_count,
+            1
+        );
+        let err = service
+            .remove_pending_proposal(&target)
+            .expect_err("already removed");
+        assert!(matches!(err, ServiceError::ProposalNotFound(id) if id == target));
+    }
+
+    #[test]
+    fn playback_history_records_started_tracks_newest_first_and_caps_entries() {
+        let mut service = PartyService::new("History Party");
+        let alice = service.request_join("Alice").expect("join").participant;
+        let bob = service.request_join("Bob").expect("join").participant;
+        service
+            .submit_external_proposal(&alice, "A1", "youtube", "a1")
+            .expect("a1");
+        service
+            .submit_external_proposal(&bob, "B1", "soundcloud", "b1")
+            .expect("b1");
+        service.auto_advance().expect("advance").expect("A1");
+        service.auto_advance().expect("advance").expect("B1");
+
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.history.len(), 2);
+        assert_eq!(snapshot.history[0].title, "B1");
+        assert_eq!(snapshot.history[0].provider, "soundcloud");
+        assert_eq!(snapshot.history[0].source_id, "b1");
+        assert_eq!(snapshot.history[0].participant, bob);
+        assert_eq!(snapshot.history[0].display_name.as_deref(), Some("Bob"));
+        assert_eq!(snapshot.history[1].title, "A1");
+        assert_eq!(snapshot.history[1].participant, alice);
+
+        service.host_skip_current().expect("host skip");
+        assert_eq!(service.snapshot().history.len(), 2);
+
+        let mut long_history = PartyService::new("History Cap Party");
+        let carol = long_history
+            .request_join("Carol")
+            .expect("join")
+            .participant;
+        for index in 0..(MAX_PLAYBACK_HISTORY_ENTRIES + 5) {
+            long_history
+                .submit_proposal(&carol, format!("T{index}"))
+                .expect("proposal accepted");
+            long_history
+                .auto_advance()
+                .expect("advance")
+                .expect("turn exists");
+        }
+        let capped = long_history.snapshot();
+        assert_eq!(capped.history.len(), MAX_PLAYBACK_HISTORY_ENTRIES);
+        assert_eq!(
+            capped.history[0].title,
+            format!("T{}", MAX_PLAYBACK_HISTORY_ENTRIES + 4)
+        );
+        assert_eq!(capped.history.last().expect("oldest retained").title, "T5");
+    }
+
+    #[test]
+    fn identical_operations_produce_identical_snapshots() {
+        fn run() -> PartyService {
+            let mut service = PartyService::new("Deterministic Party");
+            let host = service.ensure_host_member("Host").expect("host");
+            let alice = service.request_join("Alice").expect("join").participant;
+            let bob = service.request_join("Bob").expect("join").participant;
+            service.submit_proposal(&alice, "A1").expect("proposal");
+            service.submit_proposal(&alice, "A2").expect("proposal");
+            service.submit_proposal(&bob, "B1").expect("proposal");
+            service.submit_proposal(&host, "H1").expect("host proposal");
+
+            for _ in 0..3 {
+                if service.auto_advance().expect("advance").is_none() {
+                    break;
+                }
+                let playback = service
+                    .snapshot()
+                    .current_playback
+                    .expect("playback")
+                    .playback_id;
+                service
+                    .mark_playback_completed(&playback)
+                    .expect("mark completed");
+            }
+            service
+        }
+
+        let first = run();
+        let second = run();
+        assert_eq!(first.snapshot(), second.snapshot());
+    }
+
+    #[test]
+    fn passed_skip_marks_history_skipped_by_vote_without_counting_played() {
+        let mut service = approved_service(&["alice", "bob", "carol"]);
+        let ids: Vec<ParticipantId> = service
+            .snapshot()
+            .members
+            .iter()
+            .map(|member| member.participant.clone())
+            .collect();
+        service
+            .submit_proposal(&ids[0], "Track A")
+            .expect("proposal");
+        service.auto_advance().expect("advance").expect("turn");
+        let playback_id = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+
+        service.open_skip_motion(0.0).expect("opens immediately");
+        assert_eq!(
+            service.cast_vote(&ids[0], SkipVoteChoice::No).unwrap(),
+            VoteOutcome::Open
+        );
+        assert_eq!(
+            service.cast_vote(&ids[1], SkipVoteChoice::Yes).unwrap(),
+            VoteOutcome::Open
+        );
+        assert_eq!(
+            service.cast_vote(&ids[2], SkipVoteChoice::Yes).unwrap(),
+            VoteOutcome::Passed
+        );
+        service.consume_passed_skip().expect("consume passed skip");
+
+        let snapshot = service.snapshot();
+        let entry = snapshot
+            .history
+            .iter()
+            .find(|entry| entry.playback_id == playback_id)
+            .expect("history entry");
+        assert_eq!(entry.outcome, PlaybackOutcome::SkippedByVote);
+        assert_eq!(entry.skip_yes, Some(2));
+        assert_eq!(entry.skip_no, Some(1));
+        assert_eq!(entry.skip_eligible, Some(3));
+        assert_eq!(
+            snapshot
+                .members
+                .iter()
+                .find(|member| member.participant == ids[0])
+                .expect("alice")
+                .played_count,
+            0
+        );
+        assert_eq!(service.snapshot().history, snapshot.history);
+        assert_eq!(
+            serde_json::to_value(entry.outcome).expect("serialize outcome"),
+            serde_json::json!("skipped_by_vote")
+        );
+    }
+
+    #[test]
+    fn completion_host_skip_and_failure_update_history_outcomes() {
+        let mut service = approved_service(&["alice", "bob"]);
+        let ids: Vec<ParticipantId> = service
+            .snapshot()
+            .members
+            .iter()
+            .map(|member| member.participant.clone())
+            .collect();
+        service.submit_proposal(&ids[0], "A1").expect("proposal");
+        service.submit_proposal(&ids[0], "A2").expect("proposal");
+        service.submit_proposal(&ids[1], "B1").expect("proposal");
+
+        service.auto_advance().expect("advance").expect("turn");
+        let completed_id = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        assert!(service.mark_playback_completed(&completed_id).unwrap());
+
+        service.auto_advance().expect("advance").expect("turn");
+        let host_skipped_id = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        service.host_skip_current().expect("host skip");
+
+        service.auto_advance().expect("advance").expect("turn");
+        let failed_id = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        assert!(service.mark_playback_failed(&failed_id));
+        assert!(!service.mark_playback_failed(&PlaybackId::new("missing")));
+
+        let snapshot = service.snapshot();
+        let outcome_of = |playback_id: &PlaybackId| {
+            snapshot
+                .history
+                .iter()
+                .find(|entry| &entry.playback_id == playback_id)
+                .expect("history entry")
+                .outcome
+        };
+        assert_eq!(outcome_of(&completed_id), PlaybackOutcome::Completed);
+        assert_eq!(outcome_of(&host_skipped_id), PlaybackOutcome::SkippedByHost);
+        assert_eq!(outcome_of(&failed_id), PlaybackOutcome::Failed);
+        assert_eq!(
+            snapshot
+                .members
+                .iter()
+                .find(|member| member.participant == ids[0])
+                .expect("alice")
+                .played_count,
+            1
+        );
+        assert_eq!(
+            snapshot
+                .members
+                .iter()
+                .find(|member| member.participant == ids[1])
+                .expect("bob")
+                .played_count,
+            0
+        );
+        assert_eq!(service.snapshot().history, snapshot.history);
+    }
+
+    #[test]
+    fn track_likes_toggle_validate_snapshot_and_survive_replay() {
+        let mut service = PartyService::new_with_policy("Like Party", JoinPolicy::ApprovalRequired);
+        let host = service.ensure_host_member("Host").expect("host");
+        let alice_join = service.request_join("Alice").expect("request");
+        service
+            .approve_join(&alice_join.participant)
+            .expect("approve");
+        let alice = alice_join.participant;
+        let pending_bob = service.request_join("Bob").expect("request").participant;
+        let stranger = ParticipantId::new("stranger");
+
+        service
+            .submit_external_proposal(&alice, "Song", "youtube", "vid-1")
+            .expect("proposal");
+        service.auto_advance().expect("advance").expect("turn");
+
+        let initial = service.snapshot().current_playback.expect("playback");
+        assert_eq!(initial.like_count, 0);
+        assert!(initial.liked_by.is_empty());
+
+        assert!(
+            service
+                .toggle_track_like(&alice, " youtube ", " vid-1 ")
+                .expect("alice likes")
+        );
+        assert!(
+            service
+                .toggle_track_like(&host, "youtube", "vid-1")
+                .expect("host likes")
+        );
+        assert_eq!(service.like_count("youtube", "vid-1"), 2);
+        assert_eq!(
+            service.track_likers(" youtube ", " vid-1 "),
+            vec![host.clone(), alice.clone()]
+        );
+        let snapshot = service.snapshot();
+        let playback = snapshot.current_playback.expect("playback");
+        let mut expected = vec![host.as_str().to_owned(), alice.as_str().to_owned()];
+        expected.sort();
+        assert_eq!(playback.like_count, 2);
+        assert_eq!(playback.liked_by, expected);
+
+        // Toggling again removes the like for that participant only.
+        assert!(
+            !service
+                .toggle_track_like(&alice, "youtube", "vid-1")
+                .expect("alice unlikes")
+        );
+        assert_eq!(service.like_count("youtube", "vid-1"), 1);
+        assert_eq!(service.track_likers("youtube", "vid-1"), vec![host.clone()]);
+        assert!(
+            service
+                .toggle_track_like(&alice, "youtube", "vid-1")
+                .expect("alice relikes")
+        );
+
+        assert!(matches!(
+            service
+                .toggle_track_like(&pending_bob, "youtube", "vid-1")
+                .unwrap_err(),
+            ServiceError::NotApproved(participant) if participant == pending_bob
+        ));
+        assert!(matches!(
+            service
+                .toggle_track_like(&stranger, "youtube", "vid-1")
+                .unwrap_err(),
+            ServiceError::NotApproved(participant) if participant == stranger
+        ));
+        assert!(matches!(
+            service
+                .toggle_track_like(&alice, "   ", "vid-1")
+                .unwrap_err(),
+            ServiceError::InvalidSource(_)
+        ));
+        assert!(matches!(
+            service
+                .toggle_track_like(&alice, "youtube", "bad\nid")
+                .unwrap_err(),
+            ServiceError::InvalidSource(_)
+        ));
+
+        // Likes are keyed by provider/source, so replaying the same track keeps them.
+        service.host_skip_current().expect("host skip");
+        service
+            .submit_external_proposal(&alice, "Song Again", "youtube", "vid-1")
+            .expect("replay proposal");
+        service.auto_advance().expect("advance").expect("turn");
+        let replayed = service.snapshot().current_playback.expect("playback");
+        assert_eq!(replayed.like_count, 2);
+        assert_eq!(replayed.liked_by, expected);
+    }
+
+    #[test]
+    fn seed_track_likes_replaces_and_roundtrips_deterministically() {
+        let mut service = PartyService::new("Seed Party");
+        let seeded = BTreeMap::from([
+            (
+                "youtube:vid-1".to_owned(),
+                vec!["p-1".to_owned(), "host".to_owned(), "p-1".to_owned()],
+            ),
+            ("soundcloud:track:2".to_owned(), vec!["p-0".to_owned()]),
+        ]);
+        service.seed_track_likes(seeded.clone());
+        assert_eq!(
+            service.all_track_likes(),
+            BTreeMap::from([
+                ("soundcloud:track:2".to_owned(), vec!["p-0".to_owned()]),
+                (
+                    "youtube:vid-1".to_owned(),
+                    vec!["host".to_owned(), "p-1".to_owned()]
+                ),
+            ])
+        );
+        assert_eq!(service.like_count("youtube", "vid-1"), 2);
+        assert_eq!(service.like_count("soundcloud", "track:2"), 1);
+        assert_eq!(
+            service.track_likers("youtube", "vid-1"),
+            vec![ParticipantId::new("host"), ParticipantId::new("p-1")]
+        );
+
+        service.seed_track_likes(vec![("youtube:video-b".to_owned(), vec!["p-2".to_owned()])]);
+        assert_eq!(
+            service.all_track_likes(),
+            BTreeMap::from([("youtube:video-b".to_owned(), vec!["p-2".to_owned()])])
+        );
+        assert_eq!(service.like_count("youtube", "vid-1"), 0);
+        assert!(service.track_likers("soundcloud", "track:2").is_empty());
+    }
+    #[test]
+    fn tracks_artist_metadata_for_lyrics_and_history() {
+        let mut service = PartyService::new("Artist Party");
+        let host = service.ensure_host_member("Host").expect("host");
+        let alice = service.request_join("Alice").expect("join").participant;
+        service
+            .submit_external_proposal_with_artist(
+                &alice,
+                "Mais qui est la belette",
+                "youtube",
+                "M1wM3jvOpKQ",
+                Some("Manau - Topic"),
+            )
+            .expect("proposal");
+        assert_eq!(
+            service.track_artist("youtube", "M1wM3jvOpKQ"),
+            Some("Manau - Topic")
+        );
+        assert_eq!(
+            service.track_artist(" YouTube ", " M1wM3jvOpKQ "),
+            Some("Manau - Topic")
+        );
+        service.set_track_artist("youtube", "bad", "bad\nartist");
+        assert_eq!(service.track_artist("youtube", "bad"), None);
+        assert_eq!(
+            service
+                .track_artists_snapshot()
+                .get(&("youtube".to_owned(), "M1wM3jvOpKQ".to_owned()))
+                .map(String::as_str),
+            Some("Manau - Topic")
+        );
+        // Manual proposals can still be submitted without artist metadata.
+        service
+            .submit_proposal(&host, "Manual")
+            .expect("manual proposal");
+    }
+}

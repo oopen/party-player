@@ -1,0 +1,63 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/party-core",
+    "crates/party-node",
+    "crates/party-media",
+    "crates/party-audio",
+    "crates/party-analysis",
+    "crates/party-toolchain",
+    "crates/party-server",
+    "crates/party-tunnel",
+    "apps/master/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+authors = ["party-player contributors"]
+repository = "https://github.com/oOpen/party-player"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0.24"
+proptest = "1.12.0"
+sha2 = "0.11.3"
+hex = "0.4.3"
+base64 = "0.23.1"
+ureq = "3.6.0"
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+tar = "0.4.47"
+xz2 = "0.1.7"
+tempfile = "3.27.0"
+innertube-rs = "=0.15.0"
+rsoundcloud = "=0.2.6"
+url = "=2.5.9"
+opentunnel = "=0.7.0"
+rand = "0.10.3"
+tokio = { version = "1.55.0", features = ["rt-multi-thread"] }
+rodio = "0.23.0"
+axum = { version = "0.8.9", features = ["ws"] }
+mdns-sd = "0.23.1"
+qrcode = { version = "0.15.0", default-features = false, features = ["std", "svg"] }
+getrandom = "0.4.4"
+chrono = { version = "=0.4.46", features = ["serde"] }
+futures-util = "0.3.34"
+tokio-tungstenite = "0.30.0"
+symphonia = { version = "=0.6.1", default-features = false, features = ["mkv", "ogg"] }
+opus-decoder = "=0.1.1"
+biquad = "=0.6.0"
+
+[patch.crates-io]
+# Local patch: upstream 0.1.1 panics in debug builds on a shift overflow in the CELT collapse mask.
+opus-decoder = { path = "vendor/opus-decoder" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

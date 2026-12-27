@@ -1,0 +1,594 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+
+// ---------------------------------------------------------------------------
+// Contract types (nested fields snake_case, mirrored from the Tauri backend)
+// ---------------------------------------------------------------------------
+
+export type JoinPolicy = 'open' | 'approval_required' | 'closed';
+export type VoteOutcome = 'open' | 'passed' | 'rejected' | 'expired';
+
+export interface PendingJoinView {
+	participant: string;
+	display_name: string;
+	sequence: number;
+}
+
+export interface MemberView {
+	participant: string;
+	display_name: string;
+	pending_count: number;
+	played_count?: number;
+	is_host?: boolean;
+}
+
+export interface PendingProposalView {
+	participant: string;
+	display_name: string;
+	proposal_id: string;
+	title: string;
+	submitted_seq: number;
+	provider?: string;
+	source_id?: string;
+	played_count?: number;
+	round?: number;
+	bpm?: number | null;
+	style_tags?: string[];
+	analysis_confidence?: number;
+}
+
+export type AutoDjProfile = 'off' | 'smooth' | 'smart';
+
+export interface AppSettings {
+	auto_dj_profile: AutoDjProfile;
+	reccobeats_enabled: boolean;
+	allow_audio_upload: boolean;
+}
+
+export interface RoundView {
+	number: number;
+	eligible_order: string[];
+}
+
+export interface PlaybackView {
+	playback_id: string;
+	round: number;
+	participant: string;
+	display_name: string | null;
+	title: string;
+	provider: string;
+	source_id: string;
+	played_count?: number;
+	like_count: number;
+	liked_by: string[];
+}
+
+export interface HistoryEntry {
+	playback_id: string;
+	round: number;
+	participant: string;
+	display_name: string | null;
+	title: string;
+	provider: string;
+	source_id: string;
+	artist?: string | null;
+}
+
+export type HistoryOutcome =
+	| 'playing'
+	| 'completed'
+	| 'skipped_by_vote'
+	| 'skipped_by_host'
+	| 'failed';
+
+export interface TrackHistoryEntry {
+	id: string;
+	played_at_secs: number;
+	playback_id: string;
+	round: number;
+	participant: string;
+	display_name: string | null;
+	title: string;
+	provider: string;
+	source_id: string;
+	artist?: string | null;
+	cached: boolean;
+	outcome: HistoryOutcome;
+	liked: boolean;
+	like_count: number;
+	skip_yes?: number | null;
+	skip_no?: number | null;
+	skip_eligible?: number | null;
+}
+
+export interface ProviderStatus {
+	available: boolean;
+	reason: string | null;
+	retry_at_secs: number | null;
+}
+
+export interface ProviderHealth {
+	youtube: ProviderStatus;
+	soundcloud: ProviderStatus;
+}
+
+export type SkipVoteChoice = 'yes' | 'no';
+
+export interface SkipView {
+	playback_id: string;
+	outcome: VoteOutcome;
+	eligible_voters: number;
+	yes_votes: number;
+	no_votes: number;
+	votes_cast: number;
+	open: boolean;
+	host_vote?: SkipVoteChoice | null;
+}
+
+export interface AuditEntry {
+	sequence: number;
+	event: { type: string; [key: string]: unknown };
+}
+
+export interface PartySnapshot {
+	party_name: string;
+	join_policy: JoinPolicy;
+	pending_joins: PendingJoinView[];
+	members: MemberView[];
+	pending_proposals: PendingProposalView[];
+	current_round: RoundView | null;
+	current_playback: PlaybackView | null;
+	history?: HistoryEntry[];
+	skip: SkipView | null;
+	audit: AuditEntry[];
+}
+
+export interface TransitionInsight {
+	next_key: string;
+	next_title: string | null;
+	style: string;
+	attached: boolean;
+	failed: boolean;
+	override: boolean;
+	ready: boolean;
+	overlap_secs: number;
+	outgoing_start_secs: number;
+	outgoing_end_secs: number;
+	incoming_start_secs: number;
+	incoming_play_at_secs: number;
+	reasons: string[];
+	failure_reason: string | null;
+}
+
+export interface TransitionOption {
+	style: string;
+	label: string;
+	available: boolean;
+	reason: string | null;
+	score: number | null;
+	selected: boolean;
+}
+
+export interface TransitionOptions {
+	next_title: string | null;
+	override_style: string | null;
+	current_style: string | null;
+	options: TransitionOption[];
+	failure_reason: string | null;
+}
+
+export interface TrackInsight {
+	key: string;
+	provider: string;
+	source_id: string;
+	title: string;
+	cache_state: 'cached' | 'prefetching' | 'missing' | 'failed';
+	cache_bytes: number | null;
+	prefetch_progress: number | null;
+	prefetch_bytes: number | null;
+	analysis_state: 'pending' | 'analyzing' | 'done' | 'failed';
+	analysis_source: string;
+	analysis_stage: string | null;
+	analysis_progress: number | null;
+	bpm: number | null;
+	bpm_raw: number | null;
+	bpm_confidence: number | null;
+	musical_key: string | null;
+	key_camelot: string | null;
+	intro_energy: number | null;
+	outro_energy: number | null;
+	vocal_score: number | null;
+	rms_dbfs: number | null;
+	peak_dbfs: number | null;
+	style_tags: string[];
+	confidence: number;
+	error: string | null;
+	transition: TransitionInsight | null;
+}
+
+export interface LyricsLine {
+	time_secs?: number | null;
+	text: string;
+}
+
+export interface TrackLyrics {
+	status: 'synced' | 'plain' | 'instrumental' | 'not_found';
+	source: string;
+	track_name?: string | null;
+	artist_name?: string | null;
+	lines: LyricsLine[];
+}
+
+export interface PlaybackStatus {
+	playing: boolean;
+	paused: boolean;
+	path: string | null;
+	position_secs: number | null;
+	duration_secs?: number | null;
+	/** Output volume, normalized `0.0..=1.0`. */
+	volume: number;
+	/** True while the current track is being resolved/downloaded before playback starts. */
+	preparing?: boolean;
+	/** Download progress fraction `0.0..=1.0` when known (HLS segments). */
+	prepare_progress?: number | null;
+	/** Bytes downloaded so far while preparing. */
+	prepare_bytes?: number;
+	/** Audio output underrun/overrun counter since startup. */
+	xruns?: number;
+	/** Whether the active track can be seeked right now (false while streaming incomplete). */
+	seekable?: boolean;
+}
+
+export interface MusicSearchResult {
+	provider: string;
+	source_id: string;
+	title: string;
+	author: string | null;
+	duration_secs: number | null;
+	thumbnail_url: string | null;
+}
+
+export interface MusicSearchPage {
+	results: MusicSearchResult[];
+	next_cursor: string | null;
+}
+
+export interface Waveform {
+	playback_id: string | null;
+	peaks: number[];
+	ready: boolean;
+	/** Decoded duration fallback when the container exposes no duration. */
+	duration_secs?: number | null;
+	/** `idle`, `loading`, `ready` or `unavailable`. */
+	status?: string;
+	error?: string | null;
+}
+
+export interface GuestServerInfo {
+	base_url: string;
+	local_url: string;
+	invite_url: string;
+	screen_url?: string;
+	qr_svg: string;
+	port: number;
+	mdns_service_name: string | null;
+	mdns_host: string | null;
+	mdns_error: string | null;
+}
+
+export interface TunnelStatus {
+	active: boolean;
+	public_url: string | null;
+	provider: string;
+	error: string | null;
+}
+
+export interface RuntimeStatus {
+	active: boolean;
+	guest_running: boolean;
+	info: GuestServerInfo | null;
+	tunnel: TunnelStatus;
+	public_invite_url?: string | null;
+	public_qr_svg?: string | null;
+	error: string | null;
+}
+
+export interface AppInfo {
+	name: string;
+	version: string;
+	target: string;
+}
+
+export interface GuestPresence {
+	participant: string;
+	display_name: string;
+	online: boolean;
+	last_seen_secs: number | null;
+}
+
+export interface PartyNotice {
+	level: 'info' | 'error';
+	message: string;
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+export const getSnapshot = () => invoke<PartySnapshot>('get_snapshot');
+export const getPlaybackStatus = () => invoke<PlaybackStatus>('get_playback_status');
+export const getTrackInsights = () => invoke<TrackInsight[]>('get_track_insights');
+export const getTransitionOptions = () => invoke<TransitionOptions>('get_transition_options');
+export const setTransitionOverride = (style: string | null) =>
+	invoke<TransitionOptions>('set_transition_override', { style });
+export const analyzeTrackNow = (provider: string, sourceId: string) =>
+	invoke<void>('analyze_track_now', { provider, sourceId });
+export const getLyrics = (
+	provider: string,
+	sourceId: string,
+	title: string,
+	durationSecs: number | null = null,
+	artist: string | null = null
+) =>
+	invoke<TrackLyrics>('get_lyrics', {
+		provider,
+		sourceId,
+		title,
+		artist,
+		durationSecs
+	});
+export const getRuntimeStatus = () => invoke<RuntimeStatus>('get_runtime_status');
+export const startParty = () => invoke<RuntimeStatus>('start_party');
+export const stopParty = () => invoke<RuntimeStatus>('stop_party');
+export const pausePlayback = () => invoke<PlaybackStatus>('pause_playback');
+export const resumePlayback = () => invoke<PlaybackStatus>('resume_playback');
+export const skipCurrent = () => invoke<PartySnapshot>('skip_current');
+export const moderateSkipCurrent = () => invoke<PartySnapshot>('moderate_skip_current');
+export const toggleCurrentLike = () => invoke<PartySnapshot>('toggle_current_like');
+export const openSkipVote = () => invoke<PartySnapshot>('open_skip_vote');
+export const requestSkipVote = () => invoke<PartySnapshot>('request_skip_vote');
+export const setPlaybackVolume = (volume: number) =>
+	invoke<PlaybackStatus>('set_playback_volume', { volume });
+export const seekPlayback = (positionSecs: number) =>
+	invoke<PlaybackStatus>('seek_playback', { positionSecs });
+export const getCurrentWaveform = () => invoke<Waveform>('get_current_waveform');
+export const hostAddTrack = (
+	provider: string,
+	sourceId: string,
+	title: string,
+	artist: string | null = null
+) => invoke<PartySnapshot>('host_add_track', { provider, sourceId, title, artist });
+export const removePendingProposal = (proposalId: string) =>
+	invoke<PartySnapshot>('remove_pending_proposal', { proposalId });
+export const searchMusicPage = (query: string, cursor: string | null = null, limit = 8) =>
+	invoke<MusicSearchPage>('search_music_page', { query, cursor, limit });
+export const searchMusicSuggestions = (query: string) =>
+	invoke<string[]>('search_music_suggestions', { query });
+export const setJoinPolicy = (policy: JoinPolicy) =>
+	invoke<PartySnapshot>('set_join_policy', { policy });
+export const kickParticipant = (participant: string) =>
+	invoke<PartySnapshot>('kick_participant', { participant });
+export const approveJoin = (participant: string) =>
+	invoke<PartySnapshot>('approve_join', { participant });
+export const rejectJoin = (participant: string) =>
+	invoke<PartySnapshot>('reject_join', { participant });
+export const openKioskWindow = () => invoke<void>('open_kiosk_window');
+export const getAppInfo = () => invoke<AppInfo>('get_app_info');
+export const makeQrSvg = (url: string) => invoke<string>('make_qr_svg', { url });
+export const getPresence = () => invoke<GuestPresence[]>('get_presence');
+export const hostVoteSkip = (choice: 'yes' | 'no') =>
+	invoke<PartySnapshot>('host_vote_skip', { choice });
+export const getSettings = () => invoke<AppSettings>('get_settings');
+export const getHistory = () => invoke<TrackHistoryEntry[]>('get_history');
+export const getProviderHealth = () => invoke<ProviderHealth>('get_provider_health');
+export const checkProviderHealth = () => invoke<ProviderHealth>('check_provider_health');
+export const setAutoDjProfile = (profile: AutoDjProfile) =>
+	invoke<AppSettings>('set_auto_dj_profile', { profile });
+export const setReccobeatsEnabled = (enabled: boolean) =>
+	invoke<AppSettings>('set_reccobeats_enabled', { enabled });
+
+// ---------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------
+
+export const PARTY_EVENT = {
+	state: 'party://state',
+	playback: 'party://playback',
+	insights: 'party://insights',
+	presence: 'party://presence',
+	runtime: 'party://runtime',
+	notice: 'party://notice',
+	waveform: 'party://waveform',
+	history: 'party://history',
+	providers: 'party://providers'
+} as const;
+
+export function onPartyState(handler: (snapshot: PartySnapshot) => void): Promise<UnlistenFn> {
+	return listen<PartySnapshot>(PARTY_EVENT.state, (event) => handler(event.payload));
+}
+
+export function onPartyPlayback(handler: (status: PlaybackStatus) => void): Promise<UnlistenFn> {
+	return listen<PlaybackStatus>(PARTY_EVENT.playback, (event) => handler(event.payload));
+}
+
+export function onPartyRuntime(handler: (runtime: RuntimeStatus) => void): Promise<UnlistenFn> {
+	return listen<RuntimeStatus>(PARTY_EVENT.runtime, (event) => handler(event.payload));
+}
+
+export function onPartyPresence(handler: (presence: GuestPresence[]) => void): Promise<UnlistenFn> {
+	return listen<GuestPresence[]>(PARTY_EVENT.presence, (event) => handler(event.payload));
+}
+
+export function onPartyInsights(handler: (insights: TrackInsight[]) => void): Promise<UnlistenFn> {
+	return listen<TrackInsight[]>(PARTY_EVENT.insights, (event) => handler(event.payload));
+}
+
+export function onPartyNotice(handler: (notice: PartyNotice) => void): Promise<UnlistenFn> {
+	return listen<PartyNotice>(PARTY_EVENT.notice, (event) => handler(event.payload));
+}
+
+export function onPartyWaveform(handler: (waveform: Waveform) => void): Promise<UnlistenFn> {
+	return listen<Waveform>(PARTY_EVENT.waveform, (event) => handler(event.payload));
+}
+
+export function onPartyHistory(
+	handler: (history: TrackHistoryEntry[]) => void
+): Promise<UnlistenFn> {
+	return listen<TrackHistoryEntry[]>(PARTY_EVENT.history, (event) => handler(event.payload));
+}
+
+export function onPartyProviderHealth(
+	handler: (health: ProviderHealth) => void
+): Promise<UnlistenFn> {
+	return listen<ProviderHealth>(PARTY_EVENT.providers, (event) => handler(event.payload));
+}
+
+export const onPartyProviders = onPartyProviderHealth;
+
+export interface PartyEventHandlers {
+	onState?: (snapshot: PartySnapshot) => void;
+	onPlayback?: (status: PlaybackStatus) => void;
+	onRuntime?: (runtime: RuntimeStatus) => void;
+	onPresence?: (presence: GuestPresence[]) => void;
+	onInsights?: (insights: TrackInsight[]) => void;
+	onNotice?: (notice: PartyNotice) => void;
+	onWaveform?: (waveform: Waveform) => void;
+	onHistory?: (history: TrackHistoryEntry[]) => void;
+	onProviderHealth?: (health: ProviderHealth) => void;
+}
+
+/**
+ * Subscribes to every requested `party://` event and resolves with a cleanup
+ * function that unlistens all of them. Rejects if any subscription fails.
+ */
+export async function subscribePartyEvents(handlers: PartyEventHandlers): Promise<() => void> {
+	const unlisteners = await Promise.all([
+		handlers.onState ? onPartyState(handlers.onState) : Promise.resolve(null),
+		handlers.onPlayback ? onPartyPlayback(handlers.onPlayback) : Promise.resolve(null),
+		handlers.onRuntime ? onPartyRuntime(handlers.onRuntime) : Promise.resolve(null),
+		handlers.onPresence ? onPartyPresence(handlers.onPresence) : Promise.resolve(null),
+		handlers.onInsights ? onPartyInsights(handlers.onInsights) : Promise.resolve(null),
+		handlers.onNotice ? onPartyNotice(handlers.onNotice) : Promise.resolve(null),
+		handlers.onWaveform ? onPartyWaveform(handlers.onWaveform) : Promise.resolve(null),
+		handlers.onHistory ? onPartyHistory(handlers.onHistory) : Promise.resolve(null),
+		handlers.onProviderHealth
+			? onPartyProviderHealth(handlers.onProviderHealth)
+			: Promise.resolve(null)
+	]);
+	const active = unlisteners.filter((unlisten): unlisten is UnlistenFn => unlisten !== null);
+	return () => {
+		for (const unlisten of active) {
+			try {
+				unlisten();
+			} catch {
+				// Listener already released.
+			}
+		}
+	};
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/** Formats seconds as `m:ss` or `h:mm:ss`; returns an em dash when unknown. */
+export function formatDuration(seconds: number | null | undefined): string {
+	if (seconds == null || !Number.isFinite(seconds)) return '—';
+	const total = Math.max(0, Math.floor(seconds));
+	const hours = Math.floor(total / 3600);
+	const minutes = Math.floor((total % 3600) / 60);
+	const secs = total % 60;
+	return hours > 0
+		? `${hours}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+		: `${minutes}:${String(secs).padStart(2, '0')}`;
+}
+
+/** Extracts a human-readable message from an unknown thrown value. */
+export function errorMessage(error: unknown): string {
+	if (typeof error === 'string') return error.trim() || 'Something went wrong.';
+	if (error instanceof Error) return error.message.trim() || 'Something went wrong.';
+	if (error && typeof error === 'object' && 'message' in error) {
+		const message = (error as { message?: unknown }).message;
+		if (typeof message === 'string' && message.trim()) return message.trim();
+	}
+	try {
+		const text = JSON.stringify(error);
+		if (text && text !== '{}' && text !== 'null') return text;
+	} catch {
+		// Fall through to String().
+	}
+	return 'Something went wrong.';
+}
+
+/**
+ * Builds the public invite URL for the active tunnel by combining the tunnel
+ * origin with the `/join` path and the invite token fragment.
+ */
+export function publicInviteUrl(
+	info: GuestServerInfo | null | undefined,
+	tunnel: TunnelStatus | null | undefined
+): string | null {
+	if (!info || !tunnel || !tunnel.active || !tunnel.public_url) return null;
+	const base = tunnel.public_url.replace(/\/+$/, '');
+	const hashIndex = info.invite_url.indexOf('#');
+	const fragment = hashIndex >= 0 ? info.invite_url.slice(hashIndex) : '';
+	return `${base}/join${fragment}`;
+}
+
+function text(value: unknown, fallback = ''): string {
+	if (typeof value === 'string' && value.trim()) return value.trim();
+	if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+	return fallback;
+}
+
+function humanize(value: string): string {
+	return value
+		.replaceAll('_', ' ')
+		.replaceAll('-', ' ')
+		.replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+/** Turns an audit event into a short, readable line for the diagnostics list. */
+export function auditSummary(event: AuditEntry['event']): string {
+	const type = typeof event?.type === 'string' ? event.type : '';
+	switch (type) {
+		case 'join_requested':
+			return `Join requested by ${text(event.participant, 'a guest')}`;
+		case 'join_admitted':
+			return `Guest admitted: ${text(event.participant, 'guest')}`;
+		case 'join_rejected':
+			return `Join request declined: ${text(event.participant, 'guest')}`;
+		case 'proposal_submitted':
+			return `Track added to the queue by ${text(event.participant, 'a guest')}`;
+		case 'proposal_removed':
+			return `Queued track removed by host (${text(event.participant, 'guest')})`;
+		case 'vote_opened':
+			return `Skip vote opened · ${text(event.eligible_voters, '?')} eligible`;
+		case 'vote_cast': {
+			const choice = text(event.choice, 'vote').toLowerCase();
+			return `Skip vote ballot cast: ${choice === 'yes' ? 'Yes' : choice === 'no' ? 'No' : humanize(choice)}`;
+		}
+		case 'vote_resolved': {
+			const outcome = text(event.outcome, 'resolved').toLowerCase();
+			return `Skip vote ${outcome}`;
+		}
+		case 'motion_expired':
+			return 'Skip vote expired';
+		case 'host_override': {
+			const action = event.action as { type?: unknown } | undefined;
+			const kind = text(action?.type, 'action');
+			if (kind === 'skip_current' || kind === 'host_skip') return 'Host skipped the current track';
+			return `Host action: ${humanize(kind)}`;
+		}
+		case 'party_started':
+			return 'Party started';
+		case 'party_stopped':
+			return 'Party stopped';
+		case 'participant_kicked':
+			return `Guest removed: ${text(event.participant, 'guest')}`;
+		case 'join_policy_changed':
+			return `Join policy set to ${humanize(text(event.policy, 'updated'))}`;
+		default:
+			return type ? humanize(type) : 'Event';
+	}
+}

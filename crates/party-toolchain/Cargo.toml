@@ -1,0 +1,29 @@
+[package]
+name = "party-toolchain"
+description = "Verified, versioned and rollback-safe manager for the media toolchain (yt-dlp, Deno, FFmpeg)"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "party-toolchain"
+path = "src/bin/party-toolchain.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+hex.workspace = true
+ureq.workspace = true
+zip.workspace = true
+tar.workspace = true
+xz2.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,31 @@
+[package]
+name = "party-media"
+description = "Media search and metadata providers (yt-dlp, optional Invidious)"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+innertube-rs.workspace = true
+rsoundcloud.workspace = true
+url.workspace = true
+tokio.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+chrono.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,2444 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#07060c">
+<meta name="robots" content="noindex, nofollow">
+<title>Party Player · Party screen</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #07060c;
+    --text: #f7f4fb;
+    --muted: rgba(247, 244, 251, 0.58);
+    --faint: rgba(247, 244, 251, 0.36);
+    --line: rgba(255, 255, 255, 0.085);
+    --line-soft: rgba(255, 255, 255, 0.055);
+    --panel: rgba(255, 255, 255, 0.045);
+    --accent: linear-gradient(120deg, #8b5cf6, #e879f9 55%, #fb923c);
+    --emerald: #34d399;
+    --amber: #fbbf24;
+    --rose: #fb7185;
+    --sky: #7dd3fc;
+    --fuchsia: #e879f9;
+    --mono: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body {
+    margin: 0;
+    min-height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+    overflow-x: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+  body {
+    background-image:
+      radial-gradient(900px 600px at 15% 0%, rgba(139, 92, 246, 0.2), transparent 60%),
+      radial-gradient(800px 500px at 95% 100%, rgba(251, 146, 60, 0.12), transparent 60%);
+    background-attachment: fixed;
+  }
+  body.cursor-idle, body.cursor-idle * { cursor: none !important; }
+  h1, h2, h3, p { margin: 0; }
+  button { font: inherit; color: inherit; border: 0; background: none; cursor: pointer; }
+  button:focus-visible { outline: 2px solid var(--fuchsia); outline-offset: 2px; }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+  .shell {
+    height: 100vh;
+    height: 100dvh;
+    min-height: 0;
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    gap: clamp(10px, 1.4vh, 22px) clamp(14px, 1.8vw, 26px);
+    padding: clamp(14px, 2.1vh, 32px) clamp(16px, 2.6vw, 40px);
+    max-width: 1920px;
+    margin: 0 auto;
+    overflow: hidden;
+  }
+
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px 20px;
+    flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 14px; min-width: 0; }
+  .brand-mark {
+    width: clamp(46px, 3.6vw, 58px);
+    height: clamp(46px, 3.6vw, 58px);
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
+    line-height: 0;
+  }
+  .brand-mark svg { width: 100%; height: 100%; display: block; }
+  .eyebrow {
+    font-size: clamp(10px, 0.8vw, 12px);
+    font-weight: 800;
+    letter-spacing: 0.22em;
+    text-transform: uppercase;
+    color: rgba(240, 171, 252, 0.7);
+  }
+  .brand h1 {
+    margin-top: 4px;
+    font-size: clamp(24px, 2.7vw, 42px);
+    font-weight: 850;
+    letter-spacing: -0.035em;
+    line-height: 1.05;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: min(56vw, 900px);
+  }
+  .pills { display: flex; align-items: center; gap: 8px 10px; flex-wrap: wrap; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-height: 38px;
+    padding: 0 14px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--muted);
+    font-size: clamp(12px, 0.95vw, 14px);
+    font-weight: 650;
+    white-space: nowrap;
+  }
+  .pill-live { color: #a7f3d0; border-color: rgba(52, 211, 153, 0.28); background: rgba(52, 211, 153, 0.1); }
+  .pill-warn { color: #fde68a; border-color: rgba(251, 191, 36, 0.28); background: rgba(251, 191, 36, 0.1); }
+  .pill-sky { color: #bae6fd; border-color: rgba(125, 211, 252, 0.26); background: rgba(14, 165, 233, 0.1); }
+  .pill-button { cursor: pointer; transition: background-color 0.15s ease, color 0.15s ease; }
+  .pill-button:hover { background: rgba(255, 255, 255, 0.09); color: #fff; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: currentColor; }
+  .dot-live { animation: pulse-dot 1.9s ease-in-out infinite; }
+  .spinner {
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    border: 2px solid rgba(255, 255, 255, 0.25);
+    border-top-color: currentColor;
+    animation: spin 0.9s linear infinite;
+    flex-shrink: 0;
+  }
+  .clock {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 40px;
+    padding: 0 16px 0 12px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.04);
+  }
+  .clock svg { width: 17px; height: 17px; color: var(--faint); }
+  .clock span { font-family: var(--mono); font-size: clamp(17px, 1.6vw, 26px); font-weight: 800; letter-spacing: -0.03em; }
+
+  main {
+    display: grid;
+    grid-template-columns: minmax(0, 1.68fr) minmax(330px, 1fr);
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      "hero queue"
+      "lyrics queue"
+      "invite queue";
+    gap: clamp(10px, 1.4vh, 20px) clamp(14px, 1.8vw, 26px);
+    align-items: stretch;
+    min-height: 0;
+  }
+  #now-card { grid-area: hero; }
+  .lyrics-panel { grid-area: lyrics; }
+  .invite-panel { grid-area: invite; }
+  .side { grid-area: queue; }
+  .panel {
+    position: relative;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    border-radius: 34px;
+    min-width: 0;
+    box-shadow: 0 26px 64px -42px rgba(0, 0, 0, 0.9), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  }
+
+  /* ---------- Hero / now playing ---------- */
+  .hero {
+    display: flex;
+    flex-direction: column;
+    gap: clamp(6px, 0.7vh, 12px);
+    padding: clamp(10px, 1.1vh, 16px) clamp(14px, 1.6vw, 24px);
+    min-height: 0;
+    overflow: hidden;
+    background-size: cover;
+    background-position: center;
+  }
+  .hero.has-backdrop {
+    border-color: rgba(255, 255, 255, 0.16);
+    box-shadow: 0 32px 76px -38px rgba(0, 0, 0, 0.95);
+  }
+  .hero > * { position: relative; z-index: 1; }
+  .hero-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 28px;
+    padding: 0 11px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.045);
+    color: rgba(255, 255, 255, 0.62);
+    font-size: clamp(10px, 0.78vw, 12px);
+    font-weight: 650;
+    white-space: nowrap;
+  }
+  .badge svg { width: 13px; height: 13px; flex-shrink: 0; }
+  .badge-fuchsia {
+    border-color: rgba(232, 121, 249, 0.24);
+    background: rgba(217, 70, 239, 0.12);
+    color: #f5d0fe;
+    font-weight: 800;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    font-size: clamp(9.5px, 0.72vw, 11px);
+  }
+  .skip-pill { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; padding: 6px 11px; border-radius: 999px; border: 1px solid var(--line); font-size: clamp(10px, 0.8vw, 12px); font-weight: 650; }
+  .skip-pill.is-open { border-color: rgba(196, 181, 253, 0.28); background: rgba(139, 92, 246, 0.13); color: #ede9fe; }
+  .skip-pill.is-passed { border-color: rgba(52, 211, 153, 0.28); background: rgba(52, 211, 153, 0.1); color: #a7f3d0; }
+  .skip-pill.is-rejected { border-color: rgba(251, 113, 133, 0.28); background: rgba(251, 113, 133, 0.1); color: #fecdd3; }
+  .skip-pill .sep { opacity: 0.35; }
+
+  .hero-body {
+    display: flex;
+    align-items: center;
+    gap: clamp(14px, 1.8vw, 28px);
+    flex: 0 0 auto;
+    min-height: 0;
+  }
+  .art {
+    position: relative;
+    width: clamp(92px, min(12vw, 15vh), 190px);
+    aspect-ratio: 1;
+    flex-shrink: 0;
+    border-radius: clamp(18px, 1.6vw, 28px);
+    overflow: hidden;
+    display: grid;
+    place-items: center;
+    background: linear-gradient(135deg, #7c3aed, #db2777 55%, #f97316);
+    box-shadow: 0 24px 52px -26px rgba(0, 0, 0, 0.92), inset 0 1px 0 rgba(255, 255, 255, 0.26);
+    ring: 1px solid rgba(255, 255, 255, 0.15);
+  }
+  .art img, .qthumb img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    z-index: 2;
+    opacity: 0;
+    transition: opacity 0.22s ease;
+  }
+  .art img.is-loaded, .qthumb img.is-loaded { opacity: 1; }
+  .art-initials { position: relative; z-index: 1; font-size: clamp(32px, 4vw, 64px); font-weight: 900; letter-spacing: -0.05em; color: rgba(255, 255, 255, 0.92); }
+  .track { min-width: 0; flex: 1; }
+  .track .eyebrow { margin-bottom: 4px; }
+  .title {
+    font-size: clamp(22px, min(3vw, 4.2vh), 54px);
+    line-height: 1.04;
+    letter-spacing: -0.045em;
+    font-weight: 860;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .track-meta {
+    margin-top: clamp(5px, 0.6vh, 9px);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--muted);
+    font-size: clamp(12px, 0.95vw, 16px);
+    min-width: 0;
+  }
+  .avatar {
+    width: clamp(24px, 2vw, 34px);
+    height: clamp(24px, 2vw, 34px);
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #fff;
+    font-size: clamp(10px, 0.78vw, 12px);
+    font-weight: 800;
+    text-transform: uppercase;
+    flex-shrink: 0;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 8px 18px -10px rgba(0, 0, 0, 0.8);
+  }
+  .track-meta span { overflow-wrap: anywhere; }
+  .track-meta strong { color: rgba(255, 255, 255, 0.92); font-weight: 650; }
+
+  .progress-wrap { margin-top: clamp(8px, 1vh, 14px); }
+  .wave { width: 100%; height: clamp(30px, 4vw, 58px); display: block; }
+  .bar { height: 8px; border-radius: 999px; background: rgba(255, 255, 255, 0.09); overflow: hidden; }
+  .bar > i { display: block; height: 100%; width: 0%; border-radius: 999px; background-image: var(--accent); transition: width 0.25s linear; }
+  .times { display: flex; justify-content: space-between; gap: 12px; margin-top: 6px; font-family: var(--mono); font-size: clamp(11px, 0.9vw, 14px); font-weight: 700; color: rgba(255, 255, 255, 0.82); font-variant-numeric: tabular-nums; }
+  .times .dim { color: rgba(255, 255, 255, 0.34); }
+  .state-text { display: inline-flex; align-items: center; gap: 8px; font-family: inherit; font-size: clamp(11px, 0.85vw, 13px); font-weight: 650; }
+  .state-text.is-playing { color: #a7f3d0; }
+  .state-text.is-paused { color: #fde68a; }
+  .state-text.is-loading { color: #f5d0fe; }
+  .state-text.is-idle { color: rgba(255, 255, 255, 0.4); }
+  .eq { display: inline-flex; align-items: flex-end; gap: 3px; height: 12px; }
+  .eq span { width: 3px; border-radius: 999px; background: currentColor; }
+  .eq span:nth-child(1) { height: 100%; }
+  .eq span:nth-child(2) { height: 66%; }
+  .eq span:nth-child(3) { height: 82%; }
+
+  .hero-empty {
+    flex: 0 0 auto;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 10px 10px;
+  }
+  .empty-orb {
+    width: clamp(54px, 4.8vw, 76px);
+    height: clamp(54px, 4.8vw, 76px);
+    border-radius: 22px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: rgba(255, 255, 255, 0.05);
+    display: grid;
+    place-items: center;
+    color: rgba(255, 255, 255, 0.55);
+  }
+  .empty-orb svg { width: 44%; height: 44%; }
+  .hero-empty .eyebrow { margin-top: 10px; }
+  .hero-empty h2 {
+    margin-top: 6px;
+    max-width: 760px;
+    font-size: clamp(22px, 2.5vw, 42px);
+    line-height: 1.04;
+    letter-spacing: -0.04em;
+    font-weight: 860;
+    text-wrap: balance;
+  }
+  .hero-empty p { margin-top: 8px; max-width: 480px; color: var(--muted); font-size: clamp(12px, 0.98vw, 15px); line-height: 1.45; }
+
+  .hero-footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 18px;
+    border-top: 1px solid rgba(255, 255, 255, 0.075);
+    padding-top: clamp(6px, 0.7vw, 10px);
+    color: var(--muted);
+    font-size: clamp(11px, 0.82vw, 13px);
+  }
+  .footer-left, .footer-right { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+  .footer-item { display: inline-flex; align-items: center; gap: 5px; }
+  .footer-item svg { width: 14px; height: 14px; opacity: 0.7; }
+  .avatar-stack { display: flex; align-items: center; }
+  .avatar-stack .avatar { width: 24px; height: 24px; font-size: 9px; margin-left: -6px; border: 2px solid #0b0912; box-shadow: none; }
+  .avatar-stack .avatar:first-child { margin-left: 0; }
+  .avatar-more { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border-radius: 50%; margin-left: -6px; border: 2px solid #0b0912; background: rgba(255, 255, 255, 0.12); font-size: 9px; font-weight: 800; color: rgba(255, 255, 255, 0.75); }
+  .strong { color: rgba(255, 255, 255, 0.86); font-weight: 650; }
+
+  /* ---------- Lyrics ---------- */
+  .lyrics-panel {
+    height: 100%;
+    padding: clamp(10px, 1.1vh, 16px) clamp(14px, 1.6vw, 22px);
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .lyrics-panel.is-idle .lyrics-body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    overflow-y: hidden;
+  }
+  .lyrics-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+  .lyrics-head .panel-icon {
+    width: 36px;
+    height: 36px;
+    border-radius: 13px;
+    color: var(--fuchsia);
+  }
+  .lyrics-head .panel-icon svg { width: 17px; height: 17px; }
+  .lyrics-head h2 { font-size: clamp(15px, 1.25vw, 20px); letter-spacing: -0.025em; font-weight: 820; }
+  .lyrics-source {
+    height: 26px;
+    padding: 0 10px;
+    font-size: 11px;
+    color: #f5d0fe;
+    border-color: rgba(232, 121, 249, 0.24);
+    background: rgba(217, 70, 239, 0.1);
+  }
+  .lyrics-body {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    margin-top: 8px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+  }
+  .lyrics-message {
+    color: var(--muted);
+    font-size: clamp(12px, 0.95vw, 14px);
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+  }
+  .lyrics-message:empty { display: none; }
+  .lyrics-lines {
+    list-style: none;
+    margin: 0;
+    padding: 4px 2px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: clamp(4px, 0.55vh, 8px);
+  }
+  .lyrics-line {
+    color: rgba(247, 244, 251, 0.58);
+    font-size: clamp(14px, 1.15vw, 19px);
+    line-height: 1.35;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+    overflow-wrap: anywhere;
+    opacity: 0.78;
+    transition: color 0.16s ease, opacity 0.16s ease;
+  }
+  .lyrics-lines.is-plain .lyrics-line { opacity: 1; color: rgba(247, 244, 251, 0.84); }
+  .lyrics-line.is-instrumental { opacity: 0.35; font-weight: 600; }
+  .lyrics-line.is-active {
+    color: #fff;
+    opacity: 1;
+    font-weight: 800;
+    text-shadow: 0 0 22px rgba(232, 121, 249, 0.35);
+  }
+
+  /* ---------- Side panels ---------- */
+  .side { display: flex; flex-direction: column; gap: clamp(14px, 1.6vw, 22px); min-width: 0; min-height: 0; }
+  .queue-panel { flex: 1; height: 100%; min-height: 0; overflow: hidden; display: flex; flex-direction: column; padding: clamp(16px, 1.7vw, 24px); }
+  .panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+  .panel-title-wrap { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .panel-icon {
+    width: 42px;
+    height: 42px;
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
+    border-radius: 16px;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--sky);
+  }
+  .panel-icon svg { width: 20px; height: 20px; }
+  .panel h2 { font-size: clamp(18px, 1.5vw, 24px); letter-spacing: -0.025em; font-weight: 820; }
+  .panel-sub { margin-top: 2px; color: var(--muted); font-size: clamp(11px, 0.88vw, 13px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 250px; }
+  .count-pill {
+    display: inline-flex;
+    align-items: center;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 650;
+    white-space: nowrap;
+  }
+  .queue-list-wrap { flex: 1; min-height: 0; margin-top: 14px; overflow-y: auto; scrollbar-width: thin; }
+  .queue-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  .queue-round { display: flex; align-items: center; gap: 8px; padding: 5px 2px 0; }
+  .queue-round:first-child { padding-top: 0; }
+  .round-line { height: 1px; flex: 1; background: rgba(255, 255, 255, 0.08); }
+  .round-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.035);
+    color: var(--faint);
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+  .round-pill.is-current { border-color: rgba(232, 121, 249, 0.24); background: rgba(217, 70, 239, 0.1); color: #f5d0fe; }
+  .round-count { font-family: var(--mono); letter-spacing: 0; opacity: 0.6; }
+  .queue-item {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    padding: 8px 10px;
+    border-radius: 18px;
+    border: 1px solid rgba(255, 255, 255, 0.04);
+    background: rgba(255, 255, 255, 0.035);
+    min-width: 0;
+  }
+  .queue-item.is-next { border-color: rgba(232, 121, 249, 0.2); background: rgba(217, 70, 239, 0.065); }
+  .rank { width: 24px; flex-shrink: 0; text-align: center; font-family: var(--mono); font-size: 12px; font-weight: 800; color: var(--faint); }
+  .queue-item.is-next .rank { color: #f5d0fe; }
+  .qthumb {
+    position: relative;
+    width: 48px;
+    height: 48px;
+    flex-shrink: 0;
+    border-radius: 14px;
+    overflow: hidden;
+    display: grid;
+    place-items: center;
+    background: linear-gradient(135deg, rgba(139, 92, 246, 0.55), rgba(236, 72, 153, 0.45));
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  }
+  .qthumb-fallback { position: relative; z-index: 1; font-size: 14px; font-weight: 800; color: #fff; }
+  .qmain { min-width: 0; flex: 1; }
+  .qtitle { font-size: clamp(14px, 1.1vw, 16px); font-weight: 680; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .qmeta { margin-top: 2px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; color: var(--muted); font-size: clamp(11px, 0.85vw, 13px); }
+  .qmeta .q-next { color: #f5d0fe; font-weight: 750; display: inline-flex; align-items: center; gap: 4px; }
+  .qmeta .q-next::before { content: ''; width: 4px; height: 4px; border-radius: 50%; background: #f0abfc; }
+  .qbadges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+  .qbadges:empty { display: none; }
+  .qbadge {
+    display: inline-flex;
+    align-items: center;
+    height: 19px;
+    padding: 0 7px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--muted);
+    font-size: 10px;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+  .qbadge-bpm { border-color: rgba(196, 181, 253, 0.22); background: rgba(139, 92, 246, 0.12); color: #ddd6fe; font-family: var(--mono); }
+  .qbadge-style { border-color: rgba(125, 211, 252, 0.18); background: rgba(14, 165, 233, 0.09); color: #bae6fd; }
+  .queue-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 150px;
+    margin-top: 14px;
+    padding: 24px 16px;
+    text-align: center;
+    border-radius: 20px;
+    border: 1px dashed rgba(255, 255, 255, 0.1);
+  }
+  .queue-empty svg { width: 28px; height: 28px; color: rgba(255, 255, 255, 0.32); }
+  .queue-empty p { margin-top: 10px; font-size: 14px; font-weight: 650; color: rgba(255, 255, 255, 0.8); }
+  .queue-empty span { margin-top: 4px; max-width: 240px; color: var(--muted); font-size: 12px; line-height: 1.45; }
+  .queue-more { margin-top: 8px; text-align: center; color: var(--faint); font-size: 12px; }
+
+  .invite-panel {
+    padding: clamp(12px, 1.3vw, 18px) clamp(14px, 1.6vw, 22px);
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .invite-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+  .invite-head h2 { font-size: clamp(15px, 1.25vw, 19px); letter-spacing: -0.02em; }
+  .invite-body { display: flex; align-items: center; gap: clamp(12px, 1.5vw, 20px); min-width: 0; }
+  .qr-frame {
+    width: clamp(88px, 8.4vw, 124px);
+    aspect-ratio: 1;
+    flex-shrink: 0;
+    padding: 7px;
+    border-radius: 20px;
+    background: #fff;
+    box-shadow: 0 18px 36px -22px rgba(0, 0, 0, 0.9), 0 0 0 1px rgba(255, 255, 255, 0.18);
+    display: grid;
+    place-items: center;
+  }
+  .qr-frame img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+    opacity: 0;
+    transition: opacity 0.2s ease;
+  }
+  .qr-frame img.is-visible { opacity: 1; }
+  .qr-placeholder { font-size: 10px; font-weight: 650; color: #64748b; text-align: center; }
+  .invite-copy { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 7px; }
+  .invite-caption { color: var(--muted); font-size: clamp(11px, 0.82vw, 12.5px); line-height: 1.4; text-align: left; }
+  .invite-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+  .route-toggle {
+    display: inline-grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 3px;
+    padding: 3px;
+    border-radius: 14px;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    background: rgba(0, 0, 0, 0.22);
+  }
+  .route-btn {
+    min-height: 30px;
+    padding: 0 11px;
+    border-radius: 10px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    color: var(--muted);
+    font-size: 11.5px;
+    font-weight: 750;
+    transition: background-color 0.15s ease, color 0.15s ease;
+  }
+  .route-btn svg { width: 13px; height: 13px; }
+  .route-btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.06); color: #fff; }
+  .route-btn.is-active { background-image: var(--accent); color: #fff; box-shadow: 0 8px 20px -10px rgba(217, 70, 239, 0.85); }
+  .route-btn:disabled { opacity: 0.34; cursor: not-allowed; }
+  .route-hint { min-height: 0; color: var(--faint); font-size: 11px; text-align: left; }
+  .invite-actions { display: inline-flex; gap: 6px; }
+  .action-btn {
+    min-height: 34px;
+    padding: 0 12px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: rgba(255, 255, 255, 0.06);
+    color: rgba(255, 255, 255, 0.9);
+    font-size: 12.5px;
+    font-weight: 750;
+    transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
+  }
+  .action-btn:hover { background: rgba(255, 255, 255, 0.11); border-color: rgba(255, 255, 255, 0.2); }
+  .action-btn:active { transform: scale(0.97); }
+  .action-btn svg { width: 15px; height: 15px; }
+  .action-btn.is-primary { border-color: transparent; background-image: var(--accent); color: #fff; box-shadow: 0 12px 28px -12px rgba(217, 70, 239, 0.75); }
+  .action-btn.is-primary:hover { filter: brightness(1.08); }
+  .invite-feedback { min-height: 0; color: #a7f3d0; font-size: 11px; font-weight: 650; text-align: left; }
+  .invite-feedback:empty { display: none; }
+
+  footer {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px 18px;
+    flex-wrap: wrap;
+    color: var(--faint);
+    font-size: 13px;
+  }
+
+  .error-screen { min-height: 100vh; display: grid; place-items: center; padding: 24px; text-align: center; }
+  .error-screen h1 { font-size: clamp(26px, 4vw, 46px); margin: 0 0 12px; letter-spacing: -0.03em; }
+  .error-screen p { color: var(--muted); max-width: 540px; margin: 0 auto; line-height: 1.55; font-size: 16px; }
+
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes pulse-dot { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.8); } }
+  @media (max-width: 1120px) {
+    main { grid-template-columns: minmax(0, 1.45fr) minmax(300px, 1fr); }
+    .hero-body { gap: 20px; }
+  }
+  @media (max-width: 920px) {
+    .shell {
+      height: auto;
+      min-height: 100vh;
+      min-height: 100dvh;
+      overflow: visible;
+    }
+    main {
+      grid-template-columns: 1fr;
+      grid-template-rows: auto;
+      grid-template-areas:
+        "hero"
+        "lyrics"
+        "invite"
+        "queue";
+    }
+    .hero { min-height: 0; }
+    .lyrics-panel { height: clamp(240px, 55vh, 600px); }
+    .side { display: grid; grid-template-columns: 1fr; }
+    .queue-panel { height: auto; min-height: 300px; max-height: 70vh; }
+    .hero-body { flex-direction: column; align-items: flex-start; }
+    .track { width: 100%; }
+    .brand h1 { max-width: 70vw; }
+  }
+  @media (max-width: 560px) {
+    .shell { padding: 14px; }
+    .hero, .lyrics-panel, .queue-panel, .invite-panel { border-radius: 26px; padding: 16px; }
+    .lyrics-line { font-size: 15px; }
+    .invite-body { align-items: flex-start; }
+    .qr-frame { width: 82px; padding: 6px; border-radius: 16px; }
+    .hero-body { align-items: center; text-align: center; }
+    .track-meta { justify-content: center; }
+    .art { width: clamp(88px, 26vw, 120px); }
+    .clock { display: none; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+  }
+</style>
+</head>
+<body>
+<div id="error-view" class="error-screen" hidden>
+  <div>
+    <h1>Party screen unavailable</h1>
+    <p id="error-message">This screen link is missing its invite token. Scan the host's QR code or open the link shown on the Master.</p>
+  </div>
+</div>
+
+<div id="app" class="shell" hidden>
+  <header>
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 1024 1024" width="100%" height="100%" focusable="false" aria-hidden="true">
+          <defs>
+            <linearGradient id="ppLogoBg" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#4C1D95"/>
+              <stop offset="0.35" stop-color="#7C3AED"/>
+              <stop offset="0.68" stop-color="#DB2777"/>
+              <stop offset="1" stop-color="#FB923C"/>
+            </linearGradient>
+            <radialGradient id="ppLogoGlow" cx="0.75" cy="0.15" r="0.8">
+              <stop offset="0" stop-color="#FDE68A" stop-opacity="0.28"/>
+              <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0.05"/>
+              <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+            </radialGradient>
+            <radialGradient id="ppLogoVinyl" cx="0.38" cy="0.32" r="0.78">
+              <stop offset="0" stop-color="#241A44"/>
+              <stop offset="0.6" stop-color="#120C26"/>
+              <stop offset="1" stop-color="#080413"/>
+            </radialGradient>
+            <linearGradient id="ppLogoLabel" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#FDE68A"/>
+              <stop offset="0.55" stop-color="#FB923C"/>
+              <stop offset="1" stop-color="#F0ABFC"/>
+            </linearGradient>
+          </defs>
+          <rect width="1024" height="1024" rx="228" fill="url(#ppLogoBg)"/>
+          <rect x="26" y="26" width="972" height="972" rx="204" fill="none" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="8"/>
+          <rect width="1024" height="1024" rx="228" fill="url(#ppLogoGlow)"/>
+          <circle cx="512" cy="512" r="384" fill="none" stroke="#FFFFFF" stroke-opacity="0.20" stroke-width="10"/>
+          <path d="M 260.07 222.19 A 384 384 0 0 1 763.93 222.19" fill="none" stroke="#C4B5FD" stroke-width="14" stroke-linecap="round" opacity="0.95"/>
+          <path d="M 888.94 438.73 A 384 384 0 0 1 637.02 875.08" fill="none" stroke="#FDBA74" stroke-width="14" stroke-linecap="round" opacity="0.95"/>
+          <path d="M 386.98 875.08 A 384 384 0 0 1 135.06 438.73" fill="none" stroke="#F9A8D4" stroke-width="14" stroke-linecap="round" opacity="0.95"/>
+          <circle cx="512" cy="512" r="268" fill="url(#ppLogoVinyl)" stroke="#FFFFFF" stroke-opacity="0.26" stroke-width="10"/>
+          <circle cx="512" cy="512" r="222" fill="none" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="8"/>
+          <circle cx="512" cy="512" r="176" fill="none" stroke="#FFFFFF" stroke-opacity="0.13" stroke-width="8"/>
+          <circle cx="512" cy="512" r="130" fill="none" stroke="#FFFFFF" stroke-opacity="0.17" stroke-width="8"/>
+          <path d="M 260.16 420.34 A 268 268 0 0 1 612.39 263.51" fill="none" stroke="#FFFFFF" stroke-opacity="0.32" stroke-width="12" stroke-linecap="round"/>
+          <circle cx="512" cy="512" r="78" fill="url(#ppLogoLabel)" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="6"/>
+          <path d="M494 480 Q494 472 502 476 L556 503 Q564 508 556 513 L502 540 Q494 544 494 536 Z" fill="#2A145F"/>
+          <g><circle cx="512.00" cy="128.00" r="62" fill="#6D28D9" stroke="#FFF7ED" stroke-opacity="0.92" stroke-width="8"/><g fill="#FFF7ED"><circle cx="512.00" cy="104.72" r="18.60"/><path d="M 481.00 169.20 L 481.00 150.60 C 481.00 138.20 493.40 132.00 512.00 132.00 C 530.60 132.00 543.00 138.20 543.00 150.60 L 543.00 169.20 Z"/></g></g>
+          <g><circle cx="844.55" cy="704.00" r="62" fill="#DB2777" stroke="#FFF7ED" stroke-opacity="0.92" stroke-width="8"/><g fill="#FFF7ED"><circle cx="844.55" cy="680.72" r="18.60"/><path d="M 813.55 745.20 L 813.55 726.60 C 813.55 714.20 825.95 708.00 844.55 708.00 C 863.15 708.00 875.55 714.20 875.55 726.60 L 875.55 745.20 Z"/></g></g>
+          <g><circle cx="179.45" cy="704.00" r="62" fill="#EA580C" stroke="#FFF7ED" stroke-opacity="0.92" stroke-width="8"/><g fill="#FFF7ED"><circle cx="179.45" cy="680.72" r="18.60"/><path d="M 148.45 745.20 L 148.45 726.60 C 148.45 714.20 160.85 708.00 179.45 708.00 C 198.05 708.00 210.45 714.20 210.45 726.60 L 210.45 745.20 Z"/></g></g>
+        </svg>
+      </div>
+      <div style="min-width:0">
+        <p class="eyebrow">Party screen</p>
+        <h1 id="party-name" title="Party Player">Party Player</h1>
+      </div>
+    </div>
+    <div class="pills">
+      <span id="connection-pill" class="pill pill-warn"><span class="spinner" aria-hidden="true"></span><span id="connection-label">Connecting…</span></span>
+      <span id="network-pill" class="pill"><span class="dot" aria-hidden="true"></span><span id="network-label">Local</span></span>
+      <button id="fullscreen-btn" class="pill pill-button" type="button">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
+        <span id="fullscreen-label">Fullscreen</span>
+      </button>
+      <span class="clock" aria-label="Local time">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+        <span id="clock">--:--</span>
+      </span>
+    </div>
+  </header>
+
+  <main>
+    <section id="now-card" class="panel hero" aria-label="Now playing">
+      <div class="hero-top">
+        <div class="badges">
+          <span class="badge badge-fuchsia">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49"/><path d="M7.76 16.24a6 6 0 0 1 0-8.49"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/><path d="M4.93 19.07a10 10 0 0 1 0-14.14"/></svg>
+            Now playing
+          </span>
+          <span id="round-badge" class="badge" hidden></span>
+          <span id="provider-badge" class="badge" hidden></span>
+          <span id="like-badge" class="badge" hidden></span>
+        </div>
+        <div id="skip-pill" class="skip-pill" hidden></div>
+      </div>
+
+      <div id="now-content" class="hero-body" hidden>
+        <div id="art" class="art"><img id="art-img" alt=""><span id="art-initials" class="art-initials">♪</span></div>
+        <div class="track">
+          <p class="eyebrow">Playing</p>
+          <h2 id="title" class="title"></h2>
+          <div id="meta" class="track-meta"><span id="meta-avatar" class="avatar" aria-hidden="true">?</span><span id="meta-text"></span></div>
+          <div id="progress-wrap" class="progress-wrap" hidden>
+            <canvas id="waveform" class="wave" aria-hidden="true" hidden></canvas>
+            <div id="progress-bar" class="bar"><i id="progress-fill"></i></div>
+            <div class="times">
+              <span><span id="elapsed">0:00</span> <span class="dim">/</span> <span id="duration">—</span></span>
+              <span id="state-text" class="state-text is-idle">Idle</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="now-empty" class="hero-empty" hidden>
+        <div class="empty-orb" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15z"/></svg>
+        </div>
+        <p id="empty-eyebrow" class="eyebrow">Waiting for the first track</p>
+        <h2 id="empty-title">Scan the QR to drop the first song</h2>
+        <p id="empty-text">Guests join from their phone and queue a track. Playback starts all by itself.</p>
+      </div>
+
+      <div class="hero-footer">
+        <div class="footer-left">
+          <span id="date-label" class="footer-item"></span>
+          <span class="footer-item">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h10"/></svg>
+            <span><span id="queued-count" class="mono">0</span> queued</span>
+          </span>
+        </div>
+        <div class="footer-right">
+          <div id="online-avatars" class="avatar-stack" aria-hidden="true"></div>
+          <span class="footer-item">
+            <span class="dot" style="color: var(--emerald)" aria-hidden="true"></span>
+            <span><span id="online-count" class="mono strong">0</span> online</span>
+          </span>
+          <span class="footer-item">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+            <span><span id="members-count" class="mono">0</span> <span id="members-label">members</span></span>
+          </span>
+        </div>
+      </div>
+    </section>
+
+    <section id="lyrics-panel" class="panel lyrics-panel is-idle" aria-label="Lyrics">
+      <div class="lyrics-head">
+        <div class="panel-title-wrap">
+          <span class="panel-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+          </span>
+          <div style="min-width:0">
+            <p class="eyebrow">Lyrics</p>
+            <h2 style="margin-top:2px">Sing along</h2>
+          </div>
+        </div>
+        <span id="lyrics-source" class="count-pill lyrics-source" hidden></span>
+      </div>
+      <div id="lyrics-body" class="lyrics-body" aria-live="polite">
+        <p id="lyrics-message" class="lyrics-message">Lyrics appear here when a track plays.</p>
+        <ol id="lyrics-lines" class="lyrics-lines" hidden></ol>
+      </div>
+    </section>
+
+    <section class="panel invite-panel" aria-label="Invite">
+      <div class="invite-body">
+        <div class="qr-frame" id="qr-frame">
+            <img id="qr-img" alt="Invite QR code">
+            <span id="qr-placeholder" class="qr-placeholder">Loading QR…</span>
+          </div>
+        <div class="invite-copy">
+          <div class="invite-head">
+            <div>
+              <p class="eyebrow">Invite</p>
+              <h2 style="margin-top:2px">Scan to join</h2>
+            </div>
+            <span id="invite-status" class="count-pill">Opening…</span>
+          </div>
+          <p class="invite-caption">Search YouTube or SoundCloud from your phone and queue a song — no app needed.</p>
+          <div class="invite-controls">
+            <div class="route-toggle" role="group" aria-label="Invite route">
+            <button id="route-lan" class="route-btn" type="button" aria-pressed="false" disabled>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg>
+              LAN
+            </button>
+            <button id="route-tunnel" class="route-btn" type="button" aria-pressed="false" disabled>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 0 20"/><path d="M12 2a15.3 15.3 0 0 0 0 20"/></svg>
+              Tunnel
+            </button>
+          </div>
+            <p id="route-hint" class="route-hint">Works on this Wi-Fi</p>
+            <div class="invite-actions">
+            <button id="copy-invite-btn" class="action-btn is-primary" type="button">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              Copy
+            </button>
+            <button id="share-invite-btn" class="action-btn" type="button">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><path d="M16 6l-4-4-4 4"/><path d="M12 2v13"/></svg>
+              Share
+            </button>
+          </div>
+          </div>
+          <p id="invite-feedback" class="invite-feedback" role="status" aria-live="polite"></p>
+        </div>
+      </div>
+    </section>
+
+    <aside class="side">
+      <section class="panel queue-panel" aria-label="Up next">
+        <div class="panel-head">
+          <div class="panel-title-wrap">
+            <span class="panel-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h10"/></svg>
+            </span>
+            <div style="min-width:0">
+              <h2>Up next</h2>
+              <p id="queue-context" class="panel-sub">Waiting for the first track</p>
+            </div>
+          </div>
+          <span id="queue-count-pill" class="count-pill">0 in queue</span>
+        </div>
+        <div class="queue-list-wrap">
+          <ol id="queue-list" class="queue-list"></ol>
+          <div id="queue-empty" class="queue-empty" hidden>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h10"/></svg>
+            <p>The queue is empty</p>
+            <span>Scan the QR code to add the next song.</span>
+          </div>
+          <p id="queue-more" class="queue-more" hidden></p>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <footer>
+    <span>Party Player · Good music, fair turns</span>
+    <span id="footer-status">Read-only party screen</span>
+  </footer>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var el = {
+    app: document.getElementById('app'),
+    errorView: document.getElementById('error-view'),
+    errorMessage: document.getElementById('error-message'),
+    partyName: document.getElementById('party-name'),
+    connectionPill: document.getElementById('connection-pill'),
+    connectionLabel: document.getElementById('connection-label'),
+    networkPill: document.getElementById('network-pill'),
+    networkLabel: document.getElementById('network-label'),
+    fullscreenBtn: document.getElementById('fullscreen-btn'),
+    fullscreenLabel: document.getElementById('fullscreen-label'),
+    clock: document.getElementById('clock'),
+    nowCard: document.getElementById('now-card'),
+    nowContent: document.getElementById('now-content'),
+    nowEmpty: document.getElementById('now-empty'),
+    roundBadge: document.getElementById('round-badge'),
+    providerBadge: document.getElementById('provider-badge'),
+    likeBadge: document.getElementById('like-badge'),
+    skipPill: document.getElementById('skip-pill'),
+    art: document.getElementById('art'),
+    artImg: document.getElementById('art-img'),
+    artInitials: document.getElementById('art-initials'),
+    title: document.getElementById('title'),
+    metaAvatar: document.getElementById('meta-avatar'),
+    metaText: document.getElementById('meta-text'),
+    progressWrap: document.getElementById('progress-wrap'),
+    waveform: document.getElementById('waveform'),
+    progressBar: document.getElementById('progress-bar'),
+    progressFill: document.getElementById('progress-fill'),
+    elapsed: document.getElementById('elapsed'),
+    duration: document.getElementById('duration'),
+    stateText: document.getElementById('state-text'),
+    emptyEyebrow: document.getElementById('empty-eyebrow'),
+    emptyTitle: document.getElementById('empty-title'),
+    emptyText: document.getElementById('empty-text'),
+    dateLabel: document.getElementById('date-label'),
+    queuedCount: document.getElementById('queued-count'),
+    onlineAvatars: document.getElementById('online-avatars'),
+    onlineCount: document.getElementById('online-count'),
+    membersCount: document.getElementById('members-count'),
+    membersLabel: document.getElementById('members-label'),
+    queueContext: document.getElementById('queue-context'),
+    queueCountPill: document.getElementById('queue-count-pill'),
+    queueList: document.getElementById('queue-list'),
+    queueEmpty: document.getElementById('queue-empty'),
+    queueMore: document.getElementById('queue-more'),
+    lyricsPanel: document.getElementById('lyrics-panel'),
+    lyricsSource: document.getElementById('lyrics-source'),
+    lyricsBody: document.getElementById('lyrics-body'),
+    lyricsMessage: document.getElementById('lyrics-message'),
+    lyricsLines: document.getElementById('lyrics-lines'),
+    inviteStatus: document.getElementById('invite-status'),
+    qrFrame: document.getElementById('qr-frame'),
+    qrImg: document.getElementById('qr-img'),
+    qrPlaceholder: document.getElementById('qr-placeholder'),
+    routeLan: document.getElementById('route-lan'),
+    routeTunnel: document.getElementById('route-tunnel'),
+    routeHint: document.getElementById('route-hint'),
+    copyInviteBtn: document.getElementById('copy-invite-btn'),
+    shareInviteBtn: document.getElementById('share-invite-btn'),
+    inviteFeedback: document.getElementById('invite-feedback'),
+    footerStatus: document.getElementById('footer-status')
+  };
+
+  var AVATAR_GRADIENTS = [
+    'linear-gradient(135deg, #8b5cf6, #d946ef)',
+    'linear-gradient(135deg, #d946ef, #fb923c)',
+    'linear-gradient(135deg, #6366f1, #a855f7)',
+    'linear-gradient(135deg, #ec4899, #f97316)',
+    'linear-gradient(135deg, #7c3aed, #ec4899)',
+    'linear-gradient(135deg, #a21caf, #fb7185)'
+  ];
+
+  var state = {
+    snapshot: null,
+    playback: null,
+    presence: [],
+    invite: null,
+    connected: false,
+    ws: null,
+    wsRetryMs: 1000,
+    reconnectTimer: null,
+    fallbackTimer: null,
+    fallbackBusy: false,
+    tickTimer: null,
+    clockTimer: null,
+    anchorPos: null,
+    anchorAt: 0,
+    anchorRunning: false,
+    lastArtKey: '',
+    lyricsKey: '',
+    lyricsStatus: 'idle',
+    lyricsData: null,
+    lyricsCache: new Map(),
+    lyricsRequestId: 0,
+    lyricsFetchingKey: '',
+    lyricsFailedKey: '',
+    lyricsLineNodes: [],
+    lyricsActiveIndex: -1,
+    /* 'auto' prefers the public tunnel when available; 'lan'/'tunnel' are explicit user choices. */
+    routePreference: 'auto',
+    queueNodes: new Map(),
+    feedbackTimer: null,
+    token: null,
+    chromeReady: false,
+    cursorTimer: null,
+    queueLimit: 6,
+    disposed: false
+  };
+
+  function text(node, value) {
+    if (node) node.textContent = value == null ? '' : String(value);
+  }
+
+  function clearChildren(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function showError(message) {
+    state.disposed = true;
+    stopTimers();
+    if (state.ws) {
+      try { state.ws.close(); } catch (e) {}
+      state.ws = null;
+    }
+    text(el.errorMessage, message);
+    el.errorView.hidden = false;
+    el.app.hidden = true;
+  }
+
+  function formatDuration(value) {
+    if (typeof value !== 'number' || !isFinite(value) || value < 0) return '—';
+    var total = Math.floor(value);
+    var hours = Math.floor(total / 3600);
+    var minutes = Math.floor((total % 3600) / 60);
+    var seconds = total % 60;
+    return hours > 0
+      ? hours + ':' + String(minutes).padStart(2, '0') + ':' + String(seconds).padStart(2, '0')
+      : minutes + ':' + String(seconds).padStart(2, '0');
+  }
+
+  function readToken() {
+    var hash = location.hash || '';
+    if (hash.charAt(0) === '#') hash = hash.slice(1);
+    if (hash.indexOf('t=') === 0) hash = hash.slice(2);
+    try {
+      hash = decodeURIComponent(hash);
+    } catch (e) {
+      /* Keep the raw fragment when percent-encoding is malformed. */
+    }
+    return hash.trim();
+  }
+
+  function initials(name) {
+    var parts = String(name || '').trim().split(/\s+/).filter(Boolean);
+    if (parts.length === 0) return '?';
+    if (parts.length === 1) return parts[0].charAt(0).toUpperCase();
+    return (parts[0].charAt(0) + parts[parts.length - 1].charAt(0)).toUpperCase();
+  }
+
+  function hashIndex(seed, length) {
+    var value = String(seed || '');
+    var hash = 2166136261;
+    for (var i = 0; i < value.length; i += 1) {
+      hash ^= value.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return Math.abs(hash) % length;
+  }
+
+  function avatarGradient(name) {
+    return AVATAR_GRADIENTS[hashIndex(name || 'guest', AVATAR_GRADIENTS.length)];
+  }
+
+  function providerFor(item) {
+    if (item && typeof item.provider === 'string' && item.provider) {
+      return item.provider.toLowerCase();
+    }
+    var sourceId = item && typeof item.source_id === 'string' ? item.source_id : '';
+    return /^\d+$/.test(sourceId) ? 'soundcloud' : 'youtube';
+  }
+
+  function thumbUrlFor(provider, sourceId) {
+    if (!sourceId) return '';
+    var safeProvider = provider || (/^\d+$/.test(sourceId) ? 'soundcloud' : 'youtube');
+    return '/api/thumbnail/' + encodeURIComponent(safeProvider) + '/' + encodeURIComponent(sourceId);
+  }
+
+  function bindThumbImage(img) {
+    img.addEventListener('load', function () {
+      if (img.dataset.thumbUrl && img.dataset.thumbUrl === img.getAttribute('src')) {
+        img.classList.add('is-loaded');
+      }
+    });
+    img.addEventListener('error', function () {
+      img.classList.remove('is-loaded');
+    });
+  }
+
+  function setThumbImage(img, provider, sourceId) {
+    var url = thumbUrlFor(provider, sourceId);
+    if (img.dataset.thumbUrl === url) return;
+    img.dataset.thumbUrl = url;
+    img.classList.remove('is-loaded');
+    if (!url) {
+      img.removeAttribute('src');
+      return;
+    }
+    img.src = url;
+    if (img.complete && img.naturalWidth > 0) img.classList.add('is-loaded');
+  }
+
+  function drawWaveform(canvas, peaks, progress) {
+    if (!canvas || !Array.isArray(peaks) || peaks.length === 0) return;
+    var rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    var width = Math.max(1, Math.round(rect.width * dpr));
+    var height = Math.max(1, Math.round(rect.height * dpr));
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    var ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, width, height);
+    var count = Math.min(160, peaks.length);
+    var values = [];
+    for (var i = 0; i < count; i += 1) {
+      var index = Math.min(peaks.length - 1, Math.floor((i / count) * peaks.length));
+      var value = Number(peaks[index]);
+      values.push(isFinite(value) ? Math.max(0, Math.min(1, value)) : 0);
+    }
+    var gap = Math.max(1 * dpr, (width / count) * 0.28);
+    var barWidth = Math.max(1 * dpr, (width - gap * (count - 1)) / count);
+    var centerY = height / 2;
+    var maxBar = Math.max(2 * dpr, height - 4 * dpr);
+    var played = ctx.createLinearGradient(0, 0, width, 0);
+    played.addColorStop(0, '#8b5cf6');
+    played.addColorStop(0.55, '#e879f9');
+    played.addColorStop(1, '#fb923c');
+    var clamped = Math.max(0, Math.min(1, progress || 0));
+    for (var j = 0; j < count; j += 1) {
+      var barHeight = Math.max(2 * dpr, values[j] * maxBar);
+      var x = j * (barWidth + gap);
+      var y = centerY - barHeight / 2;
+      ctx.fillStyle = (j + 0.5) / count <= clamped ? played : 'rgba(255,255,255,0.34)';
+      ctx.beginPath();
+      if (typeof ctx.roundRect === 'function') ctx.roundRect(x, y, barWidth, barHeight, barWidth / 2);
+      else ctx.rect(x, y, barWidth, barHeight);
+      ctx.fill();
+    }
+  }
+
+  function paintArt(current) {
+    if (!current) {
+      state.lastArtKey = '';
+      el.artImg.classList.remove('is-loaded');
+      el.artImg.removeAttribute('src');
+      el.artImg.dataset.thumbUrl = '';
+      el.artInitials.textContent = '♪';
+      el.artInitials.hidden = false;
+      el.nowCard.style.backgroundImage = '';
+      el.nowCard.classList.remove('has-backdrop');
+      return;
+    }
+    var provider = providerFor(current);
+    var sourceId = typeof current.source_id === 'string' ? current.source_id : '';
+    var key = provider + ':' + sourceId + ':' + (current.title || '');
+    if (state.lastArtKey === key) return;
+    state.lastArtKey = key;
+    el.artInitials.textContent = initials(current.title || '♪') || '♪';
+    var url = thumbUrlFor(provider, sourceId);
+    if (!url) {
+      el.artImg.classList.remove('is-loaded');
+      el.artImg.removeAttribute('src');
+      el.artImg.dataset.thumbUrl = '';
+      el.nowCard.style.backgroundImage = '';
+      el.nowCard.classList.remove('has-backdrop');
+      return;
+    }
+    el.artImg.classList.remove('is-loaded');
+    el.artImg.dataset.thumbUrl = url;
+    el.artImg.onload = function () {
+      if (el.artImg.dataset.thumbUrl !== url) return;
+      el.artImg.classList.add('is-loaded');
+      el.artInitials.hidden = true;
+    };
+    el.artImg.onerror = function () {
+      if (el.artImg.dataset.thumbUrl !== url) return;
+      el.artImg.classList.remove('is-loaded');
+      el.artInitials.hidden = false;
+    };
+    el.artImg.src = url;
+    if (el.artImg.complete && el.artImg.naturalWidth > 0) {
+      el.artImg.classList.add('is-loaded');
+      el.artInitials.hidden = true;
+    }
+    el.nowCard.style.backgroundImage =
+      'linear-gradient(120deg, rgba(7,6,12,0.94) 0%, rgba(7,6,12,0.82) 55%, rgba(7,6,12,0.68) 100%), url("' + url + '")';
+    el.nowCard.classList.add('has-backdrop');
+  }
+
+  function audioState() {
+    if (!state.snapshot || !state.snapshot.current_playback) return 'idle';
+    var p = state.playback;
+    if (p && p.playing) return p.paused ? 'paused' : 'playing';
+    if (p && p.preparing) return 'loading';
+    return 'idle';
+  }
+
+  function renderConnection() {
+    clearChildren(el.connectionPill);
+    if (state.connected) {
+      el.connectionPill.className = 'pill pill-live';
+      var dot = document.createElement('span');
+      dot.className = 'dot dot-live';
+      dot.setAttribute('aria-hidden', 'true');
+      var label = document.createElement('span');
+      label.textContent = 'Live';
+      el.connectionPill.appendChild(dot);
+      el.connectionPill.appendChild(label);
+    } else {
+      el.connectionPill.className = 'pill pill-warn';
+      var spinner = document.createElement('span');
+      spinner.className = 'spinner';
+      spinner.setAttribute('aria-hidden', 'true');
+      var reconnecting = document.createElement('span');
+      reconnecting.textContent = 'Reconnecting…';
+      el.connectionPill.appendChild(spinner);
+      el.connectionPill.appendChild(reconnecting);
+    }
+    el.footerStatus.textContent = state.connected ? 'Read-only party screen' : 'Reconnecting to the party host…';
+  }
+
+  function tunnelAvailable(invite) {
+    return Boolean(invite && invite.public_invite_url && invite.public_qr_svg);
+  }
+
+  function activeRoute() {
+    if (!tunnelAvailable(state.invite)) return 'lan';
+    if (state.routePreference === 'lan') return 'lan';
+    return 'tunnel';
+  }
+
+  function renderNetwork() {
+    var invite = state.invite;
+    var publicAvailable = tunnelAvailable(invite);
+    if (publicAvailable) {
+      el.networkPill.className = 'pill pill-sky';
+      el.networkLabel.textContent = 'Internet ready';
+    } else {
+      el.networkPill.className = 'pill';
+      el.networkLabel.textContent = 'Local';
+    }
+  }
+
+  function renderSkip(current) {
+    var snapshot = state.snapshot;
+    var skip = snapshot && snapshot.skip;
+    if (!current || !skip || skip.playback_id !== current.playback_id) {
+      el.skipPill.hidden = true;
+      el.skipPill.textContent = '';
+      return;
+    }
+    if (!skip.open && skip.outcome !== 'passed' && skip.outcome !== 'rejected') {
+      el.skipPill.hidden = true;
+      el.skipPill.textContent = '';
+      return;
+    }
+    var tone = skip.open ? 'is-open' : (skip.outcome === 'passed' ? 'is-passed' : 'is-rejected');
+    var label = skip.open
+      ? 'Skip vote open'
+      : (skip.outcome === 'passed' ? 'Skip vote passed' : 'Skip vote rejected');
+    var threshold = Math.floor((Number(skip.eligible_voters) || 0) / 2) + 1;
+    el.skipPill.className = 'skip-pill ' + tone;
+    el.skipPill.hidden = false;
+    clearChildren(el.skipPill);
+    el.skipPill.appendChild(document.createTextNode(label));
+    var sep1 = document.createElement('span');
+    sep1.className = 'sep';
+    sep1.textContent = '·';
+    el.skipPill.appendChild(sep1);
+    var yes = document.createElement('span');
+    yes.className = 'mono';
+    yes.textContent = skip.yes_votes + '/' + threshold + ' yes';
+    el.skipPill.appendChild(yes);
+    var sep2 = document.createElement('span');
+    sep2.className = 'sep';
+    sep2.textContent = '·';
+    el.skipPill.appendChild(sep2);
+    var voted = document.createElement('span');
+    voted.className = 'mono';
+    voted.textContent = skip.votes_cast + '/' + skip.eligible_voters + ' voted';
+    el.skipPill.appendChild(voted);
+  }
+
+  function renderMeta(current) {
+    var owner = current.display_name || 'a guest';
+    el.metaAvatar.textContent = initials(owner);
+    el.metaAvatar.style.backgroundImage = avatarGradient(owner);
+    clearChildren(el.metaText);
+    el.metaText.appendChild(document.createTextNode('Proposed by '));
+    var strong = document.createElement('strong');
+    strong.textContent = owner;
+    el.metaText.appendChild(strong);
+  }
+
+  function renderHero(snapshot) {
+    var current = snapshot.current_playback || null;
+    var queue = Array.isArray(snapshot.pending_proposals) ? snapshot.pending_proposals : [];
+    var round = snapshot.current_round && snapshot.current_round.number ? snapshot.current_round.number : null;
+
+    if (current) {
+      el.nowContent.hidden = false;
+      el.nowEmpty.hidden = true;
+      paintArt(current);
+      text(el.title, current.title || 'Untitled');
+      renderMeta(current);
+      var provider = providerFor(current);
+      el.providerBadge.hidden = false;
+      text(el.providerBadge, provider === 'soundcloud' ? 'SoundCloud' : provider === 'youtube' ? 'YouTube' : provider);
+      var roundNumber = typeof current.round === 'number' ? current.round : round;
+      if (roundNumber != null) {
+        text(el.roundBadge, 'Round ' + roundNumber);
+        el.roundBadge.hidden = false;
+      } else {
+        el.roundBadge.hidden = true;
+      }
+      var likeCount = typeof current.like_count === 'number' && isFinite(current.like_count)
+        ? Math.max(0, Math.floor(current.like_count))
+        : 0;
+      if (likeCount > 0) {
+        el.likeBadge.textContent = '♥ ' + likeCount;
+        el.likeBadge.setAttribute('aria-label', likeCount + (likeCount === 1 ? ' like' : ' likes'));
+        el.likeBadge.hidden = false;
+      } else {
+        el.likeBadge.textContent = '';
+        el.likeBadge.removeAttribute('aria-label');
+        el.likeBadge.hidden = true;
+      }
+      el.progressWrap.hidden = false;
+      renderSkip(current);
+    } else {
+      el.nowContent.hidden = true;
+      el.nowEmpty.hidden = false;
+      el.progressWrap.hidden = true;
+      el.roundBadge.hidden = true;
+      el.providerBadge.hidden = true;
+      el.likeBadge.hidden = true;
+      el.skipPill.hidden = true;
+      el.artImg.classList.remove('is-loaded');
+      el.artImg.removeAttribute('src');
+      el.artImg.dataset.thumbUrl = '';
+      state.lastArtKey = '';
+      el.nowCard.style.backgroundImage = '';
+      el.nowCard.classList.remove('has-backdrop');
+      if (queue.length > 0) {
+        text(el.emptyEyebrow, 'Smart mix');
+        text(el.emptyTitle, 'Cueing up the next track…');
+        text(el.emptyText, (queue[0].title || 'The next track') + ' by ' + (queue[0].display_name || 'a guest') + ' starts automatically.');
+      } else {
+        text(el.emptyEyebrow, 'Waiting for the first track');
+        text(el.emptyTitle, 'Scan the QR to drop the first song');
+        text(el.emptyText, 'Guests join from their phone and queue a track. Playback starts all by itself.');
+      }
+    }
+
+    var ctxRound = round;
+    if (ctxRound == null && queue.length > 0 && typeof queue[0].round === 'number') ctxRound = queue[0].round;
+    var nextName = queue.length > 0 ? queue[0].display_name : null;
+    el.queueContext.textContent = ctxRound != null
+      ? 'Round ' + ctxRound + (nextName ? ' · next: ' + nextName : ' · queue empty')
+      : (nextName ? 'Starting soon · next: ' + nextName : 'Waiting for the first track');
+    el.queuedCount.textContent = String(queue.length);
+    el.queueCountPill.textContent = queue.length + ' in queue';
+    renderQueue(snapshot, queue, ctxRound);
+  }
+
+  function renderPresence() {
+    var entries = Array.isArray(state.presence) ? state.presence.filter(function (entry) {
+      return entry && typeof entry.participant === 'string';
+    }) : [];
+    var online = entries.filter(function (entry) { return Boolean(entry.online); });
+    online.sort(function (a, b) {
+      if ((a.participant === 'host') !== (b.participant === 'host')) return a.participant === 'host' ? -1 : 1;
+      return String(a.display_name || '').toLowerCase().localeCompare(String(b.display_name || '').toLowerCase());
+    });
+    clearChildren(el.onlineAvatars);
+    online.slice(0, 4).forEach(function (entry) {
+      var avatar = document.createElement('span');
+      avatar.className = 'avatar';
+      avatar.style.backgroundImage = avatarGradient(entry.display_name || entry.participant);
+      avatar.textContent = initials(entry.display_name || 'Guest');
+      el.onlineAvatars.appendChild(avatar);
+    });
+    if (online.length > 4) {
+      var more = document.createElement('span');
+      more.className = 'avatar-more';
+      more.textContent = '+' + (online.length - 4);
+      el.onlineAvatars.appendChild(more);
+    }
+    el.onlineAvatars.hidden = online.length === 0;
+    el.onlineCount.textContent = String(online.length);
+    var members = state.snapshot && Array.isArray(state.snapshot.members) ? state.snapshot.members : [];
+    el.membersCount.textContent = String(members.length);
+    el.membersLabel.textContent = members.length === 1 ? 'member' : 'members';
+  }
+
+  function createRoundNode() {
+    var li = document.createElement('li');
+    li.className = 'queue-round';
+    li.setAttribute('role', 'separator');
+    var lineA = document.createElement('span');
+    lineA.className = 'round-line';
+    var pill = document.createElement('span');
+    pill.className = 'round-pill';
+    var lineB = document.createElement('span');
+    lineB.className = 'round-line';
+    li.appendChild(lineA);
+    li.appendChild(pill);
+    li.appendChild(lineB);
+    li._pill = pill;
+    return li;
+  }
+
+  function updateRoundNode(node, row, currentRound) {
+    var isCurrent = currentRound != null && row.round === currentRound;
+    node.setAttribute('aria-label', 'Round ' + row.round);
+    node._pill.className = 'round-pill' + (isCurrent ? ' is-current' : '');
+    clearChildren(node._pill);
+    node._pill.appendChild(document.createTextNode('Round ' + row.round + (isCurrent ? ' · current' : '')));
+    var count = document.createElement('span');
+    count.className = 'round-count';
+    count.textContent = String(row.count);
+    node._pill.appendChild(count);
+  }
+
+  function createQueueItemNode() {
+    var li = document.createElement('li');
+    li.className = 'queue-item';
+    var rank = document.createElement('span');
+    rank.className = 'rank';
+    var thumb = document.createElement('span');
+    thumb.className = 'qthumb';
+    var fallback = document.createElement('span');
+    fallback.className = 'qthumb-fallback';
+    var img = document.createElement('img');
+    img.alt = '';
+    img.decoding = 'async';
+    bindThumbImage(img);
+    thumb.appendChild(fallback);
+    thumb.appendChild(img);
+    var main = document.createElement('div');
+    main.className = 'qmain';
+    var title = document.createElement('div');
+    title.className = 'qtitle';
+    var meta = document.createElement('div');
+    meta.className = 'qmeta';
+    var name = document.createElement('span');
+    name.className = 'qmeta-name';
+    var next = document.createElement('span');
+    next.className = 'q-next';
+    next.textContent = 'up next';
+    meta.appendChild(name);
+    meta.appendChild(next);
+    var badges = document.createElement('div');
+    badges.className = 'qbadges';
+    main.appendChild(title);
+    main.appendChild(meta);
+    main.appendChild(badges);
+    li.appendChild(rank);
+    li.appendChild(thumb);
+    li.appendChild(main);
+    li._parts = { rank: rank, fallback: fallback, img: img, title: title, name: name, next: next, badges: badges };
+    return li;
+  }
+
+  function updateQueueItemNode(node, row, isUpNext) {
+    var proposal = row.proposal;
+    var parts = node._parts;
+    node.className = 'queue-item' + (isUpNext ? ' is-next' : '');
+    parts.rank.textContent = String(row.itemIndex + 1).padStart(2, '0');
+    parts.title.textContent = proposal.title ? String(proposal.title) : 'Untitled';
+    parts.name.textContent = proposal.display_name ? String(proposal.display_name) : 'Guest';
+    parts.next.hidden = !isUpNext;
+    parts.fallback.textContent = initials(proposal.title || '♪');
+    setThumbImage(parts.img, providerFor(proposal), typeof proposal.source_id === 'string' ? proposal.source_id : '');
+    clearChildren(parts.badges);
+    if (typeof proposal.bpm === 'number' && isFinite(proposal.bpm) && proposal.bpm > 0) {
+      var bpm = document.createElement('span');
+      bpm.className = 'qbadge qbadge-bpm';
+      bpm.textContent = Math.round(proposal.bpm) + ' BPM';
+      parts.badges.appendChild(bpm);
+    }
+    var tags = Array.isArray(proposal.style_tags) ? proposal.style_tags : [];
+    var shown = 0;
+    for (var i = 0; i < tags.length && shown < 2; i += 1) {
+      var label = String(tags[i] || '').replace(/_/g, ' ').trim();
+      if (!label) continue;
+      var tag = document.createElement('span');
+      tag.className = 'qbadge qbadge-style';
+      tag.textContent = label;
+      parts.badges.appendChild(tag);
+      shown += 1;
+    }
+  }
+
+  function renderQueue(snapshot, queue, currentRound) {
+    el.queueEmpty.hidden = queue.length > 0;
+    el.queueMore.hidden = true;
+    if (queue.length === 0) {
+      clearQueueNodes();
+      return;
+    }
+    var limit = state.queueLimit;
+    var visible = queue.slice(0, limit);
+    var fullCounts = {};
+    queue.forEach(function (proposal) {
+      var round = typeof proposal.round === 'number' ? proposal.round : 1;
+      fullCounts[round] = (fullCounts[round] || 0) + 1;
+    });
+    var groupOrder = [];
+    var groups = {};
+    visible.forEach(function (proposal) {
+      var round = typeof proposal.round === 'number' ? proposal.round : 1;
+      if (!groups[round]) {
+        groups[round] = { round: round, items: [] };
+        groupOrder.push(round);
+      }
+      groups[round].items.push(proposal);
+    });
+    var rows = [];
+    var globalIndex = 0;
+    groupOrder.forEach(function (round) {
+      var group = groups[round];
+      rows.push({ kind: 'round', key: 'round:' + round, round: round, count: fullCounts[round] || group.items.length });
+      group.items.forEach(function (proposal, itemIndex) {
+        var key = proposal.proposal_id
+          ? 'item:' + proposal.proposal_id
+          : 'item:' + proposal.participant + ':' + round + ':' + (proposal.submitted_seq != null ? proposal.submitted_seq : globalIndex);
+        rows.push({ kind: 'item', key: key, proposal: proposal, itemIndex: itemIndex, upNext: globalIndex === 0 });
+        globalIndex += 1;
+      });
+    });
+
+    var desired = {};
+    rows.forEach(function (row) {
+      desired[row.key] = true;
+      var node = state.queueNodes.get(row.key);
+      if (!node) {
+        node = row.kind === 'round' ? createRoundNode() : createQueueItemNode();
+        state.queueNodes.set(row.key, node);
+      }
+      if (row.kind === 'round') updateRoundNode(node, row, currentRound);
+      else updateQueueItemNode(node, row, row.upNext);
+      el.queueList.appendChild(node);
+    });
+    var stale = [];
+    state.queueNodes.forEach(function (_node, key) {
+      if (!desired[key]) stale.push(key);
+    });
+    stale.forEach(function (key) {
+      var node = state.queueNodes.get(key);
+      if (node && node.parentNode) node.parentNode.removeChild(node);
+      state.queueNodes.delete(key);
+    });
+    if (queue.length > limit) {
+      el.queueMore.hidden = false;
+      text(el.queueMore, '+ ' + (queue.length - limit) + ' more in the queue');
+    }
+  }
+
+  function clearQueueNodes() {
+    state.queueNodes.forEach(function (node) {
+      if (node && node.parentNode) node.parentNode.removeChild(node);
+    });
+    state.queueNodes.clear();
+  }
+
+  function renderInvite() {
+    var invite = state.invite;
+    if (!invite || typeof invite.lan_invite_url !== 'string' || !invite.lan_invite_url) {
+      el.inviteStatus.textContent = 'Opening…';
+      el.qrImg.classList.remove('is-visible');
+      el.qrImg.removeAttribute('src');
+      el.qrPlaceholder.hidden = false;
+      el.qrPlaceholder.textContent = 'Loading QR…';
+      el.routeLan.disabled = true;
+      el.routeTunnel.disabled = true;
+      el.routeLan.classList.remove('is-active');
+      el.routeTunnel.classList.remove('is-active');
+      el.routeLan.setAttribute('aria-pressed', 'false');
+      el.routeTunnel.setAttribute('aria-pressed', 'false');
+      el.routeHint.textContent = 'Waiting for the invite…';
+      el.copyInviteBtn.disabled = true;
+      el.shareInviteBtn.disabled = true;
+      return;
+    }
+    var hasTunnel = tunnelAvailable(invite);
+    var selected = activeRoute();
+    var svg = selected === 'tunnel' ? invite.public_qr_svg : invite.lan_qr_svg;
+    el.inviteStatus.textContent = selected === 'tunnel'
+      ? 'Tunnel'
+      : (hasTunnel ? 'LAN + Tunnel' : 'LAN');
+    el.routeLan.disabled = false;
+    el.routeTunnel.disabled = !hasTunnel;
+    el.routeLan.classList.toggle('is-active', selected === 'lan');
+    el.routeTunnel.classList.toggle('is-active', selected === 'tunnel');
+    el.routeLan.setAttribute('aria-pressed', selected === 'lan' ? 'true' : 'false');
+    el.routeTunnel.setAttribute('aria-pressed', selected === 'tunnel' ? 'true' : 'false');
+    if (selected === 'tunnel') {
+      el.routeHint.textContent = 'Works from anywhere with an internet connection';
+    } else if (hasTunnel) {
+      el.routeHint.textContent = 'Works on this Wi-Fi · Tunnel also available';
+    } else if (state.routePreference === 'tunnel') {
+      el.routeHint.textContent = 'Tunnel unavailable — using this Wi-Fi';
+    } else {
+      el.routeHint.textContent = 'Works for everyone on this Wi-Fi';
+    }
+    el.copyInviteBtn.disabled = false;
+    el.shareInviteBtn.disabled = false;
+    if (svg) {
+      el.qrImg.onload = function () {
+        el.qrImg.classList.add('is-visible');
+        el.qrPlaceholder.hidden = true;
+      };
+      el.qrImg.onerror = function () {
+        el.qrImg.classList.remove('is-visible');
+        el.qrPlaceholder.hidden = false;
+        el.qrPlaceholder.textContent = 'QR unavailable';
+      };
+      el.qrImg.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+      el.qrImg.classList.add('is-visible');
+      el.qrPlaceholder.hidden = true;
+    } else {
+      el.qrImg.classList.remove('is-visible');
+      el.qrImg.removeAttribute('src');
+      el.qrPlaceholder.hidden = false;
+      el.qrPlaceholder.textContent = 'QR unavailable';
+    }
+    renderNetwork();
+  }
+
+  function lyricsKeyFor(current) {
+    if (!current) return '';
+    var sourceId = typeof current.source_id === 'string' ? current.source_id : '';
+    return providerFor(current) + ':' + sourceId + ':' + (current.title || '');
+  }
+
+  function lyricsPosition() {
+    var pos = state.anchorPos;
+    if (typeof pos !== 'number' || !isFinite(pos)) return null;
+    if (state.anchorRunning) pos += Math.max(0, (Date.now() - state.anchorAt) / 1000);
+    var p = state.playback;
+    var duration = p && typeof p.duration_secs === 'number' && p.duration_secs > 0 ? p.duration_secs : null;
+    return duration ? Math.min(pos, duration) : pos;
+  }
+
+  function clearLyricsLines() {
+    clearChildren(el.lyricsLines);
+    state.lyricsLineNodes = [];
+    state.lyricsActiveIndex = -1;
+    el.lyricsLines.hidden = true;
+    el.lyricsLines.classList.remove('is-plain');
+  }
+
+  function setLyricsSource(source) {
+    if (source) {
+      el.lyricsSource.hidden = false;
+      text(el.lyricsSource, 'via ' + source);
+    } else {
+      el.lyricsSource.hidden = true;
+      text(el.lyricsSource, '');
+    }
+  }
+
+  function renderLyricsIdle() {
+    el.lyricsPanel.classList.add('is-idle');
+    clearLyricsLines();
+    el.lyricsMessage.hidden = false;
+    text(el.lyricsMessage, 'Lyrics appear here when a track plays.');
+    setLyricsSource('');
+  }
+
+  function renderLyricsLoading() {
+    el.lyricsPanel.classList.remove('is-idle');
+    clearLyricsLines();
+    el.lyricsMessage.hidden = false;
+    text(el.lyricsMessage, 'Loading lyrics…');
+    setLyricsSource('');
+  }
+
+  function renderLyricsError() {
+    el.lyricsPanel.classList.remove('is-idle');
+    clearLyricsLines();
+    el.lyricsMessage.hidden = false;
+    text(el.lyricsMessage, 'Lyrics are unavailable right now — retrying automatically.');
+    setLyricsSource('');
+  }
+
+  function renderLyricsMessage(message, source) {
+    el.lyricsPanel.classList.remove('is-idle');
+    clearLyricsLines();
+    el.lyricsMessage.hidden = false;
+    text(el.lyricsMessage, message);
+    setLyricsSource(source);
+  }
+
+  function renderLyricsLines(data, synced, source) {
+    el.lyricsPanel.classList.remove('is-idle');
+    clearLyricsLines();
+    el.lyricsMessage.hidden = true;
+    text(el.lyricsMessage, '');
+    setLyricsSource(source);
+    state.lyricsStatus = synced ? 'synced' : 'plain';
+    el.lyricsLines.hidden = false;
+    el.lyricsLines.classList.toggle('is-plain', !synced);
+    var nodes = [];
+    for (var i = 0; i < data.lines.length; i += 1) {
+      var raw = data.lines[i];
+      if (!raw || typeof raw.text !== 'string') continue;
+      var marker = !raw.text.trim();
+      var li = document.createElement('li');
+      li.className = marker ? 'lyrics-line is-instrumental' : 'lyrics-line';
+      li.textContent = marker ? '♪' : raw.text;
+      li._lyricTime = synced && typeof raw.time_secs === 'number' && isFinite(raw.time_secs) ? raw.time_secs : null;
+      li._lyricMarker = marker;
+      el.lyricsLines.appendChild(li);
+      nodes.push(li);
+    }
+    state.lyricsLineNodes = nodes;
+    state.lyricsActiveIndex = -1;
+    if (nodes.length === 0) {
+      renderLyricsMessage('No lyrics available for this track.', source);
+      return;
+    }
+    el.lyricsBody.scrollTop = 0;
+    updateLyricsSync();
+  }
+
+  function renderLyricsData(data) {
+    if (!data || typeof data !== 'object') {
+      renderLyricsMessage('No lyrics available for this track.', '');
+      return;
+    }
+    var status = typeof data.status === 'string' ? data.status : 'not_found';
+    var source = typeof data.source === 'string' && data.source ? data.source : 'LRCLIB';
+    var lines = Array.isArray(data.lines) ? data.lines : [];
+    if (status === 'instrumental') {
+      renderLyricsMessage('Instrumental track — no lyrics to show.', source);
+      return;
+    }
+    if (status === 'not_found') {
+      renderLyricsMessage('No lyrics found on ' + source + '.', source);
+      return;
+    }
+    if ((status === 'synced' || status === 'plain') && lines.length > 0) {
+      var hasTimes = status === 'synced' && lines.some(function (line) {
+        return line && typeof line.time_secs === 'number' && isFinite(line.time_secs);
+      });
+      renderLyricsLines(data, hasTimes, source);
+      return;
+    }
+    renderLyricsMessage('No lyrics available for this track.', source);
+  }
+
+  function normalizeLyrics(raw) {
+    var status = raw && typeof raw.status === 'string' ? raw.status : 'not_found';
+    if (status !== 'synced' && status !== 'plain' && status !== 'instrumental' && status !== 'not_found') {
+      status = 'not_found';
+    }
+    var source = raw && typeof raw.source === 'string' && raw.source ? raw.source.slice(0, 80) : 'LRCLIB';
+    var lines = [];
+    if (raw && Array.isArray(raw.lines)) {
+      for (var i = 0; i < raw.lines.length && lines.length < 1200; i += 1) {
+        var line = raw.lines[i];
+        if (!line || typeof line.text !== 'string') continue;
+        lines.push({
+          time_secs: typeof line.time_secs === 'number' && isFinite(line.time_secs) ? line.time_secs : null,
+          text: line.text.slice(0, 500)
+        });
+      }
+    }
+    if (status === 'instrumental' || status === 'not_found') {
+      lines = [];
+    } else if (lines.length === 0) {
+      status = 'not_found';
+    } else if (status === 'synced' && !lines.some(function (item) { return item.time_secs != null; })) {
+      status = 'plain';
+    }
+    return {
+      status: status,
+      source: source,
+      track_name: raw && typeof raw.track_name === 'string' ? raw.track_name.slice(0, 200) : null,
+      artist_name: raw && typeof raw.artist_name === 'string' ? raw.artist_name.slice(0, 200) : null,
+      lines: lines
+    };
+  }
+
+  function updateLyricsSync() {
+    if (state.lyricsStatus !== 'synced') return;
+    var nodes = state.lyricsLineNodes;
+    if (!nodes || nodes.length === 0) return;
+    var pos = lyricsPosition();
+    var active = 0;
+    if (pos != null) {
+      active = -1;
+      for (var i = 0; i < nodes.length; i += 1) {
+        var at = nodes[i]._lyricTime;
+        if (at == null) continue;
+        if (at <= pos + 0.05) active = i;
+        else break;
+      }
+      if (active < 0) active = 0;
+    }
+    if (active >= 0 && nodes[active]._lyricMarker) active = -1;
+    if (active === state.lyricsActiveIndex) return;
+    state.lyricsActiveIndex = active;
+    for (var j = 0; j < nodes.length; j += 1) {
+      var isActive = j === active;
+      nodes[j].classList.toggle('is-active', isActive);
+      if (isActive) nodes[j].setAttribute('aria-current', 'true');
+      else nodes[j].removeAttribute('aria-current');
+    }
+    if (active < 0) return;
+    var line = nodes[active];
+    var body = el.lyricsBody;
+    var top = line.offsetTop - Math.max(0, (body.clientHeight - line.offsetHeight) / 2);
+    body.scrollTop = Math.max(0, top);
+  }
+
+  function syncLyrics(allowRetry) {
+    var current = state.snapshot && state.snapshot.current_playback;
+    if (!current) {
+      if (state.lyricsKey || state.lyricsStatus !== 'idle') {
+        state.lyricsKey = '';
+        state.lyricsStatus = 'idle';
+        state.lyricsData = null;
+        state.lyricsFetchingKey = '';
+        state.lyricsFailedKey = '';
+        state.lyricsRequestId += 1;
+        renderLyricsIdle();
+      }
+      return;
+    }
+    var key = lyricsKeyFor(current);
+    if (key !== state.lyricsKey) {
+      state.lyricsKey = key;
+      state.lyricsStatus = 'idle';
+      state.lyricsData = null;
+      state.lyricsFetchingKey = '';
+      state.lyricsFailedKey = '';
+      state.lyricsActiveIndex = -1;
+      state.lyricsRequestId += 1;
+    }
+    var cached = state.lyricsCache.get(key);
+    if (cached) {
+      if (state.lyricsData !== cached || state.lyricsStatus !== (cached.status || 'plain')) {
+        state.lyricsData = cached;
+        state.lyricsStatus = cached.status || 'plain';
+        renderLyricsData(cached);
+      }
+      return;
+    }
+    if (state.lyricsFetchingKey === key) return;
+    if (state.lyricsFailedKey === key && !allowRetry) return;
+    state.lyricsFetchingKey = key;
+    state.lyricsStatus = 'loading';
+    state.lyricsData = null;
+    state.lyricsActiveIndex = -1;
+    renderLyricsLoading();
+    var requestId = ++state.lyricsRequestId;
+    fetchJson('/api/lyrics/current').then(function (result) {
+      if (state.disposed) return;
+      if (requestId !== state.lyricsRequestId || state.lyricsKey !== key) return;
+      if (state.lyricsFetchingKey === key) state.lyricsFetchingKey = '';
+      if (result && result.response && result.response.status === 404) {
+        var missing = {
+          status: 'not_found',
+          source: 'LRCLIB',
+          track_name: null,
+          artist_name: null,
+          lines: []
+        };
+        state.lyricsCache.set(key, missing);
+        state.lyricsStatus = 'not_found';
+        state.lyricsData = missing;
+        state.lyricsFailedKey = '';
+        renderLyricsData(missing);
+        return;
+      }
+      if (result && result.response && result.response.ok && result.data && typeof result.data === 'object') {
+        var data = normalizeLyrics(result.data);
+        state.lyricsCache.set(key, data);
+        if (state.lyricsCache.size > 40) {
+          var oldestKey = state.lyricsCache.keys().next().value;
+          state.lyricsCache.delete(oldestKey);
+        }
+        state.lyricsStatus = data.status;
+        state.lyricsData = data;
+        state.lyricsFailedKey = '';
+        renderLyricsData(data);
+        return;
+      }
+      state.lyricsFailedKey = key;
+      state.lyricsStatus = 'error';
+      state.lyricsData = null;
+      renderLyricsError();
+    });
+  }
+
+  function selectedInviteUrl() {
+    var invite = state.invite;
+    if (!invite) return '';
+    if (activeRoute() === 'tunnel' && invite.public_invite_url) return invite.public_invite_url;
+    return invite.lan_invite_url || '';
+  }
+
+  function showInviteFeedback(message) {
+    text(el.inviteFeedback, message);
+    if (state.feedbackTimer) clearTimeout(state.feedbackTimer);
+    state.feedbackTimer = setTimeout(function () {
+      el.inviteFeedback.textContent = '';
+      state.feedbackTimer = null;
+    }, 3200);
+  }
+
+  async function copyInviteUrl() {
+    var url = selectedInviteUrl();
+    if (!url) return;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(url);
+      } else {
+        var area = document.createElement('textarea');
+        area.value = url;
+        area.setAttribute('readonly', '');
+        area.style.position = 'fixed';
+        area.style.top = '-1000px';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.select();
+        area.setSelectionRange(0, url.length);
+        var ok = document.execCommand('copy');
+        document.body.removeChild(area);
+        if (!ok) throw new Error('copy rejected');
+      }
+      showInviteFeedback('Invite link copied');
+    } catch (err) {
+      showInviteFeedback('Copy unavailable — use Share');
+    }
+  }
+
+  async function shareInviteUrl() {
+    var url = selectedInviteUrl();
+    if (!url) return;
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: (state.snapshot && state.snapshot.party_name) || 'Party Player',
+          text: 'Join the party on Party Player',
+          url: url
+        });
+        return;
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+      }
+    }
+    await copyInviteUrl();
+    showInviteFeedback('Invite link copied');
+  }
+
+  function setArtSubscription() {
+    bindThumbImage(el.artImg);
+  }
+
+  function applyPlayback(p) {
+    state.playback = p && typeof p === 'object' ? p : null;
+    if (p && typeof p.position_secs === 'number' && isFinite(p.position_secs)) {
+      state.anchorPos = p.position_secs;
+      state.anchorAt = Date.now();
+      state.anchorRunning = Boolean(p.playing && !p.paused);
+    } else {
+      state.anchorPos = null;
+      state.anchorRunning = false;
+    }
+    updatePlayback();
+  }
+
+  function updatePlayback() {
+    var snapshot = state.snapshot;
+    var current = snapshot && snapshot.current_playback;
+    var mode = audioState();
+    var p = state.playback || {};
+    var loadingLabel = 'Starting audio…';
+    if (mode === 'loading' && p.prepare_progress != null) {
+      loadingLabel = 'Preparing… ' + Math.round(Math.max(0, Math.min(1, p.prepare_progress)) * 100) + '%';
+    } else if (mode === 'loading' && p.prepare_bytes > 0) {
+      loadingLabel = 'Preparing… ' + (p.prepare_bytes / 1048576).toFixed(1) + ' MB';
+    }
+    el.stateText.className = 'state-text is-' + mode;
+    clearChildren(el.stateText);
+    if (mode === 'playing') {
+      var eq = document.createElement('span');
+      eq.className = 'eq';
+      eq.setAttribute('aria-hidden', 'true');
+      for (var i = 0; i < 3; i += 1) eq.appendChild(document.createElement('span'));
+      el.stateText.appendChild(eq);
+      el.stateText.appendChild(document.createTextNode('Playing'));
+    } else if (mode === 'paused') {
+      var pausedDot = document.createElement('span');
+      pausedDot.className = 'dot';
+      el.stateText.appendChild(pausedDot);
+      el.stateText.appendChild(document.createTextNode('Paused'));
+    } else if (mode === 'loading') {
+      var spinner = document.createElement('span');
+      spinner.className = 'spinner';
+      el.stateText.appendChild(spinner);
+      el.stateText.appendChild(document.createTextNode(loadingLabel));
+    } else {
+      el.stateText.appendChild(document.createTextNode(current ? 'Audio idle' : 'Idle'));
+    }
+    if (!current) {
+      el.progressFill.style.width = '0%';
+      text(el.elapsed, '0:00');
+      text(el.duration, '—');
+      return;
+    }
+    var duration = typeof p.duration_secs === 'number' && p.duration_secs > 0 ? p.duration_secs : null;
+    var pos = state.anchorPos;
+    if (pos != null && state.anchorRunning) pos += Math.max(0, (Date.now() - state.anchorAt) / 1000);
+    if (pos != null && duration) pos = Math.min(pos, duration);
+    text(el.elapsed, pos != null ? formatDuration(pos) : '0:00');
+    text(el.duration, duration ? formatDuration(duration) : '—');
+    var pct = pos != null && duration ? Math.max(0, Math.min(100, (pos / duration) * 100)) : 0;
+    if (mode === 'loading' && p.prepare_progress != null) {
+      pct = Math.max(0, Math.min(100, p.prepare_progress * 100));
+    }
+    var peaks = Array.isArray(p.peaks) ? p.peaks : [];
+    var hasPeaks = peaks.some(function (value) {
+      return typeof value === 'number' && isFinite(value) && value > 0;
+    });
+    if (hasPeaks) {
+      el.waveform.hidden = false;
+      el.progressBar.hidden = true;
+      drawWaveform(el.waveform, peaks, pct / 100);
+    } else {
+      el.waveform.hidden = true;
+      el.progressBar.hidden = false;
+      el.progressFill.style.width = pct + '%';
+    }
+    updateLyricsSync();
+  }
+
+  function renderDate() {
+    var now = new Date();
+    el.dateLabel.textContent = now.toLocaleDateString('en-GB', {
+      weekday: 'long',
+      day: 'numeric',
+      month: 'long'
+    });
+  }
+
+  function render(snapshot) {
+    if (!snapshot || typeof snapshot !== 'object') return;
+    state.snapshot = snapshot;
+    var name = typeof snapshot.party_name === 'string' && snapshot.party_name ? snapshot.party_name : 'Party Player';
+    el.partyName.textContent = name;
+    el.partyName.title = name;
+    document.title = name === 'Party Player' ? 'Party Player · Party screen' : name + ' · Party screen';
+    renderHero(snapshot);
+    syncLyrics(false);
+    renderPresence();
+    updatePlayback();
+  }
+
+  function applyPresence(list) {
+    state.presence = Array.isArray(list) ? list.filter(function (entry) {
+      return entry && typeof entry === 'object' && typeof entry.participant === 'string';
+    }) : [];
+    renderPresence();
+  }
+
+  function applyInvite(invite) {
+    state.invite = invite && typeof invite === 'object' ? invite : null;
+    renderInvite();
+  }
+
+  function handleMessage(message) {
+    if (!message || typeof message !== 'object') return;
+    if (message.type === 'snapshot' && message.data) {
+      render(message.data);
+    } else if (message.type === 'playback') {
+      applyPlayback(message.data);
+    } else if (message.type === 'presence') {
+      applyPresence(message.data);
+    } else if (message.type === 'invite') {
+      applyInvite(message.data);
+    } else if (message.type === 'error') {
+      /* The screen is read-only; transient server errors do not interrupt the display. */
+    }
+  }
+
+  async function fetchJson(url) {
+    try {
+      var response = await fetch(url, {
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+        cache: 'no-store'
+      });
+      if (response.status === 401) return { unauthorized: true, response: response, data: null };
+      return { unauthorized: false, response: response, data: response.ok ? await response.json().catch(function () { return null; }) : null };
+    } catch (err) {
+      return { unauthorized: false, response: null, data: null };
+    }
+  }
+
+  async function refreshFallback() {
+    if (state.disposed || state.fallbackBusy || state.connected) return;
+    state.fallbackBusy = true;
+    try {
+      var results = await Promise.all([
+        fetchJson('/api/state'),
+        fetchJson('/api/playback'),
+        fetchJson('/api/presence'),
+        fetchJson('/api/invite')
+      ]);
+      if (state.disposed || state.connected) return;
+      if (results[0].unauthorized) {
+        showError('This party screen session has expired. Reopen the link from the Master.');
+        return;
+      }
+      if (results[0].data) render(results[0].data);
+      if (results[1].data) applyPlayback(results[1].data);
+      if (results[2].data) applyPresence(results[2].data);
+      if (results[3].data) applyInvite(results[3].data);
+      syncLyrics(true);
+    } finally {
+      state.fallbackBusy = false;
+    }
+  }
+
+  function startFallbackPolling() {
+    if (state.fallbackTimer) return;
+    state.fallbackTimer = setInterval(refreshFallback, 5000);
+  }
+
+  function stopFallbackPolling() {
+    if (state.fallbackTimer) {
+      clearInterval(state.fallbackTimer);
+      state.fallbackTimer = null;
+    }
+  }
+
+  function scheduleReconnect() {
+    if (state.disposed || state.reconnectTimer) return;
+    var delay = state.wsRetryMs;
+    state.wsRetryMs = Math.min(state.wsRetryMs * 2, 5000);
+    state.reconnectTimer = setTimeout(function () {
+      state.reconnectTimer = null;
+      connectWebSocket();
+    }, delay);
+  }
+
+  function connectWebSocket() {
+    if (state.disposed) return;
+    if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) return;
+    var scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    var socket;
+    try {
+      socket = new WebSocket(scheme + '//' + location.host + '/ws');
+    } catch (err) {
+      state.connected = false;
+      renderConnection();
+      startFallbackPolling();
+      scheduleReconnect();
+      return;
+    }
+    state.ws = socket;
+    socket.onopen = function () {
+      if (state.ws !== socket) return;
+      state.connected = true;
+      state.wsRetryMs = 1000;
+      if (state.reconnectTimer) {
+        clearTimeout(state.reconnectTimer);
+        state.reconnectTimer = null;
+      }
+      stopFallbackPolling();
+      el.connectionPill.className = 'pill pill-live';
+      clearChildren(el.connectionPill);
+      var dot = document.createElement('span');
+      dot.className = 'dot dot-live';
+      dot.setAttribute('aria-hidden', 'true');
+      var label = document.createElement('span');
+      label.textContent = 'Live';
+      el.connectionPill.appendChild(dot);
+      el.connectionPill.appendChild(label);
+      el.footerStatus.textContent = 'Read-only party screen';
+      syncLyrics(true);
+    };
+    socket.onmessage = function (event) {
+      var message;
+      try {
+        message = JSON.parse(event.data);
+      } catch (err) {
+        return;
+      }
+      handleMessage(message);
+    };
+    socket.onclose = function () {
+      if (state.ws === socket) state.ws = null;
+      if (state.disposed) return;
+      state.connected = false;
+      el.connectionPill.className = 'pill pill-warn';
+      clearChildren(el.connectionPill);
+      var spinner = document.createElement('span');
+      spinner.className = 'spinner';
+      spinner.setAttribute('aria-hidden', 'true');
+      var label = document.createElement('span');
+      label.textContent = 'Reconnecting…';
+      el.connectionPill.appendChild(spinner);
+      el.connectionPill.appendChild(label);
+      el.footerStatus.textContent = 'Reconnecting to the party host…';
+      startFallbackPolling();
+      scheduleReconnect();
+    };
+    socket.onerror = function () {
+      try { socket.close(); } catch (err) {}
+    };
+  }
+
+  function startClock() {
+    var update = function () {
+      var now = new Date();
+      text(el.clock, now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+      renderDate();
+    };
+    update();
+    if (!state.clockTimer) state.clockTimer = setInterval(update, 15000);
+  }
+
+  function setupFullscreenAndCursor() {
+    if (typeof document.documentElement.requestFullscreen !== 'function') {
+      el.fullscreenBtn.hidden = true;
+    } else {
+      el.fullscreenBtn.addEventListener('click', function () {
+        try {
+          if (document.fullscreenElement) {
+            if (document.exitFullscreen) {
+              var exitResult = document.exitFullscreen();
+              if (exitResult && typeof exitResult.catch === 'function') exitResult.catch(function () {});
+            }
+          } else {
+            var enterResult = document.documentElement.requestFullscreen();
+            if (enterResult && typeof enterResult.catch === 'function') enterResult.catch(function () {});
+          }
+        } catch (err) {
+          /* Fullscreen can be denied by the browser or window manager. */
+        }
+      });
+      document.addEventListener('fullscreenchange', function () {
+        text(el.fullscreenLabel, document.fullscreenElement ? 'Exit fullscreen' : 'Fullscreen');
+      });
+    }
+    var wake = function () {
+      document.body.classList.remove('cursor-idle');
+      if (state.cursorTimer) clearTimeout(state.cursorTimer);
+      state.cursorTimer = setTimeout(function () {
+        document.body.classList.add('cursor-idle');
+      }, 2600);
+    };
+    ['mousemove', 'mousedown', 'touchstart', 'keydown'].forEach(function (name) {
+      document.addEventListener(name, wake, { passive: true });
+    });
+    wake();
+  }
+
+  function updateQueueLimit() {
+    var height = window.innerHeight || 900;
+    var next = height >= 1000 ? 7 : height >= 860 ? 5 : height >= 740 ? 4 : 3;
+    if (next === state.queueLimit) return;
+    state.queueLimit = next;
+    if (state.snapshot) {
+      var queue = Array.isArray(state.snapshot.pending_proposals) ? state.snapshot.pending_proposals : [];
+      var round = state.snapshot.current_round && state.snapshot.current_round.number ? state.snapshot.current_round.number : null;
+      if (round == null && queue.length > 0 && typeof queue[0].round === 'number') round = queue[0].round;
+      renderQueue(state.snapshot, queue, round);
+    }
+  }
+
+  function stopTimers() {
+    if (state.reconnectTimer) { clearTimeout(state.reconnectTimer); state.reconnectTimer = null; }
+    if (state.fallbackTimer) { clearInterval(state.fallbackTimer); state.fallbackTimer = null; }
+    if (state.tickTimer) { clearInterval(state.tickTimer); state.tickTimer = null; }
+    if (state.clockTimer) { clearInterval(state.clockTimer); state.clockTimer = null; }
+    if (state.cursorTimer) { clearTimeout(state.cursorTimer); state.cursorTimer = null; }
+    if (state.feedbackTimer) { clearTimeout(state.feedbackTimer); state.feedbackTimer = null; }
+  }
+
+  function startScreen(initialSnapshot) {
+    state.disposed = false;
+    el.app.hidden = false;
+    el.errorView.hidden = true;
+    if (!state.chromeReady) {
+      state.chromeReady = true;
+      setupFullscreenAndCursor();
+      setArtSubscription();
+      startClock();
+      updateQueueLimit();
+      state.tickTimer = setInterval(updatePlayback, 250);
+      state.clockTimer = state.clockTimer || setInterval(function () {
+        text(el.clock, new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+      }, 15000);
+    }
+    renderConnection();
+    renderNetwork();
+    if (initialSnapshot) render(initialSnapshot);
+    connectWebSocket();
+  }
+
+  async function connect() {
+    state.token = readToken();
+    var existing;
+    try {
+      existing = await fetch('/api/state', {
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+        cache: 'no-store'
+      });
+    } catch (err) {
+      showError("Couldn't reach the party host.");
+      return;
+    }
+    var initialSnapshot = null;
+    if (existing.ok) {
+      initialSnapshot = await existing.json().catch(function () { return null; });
+      if (!initialSnapshot) {
+        showError("Couldn't load the party state.");
+        return;
+      }
+    } else if (existing.status === 401) {
+      if (!state.token) {
+        showError('This screen link is missing its invite token. Scan the host\'s QR code or copy the link from the Master.');
+        return;
+      }
+      try {
+        var res = await fetch('/api/session', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ token: state.token })
+        });
+        if (!res.ok) {
+          if (res.status === 401) showError('Invalid or expired screen link. Copy a fresh link from the Master.');
+          else showError("Couldn't start the screen session. Try again in a moment.");
+          return;
+        }
+      } catch (err) {
+        showError("Couldn't reach the party host.");
+        return;
+      }
+      var afterExchange = await fetch('/api/state', {
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+        cache: 'no-store'
+      }).catch(function () { return null; });
+      if (afterExchange && afterExchange.ok) {
+        initialSnapshot = await afterExchange.json().catch(function () { return null; });
+      }
+    } else {
+      showError("Couldn't reach the party host.");
+      return;
+    }
+    startScreen(initialSnapshot);
+  }
+
+  el.routeLan.addEventListener('click', function () {
+    if (state.routePreference === 'lan') return;
+    state.routePreference = 'lan';
+    renderInvite();
+  });
+  el.routeTunnel.addEventListener('click', function () {
+    if (!tunnelAvailable(state.invite)) return;
+    state.routePreference = 'tunnel';
+    renderInvite();
+  });
+  el.copyInviteBtn.addEventListener('click', function () { void copyInviteUrl(); });
+  el.shareInviteBtn.addEventListener('click', function () { void shareInviteUrl(); });
+
+  window.addEventListener('resize', function () {
+    updateQueueLimit();
+    updatePlayback();
+  });
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden && !state.disposed) {
+      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+        void refreshFallback();
+      }
+      updatePlayback();
+    }
+  });
+
+  connect();
+})();
+</script>
+</body>
+</html>
