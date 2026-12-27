@@ -271,12 +271,17 @@
 	let loadMoreError = $state<string | null>(null);
 	let searchError = $state<string | null>(null);
 	const MAX_SEARCH_RESULTS = 120;
+	const SEARCH_DURATION_FILTER_KEY = 'party-player.search-duration-filter.v1';
+	const DEFAULT_SEARCH_DURATION_MINUTES = 8;
+	const MAX_SEARCH_DURATION_MINUTES = 240;
 	const LOAD_MORE_SCROLL_THRESHOLD = 240;
 	const LOAD_MORE_MIN_INTERVAL_MS = 350;
 	let loadMoreRaf: number | null = null;
 	let loadMoreTimer: ReturnType<typeof setTimeout> | undefined;
 	let lastLoadMoreAt = 0;
 	let providerFilter = $state<ProviderFilter>('all');
+	let searchDurationFilterEnabled = $state(true);
+	let searchDurationFilterMinutes = $state(8);
 	let suggestions = $state<string[]>([]);
 	let activeSuggestion = $state(-1);
 	let suggestionsOpen = $state(false);
@@ -730,8 +735,27 @@
 		return 'One title per person per round';
 	});
 
+	const normalizedSearchDurationMinutes = $derived(
+		normalizeSearchDurationMinutes(searchDurationFilterMinutes)
+	);
+	const durationFilteredResults = $derived.by(() => {
+		if (!searchDurationFilterEnabled) return results;
+		const maxSecs = normalizedSearchDurationMinutes * 60;
+		return results.filter(
+			(item) =>
+				typeof item.duration_secs === 'number' &&
+				Number.isFinite(item.duration_secs) &&
+				item.duration_secs > 0 &&
+				item.duration_secs < maxSecs
+		);
+	});
+	const durationHiddenResultCount = $derived(
+		Math.max(0, results.length - durationFilteredResults.length)
+	);
 	const filteredResults = $derived(
-		providerFilter === 'all' ? results : results.filter((item) => item.provider === providerFilter)
+		providerFilter === 'all'
+			? durationFilteredResults
+			: durationFilteredResults.filter((item) => item.provider === providerFilter)
 	);
 
 	const filteredHistory = $derived.by(() => {
@@ -1396,6 +1420,7 @@
 		};
 		document.addEventListener('pointerdown', handleOutsidePointerDown, true);
 		loadSearchHistory();
+		loadSearchDurationFilter();
 		void connect();
 		const pollTimer = setInterval(() => void pollPlayback(), 3000);
 		// Presence arrives over `party://presence`; this low-frequency poll is only a safety net.
@@ -2704,6 +2729,57 @@
 
 	const SEARCH_HISTORY_KEY = 'party-player.search-history';
 
+	function normalizeSearchDurationMinutes(value: number): number {
+		if (!Number.isFinite(value)) return DEFAULT_SEARCH_DURATION_MINUTES;
+		return Math.min(MAX_SEARCH_DURATION_MINUTES, Math.max(1, Math.round(value)));
+	}
+
+	function loadSearchDurationFilter() {
+		try {
+			const raw = localStorage.getItem(SEARCH_DURATION_FILTER_KEY);
+			if (!raw) return;
+			const parsed = JSON.parse(raw);
+			if (parsed && typeof parsed === 'object') {
+				if (typeof parsed.enabled === 'boolean') searchDurationFilterEnabled = parsed.enabled;
+				if (typeof parsed.minutes === 'number') {
+					searchDurationFilterMinutes = normalizeSearchDurationMinutes(parsed.minutes);
+				}
+			}
+		} catch {
+			// Keep defaults (enabled, 8 minutes) when storage is unavailable/corrupt.
+		}
+	}
+
+	function persistSearchDurationFilter() {
+		try {
+			localStorage.setItem(
+				SEARCH_DURATION_FILTER_KEY,
+				JSON.stringify({
+					enabled: searchDurationFilterEnabled,
+					minutes: normalizeSearchDurationMinutes(searchDurationFilterMinutes)
+				})
+			);
+		} catch {
+			// Filter preference is a convenience only.
+		}
+	}
+
+	function updateSearchDurationFilterEnabled(enabled: boolean) {
+		searchDurationFilterEnabled = enabled;
+		persistSearchDurationFilter();
+	}
+
+	function updateSearchDurationFilterMinutes(value: number) {
+		if (!Number.isFinite(value)) return;
+		searchDurationFilterMinutes = value;
+		persistSearchDurationFilter();
+	}
+
+	function normalizeSearchDurationFilterMinutes() {
+		searchDurationFilterMinutes = normalizeSearchDurationMinutes(searchDurationFilterMinutes);
+		persistSearchDurationFilter();
+	}
+
 	function loadSearchHistory() {
 		try {
 			const raw = localStorage.getItem(SEARCH_HISTORY_KEY);
@@ -3634,8 +3710,8 @@
 											{#each PROVIDERS as provider (provider.value)}
 												{const count = $derived(
 													provider.value === 'all'
-														? results.length
-														: results.filter((item) => item.provider === provider.value).length
+														? durationFilteredResults.length
+														: durationFilteredResults.filter((item) => item.provider === provider.value).length
 												)}
 												{const providerUnavailable = $derived(
 													(provider.value === 'youtube' && youtubeUnavailable) ||
@@ -3671,6 +3747,48 @@
 										</div>
 									{/if}
 								</header>
+
+								<div
+									class="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-2xl border border-white/[0.07] bg-white/[0.03] px-3 py-2 text-[11px] text-white/60 sm:mt-4 sm:text-xs"
+									role="group"
+									aria-label="Filter results by duration"
+								>
+									<label class="inline-flex cursor-pointer items-center gap-2 font-semibold text-white/80">
+										<input
+											type="checkbox"
+											class="h-3.5 w-3.5 accent-fuchsia-500"
+											checked={searchDurationFilterEnabled}
+											onchange={(event) =>
+												updateSearchDurationFilterEnabled(event.currentTarget.checked)}
+											aria-label="Filter tracks by duration"
+										/>
+										<span>Max track length</span>
+									</label>
+									<label class="inline-flex items-center gap-1.5">
+										<input
+											type="number"
+											min="1"
+											max={MAX_SEARCH_DURATION_MINUTES}
+											step="1"
+											class="w-16 rounded-lg border border-white/10 bg-black/30 px-2 py-1 text-center font-mono text-[11px] text-white outline-none focus:border-fuchsia-300/60 disabled:opacity-40"
+											bind:value={searchDurationFilterMinutes}
+											disabled={!searchDurationFilterEnabled}
+											oninput={(event) =>
+												updateSearchDurationFilterMinutes(Number(event.currentTarget.value))}
+											onchange={normalizeSearchDurationFilterMinutes}
+											aria-label="Maximum track duration in minutes"
+										/>
+										<span>min</span>
+									</label>
+									<span class="text-white/40">Hides lives and unknown durations</span>
+									{#if searchDurationFilterEnabled && durationHiddenResultCount > 0}
+										<span
+											class="ml-auto rounded-full bg-fuchsia-500/10 px-2 py-0.5 font-mono text-[10px] text-fuchsia-100"
+										>
+											{durationHiddenResultCount} hidden
+										</span>
+									{/if}
+								</div>
 
 								{#if providerBannerVisible}
 									<div
@@ -3797,14 +3915,30 @@
 											<div
 												class="rounded-2xl border border-dashed border-white/10 px-3 py-6 text-center sm:px-4 sm:py-8"
 											>
-												<p class="text-sm font-semibold text-white/75">
-													No {selectedProviderLabel} results loaded
-												</p>
-												<p class="mt-1 text-xs text-white/40">
-													{hasMoreResults
-														? 'Try another filter or load more results.'
-														: 'Try another filter.'}
-												</p>
+												{#if searchDurationFilterEnabled &&
+												durationFilteredResults.length === 0 &&
+												results.length > 0}
+													<p class="text-sm font-semibold text-white/75">
+														No results under {normalizedSearchDurationMinutes} min
+													</p>
+													<p class="mt-1 text-xs text-white/40">
+														{durationHiddenResultCount} loaded result{durationHiddenResultCount === 1
+															? ''
+															: 's'} hidden (longer than {normalizedSearchDurationMinutes} min or unknown
+														duration). {hasMoreResults
+															? 'Load more results or raise the limit.'
+															: 'Raise the limit or disable the duration filter.'}
+													</p>
+												{:else}
+													<p class="text-sm font-semibold text-white/75">
+														No {selectedProviderLabel} results loaded
+													</p>
+													<p class="mt-1 text-xs text-white/40">
+														{hasMoreResults
+															? 'Try another filter or load more results.'
+															: 'Try another filter.'}
+													</p>
+												{/if}
 											</div>
 										{:else}
 											<ul class="space-y-2">

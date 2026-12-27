@@ -462,6 +462,35 @@
     scrollbar-width: none;
   }
   .filter-chips::-webkit-scrollbar { display: none; }
+  .duration-filter {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+    padding: 7px 10px;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: rgba(255, 255, 255, 0.025);
+    color: var(--muted);
+    font-size: 0.76rem;
+  }
+  .duration-filter label { display: inline-flex; align-items: center; gap: 6px; font-weight: 700; color: var(--text); }
+  .duration-filter input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--fuchsia); }
+  .duration-filter input[type="number"] {
+    width: 62px;
+    min-height: 34px;
+    padding: 0 8px;
+    border-radius: 9px;
+    border: 1px solid var(--line);
+    background: rgba(0, 0, 0, 0.3);
+    color: var(--text);
+    font: inherit;
+    font-variant-numeric: tabular-nums;
+    text-align: center;
+  }
+  .duration-filter input[type="number"]:disabled { opacity: 0.45; }
+  .duration-filter .duration-hint { color: var(--faint); }
   .chip {
     min-height: 44px;
     padding: 0 16px;
@@ -1312,6 +1341,15 @@
           <button type="button" class="chip" data-provider="youtube" aria-pressed="false">YouTube</button>
           <button type="button" class="chip" data-provider="soundcloud" aria-pressed="false">SoundCloud</button>
         </div>
+        <div class="duration-filter" role="group" aria-label="Filter by duration">
+          <label>
+            <input id="search-duration-enabled" type="checkbox" checked aria-label="Filter tracks by duration">
+            <span>Under</span>
+          </label>
+          <input id="search-duration-minutes" type="number" min="1" max="240" step="1" value="8" inputmode="numeric" aria-label="Maximum track duration in minutes" disabled>
+          <span>min</span>
+          <span class="duration-hint">hides lives</span>
+        </div>
       </div>
       <p id="search-status" class="search-status" role="status" aria-live="polite"></p>
       <ul id="search-results" class="list search-results" aria-label="Search results"></ul>
@@ -1491,6 +1529,9 @@
   var PARTICIPANT_KEY = 'party-player.participant-id';
   var NICKNAME_KEY = 'party-player.nickname';
   var MAX_PROPOSAL_TITLE_CHARS = 120;
+  var SEARCH_DURATION_FILTER_KEY = 'party-player.search-duration-filter.v1';
+  var DEFAULT_SEARCH_DURATION_MINUTES = 8;
+  var MAX_SEARCH_DURATION_MINUTES = 240;
   var FALLBACK_POLL_MS = 5000;
   var SKIP_TIMEOUT_MS = 6000;
   var LIKE_TIMEOUT_MS = 6000;
@@ -1544,6 +1585,8 @@
     searchSentinel: document.getElementById('search-sentinel'),
     searchHint: document.getElementById('search-hint'),
     providerChips: document.getElementById('provider-chips'),
+    searchDurationEnabled: document.getElementById('search-duration-enabled'),
+    searchDurationMinutes: document.getElementById('search-duration-minutes'),
     turnCard: document.getElementById('turn-card'),
     turnTitle: document.getElementById('turn-title'),
     turnSub: document.getElementById('turn-sub'),
@@ -1630,6 +1673,8 @@
     view: 'setup',
     tab: 'search',
     providerFilter: 'all',
+    durationFilterEnabled: true,
+    durationFilterMinutes: 8,
     myParticipantId: null,
     pendingJoinName: null,
     joinTimer: null,
@@ -3291,8 +3336,66 @@
     }
   }
 
-  function applyProviderFilterToItem(item, provider) {
-    item.hidden = state.providerFilter !== 'all' && provider !== state.providerFilter;
+  function normalizeDurationMinutes(value) {
+    if (typeof value !== 'number' || !isFinite(value)) return DEFAULT_SEARCH_DURATION_MINUTES;
+    return Math.max(1, Math.min(MAX_SEARCH_DURATION_MINUTES, Math.round(value)));
+  }
+
+  function loadDurationFilter() {
+    try {
+      var raw = localStorage.getItem(SEARCH_DURATION_FILTER_KEY);
+      if (raw) {
+        var parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          if (typeof parsed.enabled === 'boolean') state.durationFilterEnabled = parsed.enabled;
+          if (typeof parsed.minutes === 'number') {
+            state.durationFilterMinutes = normalizeDurationMinutes(parsed.minutes);
+          }
+        }
+      }
+    } catch (err) {
+      /* Defaults: enabled, 8 minutes. */
+    }
+    if (el.searchDurationEnabled) el.searchDurationEnabled.checked = state.durationFilterEnabled;
+    if (el.searchDurationMinutes) {
+      el.searchDurationMinutes.value = String(normalizeDurationMinutes(state.durationFilterMinutes));
+      el.searchDurationMinutes.disabled = !state.durationFilterEnabled;
+    }
+  }
+
+  function persistDurationFilter() {
+    try {
+      localStorage.setItem(SEARCH_DURATION_FILTER_KEY, JSON.stringify({
+        enabled: state.durationFilterEnabled,
+        minutes: normalizeDurationMinutes(state.durationFilterMinutes)
+      }));
+    } catch (err) {
+      /* Preference persistence is optional. */
+    }
+  }
+
+  function passesDurationFilter(durationSecs) {
+    if (!state.durationFilterEnabled) return true;
+    var limitSecs = normalizeDurationMinutes(state.durationFilterMinutes) * 60;
+    return typeof durationSecs === 'number' && isFinite(durationSecs) && durationSecs > 0 && durationSecs < limitSecs;
+  }
+
+  function applySearchFiltersToItem(item) {
+    var provider = item.dataset.provider || 'youtube';
+    var providerHidden = state.providerFilter !== 'all' && provider !== state.providerFilter;
+    var rawDuration = item.dataset.duration;
+    var durationSecs = rawDuration === '' || rawDuration == null ? null : Number(rawDuration);
+    var durationHidden = !passesDurationFilter(durationSecs);
+    item.hidden = providerHidden || durationHidden;
+  }
+
+  function reapplySearchFilters() {
+    var items = el.searchResults.querySelectorAll('.search-item');
+    for (var i = 0; i < items.length; i += 1) {
+      applySearchFiltersToItem(items[i]);
+    }
+    updateSearchSummary();
+    updateSearchSentinel();
   }
 
   function visibleSearchCount() {
@@ -3308,6 +3411,13 @@
     if (!state.currentQuery || state.resultsCount === 0) return;
     var visible = visibleSearchCount();
     var hiddenCount = state.resultsCount - visible;
+    if (visible === 0 && state.durationFilterEnabled) {
+      var emptyMessage = 'No results under ' + normalizeDurationMinutes(state.durationFilterMinutes) +
+        ' min · ' + hiddenCount + ' hidden';
+      if (state.nextCursor) emptyMessage += ' · scroll for more';
+      setSearchStatus(emptyMessage, false);
+      return;
+    }
     var message = visible + (visible === 1 ? ' result' : ' results');
     if (hiddenCount > 0) {
       message += ' · ' + hiddenCount + (hiddenCount === 1 ? ' hidden' : ' hidden');
@@ -3327,12 +3437,7 @@
       chips[i].classList.toggle('is-active', active);
       chips[i].setAttribute('aria-pressed', active ? 'true' : 'false');
     }
-    var items = el.searchResults.querySelectorAll('.search-item');
-    for (var j = 0; j < items.length; j += 1) {
-      applyProviderFilterToItem(items[j], items[j].dataset.provider || 'youtube');
-    }
-    updateSearchSummary();
-    updateSearchSentinel();
+    reapplySearchFilters();
   }
 
   function appendSearchResults(results) {
@@ -3352,6 +3457,9 @@
       var item = document.createElement('li');
       item.className = 'search-item';
       item.dataset.provider = provider;
+      item.dataset.duration = typeof result.duration_secs === 'number' && isFinite(result.duration_secs)
+        ? String(result.duration_secs)
+        : '';
 
       var thumb = document.createElement('div');
       thumb.className = 'search-thumb';
@@ -3399,7 +3507,7 @@
       item.appendChild(thumb);
       item.appendChild(main);
       item.appendChild(queueButton);
-      applyProviderFilterToItem(item, provider);
+      applySearchFiltersToItem(item);
       el.searchResults.appendChild(item);
       shown += 1;
     });
@@ -4421,6 +4529,33 @@
     if (!target) return;
     setProviderFilter(target.dataset.provider || 'all');
   });
+  loadDurationFilter();
+  if (el.searchDurationEnabled) {
+    el.searchDurationEnabled.addEventListener('change', function () {
+      state.durationFilterEnabled = Boolean(el.searchDurationEnabled.checked);
+      if (el.searchDurationMinutes) el.searchDurationMinutes.disabled = !state.durationFilterEnabled;
+      persistDurationFilter();
+      reapplySearchFilters();
+    });
+  }
+  if (el.searchDurationMinutes) {
+    el.searchDurationMinutes.addEventListener('input', function () {
+      var raw = el.searchDurationMinutes.value;
+      var parsed = Number(raw);
+      if (raw !== '' && isFinite(parsed) && parsed > 0) {
+        state.durationFilterMinutes = Math.min(MAX_SEARCH_DURATION_MINUTES, parsed);
+        persistDurationFilter();
+        reapplySearchFilters();
+      }
+    });
+    el.searchDurationMinutes.addEventListener('change', function () {
+      var normalized = normalizeDurationMinutes(Number(el.searchDurationMinutes.value));
+      state.durationFilterMinutes = normalized;
+      el.searchDurationMinutes.value = String(normalized);
+      persistDurationFilter();
+      reapplySearchFilters();
+    });
+  }
   el.searchSentinel.addEventListener('click', function () {
     void loadMoreResults();
   });
