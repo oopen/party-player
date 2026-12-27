@@ -107,10 +107,10 @@ _party_android_env() {
     echo "Installing Android SDK packages: ${sdk_missing[*]}"
     local sdk_log="$cache_dir/sdk-install.log"
     mkdir -p "$cache_dir"
-    if ! (yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true); then
+    if ! (set +o pipefail; yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true); then
       true
     fi
-    if ! (yes | sdkmanager --sdk_root="$ANDROID_HOME" "${sdk_missing[@]}") >"$sdk_log" 2>&1; then
+    if ! (set +o pipefail; yes | sdkmanager --sdk_root="$ANDROID_HOME" "${sdk_missing[@]}") >"$sdk_log" 2>&1; then
       tail -40 "$sdk_log" >&2
       echo "Android SDK installation failed (see $sdk_log)" >&2
       return 1
@@ -150,7 +150,7 @@ _party_android_env() {
     local ndk_version="${PARTY_ANDROID_NDK_VERSION:-28.2.13676358}"
     echo "Android NDK not found; installing pinned ndk;$ndk_version ..."
     local sdk_log="$cache_dir/ndk-install.log"
-    if ! (yes | sdkmanager --sdk_root="$ANDROID_HOME" "ndk;$ndk_version") >"$sdk_log" 2>&1; then
+    if ! (set +o pipefail; yes | sdkmanager --sdk_root="$ANDROID_HOME" "ndk;$ndk_version") >"$sdk_log" 2>&1; then
       tail -40 "$sdk_log" >&2
       echo "Android NDK installation failed (see $sdk_log)" >&2
       return 1
