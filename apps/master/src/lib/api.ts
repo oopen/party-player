@@ -43,6 +43,8 @@ export interface AppSettings {
 	auto_dj_profile: AutoDjProfile;
 	reccobeats_enabled: boolean;
 	allow_audio_upload: boolean;
+	search_duration_filter_enabled?: boolean;
+	search_duration_filter_minutes?: number;
 }
 
 export interface RoundView {
@@ -386,6 +388,8 @@ export const setAutoDjProfile = (profile: AutoDjProfile) =>
 	invoke<AppSettings>('set_auto_dj_profile', { profile });
 export const setReccobeatsEnabled = (enabled: boolean) =>
 	invoke<AppSettings>('set_reccobeats_enabled', { enabled });
+export const setSearchDurationFilter = (enabled: boolean, minutes: number) =>
+	invoke<AppSettings>('set_search_duration_filter', { enabled, minutes });
 
 // ---------------------------------------------------------------------------
 // Events

@@ -160,7 +160,9 @@ Context elements:
    check passes; otherwise (or on failure) it falls back to yt-dlp. Guests never contact media
    sources directly and cannot submit arbitrary URLs.
 3. Results return to the guest as metadata plus artwork URLs served by the Master's artwork
-   proxy/cache (so the guest CSP stays self-only). Metadata is treated as untrusted input.
+   proxy/cache (so the guest CSP stays self-only). Metadata is treated as untrusted input. The
+   Master's Search duration filter applies to both Master and guest searches; guest search
+   responses include the host filter configuration and guests have no filter controls.
 4. A guest proposes a candidate track. `party-core` validates lobby rules (bounded pending
    proposals per participant, party state), records the proposal and audit entry, and assigns it
    to the participant's next fair turn. Host moderation (approve, reject, remove, kick) happens
@@ -551,10 +553,13 @@ recorded in [ADR 0001](adr/0001-foundation-decisions.md).
     media service, MediaStyle notification/MediaSession, audio focus, partial wake lock,
     POST_NOTIFICATIONS and `adjustResize`) is now implemented; iOS remains deferred/community-only
     and any further mobile runtime polish stays a follow-up.
-  - CI runs Linux fmt/clippy/workspace tests/rodio tests/JS checks/Tauri debug build; the release
-    workflow builds Linux x64/arm64, Windows x64, macOS x64/arm64 and Android artifacts with
-    checksums and a CycloneDX SBOM. Project licensing is AGPL-3.0-or-later (`LICENSE`,
-    `THIRD_PARTY_NOTICES.md`, Settings source link).
+  - CI runs Linux fmt/clippy/workspace tests/rodio tests/JS checks/Tauri debug build. The release
+    workflow ships binaries only: Linux amd64/arm64 standalone binary + AppImage, Windows
+    x64/arm64 standalone `.exe`, and Android APK per ABI (`arm64-v8a`, `armeabi-v7a`, `x86_64`,
+    `x86`), each with checksums and a CycloneDX SBOM. Apple builds are skipped for now;
+    deb/rpm/msi/nsis/dmg are deferred. Manual `workflow_dispatch` validates the matrix; pushing
+    tag `v0.1.0` publishes the GitHub release. The public repository is `oOpen/party-player`
+    under AGPL-3.0-or-later (`LICENSE`, `THIRD_PARTY_NOTICES.md`, Settings source link).
   - **Mobile media/analysis hardening**: local analysis decodes/analyzes a bounded 120 s preview
     (real duration when the container exposes it; no bogus outro cue on truncated previews), PANNs
     uses at most four 10 s windows, and the Tauri analysis worker skips initial playback loading
@@ -631,3 +636,10 @@ recorded in [ADR 0001](adr/0001-foundation-decisions.md).
     results on errors and prefer lighter YouTube thumbnails (`hqdefault`/`mqdefault`). `/screen`
     gives lyrics the flexible left-column height (`1fr`) with a compact hero and a
     `clamp(240px, 55vh, 600px)` lyrics panel on mobile.
+  - **Search duration filter**: Master Settings provides **Search duration filter** (enabled by
+    default, 8-minute threshold, input 1–240 minutes, persisted as
+    `search_duration_filter_enabled` / `search_duration_filter_minutes` in app-data
+    `settings.json`). When enabled it hides results with known duration `>=` threshold and
+    results with unknown duration (lives) in both Master and guest searches. Guest search
+    responses carry the host filter configuration (`duration_filter`); guests have no filter
+    controls.

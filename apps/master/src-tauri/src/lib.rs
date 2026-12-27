@@ -36,8 +36,8 @@ use party_media::{
 use party_node::{PartyService, PartySnapshot, PlaybackOutcome, PlaybackView};
 use party_server::{
     GuestLyrics, GuestLyricsLine, GuestLyricsProvider, GuestPlaybackView, GuestPresence,
-    GuestSearchItem, GuestSearchPage, GuestSearchProvider, GuestServer, GuestServerConfig,
-    GuestServerHandle, GuestServerInfo, GuestThumbnail, GuestThumbnailProvider,
+    GuestSearchDurationFilter, GuestSearchItem, GuestSearchPage, GuestSearchProvider, GuestServer,
+    GuestServerConfig, GuestServerHandle, GuestServerInfo, GuestThumbnail, GuestThumbnailProvider,
 };
 use party_tunnel::{OpenTunnelProvider, TunnelError, TunnelManager, TunnelStatus};
 use serde::{Deserialize, Serialize};
@@ -257,11 +257,33 @@ fn provider_available(state: &AppState, provider: &str) -> bool {
     lock_provider_health(state).provider_available(provider)
 }
 
+const MIN_SEARCH_DURATION_FILTER_MINUTES: u32 = 1;
+const MAX_SEARCH_DURATION_FILTER_MINUTES: u32 = 240;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_search_duration_filter_minutes() -> u32 {
+    8
+}
+
+fn clamp_search_duration_filter_minutes(minutes: u32) -> u32 {
+    minutes.clamp(
+        MIN_SEARCH_DURATION_FILTER_MINUTES,
+        MAX_SEARCH_DURATION_FILTER_MINUTES,
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct AppSettings {
     auto_dj_profile: AutoDjProfile,
     reccobeats_enabled: bool,
     allow_audio_upload: bool,
+    #[serde(default = "default_true")]
+    search_duration_filter_enabled: bool,
+    #[serde(default = "default_search_duration_filter_minutes")]
+    search_duration_filter_minutes: u32,
 }
 
 impl Default for AppSettings {
@@ -270,6 +292,8 @@ impl Default for AppSettings {
             auto_dj_profile: AutoDjProfile::Smart,
             reccobeats_enabled: true,
             allow_audio_upload: false,
+            search_duration_filter_enabled: true,
+            search_duration_filter_minutes: default_search_duration_filter_minutes(),
         }
     }
 }
@@ -845,6 +869,7 @@ struct CompositeGuestSearch {
     innertube: InnertubeSlot,
     soundcloud: SoundCloudSlot,
     provider_health: Arc<Mutex<ProviderHealthState>>,
+    settings: Arc<Mutex<AppSettings>>,
 }
 
 impl CompositeGuestSearch {
@@ -919,6 +944,14 @@ impl CompositeGuestSearch {
 }
 
 impl GuestSearchProvider for CompositeGuestSearch {
+    fn duration_filter(&self) -> Option<GuestSearchDurationFilter> {
+        let settings = self.settings.lock().ok()?;
+        Some(GuestSearchDurationFilter {
+            enabled: settings.search_duration_filter_enabled,
+            minutes: clamp_search_duration_filter_minutes(settings.search_duration_filter_minutes),
+        })
+    }
+
     fn search(&self, query: &str, limit: usize) -> Result<Vec<GuestSearchItem>, String> {
         self.search_page(query, None, limit)
             .map(|page| page.results)
@@ -1348,6 +1381,7 @@ fn ensure_guest_server(state: &AppState) -> Result<u16, String> {
         innertube: Arc::clone(&state.innertube),
         soundcloud: Arc::clone(&state.soundcloud),
         provider_health: Arc::clone(&state.provider_health),
+        settings: Arc::clone(&state.settings),
     });
     let thumbnails: Arc<dyn GuestThumbnailProvider> = Arc::new(HostThumbnails {
         soundcloud: Arc::clone(&state.soundcloud),
@@ -6264,6 +6298,7 @@ async fn search_music_page(
             innertube: Arc::clone(&state.innertube),
             soundcloud: Arc::clone(&state.soundcloud),
             provider_health: Arc::clone(&state.provider_health),
+            settings: Arc::clone(&state.settings),
         };
         search.search_page(&query, cursor.as_deref(), limit)
     })
@@ -6297,6 +6332,7 @@ async fn search_music_suggestions(
             innertube: Arc::clone(&state.innertube),
             soundcloud: Arc::clone(&state.soundcloud),
             provider_health: Arc::clone(&state.provider_health),
+            settings: Arc::clone(&state.settings),
         };
         search.suggestions(&query, 8)
     })
@@ -6480,7 +6516,12 @@ fn get_settings(state: State<'_, AppState>) -> AppSettings {
     state
         .settings
         .lock()
-        .map(|settings| settings.clone())
+        .map(|settings| {
+            let mut settings = settings.clone();
+            settings.search_duration_filter_minutes =
+                clamp_search_duration_filter_minutes(settings.search_duration_filter_minutes);
+            settings
+        })
         .unwrap_or_default()
 }
 
@@ -6520,6 +6561,26 @@ fn set_auto_dj_profile(state: State<'_, AppState>, profile: String) -> Result<Ap
     {
         let _ = state.audio.cancel_pending_transition();
     }
+    persist_settings(&state);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn set_search_duration_filter(
+    state: State<'_, AppState>,
+    enabled: bool,
+    minutes: u32,
+) -> Result<AppSettings, String> {
+    let minutes = clamp_search_duration_filter_minutes(minutes);
+    let updated = {
+        let mut settings = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock is poisoned".to_owned())?;
+        settings.search_duration_filter_enabled = enabled;
+        settings.search_duration_filter_minutes = minutes;
+        settings.clone()
+    };
     persist_settings(&state);
     Ok(updated)
 }
@@ -6739,6 +6800,7 @@ pub fn run() {
             get_settings,
             set_auto_dj_profile,
             set_reccobeats_enabled,
+            set_search_duration_filter,
         ]);
 
     let app = match builder.build(tauri::generate_context!()) {
@@ -8449,5 +8511,47 @@ mod tests {
             Some("Couldn't decode audio for analysis")
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn search_duration_filter_settings_default_persist_and_expose_to_guests() {
+        let state = AppState::new();
+        let settings = state.settings.lock().expect("settings").clone();
+        assert!(settings.search_duration_filter_enabled);
+        assert_eq!(settings.search_duration_filter_minutes, 8);
+        let legacy: AppSettings = serde_json::from_str(
+            r#"{"auto_dj_profile":"smart","reccobeats_enabled":true,"allow_audio_upload":false}"#,
+        )
+        .expect("legacy settings deserialize");
+        assert!(legacy.search_duration_filter_enabled);
+        assert_eq!(legacy.search_duration_filter_minutes, 8);
+        assert_eq!(clamp_search_duration_filter_minutes(0), 1);
+        assert_eq!(clamp_search_duration_filter_minutes(8), 8);
+        assert_eq!(clamp_search_duration_filter_minutes(999), 240);
+
+        let search = CompositeGuestSearch {
+            innertube: Arc::new(Mutex::new(None)),
+            soundcloud: Arc::new(Mutex::new(None)),
+            provider_health: Arc::new(Mutex::new(ProviderHealthState::default())),
+            settings: Arc::clone(&state.settings),
+        };
+        assert_eq!(
+            search.duration_filter(),
+            Some(GuestSearchDurationFilter {
+                enabled: true,
+                minutes: 8,
+            })
+        );
+        {
+            let mut guard = state.settings.lock().expect("settings");
+            guard.search_duration_filter_enabled = false;
+            guard.search_duration_filter_minutes = 12;
+        }
+        assert_eq!(
+            search.duration_filter(),
+            Some(GuestSearchDurationFilter {
+                enabled: false,
+                minutes: 12,
+            })
+        );
     }
 }
