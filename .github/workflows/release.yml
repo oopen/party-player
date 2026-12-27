@@ -93,7 +93,7 @@ jobs:
             --target "${{ matrix.target }}" \
             --no-bundle \
             --ci
-      - name: Stage artifacts, checksums and SBOM
+      - name: Stage release binary
         shell: bash
         run: |
           set -euo pipefail
@@ -122,8 +122,6 @@ jobs:
               exit 1
             fi
           fi
-          node scripts/generate-sbom.mjs > "$stage/sbom.cdx.json"
-          node scripts/generate-checksums.mjs "$stage"
           find "$stage" -maxdepth 2 -type f | sort
       - uses: actions/upload-artifact@v4
         with:
@@ -141,20 +139,22 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - name: Cache Android SDK, NDK and Gradle caches
+      - name: Cache Android SDK and NDK
         uses: actions/cache@v4
         with:
-          path: |
-            ~/Android/Sdk
-            ~/.cache/party-player/gradle
-          key: android-sdk-${{ runner.os }}-${{ hashFiles('scripts/android-env.sh', 'apps/master/src-tauri/gen/android/app/build.gradle.kts') }}
+          path: ~/Android/Sdk
+          key: android-sdk-v2-${{ runner.os }}-${{ hashFiles('scripts/android-env.sh', 'apps/master/src-tauri/gen/android/app/build.gradle.kts') }}
           restore-keys: |
-            android-sdk-${{ runner.os }}-
+            android-sdk-v2-${{ runner.os }}-
       - name: Bootstrap Android SDK and NDK
         shell: bash
         run: |
           set -euo pipefail
+          export ANDROID_HOME="$HOME/Android/Sdk"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
           source scripts/android-env.sh
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "NDK_HOME=$NDK_HOME"
 
   android:
     name: Android APK (${{ matrix.name }})
@@ -208,15 +208,20 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
-      - name: Restore Android SDK, NDK and Gradle caches
+      - name: Restore Android SDK and NDK
         uses: actions/cache@v4
         with:
-          path: |
-            ~/Android/Sdk
-            ~/.cache/party-player/gradle
-          key: android-sdk-${{ runner.os }}-${{ hashFiles('scripts/android-env.sh', 'apps/master/src-tauri/gen/android/app/build.gradle.kts') }}
+          path: ~/Android/Sdk
+          key: android-sdk-v2-${{ runner.os }}-${{ hashFiles('scripts/android-env.sh', 'apps/master/src-tauri/gen/android/app/build.gradle.kts') }}
           restore-keys: |
-            android-sdk-${{ runner.os }}-
+            android-sdk-v2-${{ runner.os }}-
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/party-player/gradle
+          key: android-gradle-${{ matrix.name }}-${{ hashFiles('scripts/android-env.sh', 'apps/master/src-tauri/gen/android/**/build.gradle.kts', 'apps/master/src-tauri/gen/android/settings.gradle') }}
+          restore-keys: |
+            android-gradle-${{ matrix.name }}-
       - run: pnpm install --frozen-lockfile
       - name: Configure Android release signing (optional)
         shell: bash
@@ -248,10 +253,12 @@ jobs:
           ANDROID_INCLUDE: ${{ matrix.android_include }}
         run: |
           set -euo pipefail
+          export ANDROID_HOME="$HOME/Android/Sdk"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          source scripts/android-env.sh
           # rquickjs-sys generates Android bindings with bindgen; point libclang at the
           # versioned NDK target + sysroot so host glibc headers are not picked up.
-          NDK_DIR="$(find "$HOME/Android/Sdk/ndk" -mindepth 1 -maxdepth 1 -type d | head -1)"
-          NDK_PREBUILT="$(find "$NDK_DIR/toolchains/llvm/prebuilt" -mindepth 1 -maxdepth 1 -type d | head -1)"
+          NDK_PREBUILT="$(find "$NDK_HOME/toolchains/llvm/prebuilt" -mindepth 1 -maxdepth 1 -type d | head -1)"
           SYSROOT="$NDK_PREBUILT/sysroot"
           export BINDGEN_EXTRA_CLANG_ARGS="--target=$CLANG_TARGET --sysroot=$SYSROOT -I$SYSROOT/usr/include -I$SYSROOT/usr/include/$ANDROID_INCLUDE"
           if [ -n "${ANDROID_KEYSTORE_PATH:-}" ]; then
@@ -259,7 +266,7 @@ jobs:
           else
             scripts/build-android-apk.sh --release --debug-sign --target "$TAURI_TARGET"
           fi
-      - name: Stage artifact, checksums and SBOM
+      - name: Stage Android APK
         shell: bash
         run: |
           set -euo pipefail
@@ -276,8 +283,6 @@ jobs:
             echo "No APK produced for ${{ matrix.name }}" >&2
             exit 1
           fi
-          node scripts/generate-sbom.mjs > "$stage/sbom.cdx.json"
-          node scripts/generate-checksums.mjs "$stage"
           find "$stage" -maxdepth 2 -type f | sort
       - uses: actions/upload-artifact@v4
         with:
@@ -300,7 +305,6 @@ jobs:
           set -euo pipefail
           mkdir -p staging/sbom
           node scripts/generate-sbom.mjs > staging/sbom/sbom.cdx.json
-          node scripts/generate-checksums.mjs staging/sbom
       - uses: actions/upload-artifact@v4
         with:
           name: party-player-sbom
@@ -317,14 +321,48 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
-      - name: Merge checksums for release
+      - name: Assemble binary assets and checksums
         shell: bash
         run: |
           set -euo pipefail
-          rm -f dist/ALL-SHA256SUMS
-          find dist -type f ! -name SHA256SUMS -print0 \
-            | sort -z \
-            | xargs -0 sha256sum > dist/ALL-SHA256SUMS
+          rm -rf release-assets
+          mkdir -p release-assets
+          while IFS= read -r -d '' file; do
+            name="$(basename "$file")"
+            if [ "$name" = "SHA256SUMS" ]; then
+              continue
+            fi
+            case "$name" in
+              *.deb|*.rpm|*.msi|*.nsis|*.dmg|*.app)
+                echo "Forbidden release artifact: $name" >&2
+                exit 1
+                ;;
+            esac
+            if [ -e "release-assets/$name" ]; then
+              echo "Duplicate release asset name: $name" >&2
+              exit 1
+            fi
+            cp "$file" "release-assets/$name"
+          done < <(find dist -type f -print0 | sort -z)
+          for required in \
+            party-player-master-linux-amd64 \
+            party-player-master-linux-arm64 \
+            party-player-master-linux-amd64.AppImage \
+            party-player-master-linux-arm64.AppImage \
+            party-player-master-windows-x64.exe \
+            party-player-master-windows-arm64.exe \
+            party-player-master-android-arm64.apk \
+            party-player-master-android-armv7.apk \
+            party-player-master-android-x86_64.apk \
+            party-player-master-android-x86.apk \
+            sbom.cdx.json; do
+            if [ ! -f "release-assets/$required" ]; then
+              echo "Missing release asset: $required" >&2
+              exit 1
+            fi
+          done
+          (cd release-assets && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\0' | sort -z | xargs -0 sha256sum > SHA256SUMS)
+          ls -lh release-assets
       - name: Create or update GitHub release
         shell: bash
         env:
@@ -337,9 +375,9 @@ jobs:
           fi
           while IFS= read -r -d '' file; do
             gh release upload "$tag" "$file" --clobber
-          done < <(find dist -type f -print0)
+          done < <(find release-assets -type f -print0 | sort -z)
       - uses: actions/upload-artifact@v4
         with:
           name: party-player-release-checksums
-          path: dist/ALL-SHA256SUMS
+          path: release-assets/SHA256SUMS
           if-no-files-found: error
