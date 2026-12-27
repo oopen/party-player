@@ -31,25 +31,43 @@ and presence across desktop, kiosk, TV and guest clients.
 >   title changes. Up next renders `Round N` separators and BPM/style analysis badges plus live
 >   cache/analysis status badges; Now Playing and its expanded modal show BPM/style/confidence,
 >   cache state and the active transition plan/style/reasons (via `party://insights`).
-> - **Local analysis + ReccoBeats:** the `party-analysis` crate runs **Beat This! ONNX** (beats,
->   downbeats, tempo, confidence) and **PANNs MobileNetV2 AudioSet ONNX** (style probabilities/tags)
->   locally through pure-Rust `rten`, with a DSP fallback and validated `.analysis.v1` sidecars
->   cached next to audio files. Audio is decoded once and streamed in bounded chunks: WebM/Ogg
->   Opus goes through `party-audio`'s pure-Rust Opus decoder and is resampled to the model rates,
->   while MP3/AAC/M4A uses Symphonia. Models are warmed in the background at startup; prefetched
->   files are analyzed locally as soon as they land in cache (before playback and ahead of
->   ReccoBeats metadata). **ReccoBeats** keyless catalogue enrichment is enabled by default,
->   cached and failure-tolerant, and can be disabled in Settings. Model downloads are
+> - **Local analysis v2 + ReccoBeats:** the `party-analysis` crate uses bounded-memory windowed
+>   analysis (pure-Rust Opus for WebM/Ogg, decoding only intro/outro/style windows instead of the
+>   whole long track; Symphonia streaming for MP3/AAC/M4A): Beat This! ONNX on 20 s intro/outro
+>   windows for beats, downbeats, tempo and confidence; PANNs MobileNetV2 AudioSet ONNX on
+>   distributed 5 s style windows for tags, categories and a vocal-presence score; pure-Rust DSP
+>   for energy summary, actual intro/outro energies, RMS/peak dBFS and fallback BPM; chroma +
+>   Krumhansl key detection with Camelot codes. BPM is octave-normalized for display (e.g. a
+>   half-time 75 BPM detection is shown as 150 BPM with 75 kept as alternate) and transition
+>   matching tries all half/double candidates. Fragmented MP4/M4A headers that under-report
+>   duration (SoundCloud) are corrected from packet timestamps and the decoded span.
+>   Analysis-grade resampling is a fast linear interpolator. A fast DSP partial is published
+>   immediately while rhythm/style enrich it.
+>   Sidecars (schema v2) are cached next to audio and mirrored in app data so cache eviction does
+>   not lose analyses. Long analyses are no longer killed/discarded by a 120 s timeout; progress
+>   stages are exposed to the UI and results are saved when they finish. **ReccoBeats** keyless
+>   catalogue enrichment remains optional/cached/failure-tolerant. Model downloads are
 >   SHA-256-verified; no audio is uploaded. Analysis runs off the UI thread with poison/panic
->   recovery per track so a bad file never freezes the app or blocks playback.
-> - **Auto-DJ real transitions:** `Off / Smooth / Smart` (Smart by default). Smart cuts long
->   intros/outros up to `min(60 s, 40 % of track duration)` on trusted downbeats and applies
->   bass-swap/filter-sweep/downbeat-cut or bar-aligned crossfades on a dual-deck audio engine;
->   Smooth allows fades/crossfades only; Off keeps plain single-track fades. When both tracks are
->   analyzed and cached, the transition attaches to the playing track early, honors the planned
->   timings/cues, promotes the incoming deck to normal playback at the handoff and can chain every
->   following track without restarting audio. Missing analysis/next track falls back cleanly to
->   plain fades; cuts count as normal playback completion; no time-stretch.
+>   recovery and shares a heavy-CPU permit with waveform decoding.
+> - **Auto-DJ real transitions:** `Off / Smooth / Smart` (Smart by default). Smart supports fade
+>   out/in, beat-aligned fade, bar-aligned crossfade, bass-swap crossfade, filter fade (outgoing
+>   low-pass + incoming high-pass), downbeat cut, long blend (8/16 bars when BPM drift is tiny)
+>   and echo out on a dual-deck audio engine. The Director selects the best downbeat/phrase
+>   boundary, handles half/double-time BPM, enforces BPM drift, harmonic Camelot compatibility and
+>   vocal-overlap gates, and returns per-style availability/reasons. The upcoming transition is
+>   displayed with the next track in Now Playing/Up Next and can be overridden manually (Auto or
+>   any feasible style) before the handoff. Per-track RMS/peak gain matching is applied at
+>   playback; Smooth allows fades/crossfades only; Off keeps plain single-track fades. Missing
+>   analysis/next track falls back cleanly to plain fades; no time-stretch.
+> - **Party controls & guest experience:** likes from host and guests (persisted in app-data,
+>   shown across Now Playing/queue/history/screen), persistent history with outcomes (`completed`,
+>   `skipped_by_vote` with vote tally, `skipped_by_host`, `failed`) and like counts, guest Now
+>   Playing lyrics synced to playback, immediate skip-vote opening (no grace period), visible
+>   Auto-DJ On/Off toggle, seek allowed until the overlap starts, and Auto-DJ mix markers on the
+>   waveform. Analysis runs in bounded lanes (2 desktop / 1 Android) prioritized to current track,
+>   active round and new additions for continuous re-ranking; cached sidecars preload instantly
+>   and a watchdog/retry prevents stuck jobs; waveform decoding is isolated from analysis CPU
+>   permits with a bounded timeout and linear fallback.
 > - **Anticipatory prefetch & progressive playback:** the prefetch worker runs independently from
 >   playback state, prioritizing current startup then downloading pending tracks round by round in
 >   queue order while the current track plays. Playback can start from a growing download file
@@ -71,6 +89,24 @@ and presence across desktop, kiosk, TV and guest clients.
 >   `party://waveform` updates to Master/kiosk and duration/peaks to guest/TV playback.
 >   `vendor/opus-decoder` carries a one-line local patch for an upstream 0.1.1 debug-build shift
 >   overflow in the CELT collapse mask that broke waveform analysis on long live Opus streams.
+> - **Lyrics:** the Master's expanded Now Playing includes a LRCLIB-powered lyrics panel
+>   (keyless, locally cached, attributed to LRCLIB) with synchronized LRC highlighting,
+>   auto-scroll and click-to-seek when available, plain-lyrics fallback, and clear
+>   instrumental/not-found/offline states; press `L` or use the dock captions button. The
+>   read-only party/TV screen also displays LRCLIB lyrics with synced highlighting.
+> - **History & provider fallback:** playback history persists across sessions (app data,
+>   searchable in the History tab, cached/offline badge, offline replay when audio is cached).
+>   YouTube 403/network failures trip a provider circuit breaker: search automatically falls
+>   back to SoundCloud with a clear banner/notice, YouTube is re-probed periodically with
+>   backoff and re-enabled automatically when it recovers. Optional `INNERTUBE_COOKIE(S)` and
+>   `INNERTUBE_PO_TOKEN`/`POT` environment variables supply credentials/PO tokens for YouTube
+>   media requests, alongside expanded fallback clients.
+> - **Android background playback & mobile UI:** a foreground media-playback service with
+>   persistent MediaStyle notification/MediaSession, audio focus, partial wake lock and
+>   notification permission keeps playback stable when switching apps. The mobile Master UI
+>   blocks pinch zoom, dismisses the keyboard after search suggestions, removes oversized
+>   persistent banners, uses a compact header/player/bottom nav and a full-screen Now Playing
+>   sheet, and compacts Share/Room/Settings cards.
 > - **Guest client (WebSocket-first):** simplified 3-tab app (**Search / Queue / Room**) with a
 >   fixed now-playing + Skip bar (thumbnail artwork in the dock and player sheet), full-page
 >   scrollable search with sticky input, suggestions, provider filters, thumbnails and infinite
@@ -196,10 +232,26 @@ cargo test -p party-media --test streaming_live -- --ignored --nocapture
 pnpm --dir apps/master check
 pnpm --dir apps/master build
 
-# Master app (Linux arm64): fast debug binary / release bundles via rootless Podman
+# Primary native host dev (incremental Cargo + Vite HMR; bootstraps cached ALSA metadata)
+scripts/dev-native.sh
+
+# Android APK (arm64) locally, output in dist/android/ + SHA256SUMS
+scripts/android-env.sh
+scripts/build-android-apk.sh --debug
+scripts/build-android-apk.sh --release --debug-sign   # optimized local test build (debug key)
+
+# Master app (Linux arm64): cached debug/release builds via rootless Podman
 scripts/dev-linux-arm64.sh
 scripts/build-linux-arm64.sh
 ```
+
+## License and source
+
+Party Player is free software licensed under the **GNU Affero General Public License v3.0 or
+later** (`AGPL-3.0-or-later`). See [`LICENSE`](LICENSE) and
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). Source code and releases:
+<https://github.com/oOpen/party-player>. The Master app's Settings → App information panel
+links to the source repository and shows the license notice.
 
 M0 verified versions (2026-12-26): Rust 1.100+, Node 22+, pnpm 12.30.1. Provider pins:
 `innertube-rs = 0.15.0`, `rsoundcloud = 0.2.6`, `opentunnel = 0.7.0`. The full stack snapshot is

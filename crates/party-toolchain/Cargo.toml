@@ -2,6 +2,7 @@
 name = "party-toolchain"
 description = "Verified, versioned and rollback-safe manager for the media toolchain (yt-dlp, Deno, FFmpeg)"
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use party_node::{PartyService, PartySnapshot};
 use tokio::sync::{broadcast, watch};
 
+use crate::lyrics::GuestLyricsProvider;
 use crate::session::{InviteToken, SessionStore};
 use crate::{
     GuestInviteView, GuestPlaybackView, GuestPresence,
@@ -229,6 +230,7 @@ pub(crate) struct AppState {
     pub(crate) shutdown: watch::Sender<bool>,
     pub(crate) search: Option<Arc<dyn GuestSearchProvider>>,
     pub(crate) thumbnails: Option<Arc<dyn GuestThumbnailProvider>>,
+    pub(crate) lyrics: Option<Arc<dyn GuestLyricsProvider>>,
     pub(crate) search_gate: SearchGate,
 }
 

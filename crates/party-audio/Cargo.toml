@@ -2,6 +2,7 @@
 name = "party-audio"
 description = "Playback engine primitives: fades, Opus/WebM decoding, Auto-DJ automation and optional rodio output"
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true

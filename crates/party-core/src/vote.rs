@@ -1,8 +1,8 @@
 //! Current-track-only skip motions and strict-majority voting.
 //!
 //! Rules:
-//! - a motion is scoped to one concrete playback (`PlaybackId`) and can only be opened after
-//!   the grace window;
+//! - a motion is scoped to one concrete playback (`PlaybackId`) and can be opened immediately
+//!   (the skip-vote grace period is disabled by default);
 //! - eligible voters are the active participants snapshotted when the motion opens;
 //! - each eligible voter may cast exactly one final vote (`Yes` or `No`);
 //! - the motion passes as soon as `yes > eligible / 2`;
@@ -19,19 +19,21 @@ use crate::ids::{ParticipantId, PlaybackId};
 
 /// Grace window configuration: `min(fixed_secs, fraction * track_duration)` when the track
 /// duration is known, otherwise `fixed_secs`.
+///
+/// The default grace window is zero, so skip motions can open immediately after playback starts.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GraceWindow {
-    /// Fixed grace in seconds (default 30 s).
+    /// Fixed grace in seconds (default 0 s).
     pub fixed_secs: f64,
-    /// Fraction of the track duration (default 0.20, i.e. 20 %).
+    /// Fraction of the track duration (default 0.0, i.e. 0 %).
     pub fraction: f64,
 }
 
 impl Default for GraceWindow {
     fn default() -> Self {
         Self {
-            fixed_secs: 30.0,
-            fraction: 0.20,
+            fixed_secs: 0.0,
+            fraction: 0.0,
         }
     }
 }
@@ -116,7 +118,7 @@ pub enum VoteError {
     #[error("invalid track duration")]
     InvalidDuration,
 
-    /// The motion cannot open yet because the grace period is not over.
+    /// Kept for backward compatibility; the grace period is disabled and this is never returned.
     #[error("skip motion cannot open during the grace period ({remaining_secs:.1}s remaining)")]
     GracePeriodActive {
         /// Seconds still required before a motion may open.
@@ -147,18 +149,19 @@ pub struct SkipMotion {
 }
 
 impl SkipMotion {
-    /// Opens a skip motion for the given playback if the grace window has elapsed.
+    /// Opens a skip motion for the given playback immediately.
     ///
     /// `eligible_voters` is the snapshot of active participants at opening time. It must not
-    /// be empty. The returned motion is `Open`.
+    /// be empty. The returned motion is `Open`. The grace period is disabled: `elapsed_secs`
+    /// is still validated, but no grace wait is enforced and `required_grace_secs` is always
+    /// `0.0`. The `grace` parameter is retained for API compatibility and ignored.
     pub fn open(
         playback_id: PlaybackId,
         elapsed_secs: f64,
         track_duration_secs: Option<f64>,
         eligible_voters: BTreeSet<ParticipantId>,
-        grace: GraceWindow,
+        _grace: GraceWindow,
     ) -> Result<Self, VoteError> {
-        let grace = GraceWindow::new(grace.fixed_secs, grace.fraction)?;
         if !elapsed_secs.is_finite() || elapsed_secs < 0.0 {
             return Err(VoteError::InvalidElapsed);
         }
@@ -171,16 +174,9 @@ impl SkipMotion {
             return Err(VoteError::NoEligibleVoters);
         }
 
-        let required_grace_secs = grace.for_track(track_duration_secs);
-        if elapsed_secs < required_grace_secs {
-            return Err(VoteError::GracePeriodActive {
-                remaining_secs: required_grace_secs - elapsed_secs,
-            });
-        }
-
         Ok(Self {
             playback_id,
-            required_grace_secs,
+            required_grace_secs: 0.0,
             eligible_voters,
             votes: BTreeMap::new(),
             outcome: VoteOutcome::Open,
@@ -311,7 +307,7 @@ mod tests {
     fn open_motion(active: &[&str]) -> SkipMotion {
         SkipMotion::open(
             PlaybackId::new("pb-1"),
-            120.0,
+            0.0,
             Some(180.0),
             voters(active),
             GraceWindow::default(),
@@ -320,8 +316,20 @@ mod tests {
     }
 
     #[test]
-    fn grace_window_uses_min_of_fixed_and_fraction() {
+    fn default_grace_window_is_zero() {
         let grace = GraceWindow::default();
+        assert_eq!(grace.fixed_secs, 0.0);
+        assert_eq!(grace.fraction, 0.0);
+        assert!((grace.for_track(None) - 0.0).abs() < f64::EPSILON);
+        assert!((grace.for_track(Some(60.0)) - 0.0).abs() < f64::EPSILON);
+        assert!((grace.for_track(Some(180.0)) - 0.0).abs() < f64::EPSILON);
+        assert!((grace.for_track(Some(600.0)) - 0.0).abs() < f64::EPSILON);
+        assert!((grace.for_track(Some(0.0)) - 0.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn grace_window_uses_min_of_fixed_and_fraction() {
+        let grace = GraceWindow::new(30.0, 0.20).expect("valid grace window");
         assert!((grace.for_track(None) - 30.0).abs() < f64::EPSILON);
         assert!((grace.for_track(Some(60.0)) - 12.0).abs() < f64::EPSILON);
         assert!((grace.for_track(Some(180.0)) - 30.0).abs() < f64::EPSILON);
@@ -330,21 +338,27 @@ mod tests {
     }
 
     #[test]
-    fn motion_cannot_open_during_grace_period() {
-        let err = SkipMotion::open(
+    fn motion_opens_immediately_at_elapsed_zero() {
+        let motion = SkipMotion::open(
             PlaybackId::new("pb-1"),
-            5.0,
+            0.0,
             Some(180.0),
             voters(&["alice", "bob"]),
             GraceWindow::default(),
         )
-        .unwrap_err();
-        match err {
-            VoteError::GracePeriodActive { remaining_secs } => {
-                assert!((remaining_secs - 25.0).abs() < 1e-9);
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        .expect("motion opens without grace wait");
+        assert_eq!(motion.outcome(), VoteOutcome::Open);
+        assert_eq!(motion.required_grace_secs(), 0.0);
+
+        let motion = SkipMotion::open(
+            PlaybackId::new("pb-1"),
+            0.0,
+            Some(180.0),
+            voters(&["alice", "bob"]),
+            GraceWindow::new(30.0, 0.2).expect("valid grace window"),
+        )
+        .expect("grace period is ignored for opening");
+        assert_eq!(motion.required_grace_secs(), 0.0);
     }
 
     #[test]

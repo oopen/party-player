@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">"Party Player"</string>
+    <string name="main_activity_title">"Party Player"</string>
+    <string name="media_notification_channel_name">"Playback"</string>
+    <string name="media_notification_channel_description">"Party Player playback controls"</string>
+    <string name="media_notification_unknown_title">"Party Player"</string>
+    <string name="media_notification_unknown_artist">"Nothing playing"</string>
+    <string name="media_action_play">"Play"</string>
+    <string name="media_action_pause">"Pause"</string>
+    <string name="media_action_next">"Next"</string>
+    <string name="media_action_stop">"Stop"</string>
+</resources>

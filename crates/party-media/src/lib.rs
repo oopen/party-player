@@ -21,6 +21,7 @@
 pub mod download;
 pub mod innertube;
 pub mod invidious;
+pub mod lyrics;
 pub mod provider;
 pub mod soundcloud;
 pub mod soundcloud_anon;
@@ -40,9 +41,13 @@ pub use invidious::{
     DEFAULT_TIMEOUT_SECS, HttpGet, HttpResponse, InvidiousConfig, InvidiousHealth,
     InvidiousProvider, UreqHttpGet,
 };
+pub use lyrics::{
+    LYRICS_SOURCE, LyricsClient, LyricsLine, LyricsResult, LyricsStatus,
+    fetch_youtube_track_metadata, parse_lrc,
+};
 pub use provider::{
     MAX_QUERY_CHARS, MAX_SEARCH_LIMIT, MIN_SEARCH_LIMIT, MediaError, MediaProvider, SearchPage,
-    SearchRequest, SearchResult, ValidatedSearch,
+    SearchRequest, SearchResult, TrackMetadata, ValidatedSearch,
 };
 pub use soundcloud::{
     PkcePair, SoundCloudAuth, SoundCloudConfig, SoundCloudHttp, SoundCloudHttpRequest,

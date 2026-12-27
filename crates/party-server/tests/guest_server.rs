@@ -11,9 +11,10 @@ use futures_util::{SinkExt, StreamExt};
 use party_core::VoteOutcome;
 use party_node::{PartyService, PartySnapshot};
 use party_server::{
-    GuestInviteView, GuestPlaybackView, GuestPresence, GuestSearchItem, GuestSearchPage,
-    GuestSearchProvider, GuestServer, GuestServerConfig, GuestServerHandle, GuestServerInfo,
-    GuestThumbnail, GuestThumbnailProvider, SharedParty, qr_svg,
+    GuestInviteView, GuestLyrics, GuestLyricsLine, GuestLyricsProvider, GuestPlaybackView,
+    GuestPresence, GuestSearchItem, GuestSearchPage, GuestSearchProvider, GuestServer,
+    GuestServerConfig, GuestServerHandle, GuestServerInfo, GuestThumbnail, GuestThumbnailProvider,
+    SharedParty, qr_svg,
 };
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -41,7 +42,7 @@ impl TestServer {
         bind_addr: IpAddr,
         search: Option<Arc<dyn GuestSearchProvider>>,
     ) -> Self {
-        Self::start_with_services(enable_mdns, advertised_host, bind_addr, search, None)
+        Self::start_with_services(enable_mdns, advertised_host, bind_addr, search, None, None)
     }
 
     fn start_with_services(
@@ -50,6 +51,7 @@ impl TestServer {
         bind_addr: IpAddr,
         search: Option<Arc<dyn GuestSearchProvider>>,
         thumbnails: Option<Arc<dyn GuestThumbnailProvider>>,
+        lyrics: Option<Arc<dyn GuestLyricsProvider>>,
     ) -> Self {
         // These guest-server tests exercise the host-approval lobby flow explicitly; the service
         // default is an open lobby.
@@ -63,9 +65,14 @@ impl TestServer {
             enable_mdns,
             advertised_host: advertised_host.map(str::to_owned),
         };
-        let handle =
-            GuestServer::start_with_services(Arc::clone(&party), config, search, thumbnails)
-                .expect("start guest server");
+        let handle = GuestServer::start_with_services(
+            Arc::clone(&party),
+            config,
+            search,
+            thumbnails,
+            lyrics,
+        )
+        .expect("start guest server");
         let token = handle
             .info()
             .invite_url
@@ -109,6 +116,18 @@ impl TestServer {
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             search,
             thumbnails,
+            None,
+        )
+    }
+
+    fn start_lyrics(lyrics: Arc<dyn GuestLyricsProvider>) -> Self {
+        Self::start_with_services(
+            false,
+            Some("127.0.0.1"),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            None,
+            None,
+            Some(lyrics),
         )
     }
 
@@ -193,6 +212,26 @@ impl TestServer {
     fn post_search(&self, cookie: Option<&str>, body: &Value) -> ureq::http::Response<ureq::Body> {
         self.post_search_raw(cookie, &body.to_string())
     }
+
+    fn lyrics_current(&self, cookie: Option<&str>) -> ureq::http::Response<ureq::Body> {
+        let mut request = self.agent.get(&self.url("/api/lyrics/current"));
+        if let Some(cookie) = cookie {
+            request = request.header("Cookie", cookie);
+        }
+        request.call().expect("GET /api/lyrics/current")
+    }
+}
+
+/// Starts a track on `party` through the normal join -> approve -> propose -> play flow.
+fn start_playing_track(party: &SharedParty, provider: &str, source_id: &str, title: &str) {
+    let mut party = party.lock().expect("party");
+    let join = party.request_join("Alice").expect("join");
+    party.approve_join(&join.participant).expect("approve");
+    party
+        .submit_external_proposal(&join.participant, title, provider, source_id)
+        .expect("proposal");
+    party.start_next_round().expect("round");
+    party.next_turn().expect("turn").expect("turn exists");
 }
 
 type FakeSearchBehavior = dyn Fn(&str, usize) -> Result<Vec<GuestSearchItem>, String> + Send + Sync;
@@ -539,6 +578,31 @@ fn guest_page_is_embedded_self_contained_and_hardened() {
         assert!(body.contains("id=\"player-bar\""));
         assert!(body.contains("id=\"player-sheet\""));
         assert!(body.contains("id=\"bottom-dock\""));
+        assert!(body.contains("id=\"bar-likes\""));
+        assert!(body.contains("id=\"bar-like-count\""));
+        assert!(body.contains("id=\"sheet-like\""));
+        assert!(body.contains("id=\"sheet-like-count\""));
+        assert!(body.contains("aria-pressed"));
+        assert!(body.contains("toggle_like"));
+        assert!(body.contains("like_count"));
+        assert!(body.contains("liked_by"));
+        assert!(body.contains("Like this track"));
+        assert!(body.contains("Unlike this track"));
+        assert!(body.contains("id=\"sheet-lyrics\""));
+        assert!(body.contains("id=\"sheet-lyrics-source\""));
+        assert!(body.contains("id=\"sheet-lyrics-body\""));
+        assert!(body.contains("id=\"sheet-lyrics-message\""));
+        assert!(body.contains("id=\"sheet-lyrics-lines\""));
+        assert!(body.contains("/api/lyrics/current"));
+        assert!(body.contains("lyricsCache"));
+        assert!(body.contains("lyricsKey"));
+        assert!(body.contains("updateLyricsSync"));
+        assert!(body.contains("No lyrics found for this track."));
+        assert!(body.contains("This track is instrumental — no lyrics to display."));
+        assert!(body.contains("Lyrics are unavailable right now — retrying automatically."));
+        assert!(body.contains("via "));
+        assert!(body.contains("aria-live=\"polite\""));
+        assert!(!body.contains("grace period"));
         assert!(body.contains("Search"));
         assert!(body.contains("Room"));
         assert!(body.contains("Who's here"));
@@ -576,6 +640,23 @@ fn guest_page_is_embedded_self_contained_and_hardened() {
         assert!(
             !body.contains("innerHTML"),
             "upstream data must be rendered with textContent only"
+        );
+        assert!(
+            body.contains("class=\"brand-mark\" aria-hidden=\"true\""),
+            "guest header must keep the accessible brand-mark wrapper"
+        );
+        assert!(body.contains("id=\"ppLogoBg\""));
+        assert!(body.contains("id=\"ppLogoGlow\""));
+        assert!(body.contains("id=\"ppLogoVinyl\""));
+        assert!(body.contains("id=\"ppLogoLabel\""));
+        assert_eq!(
+            body.matches("id=\"ppLogoBg\"").count(),
+            1,
+            "inline logo gradient IDs must be unique"
+        );
+        assert!(
+            !body.contains("M12 2.5a9.5 9.5 0 0 1 9.5 9.5"),
+            "old simple circle-arc brand mark must be replaced"
         );
         assert!(!body.contains("http://"), "no external assets or links");
         assert!(!body.contains("https://"), "no external assets or links");
@@ -1792,11 +1873,64 @@ fn screen_page_is_public_read_only_and_uses_session_and_playback_apis() {
     assert!(body.contains("/api/presence"));
     assert!(body.contains("/api/invite"));
     assert!(body.contains("/api/thumbnail/"));
+    assert!(body.contains("/api/lyrics/current"));
     assert!(body.contains("location.hash"));
     assert!(body.contains("new WebSocket"));
     assert!(body.contains("/ws"));
     assert!(body.contains("id=\"route-lan\"") || body.contains("route-lan"));
     assert!(body.contains("id=\"route-tunnel\"") || body.contains("route-tunnel"));
+    assert!(
+        !body.contains("selectedRoute: 'lan'"),
+        "screen must not hardcode LAN as the default invite route"
+    );
+    assert!(
+        body.contains("routePreference: 'auto'"),
+        "route preference starts in automatic tunnel-first mode"
+    );
+    assert!(
+        body.contains("function tunnelAvailable(invite)")
+            && body.contains(
+                "return Boolean(invite && invite.public_invite_url && invite.public_qr_svg);"
+            ),
+        "tunnel availability requires both the public URL and its QR SVG"
+    );
+    assert!(
+        body.contains("function activeRoute()")
+            && body.contains("if (!tunnelAvailable(state.invite)) return 'lan';")
+            && body.contains("if (state.routePreference === 'lan') return 'lan';")
+            && body.contains("return 'tunnel';"),
+        "activeRoute must default to tunnel whenever available and fall back to LAN"
+    );
+    assert!(
+        body.contains("var selected = activeRoute();"),
+        "renderInvite must render the effective selected route"
+    );
+    assert!(
+        body.contains(
+            "if (activeRoute() === 'tunnel' && invite.public_invite_url) return invite.public_invite_url;"
+        ),
+        "copy/share must use the selected tunnel URL when tunnel is active"
+    );
+    assert!(
+        body.contains("state.routePreference = 'lan';")
+            && body.contains("state.routePreference = 'tunnel';"),
+        "route toggle clicks must record explicit user choices"
+    );
+    let lan_btn_start = body.find("id=\"route-lan\"").expect("route-lan button");
+    let lan_btn_end = body[lan_btn_start..].find('>').expect("route-lan tag end") + lan_btn_start;
+    let lan_btn_tag = &body[lan_btn_start..=lan_btn_end];
+    assert!(
+        !lan_btn_tag.contains("is-active") && lan_btn_tag.contains("aria-pressed=\"false\""),
+        "LAN button must not be hardcoded as active before invite state arrives: {lan_btn_tag}"
+    );
+    assert!(
+        body.contains("el.routeTunnel.disabled = !hasTunnel;"),
+        "Tunnel button is enabled only when both tunnel URL and QR are available"
+    );
+    assert!(
+        body.contains("el.routeLan.disabled = false;"),
+        "LAN remains available as fallback"
+    );
     assert!(body.contains("copyInviteUrl"));
     assert!(body.contains("shareInviteUrl"));
     assert!(body.contains("navigator.clipboard"));
@@ -1809,6 +1943,166 @@ fn screen_page_is_public_read_only_and_uses_session_and_playback_apis() {
     assert!(body.contains("Up next"));
     assert!(body.contains("Scan to join"));
     assert!(body.contains("Join the party"));
+    // Party screen layout: compact Now playing strip on top of the left column, lyrics take all
+    // remaining left-column height, and Up next fills the right column.
+    let main_rule_start = body
+        .find("main {\n    display: grid;")
+        .expect("main grid rule");
+    let main_rule_end = body[main_rule_start..]
+        .find('}')
+        .expect("main grid rule end")
+        + main_rule_start;
+    let main_css = &body[main_rule_start..=main_rule_end];
+    assert!(main_css.contains("grid-template-areas"));
+    assert!(main_css.contains("\"hero queue\""));
+    assert!(main_css.contains("\"lyrics queue\""));
+    assert!(main_css.contains("\"invite queue\""));
+    assert!(
+        main_css.contains("grid-template-rows: auto minmax(0, 1fr) auto;"),
+        "lyrics row must take all remaining height after compact hero and invite rows: {main_css}"
+    );
+    assert!(
+        !main_css.contains("grid-template-rows: minmax(0, 1fr) auto auto;"),
+        "hero must not own the flexible grid row ahead of lyrics"
+    );
+    let hero_rule_start = body.find("\n  .hero {\n").expect("hero rule");
+    let hero_rule_end = body[hero_rule_start..].find('}').expect("hero rule end") + hero_rule_start;
+    let hero_css = &body[hero_rule_start..=hero_rule_end];
+    assert!(
+        hero_css.contains("gap: clamp(6px, 0.7vh, 12px);")
+            && hero_css.contains("padding: clamp(10px, 1.1vh, 16px) clamp(14px, 1.6vw, 24px);"),
+        "hero must stay a compact auto-height strip: {hero_css}"
+    );
+    let art_rule_start = body.find("\n  .art {\n").expect("art rule");
+    let art_rule_end = body[art_rule_start..].find('}').expect("art rule end") + art_rule_start;
+    let art_css = &body[art_rule_start..=art_rule_end];
+    assert!(
+        art_css.contains("width: clamp(92px, min(12vw, 15vh), 190px);"),
+        "hero artwork must be compact to leave vertical room for lyrics: {art_css}"
+    );
+    let title_rule_start = body.find("\n  .title {\n").expect("title rule");
+    let title_rule_end =
+        body[title_rule_start..].find('}').expect("title rule end") + title_rule_start;
+    let title_css = &body[title_rule_start..=title_rule_end];
+    assert!(
+        title_css.contains("font-size: clamp(22px, min(3vw, 4.2vh), 54px);")
+            && title_css.contains("-webkit-line-clamp: 2;"),
+        "hero title must be compact: {title_css}"
+    );
+    assert!(
+        body.contains(".wave { width: 100%; height: clamp(30px, 4vw, 58px); display: block; }"),
+        "waveform height must be compact"
+    );
+    let lyrics_panel_start = body
+        .find("\n  .lyrics-panel {\n")
+        .expect("lyrics panel rule");
+    let lyrics_panel_end = body[lyrics_panel_start..]
+        .find('}')
+        .expect("lyrics panel rule end")
+        + lyrics_panel_start;
+    let lyrics_panel_css = &body[lyrics_panel_start..=lyrics_panel_end];
+    assert!(
+        lyrics_panel_css.contains("height: 100%;") && lyrics_panel_css.contains("min-height: 0;"),
+        "lyrics panel must stretch across the flexible grid row: {lyrics_panel_css}"
+    );
+    assert!(
+        !lyrics_panel_css.contains("height: clamp(132px, 20vh, 204px);"),
+        "lyrics panel must not use a short fixed desktop height cap"
+    );
+    assert!(
+        !body.contains(".lyrics-panel.is-idle {\n    height: auto;"),
+        "idle lyrics panel must stay expanded to fill the available height"
+    );
+    let lyrics_body_start = body.find("\n  .lyrics-body {\n").expect("lyrics body rule");
+    let lyrics_body_end = body[lyrics_body_start..]
+        .find('}')
+        .expect("lyrics body rule end")
+        + lyrics_body_start;
+    let lyrics_body_css = &body[lyrics_body_start..=lyrics_body_end];
+    assert!(
+        lyrics_body_css.contains("flex: 1;")
+            && lyrics_body_css.contains("min-height: 0;")
+            && lyrics_body_css.contains("overflow-y: auto;"),
+        "lyrics body must fill and scroll inside the panel: {lyrics_body_css}"
+    );
+    assert!(body.contains("class=\"invite-controls\""));
+    assert!(body.contains(".invite-feedback:empty"));
+    assert!(body.contains("id=\"lyrics-panel\""));
+    assert!(body.contains("id=\"lyrics-lines\""));
+    assert!(body.contains("id=\"lyrics-source\""));
+    assert!(body.contains("id=\"like-badge\""));
+    assert!(body.contains("like_count"));
+    assert!(
+        body.contains("class=\"brand-mark\" aria-hidden=\"true\""),
+        "screen header must keep the accessible brand-mark wrapper"
+    );
+    assert!(body.contains("id=\"ppLogoBg\""));
+    assert!(body.contains("id=\"ppLogoGlow\""));
+    assert!(body.contains("id=\"ppLogoVinyl\""));
+    assert!(body.contains("id=\"ppLogoLabel\""));
+    assert_eq!(
+        body.matches("id=\"ppLogoBg\"").count(),
+        1,
+        "inline logo gradient IDs must be unique"
+    );
+    assert!(
+        !body.contains("M12 2.5a9.5 9.5 0 0 1 9.5 9.5"),
+        "old simple circle-arc brand mark must be replaced"
+    );
+    assert!(body.contains("via '"));
+    assert!(body.contains("LRCLIB"));
+    assert!(body.contains("lyricsCache"));
+    assert!(body.contains("lyricsKey"));
+    assert!(body.contains("updateLyricsSync"));
+    assert!(body.contains("renderLyrics"));
+    assert!(body.contains("textContent"));
+    let now_index = body.find("id=\"now-card\"").expect("now card");
+    let lyrics_index = body.find("id=\"lyrics-panel\"").expect("lyrics panel");
+    let invite_index = body
+        .find("class=\"panel invite-panel\"")
+        .expect("invite panel");
+    let queue_index = body
+        .find("class=\"panel queue-panel\"")
+        .expect("queue panel");
+    assert!(
+        now_index < lyrics_index && lyrics_index < invite_index && invite_index < queue_index,
+        "DOM order must stack Now playing -> Lyrics -> Scan to join -> Up next on narrow screens"
+    );
+    let side_block = &body[body.find("<aside class=\"side\">").expect("side column")..];
+    let side_end = side_block.find("</aside>").expect("side end");
+    let side_html = &side_block[..side_end];
+    assert!(
+        side_html.contains("queue-panel"),
+        "side column holds Up next"
+    );
+    assert!(
+        !side_html.contains("invite-panel"),
+        "invite panel moved out of the right column"
+    );
+    let mobile_block = &body[body
+        .find("@media (max-width: 920px)")
+        .expect("narrow media")..];
+    let mobile_css = &mobile_block[..mobile_block.find("\n  }\n").expect("narrow media end")];
+    assert!(mobile_css.contains("\"hero\""));
+    assert!(mobile_css.contains("\"lyrics\""));
+    assert!(mobile_css.contains("\"invite\""));
+    assert!(mobile_css.contains("\"queue\""));
+    assert!(
+        !mobile_css.contains("min-height: min(72vh, 680px)"),
+        "mobile hero must not reserve most of the viewport height"
+    );
+    assert!(
+        mobile_css.contains(".hero { min-height: 0; }"),
+        "mobile hero stays auto-height and compact"
+    );
+    assert!(
+        mobile_css.contains(".lyrics-panel { height: clamp(240px, 55vh, 600px); }"),
+        "mobile lyrics panel must keep a generous share of the viewport"
+    );
+    assert!(
+        !mobile_css.contains(".lyrics-panel.is-idle { height: auto; }"),
+        "mobile idle lyrics panel must not collapse"
+    );
     assert!(body.contains("peaks"));
     assert!(body.contains("drawWaveform"));
     assert!(
@@ -2365,6 +2659,300 @@ fn thumbnail_endpoint_returns_404_when_no_provider_is_configured() {
     assert_eq!(json_body(&mut response)["error"], "thumbnail not found");
 }
 
+type FakeLyricsBehavior =
+    dyn Fn(&str, &str, &str, Option<f64>) -> Result<Option<GuestLyrics>, String> + Send + Sync;
+type LyricsCall = (String, String, String, Option<f64>);
+
+struct FakeLyricsProvider {
+    calls: Mutex<Vec<LyricsCall>>,
+    behavior: Box<FakeLyricsBehavior>,
+}
+
+impl FakeLyricsProvider {
+    fn new(
+        behavior: impl Fn(&str, &str, &str, Option<f64>) -> Result<Option<GuestLyrics>, String>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+            behavior: Box::new(behavior),
+        })
+    }
+
+    fn calls(&self) -> Vec<(String, String, String, Option<f64>)> {
+        self.calls.lock().expect("lyrics calls").clone()
+    }
+}
+
+impl GuestLyricsProvider for FakeLyricsProvider {
+    fn lyrics(
+        &self,
+        provider: &str,
+        source_id: &str,
+        title: &str,
+        duration_secs: Option<f64>,
+    ) -> Result<Option<GuestLyrics>, String> {
+        self.calls.lock().expect("lyrics calls").push((
+            provider.to_owned(),
+            source_id.to_owned(),
+            title.to_owned(),
+            duration_secs,
+        ));
+        (self.behavior)(provider, source_id, title, duration_secs)
+    }
+}
+
+fn sample_lyrics() -> GuestLyrics {
+    GuestLyrics {
+        status: "synced".to_owned(),
+        source: "LRCLIB".to_owned(),
+        track_name: Some("One More Time".to_owned()),
+        artist_name: Some("Daft Punk".to_owned()),
+        lines: vec![
+            GuestLyricsLine {
+                time_secs: Some(1.0),
+                text: "One more time".to_owned(),
+            },
+            GuestLyricsLine {
+                time_secs: Some(3.5),
+                text: "We're gonna celebrate".to_owned(),
+            },
+        ],
+    }
+}
+
+fn queue_playing_track(party: &SharedParty, provider: &str, source_id: &str, title: &str) {
+    let mut party = party.lock().expect("party");
+    let participant = party
+        .snapshot()
+        .members
+        .first()
+        .expect("approved member")
+        .participant
+        .clone();
+    party
+        .submit_external_proposal(&participant, title, provider, source_id)
+        .expect("proposal");
+    party.next_turn().expect("turn").expect("turn exists");
+}
+
+#[test]
+fn lyrics_current_requires_valid_session_cookie() {
+    let provider = FakeLyricsProvider::new(|_, _, _, _| Ok(Some(sample_lyrics())));
+    let server = TestServer::start_lyrics(provider.clone());
+
+    let mut anonymous = server.lyrics_current(None);
+    assert_eq!(anonymous.status(), 401);
+    assert_eq!(
+        anonymous
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
+    let body = json_body(&mut anonymous);
+    assert_eq!(body["ok"], false);
+    assert!(body["error"].is_string());
+    assert!(body.get("status").is_none());
+    assert!(body.get("lines").is_none());
+
+    let mut bogus = server.lyrics_current(Some("pp_session=ffffffffffffffffffffffffffffffff"));
+    assert_eq!(bogus.status(), 401);
+    assert_eq!(json_body(&mut bogus)["ok"], false);
+    assert!(provider.calls().is_empty());
+}
+
+#[test]
+fn lyrics_current_returns_lyrics_for_current_track_and_ignores_query_params() {
+    let provider = FakeLyricsProvider::new(|provider, source_id, title, duration| {
+        assert_eq!(provider, "youtube");
+        assert_eq!(source_id, "A2VpR8HahKc");
+        assert_eq!(title, "Daft Punk - One More Time");
+        assert_eq!(duration, Some(200.0));
+        Ok(Some(sample_lyrics()))
+    });
+    let server = TestServer::start_lyrics(provider.clone());
+    let cookie = server.create_session();
+
+    // Without a current track the endpoint is 404 and the provider is not called.
+    let mut no_track = server.lyrics_current(Some(&cookie));
+    assert_eq!(no_track.status(), 404);
+    let body = json_body(&mut no_track);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["error"], "no track is currently playing");
+    assert!(provider.calls().is_empty());
+
+    start_playing_track(
+        &server.party,
+        "youtube",
+        "A2VpR8HahKc",
+        "Daft Punk - One More Time",
+    );
+    server.handle().set_playback(GuestPlaybackView {
+        playing: true,
+        duration_secs: Some(200.0),
+        ..GuestPlaybackView::default()
+    });
+
+    // Client-supplied provider/title/source_id query parameters are ignored: the current track
+    // from the server-side snapshot is authoritative.
+    let mut response = server
+        .agent
+        .get(&server.url("/api/lyrics/current?provider=soundcloud&source_id=evil&title=evil"))
+        .header("Cookie", &cookie)
+        .call()
+        .expect("GET lyrics");
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|value| value.to_str().ok()),
+        Some("nosniff")
+    );
+    assert!(
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+    let body = json_body(&mut response);
+    let lyrics: GuestLyrics = serde_json::from_value(body.clone()).expect("lyrics JSON");
+    assert_eq!(lyrics, sample_lyrics());
+    assert_eq!(body["status"], "synced");
+    assert_eq!(body["source"], "LRCLIB");
+    assert_eq!(body["lines"][0]["time_secs"], 1.0);
+    assert_eq!(body["lines"][0]["text"], "One more time");
+    assert_eq!(
+        provider.calls(),
+        vec![(
+            "youtube".to_owned(),
+            "A2VpR8HahKc".to_owned(),
+            "Daft Punk - One More Time".to_owned(),
+            Some(200.0)
+        )]
+    );
+}
+
+#[test]
+fn lyrics_current_handles_no_provider_not_found_and_provider_errors() {
+    // No provider configured: 503 JSON.
+    let no_provider = TestServer::start();
+    let cookie = no_provider.create_session();
+    start_playing_track(&no_provider.party, "youtube", "A2VpR8HahKc", "Some Track");
+    let mut unavailable = no_provider.lyrics_current(Some(&cookie));
+    assert_eq!(unavailable.status(), 503);
+    assert_eq!(
+        unavailable
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
+    let body = json_body(&mut unavailable);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["error"], "lyrics are not configured");
+    assert!(body.get("status").is_none());
+
+    let provider = FakeLyricsProvider::new(|_, source_id, _, _| match source_id {
+        "none" => Ok(None),
+        "notfound" => Ok(Some(GuestLyrics {
+            status: "not_found".to_owned(),
+            source: "LRCLIB".to_owned(),
+            track_name: None,
+            artist_name: None,
+            lines: Vec::new(),
+        })),
+        "instrumental" => Ok(Some(GuestLyrics {
+            status: "instrumental".to_owned(),
+            source: "LRCLIB".to_owned(),
+            track_name: Some("Instrumental Track".to_owned()),
+            artist_name: Some("Artist".to_owned()),
+            lines: Vec::new(),
+        })),
+        "explode" => Err("upstream failed for secret token".to_owned()),
+        "blank" => Err(" \n\t ".to_owned()),
+        _ => Ok(Some(sample_lyrics())),
+    });
+    let server = TestServer::start_lyrics(provider.clone());
+    let cookie = server.create_session();
+
+    // Ok(None) maps to a 404 JSON error.
+    start_playing_track(&server.party, "youtube", "none", "No Match Track");
+    let mut missing = server.lyrics_current(Some(&cookie));
+    assert_eq!(missing.status(), 404);
+    let body = json_body(&mut missing);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["error"], "lyrics not found");
+
+    // A provider "not_found" result is a normal 200 payload with status not_found.
+    queue_playing_track(&server.party, "youtube", "notfound", "Missing Lyrics Track");
+    let mut not_found = server.lyrics_current(Some(&cookie));
+    assert_eq!(not_found.status(), 200);
+    let body = json_body(&mut not_found);
+    assert_eq!(body["status"], "not_found");
+    assert_eq!(body["source"], "LRCLIB");
+    assert_eq!(body["lines"], json!([]));
+
+    // Instrumental results pass through with no lines.
+    queue_playing_track(
+        &server.party,
+        "soundcloud",
+        "instrumental",
+        "Instrumental Track",
+    );
+    let mut instrumental = server.lyrics_current(Some(&cookie));
+    assert_eq!(instrumental.status(), 200);
+    let body = json_body(&mut instrumental);
+    assert_eq!(body["status"], "instrumental");
+    assert_eq!(body["track_name"], "Instrumental Track");
+    assert_eq!(body["lines"], json!([]));
+
+    // Provider errors are reported as a safe, generic 502.
+    for (source_id, title) in [("explode", "Secret Track"), ("blank", "Blank Track")] {
+        queue_playing_track(&server.party, "youtube", source_id, title);
+        let mut failing = server.lyrics_current(Some(&cookie));
+        assert_eq!(failing.status(), 502);
+        assert_eq!(
+            failing
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json")
+        );
+        assert_eq!(
+            failing
+                .headers()
+                .get("cache-control")
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+        let body = json_body(&mut failing);
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["error"], "lyrics unavailable");
+        let serialized = body.to_string();
+        assert!(!serialized.contains("secret"), "provider details leaked");
+        assert!(!serialized.contains("upstream"));
+    }
+    assert_eq!(provider.calls().len(), 5);
+}
+
 #[test]
 fn playback_endpoint_requires_session_and_returns_guest_safe_fields() {
     let server = TestServer::start();
@@ -2833,22 +3421,8 @@ async fn request_skip_opens_auto_votes_and_requires_strict_majority() {
     let mut guests = connect_guests(&server, &["Alice", "Bob", "Carol"]).await;
     start_playback(&server, &mut guests, "Track One").await;
 
-    // At position 0 the grace period blocks opening; the server error is surfaced verbatim.
-    send_json(&mut guests[0].stream, json!({ "type": "request_skip" })).await;
-    let grace = expect_error(&mut guests[0].stream).await;
-    assert!(grace.contains("grace period"), "error: {grace}");
-    assert!(grace.contains("remaining"), "error: {grace}");
-    assert!(
-        server
-            .party
-            .lock()
-            .expect("party")
-            .snapshot()
-            .skip
-            .is_none()
-    );
-
-    set_playback(&server, 60.0, vec![0.1, 0.8, 0.4, 0.2]);
+    // Opening a skip vote succeeds immediately at elapsed 0: there is no grace period.
+    set_playback(&server, 0.0, vec![0.1, 0.8, 0.4, 0.2]);
 
     // Approved guest request_skip opens the motion and auto-votes Yes (1 of 3: open).
     let first = send_and_expect_all(&mut guests, 0, json!({ "type": "request_skip" })).await;
@@ -3032,6 +3606,79 @@ async fn request_skip_requires_approved_member_and_current_playback() {
         error.contains("no track is currently playing"),
         "error: {error}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_toggle_like_updates_current_playback_and_broadcasts_snapshot() {
+    let server = TestServer::start();
+    let mut guests = connect_guests(&server, &["Alice", "Bob"]).await;
+
+    // No current playback: like toggle is rejected and nothing changes.
+    send_json(&mut guests[0].stream, json!({ "type": "toggle_like" })).await;
+    assert_eq!(
+        expect_error(&mut guests[0].stream).await,
+        "no track is playing"
+    );
+
+    // A session that has not joined cannot like a playing track.
+    start_playback(&server, &mut guests, "Liked Track").await;
+    let stranger_cookie = server.create_session();
+    let mut stranger = connect_ws(server.port(), &stranger_cookie).await;
+    expect_snapshot(&mut stranger).await;
+    send_json(&mut stranger, json!({ "type": "toggle_like" })).await;
+    assert_eq!(expect_error(&mut stranger).await, "not joined");
+    {
+        let snapshot = server.party.lock().expect("party").snapshot();
+        let playback = snapshot.current_playback.as_ref().expect("playback");
+        assert_eq!(playback.like_count, 0);
+        assert!(playback.liked_by.is_empty());
+    }
+
+    // A joined and approved guest likes the current track; every guest receives the broadcast.
+    let liked = send_and_expect_all(&mut guests, 0, json!({ "type": "toggle_like" })).await;
+    let playback = liked.current_playback.as_ref().expect("playback");
+    assert_eq!(playback.like_count, 1);
+    assert_eq!(
+        playback.liked_by,
+        vec![guests[0].participant.as_str().to_owned()]
+    );
+
+    // Toggling again removes the like and broadcasts the updated count.
+    let unliked = send_and_expect_all(&mut guests, 0, json!({ "type": "toggle_like" })).await;
+    let playback = unliked.current_playback.as_ref().expect("playback");
+    assert_eq!(playback.like_count, 0);
+    assert!(playback.liked_by.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_toggle_like_rejects_pending_guest_without_changing_track() {
+    let server = TestServer::start();
+    start_playing_track(&server.party, "youtube", "A2VpR8HahKc", "Playing Track");
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    let initial = expect_snapshot(&mut stream).await;
+    assert!(initial.current_playback.is_some());
+
+    send_json(&mut stream, json!({ "type": "toggle_like" })).await;
+    assert_eq!(expect_error(&mut stream).await, "not joined");
+
+    send_json(
+        &mut stream,
+        json!({ "type": "join", "display_name": "Pending" }),
+    )
+    .await;
+    let joined = expect_snapshot(&mut stream).await;
+    assert_eq!(joined.pending_joins.len(), 1);
+
+    send_json(&mut stream, json!({ "type": "toggle_like" })).await;
+    let error = expect_error(&mut stream).await;
+    assert!(error.contains("pending approval"), "error: {error}");
+    assert!(error.contains("not an approved member"), "error: {error}");
+
+    let snapshot = server.party.lock().expect("party").snapshot();
+    let playback = snapshot.current_playback.as_ref().expect("playback");
+    assert_eq!(playback.like_count, 0);
+    assert!(playback.liked_by.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

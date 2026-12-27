@@ -2,6 +2,7 @@
 name = "party-analysis"
 description = "Local music analysis pipeline: Beat This! ONNX, PANNs AudioSet ONNX, DSP fallback and ReccoBeats enrichment"
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -11,8 +12,8 @@ publish.workspace = true
 [dependencies]
 party-core = { path = "../party-core" }
 party-audio = { path = "../party-audio" }
+symphonia.workspace = true
 beat-this = { version = "1.1.0", default-features = false, features = ["decode"] }
-rubato = "3.0.0"
 serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true

@@ -17,12 +17,13 @@ proptest! {
         let choices: Vec<bool> = ballots.iter().copied().cycle().take(active).collect();
         let mut motion = SkipMotion::open(
             PlaybackId::new("pb-1"),
-            60.0,
+            0.0,
             None,
             voters,
             GraceWindow::default(),
         )
-        .expect("grace elapsed");
+        .expect("motion opens immediately");
+        prop_assert_eq!(motion.required_grace_secs(), 0.0);
 
         for (index, yes) in choices.iter().enumerate() {
             if motion.outcome() == VoteOutcome::Open {
@@ -56,12 +57,13 @@ proptest! {
         let voters: BTreeSet<ParticipantId> = (0..active).map(voter).collect();
         let mut motion = SkipMotion::open(
             PlaybackId::new("pb-2"),
-            45.0,
+            0.0,
             Some(200.0),
             voters,
             GraceWindow::default(),
         )
-        .expect("grace elapsed");
+        .expect("motion opens immediately");
+        prop_assert_eq!(motion.required_grace_secs(), 0.0);
 
         for index in 0..yes_count {
             if motion.is_open() {
@@ -84,12 +86,13 @@ fn non_votes_never_make_a_motion_pass() {
     let voters: BTreeSet<ParticipantId> = (0..5).map(voter).collect();
     let mut motion = SkipMotion::open(
         PlaybackId::new("pb-3"),
-        100.0,
+        0.0,
         None,
         voters,
         GraceWindow::default(),
     )
-    .expect("grace elapsed");
+    .expect("motion opens immediately");
+    assert_eq!(motion.required_grace_secs(), 0.0);
 
     // Two yes out of five is not enough: 2 * 2 = 4 is not > 5.
     assert_eq!(

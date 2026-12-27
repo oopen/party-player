@@ -15,7 +15,8 @@ node_modules/
 *.tsbuildinfo
 
 # Tauri
-**/src-tauri/gen/
+**/src-tauri/gen/schemas/
+**/src-tauri/gen/ios/
 **/src-tauri/target/
 
 # Environment & secrets
@@ -26,6 +27,7 @@ node_modules/
 *.key
 *.p12
 *.keystore
+*.jks
 
 # Local toolchain / models / caches (runtime data)
 /.party-player/

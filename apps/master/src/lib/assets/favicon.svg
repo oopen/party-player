@@ -1,15 +1,43 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-	<defs>
-		<linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-			<stop offset="0" stop-color="#8b5cf6" />
-			<stop offset="0.48" stop-color="#d946ef" />
-			<stop offset="1" stop-color="#fb923c" />
-		</linearGradient>
-	</defs>
-	<rect width="64" height="64" rx="18" fill="#0b0912" />
-	<rect x="6" y="6" width="52" height="52" rx="16" fill="url(#g)" />
-	<circle cx="32" cy="32" r="15.5" fill="none" stroke="#ffffff" stroke-width="3.2" opacity="0.92" />
-	<circle cx="32" cy="32" r="6.2" fill="#0b0912" />
-	<circle cx="32" cy="32" r="2.4" fill="#ffffff" />
-	<path d="M32 16.5a15.5 15.5 0 0 1 15.5 15.5" fill="none" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round" opacity="0.55" />
+  <title>Party Player</title>
+  <defs>
+    <linearGradient id="pp-fav-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4C1D95"/>
+      <stop offset="0.35" stop-color="#7C3AED"/>
+      <stop offset="0.68" stop-color="#DB2777"/>
+      <stop offset="1" stop-color="#FB923C"/>
+    </linearGradient>
+    <radialGradient id="pp-fav-vinyl" cx="0.38" cy="0.32" r="0.78">
+      <stop offset="0" stop-color="#241A44"/>
+      <stop offset="0.6" stop-color="#120C26"/>
+      <stop offset="1" stop-color="#080413"/>
+    </radialGradient>
+    <linearGradient id="pp-fav-label" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FDE68A"/>
+      <stop offset="0.55" stop-color="#FB923C"/>
+      <stop offset="1" stop-color="#F0ABFC"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#pp-fav-bg)"/>
+  <circle cx="32" cy="32" r="24.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.28" stroke-width="1.4"/>
+  <circle cx="32" cy="32" r="15.5" fill="url(#pp-fav-vinyl)" stroke="#FFFFFF" stroke-opacity="0.32" stroke-width="1"/>
+  <circle cx="32" cy="32" r="11.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="0.8"/>
+  <circle cx="32" cy="32" r="8" fill="none" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="0.8"/>
+  <circle cx="32" cy="32" r="5.5" fill="url(#pp-fav-label)"/>
+  <path d="M30.7 29.5 Q30.7 29 31.2 29.3 L34.3 31 Q34.8 31.3 34.3 31.6 L31.2 33.3 Q30.7 33.6 30.7 33.1 Z" fill="#2A145F"/>
+  <g>
+    <circle cx="32" cy="7.5" r="4.5" fill="#6D28D9" stroke="#FFF7ED" stroke-width="0.9"/>
+    <circle cx="32" cy="7.0" r="1.3" fill="#FFF7ED"/>
+    <path d="M29.9 9.5 Q29.9 8.2 32 8.2 Q34.1 8.2 34.1 9.5 L34.1 10.8 L29.9 10.8 Z" fill="#FFF7ED"/>
+  </g>
+  <g>
+    <circle cx="53.3" cy="44.75" r="4.5" fill="#DB2777" stroke="#FFF7ED" stroke-width="0.9"/>
+    <circle cx="53.3" cy="44.25" r="1.3" fill="#FFF7ED"/>
+    <path d="M51.2 46.75 Q51.2 45.45 53.3 45.45 Q55.4 45.45 55.4 46.75 L55.4 48.05 L51.2 48.05 Z" fill="#FFF7ED"/>
+  </g>
+  <g>
+    <circle cx="10.7" cy="44.75" r="4.5" fill="#EA580C" stroke="#FFF7ED" stroke-width="0.9"/>
+    <circle cx="10.7" cy="44.25" r="1.3" fill="#FFF7ED"/>
+    <path d="M8.6 46.75 Q8.6 45.45 10.7 45.45 Q12.8 45.45 12.8 46.75 L12.8 48.05 L8.6 48.05 Z" fill="#FFF7ED"/>
+  </g>
 </svg>

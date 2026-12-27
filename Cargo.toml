@@ -9,6 +9,7 @@ members = [
     "crates/party-toolchain",
     "crates/party-server",
     "crates/party-tunnel",
+    "apps/master/src-tauri",
 ]
 
 [workspace.package]
@@ -17,6 +18,7 @@ edition = "2024"
 rust-version = "1.100"
 authors = ["party-player contributors"]
 repository = "https://github.com/oOpen/party-player"
+license = "AGPL-3.0-or-later"
 publish = false
 
 [workspace.dependencies]

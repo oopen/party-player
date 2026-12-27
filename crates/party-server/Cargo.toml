@@ -2,6 +2,7 @@
 name = "party-server"
 description = "Embedded guest web server for party-player: HTTP/WS, invite QR sessions and mDNS"
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true

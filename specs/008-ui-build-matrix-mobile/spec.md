@@ -4,7 +4,8 @@
 
 **Created**: 2026-12-26
 
-**Status**: Planned — not implemented
+**Status**: Implemented (2026-12-26) — iOS deferred/out of scope by owner decision; iOS items
+below remain future/community follow-up only.
 
 **Input**:
 - Party screen: "Scan to join" moves to the left column below "Now playing"; "Up next" takes full height.

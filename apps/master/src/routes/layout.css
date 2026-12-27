@@ -31,11 +31,15 @@
 
 	html {
 		-webkit-text-size-adjust: 100%;
+		text-size-adjust: 100%;
+		touch-action: pan-x pan-y;
+		overscroll-behavior: none;
 	}
 
 	body {
 		margin: 0;
 		overscroll-behavior: none;
+		touch-action: pan-x pan-y;
 		font-family: var(--font-sans);
 		color: #f6f3fc;
 		background-color: #07060c;
@@ -77,6 +81,16 @@
 	select,
 	textarea {
 		font: inherit;
+	}
+
+	button,
+	a,
+	input,
+	select,
+	textarea,
+	summary,
+	label {
+		touch-action: manipulation;
 	}
 
 	button {

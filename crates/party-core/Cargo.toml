@@ -2,6 +2,7 @@
 name = "party-core"
 description = "Pure, deterministic party domain: fair-turn scheduling, skip voting, lobbying and audit"
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true

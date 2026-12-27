@@ -59,6 +59,8 @@ export interface PlaybackView {
 	provider: string;
 	source_id: string;
 	played_count?: number;
+	like_count: number;
+	liked_by: string[];
 }
 
 export interface HistoryEntry {
@@ -69,7 +71,48 @@ export interface HistoryEntry {
 	title: string;
 	provider: string;
 	source_id: string;
+	artist?: string | null;
 }
+
+export type HistoryOutcome =
+	| 'playing'
+	| 'completed'
+	| 'skipped_by_vote'
+	| 'skipped_by_host'
+	| 'failed';
+
+export interface TrackHistoryEntry {
+	id: string;
+	played_at_secs: number;
+	playback_id: string;
+	round: number;
+	participant: string;
+	display_name: string | null;
+	title: string;
+	provider: string;
+	source_id: string;
+	artist?: string | null;
+	cached: boolean;
+	outcome: HistoryOutcome;
+	liked: boolean;
+	like_count: number;
+	skip_yes?: number | null;
+	skip_no?: number | null;
+	skip_eligible?: number | null;
+}
+
+export interface ProviderStatus {
+	available: boolean;
+	reason: string | null;
+	retry_at_secs: number | null;
+}
+
+export interface ProviderHealth {
+	youtube: ProviderStatus;
+	soundcloud: ProviderStatus;
+}
+
+export type SkipVoteChoice = 'yes' | 'no';
 
 export interface SkipView {
 	playback_id: string;
@@ -79,6 +122,7 @@ export interface SkipView {
 	no_votes: number;
 	votes_cast: number;
 	open: boolean;
+	host_vote?: SkipVoteChoice | null;
 }
 
 export interface AuditEntry {
@@ -105,11 +149,32 @@ export interface TransitionInsight {
 	style: string;
 	attached: boolean;
 	failed: boolean;
+	override: boolean;
+	ready: boolean;
 	overlap_secs: number;
 	outgoing_start_secs: number;
 	outgoing_end_secs: number;
 	incoming_start_secs: number;
+	incoming_play_at_secs: number;
 	reasons: string[];
+	failure_reason: string | null;
+}
+
+export interface TransitionOption {
+	style: string;
+	label: string;
+	available: boolean;
+	reason: string | null;
+	score: number | null;
+	selected: boolean;
+}
+
+export interface TransitionOptions {
+	next_title: string | null;
+	override_style: string | null;
+	current_style: string | null;
+	options: TransitionOption[];
+	failure_reason: string | null;
 }
 
 export interface TrackInsight {
@@ -123,12 +188,35 @@ export interface TrackInsight {
 	prefetch_bytes: number | null;
 	analysis_state: 'pending' | 'analyzing' | 'done' | 'failed';
 	analysis_source: string;
+	analysis_stage: string | null;
+	analysis_progress: number | null;
 	bpm: number | null;
+	bpm_raw: number | null;
 	bpm_confidence: number | null;
+	musical_key: string | null;
+	key_camelot: string | null;
+	intro_energy: number | null;
+	outro_energy: number | null;
+	vocal_score: number | null;
+	rms_dbfs: number | null;
+	peak_dbfs: number | null;
 	style_tags: string[];
 	confidence: number;
 	error: string | null;
 	transition: TransitionInsight | null;
+}
+
+export interface LyricsLine {
+	time_secs?: number | null;
+	text: string;
+}
+
+export interface TrackLyrics {
+	status: 'synced' | 'plain' | 'instrumental' | 'not_found';
+	source: string;
+	track_name?: string | null;
+	artist_name?: string | null;
+	lines: LyricsLine[];
 }
 
 export interface PlaybackStatus {
@@ -230,20 +318,46 @@ export interface PartyNotice {
 export const getSnapshot = () => invoke<PartySnapshot>('get_snapshot');
 export const getPlaybackStatus = () => invoke<PlaybackStatus>('get_playback_status');
 export const getTrackInsights = () => invoke<TrackInsight[]>('get_track_insights');
+export const getTransitionOptions = () => invoke<TransitionOptions>('get_transition_options');
+export const setTransitionOverride = (style: string | null) =>
+	invoke<TransitionOptions>('set_transition_override', { style });
+export const analyzeTrackNow = (provider: string, sourceId: string) =>
+	invoke<void>('analyze_track_now', { provider, sourceId });
+export const getLyrics = (
+	provider: string,
+	sourceId: string,
+	title: string,
+	durationSecs: number | null = null,
+	artist: string | null = null
+) =>
+	invoke<TrackLyrics>('get_lyrics', {
+		provider,
+		sourceId,
+		title,
+		artist,
+		durationSecs
+	});
 export const getRuntimeStatus = () => invoke<RuntimeStatus>('get_runtime_status');
 export const startParty = () => invoke<RuntimeStatus>('start_party');
 export const stopParty = () => invoke<RuntimeStatus>('stop_party');
 export const pausePlayback = () => invoke<PlaybackStatus>('pause_playback');
 export const resumePlayback = () => invoke<PlaybackStatus>('resume_playback');
 export const skipCurrent = () => invoke<PartySnapshot>('skip_current');
+export const moderateSkipCurrent = () => invoke<PartySnapshot>('moderate_skip_current');
+export const toggleCurrentLike = () => invoke<PartySnapshot>('toggle_current_like');
 export const openSkipVote = () => invoke<PartySnapshot>('open_skip_vote');
+export const requestSkipVote = () => invoke<PartySnapshot>('request_skip_vote');
 export const setPlaybackVolume = (volume: number) =>
 	invoke<PlaybackStatus>('set_playback_volume', { volume });
 export const seekPlayback = (positionSecs: number) =>
 	invoke<PlaybackStatus>('seek_playback', { positionSecs });
 export const getCurrentWaveform = () => invoke<Waveform>('get_current_waveform');
-export const hostAddTrack = (provider: string, sourceId: string, title: string) =>
-	invoke<PartySnapshot>('host_add_track', { provider, sourceId, title });
+export const hostAddTrack = (
+	provider: string,
+	sourceId: string,
+	title: string,
+	artist: string | null = null
+) => invoke<PartySnapshot>('host_add_track', { provider, sourceId, title, artist });
 export const removePendingProposal = (proposalId: string) =>
 	invoke<PartySnapshot>('remove_pending_proposal', { proposalId });
 export const searchMusicPage = (query: string, cursor: string | null = null, limit = 8) =>
@@ -265,6 +379,9 @@ export const getPresence = () => invoke<GuestPresence[]>('get_presence');
 export const hostVoteSkip = (choice: 'yes' | 'no') =>
 	invoke<PartySnapshot>('host_vote_skip', { choice });
 export const getSettings = () => invoke<AppSettings>('get_settings');
+export const getHistory = () => invoke<TrackHistoryEntry[]>('get_history');
+export const getProviderHealth = () => invoke<ProviderHealth>('get_provider_health');
+export const checkProviderHealth = () => invoke<ProviderHealth>('check_provider_health');
 export const setAutoDjProfile = (profile: AutoDjProfile) =>
 	invoke<AppSettings>('set_auto_dj_profile', { profile });
 export const setReccobeatsEnabled = (enabled: boolean) =>
@@ -281,7 +398,9 @@ export const PARTY_EVENT = {
 	presence: 'party://presence',
 	runtime: 'party://runtime',
 	notice: 'party://notice',
-	waveform: 'party://waveform'
+	waveform: 'party://waveform',
+	history: 'party://history',
+	providers: 'party://providers'
 } as const;
 
 export function onPartyState(handler: (snapshot: PartySnapshot) => void): Promise<UnlistenFn> {
@@ -312,6 +431,20 @@ export function onPartyWaveform(handler: (waveform: Waveform) => void): Promise<
 	return listen<Waveform>(PARTY_EVENT.waveform, (event) => handler(event.payload));
 }
 
+export function onPartyHistory(
+	handler: (history: TrackHistoryEntry[]) => void
+): Promise<UnlistenFn> {
+	return listen<TrackHistoryEntry[]>(PARTY_EVENT.history, (event) => handler(event.payload));
+}
+
+export function onPartyProviderHealth(
+	handler: (health: ProviderHealth) => void
+): Promise<UnlistenFn> {
+	return listen<ProviderHealth>(PARTY_EVENT.providers, (event) => handler(event.payload));
+}
+
+export const onPartyProviders = onPartyProviderHealth;
+
 export interface PartyEventHandlers {
 	onState?: (snapshot: PartySnapshot) => void;
 	onPlayback?: (status: PlaybackStatus) => void;
@@ -320,6 +453,8 @@ export interface PartyEventHandlers {
 	onInsights?: (insights: TrackInsight[]) => void;
 	onNotice?: (notice: PartyNotice) => void;
 	onWaveform?: (waveform: Waveform) => void;
+	onHistory?: (history: TrackHistoryEntry[]) => void;
+	onProviderHealth?: (health: ProviderHealth) => void;
 }
 
 /**
@@ -334,7 +469,11 @@ export async function subscribePartyEvents(handlers: PartyEventHandlers): Promis
 		handlers.onPresence ? onPartyPresence(handlers.onPresence) : Promise.resolve(null),
 		handlers.onInsights ? onPartyInsights(handlers.onInsights) : Promise.resolve(null),
 		handlers.onNotice ? onPartyNotice(handlers.onNotice) : Promise.resolve(null),
-		handlers.onWaveform ? onPartyWaveform(handlers.onWaveform) : Promise.resolve(null)
+		handlers.onWaveform ? onPartyWaveform(handlers.onWaveform) : Promise.resolve(null),
+		handlers.onHistory ? onPartyHistory(handlers.onHistory) : Promise.resolve(null),
+		handlers.onProviderHealth
+			? onPartyProviderHealth(handlers.onProviderHealth)
+			: Promise.resolve(null)
 	]);
 	const active = unlisteners.filter((unlisten): unlisten is UnlistenFn => unlisten !== null);
 	return () => {
