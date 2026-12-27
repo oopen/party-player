@@ -29,6 +29,9 @@
   "bundle": {
     "active": true,
     "targets": ["rpm", "deb"],
+    "android": {
+      "minSdkVersion": 26
+    },
     "category": "Music",
     "shortDescription": "Democratic party music player — Master console",
     "longDescription": "Local-first party music player with a fair-turn queue, current-track-only skip voting, lobby moderation and Auto-DJ planning.",

@@ -39,6 +39,10 @@ fn analysis_strategy() -> impl Strategy<Value = TrackAnalysis> {
                 intro_energy: intro,
                 outro_energy: outro,
                 low_band_energy: bass,
+                vocal_score: 0.0,
+                key_camelot: None,
+                key_confidence: 0.0,
+                bpm_alternates: Vec::new(),
             },
         )
 }
@@ -65,7 +69,18 @@ fn is_overlap(style: TransitionStyle) -> bool {
         TransitionStyle::CrossfadeBarAligned
             | TransitionStyle::BassSwapCrossfade
             | TransitionStyle::FilterSweepCrossfade
+            | TransitionStyle::LongBlend
+            | TransitionStyle::EchoOut
     )
+}
+
+fn bpm_compatible(out_bpm: f64, in_bpm: f64, tolerance_pct: f64) -> bool {
+    let diffs = [
+        (out_bpm - in_bpm).abs() / out_bpm * 100.0,
+        (out_bpm - in_bpm * 2.0).abs() / out_bpm * 100.0,
+        (out_bpm - in_bpm / 2.0).abs() / out_bpm * 100.0,
+    ];
+    diffs.into_iter().any(|diff| diff <= tolerance_pct + 1e-6)
 }
 
 proptest! {
@@ -98,21 +113,34 @@ proptest! {
         prop_assert!(!decision.reasons.is_empty());
 
         if is_overlap(decision.style) {
-            prop_assert!(decision.overlap_secs >= 2.0 - EPS);
-            prop_assert!(decision.overlap_secs <= 6.0 + EPS);
+            if decision.style == TransitionStyle::EchoOut {
+                prop_assert!(decision.overlap_secs >= 0.8 - EPS);
+                prop_assert!(decision.overlap_secs <= 2.5 + EPS);
+                prop_assert!(decision.crossfade_bars.is_none());
+            } else {
+                prop_assert!(decision.overlap_secs >= 2.0 - EPS);
+                prop_assert!(decision.overlap_secs <= 48.0 + EPS);
+            }
             prop_assert!((decision.incoming_play_at_secs - decision.outgoing_start_secs).abs() <= EPS);
             prop_assert!((decision.outgoing_end_secs - decision.outgoing_start_secs - decision.overlap_secs).abs() <= EPS);
             prop_assert!((decision.fade_in_secs - decision.overlap_secs).abs() <= EPS);
             prop_assert!((decision.fade_out_secs - decision.overlap_secs).abs() <= EPS);
-            let bars = decision.crossfade_bars.expect("crossfade exposes its bar count");
-            prop_assert!((1..=4).contains(&bars));
+            if decision.style != TransitionStyle::EchoOut {
+                let bars = decision.crossfade_bars.expect("crossfade exposes its bar count");
+                prop_assert!((1..=16).contains(&bars));
+            }
 
-            let out_grid = outgoing.grid.as_ref().expect("crossfade needs outgoing grid");
-            let in_grid = incoming.grid.as_ref().expect("crossfade needs incoming grid");
-            let diff_pct = (out_grid.bpm - in_grid.bpm).abs() / out_grid.bpm * 100.0;
-            prop_assert!(diff_pct <= settings.bpm_tolerance_pct + 1e-6);
+            let out_grid = outgoing.grid.as_ref().expect("overlap needs outgoing grid");
             prop_assert!(out_grid.confidence >= settings.min_grid_confidence - 1e-9);
-            prop_assert!(in_grid.confidence >= settings.min_grid_confidence - 1e-9);
+            if decision.style != TransitionStyle::EchoOut {
+                let in_grid = incoming.grid.as_ref().expect("beat overlap needs incoming grid");
+                prop_assert!(bpm_compatible(
+                    out_grid.bpm,
+                    in_grid.bpm,
+                    settings.bpm_tolerance_pct
+                ));
+                prop_assert!(in_grid.confidence >= settings.min_grid_confidence - 1e-9);
+            }
         } else {
             prop_assert_eq!(decision.overlap_secs, 0.0);
             prop_assert!((decision.incoming_play_at_secs - decision.outgoing_end_secs).abs() <= EPS);

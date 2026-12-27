@@ -25,9 +25,20 @@ fn analyzes_audio_with_beat_this_and_panns() {
         allow_audio_upload: false,
     };
     let mut engine = AnalysisEngine::new(options);
+    let warm_started = std::time::Instant::now();
+    engine.warm_models();
+    eprintln!(
+        "model warmup took {:.2}s",
+        warm_started.elapsed().as_secs_f64()
+    );
+    let analysis_started = std::time::Instant::now();
     let result = engine
         .analyze_file(&audio, "Click Test", Some("Probe"))
         .expect("analysis should succeed");
+    eprintln!(
+        "analysis pass took {:.2}s",
+        analysis_started.elapsed().as_secs_f64()
+    );
     println!(
         "source={} bpm={:?} conf={:.2} downbeats={} beats={} tags={:?} energy={:?} models_error={:?}",
         result.source,

@@ -105,6 +105,7 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .route("/api/state", get(api_state))
         .route("/api/me", get(api_me))
         .route("/api/playback", get(api_playback))
+        .route("/api/lyrics/current", get(api_lyrics_current))
         .route("/api/presence", get(api_presence))
         .route("/api/invite", get(api_invite))
         .route("/api/qr", get(api_qr))
@@ -290,6 +291,41 @@ async fn api_playback(State(state): State<AppState>) -> Response {
     match state.playback.lock() {
         Ok(guard) => Json(guard.clone()).into_response(),
         Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "playback is unavailable"),
+    }
+}
+
+/// Looks up lyrics for the currently playing track through the host-provided backend.
+///
+/// Only the server-side snapshot and playback view determine what is looked up; guest-supplied
+/// provider/title query parameters are ignored.
+async fn api_lyrics_current(State(state): State<AppState>) -> Response {
+    let snapshot = match state.snapshot() {
+        Ok(snapshot) => snapshot,
+        Err(message) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, message),
+    };
+    let Some(current) = snapshot.current_playback else {
+        return error_response(StatusCode::NOT_FOUND, "no track is currently playing");
+    };
+    let Some(lyrics) = state.lyrics.clone() else {
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, "lyrics are not configured");
+    };
+    let duration_secs = state
+        .playback
+        .lock()
+        .ok()
+        .and_then(|view| view.duration_secs);
+    let provider = current.provider;
+    let source_id = current.source_id;
+    let title = current.title;
+    let outcome = tokio::task::spawn_blocking(move || {
+        lyrics.lyrics(&provider, &source_id, &title, duration_secs)
+    })
+    .await;
+    match outcome {
+        Ok(Ok(Some(lyrics))) => Json(lyrics).into_response(),
+        Ok(Ok(None)) => error_response(StatusCode::NOT_FOUND, "lyrics not found"),
+        Ok(Err(_)) => error_response(StatusCode::BAD_GATEWAY, "lyrics unavailable"),
+        Err(_) => error_response(StatusCode::BAD_GATEWAY, "lyrics provider failed"),
     }
 }
 

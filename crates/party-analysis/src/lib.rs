@@ -4,17 +4,19 @@
 //! - **PANNs MobileNetV2 AudioSet** (ONNX via rten) for style probabilities and tags.
 //! - **Pure-Rust DSP** fallback for energy, brightness, bass and onset-autocorrelation BPM.
 //! - **ReccoBeats** optional/default enrichment (catalogue features) with cache and circuit breaker.
-//! - Validated `.analysis.v1` JSON sidecar cached next to the audio file.
+//! - Validated `.analysis.v1` JSON sidecar (schema v2) cached next to the audio file.
 
 pub mod audio;
 pub mod dsp;
+mod key;
 pub mod reccobeats;
 
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use beat_this::{BeatThis, Model, RtenRuntime, Runtime, Tensor, calculate_bpm};
 use party_core::TrackFeatures;
@@ -24,10 +26,78 @@ use sha2::{Digest, Sha256};
 use crate::reccobeats::{ReccoClient, ReccoFeatures};
 
 /// Sidecar schema version.
-pub const ANALYSIS_VERSION: u32 = 1;
+pub const ANALYSIS_VERSION: u32 = 2;
+
+/// Error message returned when cooperative local analysis cancellation is observed.
+pub const ANALYSIS_CANCELLED_ERROR: &str = "analysis cancelled";
 
 /// Model/dependency version tag stored in the sidecar; bumping it invalidates local caches.
-const MODELS_VERSION: &str = "beat-this-small0+panns-mnv2-rten1";
+/// Android captures fewer style windows, so its sidecars are versioned separately from desktop.
+#[cfg(target_os = "android")]
+const MODELS_VERSION: &str = "beat-this-small0+panns-mnv2-rten1+full-window-v6-android";
+/// Desktop model/dependency version tag stored in the sidecar.
+#[cfg(not(target_os = "android"))]
+const MODELS_VERSION: &str = "beat-this-small0+panns-mnv2-rten1+full-window-v6";
+
+/// Progress stages reported by [`AnalysisEngine::analyze_file_with_cache_and_progress`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnalysisStage {
+    Decoding,
+    Dsp,
+    Rhythm,
+    Style,
+    Metadata,
+    Done,
+}
+
+impl AnalysisStage {
+    /// Stable stage identifier for logs/telemetry.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Decoding => "decoding",
+            Self::Dsp => "dsp",
+            Self::Rhythm => "rhythm",
+            Self::Style => "style",
+            Self::Metadata => "metadata",
+            Self::Done => "done",
+        }
+    }
+
+    /// Coarse progress fraction associated with this stage.
+    #[must_use]
+    pub fn progress(self) -> f32 {
+        match self {
+            Self::Decoding => 0.05,
+            Self::Dsp => 0.25,
+            Self::Rhythm => 0.60,
+            Self::Style => 0.90,
+            Self::Metadata => 0.96,
+            Self::Done => 1.0,
+        }
+    }
+}
+
+/// Upper bound for reading an analysis sidecar JSON cache.
+const MAX_SIDECAR_BYTES: u64 = 2 * 1024 * 1024;
+/// Upper bound for a downloaded or cached ONNX model file.
+const MAX_MODEL_BYTES: u64 = 256 * 1024 * 1024;
+/// Upper bound for cached beat/downbeat timestamps to reject corrupt sidecars.
+const MAX_CACHED_GRID_POINTS: usize = 200_000;
+/// Upper bound for Camelot/key strings in sidecars.
+const MAX_KEY_STRING_BYTES: usize = 16;
+/// Upper bound for verbose key name strings in sidecars.
+const MAX_KEY_NAME_BYTES: usize = 32;
+/// Tolerance used when merging beat/downbeat grids from intro and outro windows.
+const GRID_DEDUP_TOLERANCE_SECS: f32 = 0.05;
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+fn cancelled_error() -> String {
+    ANALYSIS_CANCELLED_ERROR.to_owned()
+}
 
 const BEAT_MODEL_FILE: &str = "beat_this_small.onnx";
 const BEAT_MODEL_URL: &str =
@@ -93,6 +163,39 @@ pub struct TrackAnalysisData {
     pub style_tags: Vec<String>,
     pub confidence: f32,
     pub source: String,
+    /// Normalized energy of the track intro (first ~15 s).
+    #[serde(default)]
+    pub intro_energy: Option<f32>,
+    /// Normalized energy of the track outro (last ~15 s).
+    #[serde(default)]
+    pub outro_energy: Option<f32>,
+    /// Full-track normalized energy curve sampled at ~2 Hz (capped at 4096 points).
+    #[serde(default)]
+    pub energy_curve: Vec<f32>,
+    /// Full-track RMS level estimate in dBFS.
+    #[serde(default)]
+    pub rms_dbfs: Option<f32>,
+    /// Full-track sample peak in dBFS.
+    #[serde(default)]
+    pub peak_dbfs: Option<f32>,
+    /// Camelot key code (for example `8A` / `8B`) when confidently detected.
+    #[serde(default)]
+    pub key_camelot: Option<String>,
+    /// Musical key name (for example `A minor`) when confidently detected.
+    #[serde(default)]
+    pub key_name: Option<String>,
+    /// Key-estimation confidence in `0.0..=1.0`.
+    #[serde(default)]
+    pub key_confidence: Option<f32>,
+    /// Vocal likelihood in `0.0..=1.0` derived from PANNs labels.
+    #[serde(default)]
+    pub vocal_score: Option<f32>,
+    /// Raw tempo estimate before octave normalization (e.g. 75 BPM normalized to 150 BPM).
+    #[serde(default)]
+    pub bpm_raw: Option<f64>,
+    /// Other plausible octave tempos (half/double/raw) used for transition matching.
+    #[serde(default)]
+    pub bpm_alternates: Vec<f64>,
 }
 
 impl Default for TrackAnalysisData {
@@ -116,6 +219,17 @@ impl Default for TrackAnalysisData {
             style_tags: Vec::new(),
             confidence: 0.0,
             source: "none".to_owned(),
+            intro_energy: None,
+            outro_energy: None,
+            energy_curve: Vec::new(),
+            rms_dbfs: None,
+            peak_dbfs: None,
+            key_camelot: None,
+            key_name: None,
+            key_confidence: None,
+            vocal_score: None,
+            bpm_raw: None,
+            bpm_alternates: Vec::new(),
         }
     }
 }
@@ -205,8 +319,13 @@ impl AnalysisEngine {
     /// model bootstrap latency. Safe to call from a background thread; errors remain non-fatal
     /// and are reported through [`Self::models_error`].
     pub fn warm_models(&mut self) {
+        self.warm_models_cancellable(None);
+    }
+
+    /// Like [`Self::warm_models`], with cooperative cancellation between download/load stages.
+    pub fn warm_models_cancellable(&mut self, cancel: Option<&AtomicBool>) {
         if self.options.local_models_enabled {
-            self.ensure_models();
+            self.ensure_models(cancel);
         }
     }
 
@@ -221,8 +340,21 @@ impl AnalysisEngine {
     /// Metadata-only analysis (ReccoBeats or neutral defaults) when audio is not cached yet.
     #[must_use]
     pub fn metadata_only(&mut self, title: &str, artist: Option<&str>) -> TrackAnalysisData {
+        self.metadata_only_cancellable(title, artist, None)
+    }
+
+    /// Like [`Self::metadata_only`], skipping network work when cancellation is requested.
+    #[must_use]
+    pub fn metadata_only_cancellable(
+        &mut self,
+        title: &str,
+        artist: Option<&str>,
+        cancel: Option<&AtomicBool>,
+    ) -> TrackAnalysisData {
         let mut data = TrackAnalysisData::default();
-        if let Some(recco) = self.recco_lookup(title, artist) {
+        if !is_cancelled(cancel)
+            && let Some(recco) = self.recco_lookup(title, artist)
+        {
             apply_recco(&mut data, &recco);
             data.source = "reccobeats".to_owned();
             data.confidence = 0.5;
@@ -237,115 +369,256 @@ impl AnalysisEngine {
         title: &str,
         artist: Option<&str>,
     ) -> Result<TrackAnalysisData, String> {
+        self.analyze_file_cancellable(path, title, artist, None)
+    }
+
+    /// Validates and reads a sidecar JSON record for the expected audio file size.
+    #[must_use]
+    pub fn read_valid_sidecar_file(
+        path: &Path,
+        expected_file_size: u64,
+    ) -> Option<TrackAnalysisData> {
+        read_valid_sidecar(path, expected_file_size)
+    }
+
+    /// Like [`Self::analyze_file`], with cooperative cancellation and graceful degradation:
+    /// cancellation before decode/DSP completes returns an error, while cancellation during
+    /// heavy model stages stops remaining models and returns the completed DSP (or best
+    /// completed) result instead of failing hard.
+    pub fn analyze_file_cancellable(
+        &mut self,
+        path: &Path,
+        title: &str,
+        artist: Option<&str>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<TrackAnalysisData, String> {
+        self.analyze_file_with_cache_and_progress(path, None, title, artist, cancel, None, None)
+    }
+
+    /// Full pipeline with optional secondary cache sidecar, stage progress callbacks and
+    /// incremental partial results.
+    ///
+    /// Stage callbacks fire in order: `Decoding`, `Dsp`, `Rhythm`, `Style`, `Metadata`, `Done`.
+    /// After the DSP stage a complete DSP-only record is handed to `partial`; further partial
+    /// records are emitted after rhythm/style updates once those stages complete. Only the final
+    /// record is written atomically to the primary sidecar (and to `cache_sidecar` when given).
+    #[allow(clippy::too_many_arguments)]
+    pub fn analyze_file_with_cache_and_progress(
+        &mut self,
+        path: &Path,
+        cache_sidecar: Option<&Path>,
+        title: &str,
+        artist: Option<&str>,
+        cancel: Option<&AtomicBool>,
+        mut progress: Option<&mut dyn FnMut(AnalysisStage)>,
+        mut partial: Option<&mut dyn FnMut(&TrackAnalysisData)>,
+    ) -> Result<TrackAnalysisData, String> {
+        if is_cancelled(cancel) {
+            return Err(cancelled_error());
+        }
         let metadata = fs::metadata(path).map_err(|error| format!("analysis metadata: {error}"))?;
         let file_size = metadata.len();
         let sidecar = sidecar_path(path);
-        if let Ok(text) = fs::read_to_string(&sidecar)
-            && let Ok(cached) = serde_json::from_str::<TrackAnalysisData>(&text)
-            && cached.version == ANALYSIS_VERSION
-            && cached.file_size == file_size
-            && cached.models_version == MODELS_VERSION
-        {
+        if let Some(cached) = Self::read_valid_sidecar_file(&sidecar, file_size) {
+            emit_stage(&mut progress, AnalysisStage::Done);
             return Ok(cached);
         }
+        if let Some(cache_path) = cache_sidecar
+            && let Some(cached) = Self::read_valid_sidecar_file(cache_path, file_size)
+        {
+            emit_stage(&mut progress, AnalysisStage::Done);
+            return Ok(cached);
+        }
+        if is_cancelled(cancel) {
+            return Err(cancelled_error());
+        }
 
-        let audio::LoadedAudio {
-            samples_32k: audio_32k,
-            samples_22k,
-        } = audio::load_audio(path, self.options.local_models_enabled)
-            .map_err(|error| format!("analysis decode failed: {error}"))?;
-        let (base_duration, dsp_features, envelope_cues) = {
-            let features = dsp::analyze_mono(&audio_32k, audio::TARGET_SAMPLE_RATE);
-            let cues = dsp::heuristic_cues(&audio_32k, audio::TARGET_SAMPLE_RATE);
-            (features.duration_secs, features, cues)
+        let log_timings = std::env::var_os("PARTY_ANALYSIS_TIMINGS").is_some();
+        let stage_started = Instant::now();
+        emit_stage(&mut progress, AnalysisStage::Decoding);
+        let audio = match audio::load_bounded_audio_cancellable(path, cancel) {
+            Ok(audio) => audio,
+            Err(error) if error == ANALYSIS_CANCELLED_ERROR || is_cancelled(cancel) => {
+                return Err(cancelled_error());
+            }
+            Err(error) => return Err(format!("analysis decode failed: {error}")),
         };
+        if log_timings {
+            eprintln!(
+                "analysis timing: decode={:.2}s",
+                stage_started.elapsed().as_secs_f64()
+            );
+        }
+        if is_cancelled(cancel) {
+            return Err(cancelled_error());
+        }
 
+        let dsp_started = Instant::now();
+        emit_stage(&mut progress, AnalysisStage::Dsp);
+        let dsp_summary = audio.dsp.clone();
+        let intro_energy =
+            dsp::edge_energy(&audio.intro_32k, audio::TARGET_SAMPLE_RATE, false, 15.0);
+        let outro_energy =
+            dsp::edge_energy(&audio.outro_32k, audio::TARGET_SAMPLE_RATE, true, 15.0);
+        let reference = dsp::reference_energy(&dsp_summary.energy_curve);
+        let heuristic_cues = dsp::heuristic_cues_from_windows(
+            &audio.intro_32k,
+            0.0,
+            &audio.outro_32k,
+            audio.outro_offset_secs,
+            audio::TARGET_SAMPLE_RATE,
+            reference,
+            cancel,
+        );
+        let Some(heuristic_cues) = heuristic_cues else {
+            return Err(cancelled_error());
+        };
+        let key_estimate = key::detect_key(&audio.style_windows_32k, audio::TARGET_SAMPLE_RATE);
+        if log_timings {
+            eprintln!(
+                "analysis timing: dsp+key={:.2}s",
+                dsp_started.elapsed().as_secs_f64()
+            );
+        }
+        if is_cancelled(cancel) {
+            return Err(cancelled_error());
+        }
+        let duration_secs = if audio.duration_secs.is_finite() && audio.duration_secs > 0.0 {
+            audio.duration_secs
+        } else {
+            audio.decoded_secs
+        };
+        let mut style_vector = vec![0.0_f32; 12];
+        style_vector[0] = dsp_summary.energy;
+        style_vector[6] = dsp_summary.brightness;
+        style_vector[7] = dsp_summary.low_band_energy;
         let mut data = TrackAnalysisData {
             version: ANALYSIS_VERSION,
             file_size,
             models_version: MODELS_VERSION.to_owned(),
-            duration_secs: base_duration,
-            bpm: dsp_features.bpm,
-            bpm_confidence: dsp_features.bpm_confidence * 0.5,
-            energy: Some(dsp_features.energy),
-            low_band_energy: dsp_features.low_band_energy,
-            brightness: dsp_features.brightness,
-            style_vector: vec![0.0; 12],
+            duration_secs,
+            bpm: dsp_summary.bpm.map(canonical_tempo),
+            bpm_confidence: dsp_summary.bpm_confidence * 0.5,
+            bpm_raw: dsp_summary.bpm,
+            bpm_alternates: tempo_alternates(dsp_summary.bpm.map(canonical_tempo), dsp_summary.bpm),
+            beats: Vec::new(),
+            downbeats: Vec::new(),
+            intro_cue_secs: None,
+            outro_cue_secs: None,
+            energy: Some(dsp_summary.energy),
+            low_band_energy: dsp_summary.low_band_energy,
+            brightness: dsp_summary.brightness,
+            style_scores: Vec::new(),
+            style_vector,
+            style_tags: Vec::new(),
+            confidence: 0.25,
             source: "dsp".to_owned(),
-            ..TrackAnalysisData::default()
+            intro_energy,
+            outro_energy,
+            energy_curve: dsp_summary.energy_curve,
+            rms_dbfs: dsp_summary.rms_dbfs,
+            peak_dbfs: dsp_summary.peak_dbfs,
+            key_camelot: key_estimate.as_ref().map(|key| key.camelot.clone()),
+            key_name: key_estimate.as_ref().map(|key| key.key_name.clone()),
+            key_confidence: key_estimate.as_ref().map(|key| key.confidence),
+            vocal_score: None,
         };
-        data.version = ANALYSIS_VERSION;
-        data.file_size = file_size;
-        data.models_version = MODELS_VERSION.to_owned();
-        data.duration_secs = base_duration;
-        data.style_vector[0] = dsp_features.energy;
-        data.style_vector[6] = dsp_features.brightness;
-        data.style_vector[7] = dsp_features.low_band_energy;
-        data.confidence = 0.25;
+        emit_partial(&mut partial, &data);
 
-        // Local ONNX models (Beat This! + PANNs AudioSet).
-        if self.options.local_models_enabled {
-            self.ensure_models();
-            let samples_22k = samples_22k.as_deref().unwrap_or(&[]);
-            if let Some(result) = self.run_local_models(&audio_32k, samples_22k) {
-                if let Some(bpm) = result.bpm {
+        let mut cancelled = is_cancelled(cancel);
+        let dsp_fallback = data.clone();
+
+        // Rhythm stage: Beat This! on intro and outro windows.
+        let rhythm_started = Instant::now();
+        emit_stage(&mut progress, AnalysisStage::Rhythm);
+        if self.options.local_models_enabled && !cancelled && !is_cancelled(cancel) {
+            self.ensure_models(cancel);
+            if is_cancelled(cancel) {
+                cancelled = true;
+            } else if let Some(rhythm) = run_rhythm_stage(
+                self.beat_engine.as_mut(),
+                &audio.intro_22k,
+                &audio.outro_22k,
+                audio.outro_offset_secs,
+                duration_secs,
+                cancel,
+            ) {
+                if let Some(bpm) = rhythm.bpm {
                     data.bpm = Some(bpm);
-                    data.bpm_confidence = result.bpm_confidence;
+                    data.bpm_confidence = rhythm.bpm_confidence;
+                    data.bpm_raw = rhythm.bpm_raw;
+                    data.bpm_alternates = rhythm.bpm_alternates;
                 }
-                data.beats = result.beats;
-                data.downbeats = result.downbeats;
-                data.intro_cue_secs = result.intro_cue_secs;
-                data.outro_cue_secs = result.outro_cue_secs;
-                if let Some(energy) = result.energy {
-                    data.energy = Some(energy);
-                    data.style_vector[0] = energy;
+                data.beats = rhythm.beats;
+                data.downbeats = rhythm.downbeats;
+                data.confidence = data.confidence.max(rhythm.confidence);
+                if data.source == "dsp" || data.source == "none" {
+                    data.source = "local".to_owned();
                 }
-                if !result.style_scores.is_empty() {
-                    if let Some(index) = self.labels.iter().position(|label| label == "Music") {
-                        let music = result.style_scores.get(index).copied().unwrap_or(0.0);
-                        data.style_scores = result.style_scores;
-                        data.style_tags = result.style_tags;
-                        let _ = music;
-                    } else {
-                        data.style_scores = result.style_scores;
-                        data.style_tags = result.style_tags;
-                    }
-                    let tags = data.style_tags.clone();
-                    for (offset, value) in result.category_scores.iter().enumerate() {
-                        if offset + 8 < data.style_vector.len() {
-                            data.style_vector[offset + 8] = *value;
+                emit_partial(&mut partial, &data);
+            }
+            if is_cancelled(cancel) {
+                cancelled = true;
+            }
+        }
+        if log_timings {
+            eprintln!(
+                "analysis timing: rhythm={:.2}s",
+                rhythm_started.elapsed().as_secs_f64()
+            );
+        }
+
+        // Style stage: PANNs AudioSet averaged over distributed windows.
+        let style_started = Instant::now();
+        emit_stage(&mut progress, AnalysisStage::Style);
+        if self.options.local_models_enabled && !cancelled && !is_cancelled(cancel) {
+            let labels = &self.labels;
+            if let Some(model) = self.panns_model.as_mut() {
+                match run_panns(model, &audio.style_windows_32k, labels, cancel) {
+                    Some((probs, tags, categories, energy, vocal_score)) => {
+                        if !is_cancelled(cancel) {
+                            data.style_scores = probs;
+                            data.style_tags = tags;
+                            for (offset, value) in categories.iter().enumerate() {
+                                if offset + 8 < data.style_vector.len() {
+                                    data.style_vector[offset + 8] = *value;
+                                }
+                            }
+                            data.energy = Some(energy);
+                            data.style_vector[0] = energy;
+                            data.vocal_score = Some(vocal_score);
+                            data.confidence = data.confidence.max(0.72);
+                            if data.source == "dsp" || data.source == "none" {
+                                data.source = "local".to_owned();
+                            }
+                            emit_partial(&mut partial, &data);
                         }
                     }
-                    let _ = tags;
+                    None => {
+                        if !is_cancelled(cancel) {
+                            eprintln!("panns analysis returned no probabilities");
+                        }
+                    }
                 }
-                data.source = "local".to_owned();
-                data.confidence = result.confidence.max(data.confidence);
+            }
+            if is_cancelled(cancel) {
+                cancelled = true;
             }
         }
-
-        // Cleanup heuristic cues if no beat grid is available (do not hard-cut without grid).
-        if !data.downbeats.is_empty() {
-            let mut intro = envelope_cues.0;
-            let mut outro = envelope_cues.1;
-            if let Some(value) = intro {
-                intro = Some(dsp::snap_to_grid(value, &data.downbeats));
-            }
-            if let Some(value) = outro {
-                outro = Some(dsp::snap_to_grid(value, &data.downbeats));
-            }
-            if data.intro_cue_secs.is_none() {
-                data.intro_cue_secs = intro;
-            }
-            if data.outro_cue_secs.is_none() {
-                data.outro_cue_secs = outro;
-            }
-        } else {
-            data.intro_cue_secs = None;
-            data.outro_cue_secs = None;
+        if log_timings {
+            eprintln!(
+                "analysis timing: style={:.2}s",
+                style_started.elapsed().as_secs_f64()
+            );
         }
 
-        // ReccoBeats enrichment (enabled by default in Master).
-        if let Some(recco) = self.recco_lookup(title, artist) {
+        // Metadata stage: optional ReccoBeats enrichment after local stages.
+        let metadata_started = Instant::now();
+        emit_stage(&mut progress, AnalysisStage::Metadata);
+        if !cancelled
+            && !is_cancelled(cancel)
+            && let Some(recco) = self.recco_lookup(title, artist)
+        {
             apply_recco(&mut data, &recco);
             if data.source == "dsp" || data.source == "none" {
                 data.source = "reccobeats".to_owned();
@@ -354,22 +627,62 @@ impl AnalysisEngine {
                 data.source.push_str("+reccobeats");
             }
         }
+        if log_timings {
+            eprintln!(
+                "analysis timing: metadata={:.2}s",
+                metadata_started.elapsed().as_secs_f64()
+            );
+        }
+        if is_cancelled(cancel) {
+            cancelled = true;
+        }
+        if cancelled {
+            // Cancellation during heavy model stages stops remaining models and returns the
+            // completed DSP result; incomplete model updates are not persisted or returned.
+            data = dsp_fallback;
+        }
 
-        if let Ok(text) = serde_json::to_string(&data) {
-            let tmp = sidecar.with_extension("analysis.v1.tmp");
-            if fs::write(&tmp, text).is_ok() {
-                let _ = fs::rename(&tmp, &sidecar);
+        // Heuristic cues are snapped to downbeats only when a beat grid is available.
+        if !data.downbeats.is_empty() {
+            if let Some(value) = heuristic_cues.0 {
+                data.intro_cue_secs = Some(dsp::snap_to_grid(value, &data.downbeats));
+            }
+            if let Some(value) = heuristic_cues.1 {
+                data.outro_cue_secs = Some(dsp::snap_to_grid(value, &data.downbeats));
+            }
+        } else {
+            data.intro_cue_secs = None;
+            data.outro_cue_secs = None;
+        }
+
+        if !cancelled
+            && !is_cancelled(cancel)
+            && let Ok(text) = serde_json::to_string(&data)
+        {
+            let _ = write_sidecar_atomic(&sidecar, &text);
+            if let Some(cache_path) = cache_sidecar
+                && cache_path != sidecar
+            {
+                let _ = write_sidecar_atomic(cache_path, &text);
             }
         }
+        emit_stage(&mut progress, AnalysisStage::Done);
         Ok(data)
     }
 
-    fn ensure_models(&mut self) {
+    fn ensure_models(&mut self, cancel: Option<&AtomicBool>) {
         if self.models_attempted {
             return;
         }
+        if is_cancelled(cancel) {
+            return;
+        }
+        // Mark attempted once so a cancelled/slow bootstrap does not retry on every track.
         self.models_attempted = true;
         let result = (|| -> Result<(PathBuf, PathBuf, PathBuf), String> {
+            if is_cancelled(cancel) {
+                return Err(cancelled_error());
+            }
             fs::create_dir_all(&self.options.models_dir)
                 .map_err(|error| format!("cannot create models dir: {error}"))?;
             let beat = ensure_model(
@@ -377,21 +690,28 @@ impl AnalysisEngine {
                 BEAT_MODEL_FILE,
                 BEAT_MODEL_URL,
                 BEAT_MODEL_SHA,
+                cancel,
             )?;
             let mel = ensure_model(
                 &self.options.models_dir,
                 MEL_MODEL_FILE,
                 MEL_MODEL_URL,
                 MEL_MODEL_SHA,
+                cancel,
             )?;
             let panns = ensure_model(
                 &self.options.models_dir,
                 PANNS_MODEL_FILE,
                 PANNS_MODEL_URL,
                 PANNS_MODEL_SHA,
+                cancel,
             )?;
             Ok((beat, mel, panns))
         })();
+        if is_cancelled(cancel) {
+            self.models_error = Some(ANALYSIS_CANCELLED_ERROR.to_owned());
+            return;
+        }
         let (beat_path, mel_path, panns_path) = match result {
             Ok(paths) => paths,
             Err(error) => {
@@ -399,11 +719,19 @@ impl AnalysisEngine {
                 return;
             }
         };
+        if is_cancelled(cancel) {
+            self.models_error = Some(ANALYSIS_CANCELLED_ERROR.to_owned());
+            return;
+        }
         match BeatThis::<RtenModel>::new(&RtenRuntime, &mel_path, &beat_path) {
             Ok(engine) => self.beat_engine = Some(engine),
             Err(error) => {
                 self.models_error = Some(format!("beat-this model load failed: {error}"));
             }
+        }
+        if is_cancelled(cancel) {
+            self.models_error = Some(ANALYSIS_CANCELLED_ERROR.to_owned());
+            return;
         }
         match RtenRuntime.load_model(&panns_path) {
             Ok(model) => self.panns_model = Some(model),
@@ -412,152 +740,456 @@ impl AnalysisEngine {
             }
         }
     }
+}
 
-    fn run_local_models(
-        &mut self,
-        samples_32k: &[f32],
-        samples_22k: &[f32],
-    ) -> Option<LocalResult> {
-        let mut output = LocalResult::default();
-        if let Some(engine) = self.beat_engine.as_mut() {
-            match engine.analyze_audio(samples_22k, audio::MODELS_SAMPLE_RATE) {
-                Ok(analysis) => {
-                    let bpm = calculate_bpm(&analysis).map(f64::from);
-                    let downbeats = analysis.downbeats;
-                    let beats = analysis.beats;
-                    output.bpm = bpm;
-                    output.bpm_confidence = if downbeats.len() >= 2 {
-                        0.85
-                    } else if beats.len() >= 2 {
-                        0.65
-                    } else {
-                        0.35
-                    };
-                    if let Some(first_downbeat) = downbeats.first() {
-                        let (intro, outro) =
-                            dsp::heuristic_cues(samples_32k, audio::TARGET_SAMPLE_RATE);
-                        output.intro_cue_secs = intro.map(|t| dsp::snap_to_grid(t, &downbeats));
-                        output.outro_cue_secs = outro.map(|t| dsp::snap_to_grid(t, &downbeats));
-                        let _ = first_downbeat;
-                    }
-                    output.beats = beats;
-                    output.downbeats = downbeats;
-                    output.confidence = 0.75;
-                }
-                Err(error) => {
-                    eprintln!("beat-this analysis failed: {error}");
+fn analyze_beat_stream(
+    engine: &mut BeatEngine,
+    samples: &[f32],
+    cancel: Option<&AtomicBool>,
+) -> Result<beat_this::BeatAnalysis, String> {
+    if is_cancelled(cancel) {
+        return Err(cancelled_error());
+    }
+    let mut stream = engine
+        .stream(audio::MODELS_SAMPLE_RATE)
+        .map_err(|error| error.to_string())?;
+    const BEAT_STREAM_CHUNK: usize = 8192;
+    for chunk in samples.chunks(BEAT_STREAM_CHUNK) {
+        if is_cancelled(cancel) {
+            return Err(cancelled_error());
+        }
+        stream.push(chunk).map_err(|error| error.to_string())?;
+    }
+    if is_cancelled(cancel) {
+        return Err(cancelled_error());
+    }
+    let analysis = stream.finish().map_err(|error| error.to_string())?;
+    if is_cancelled(cancel) {
+        return Err(cancelled_error());
+    }
+    Ok(analysis)
+}
+
+struct RhythmResult {
+    bpm: Option<f64>,
+    bpm_raw: Option<f64>,
+    bpm_alternates: Vec<f64>,
+    bpm_confidence: f32,
+    beats: Vec<f32>,
+    downbeats: Vec<f32>,
+    confidence: f32,
+}
+
+struct WindowBeat {
+    offset_secs: f32,
+    beats: Vec<f32>,
+    downbeats: Vec<f32>,
+    bpm: Option<f64>,
+    bpm_confidence: f32,
+}
+
+fn run_rhythm_stage(
+    engine: Option<&mut BeatEngine>,
+    intro: &[f32],
+    outro: &[f32],
+    outro_offset_secs: f64,
+    duration_secs: f64,
+    cancel: Option<&AtomicBool>,
+) -> Option<RhythmResult> {
+    if is_cancelled(cancel) {
+        return None;
+    }
+    let engine = engine?;
+    if intro.is_empty() && outro.is_empty() {
+        return None;
+    }
+    let same_window =
+        outro_offset_secs <= 1.0e-6 && !intro.is_empty() && outro.len() == intro.len();
+    let expected_windows = if same_window || intro.is_empty() || outro.is_empty() {
+        1
+    } else {
+        2
+    };
+    let mut windows = Vec::new();
+    if !intro.is_empty() {
+        match analyze_beat_stream(engine, intro, cancel) {
+            Ok(analysis) => {
+                if let Some(window) = window_beat(0.0, analysis) {
+                    windows.push(window);
                 }
             }
+            Err(error) if error == ANALYSIS_CANCELLED_ERROR => return None,
+            Err(error) => eprintln!("beat-this intro analysis failed: {error}"),
         }
-        if let Some(model) = self.panns_model.as_mut() {
-            match run_panns(model, samples_32k, &self.labels) {
-                Some((probs, tags, categories, energy)) => {
-                    output.style_scores = probs;
-                    output.style_tags = tags;
-                    output.category_scores = categories;
-                    output.energy = Some(energy);
-                    output.confidence = output.confidence.max(0.72);
-                }
-                None => {
-                    eprintln!("panns analysis returned no probabilities");
+    }
+    if is_cancelled(cancel) {
+        return None;
+    }
+    if !same_window && !outro.is_empty() {
+        match analyze_beat_stream(engine, outro, cancel) {
+            Ok(analysis) => {
+                if let Some(window) = window_beat(outro_offset_secs as f32, analysis) {
+                    windows.push(window);
                 }
             }
+            Err(error) if error == ANALYSIS_CANCELLED_ERROR => return None,
+            Err(error) => eprintln!("beat-this outro analysis failed: {error}"),
         }
-        if output.bpm.is_none()
-            && output.beats.is_empty()
-            && output.style_scores.is_empty()
-            && output.energy.is_none()
-        {
-            None
+    }
+    if is_cancelled(cancel) || windows.is_empty() {
+        return None;
+    }
+    let beats = merge_grids(&windows, duration_secs, true);
+    let downbeats = merge_grids(&windows, duration_secs, false);
+    let (raw_bpm, bpm_confidence) = combine_window_bpm(&windows, expected_windows);
+    let bpm = raw_bpm.map(canonical_tempo);
+    let bpm_alternates = tempo_alternates(bpm, raw_bpm);
+    if bpm.is_none() && beats.is_empty() && downbeats.is_empty() {
+        return None;
+    }
+    Some(RhythmResult {
+        bpm,
+        bpm_raw: raw_bpm,
+        bpm_alternates,
+        bpm_confidence,
+        beats,
+        downbeats,
+        confidence: 0.75,
+    })
+}
+
+fn window_beat(offset_secs: f32, analysis: beat_this::BeatAnalysis) -> Option<WindowBeat> {
+    let bpm = calculate_bpm(&analysis)
+        .map(f64::from)
+        .filter(|value| value.is_finite() && *value > 0.0);
+    let bpm_confidence = if analysis.downbeats.len() >= 2 {
+        0.85
+    } else if analysis.beats.len() >= 2 {
+        0.65
+    } else {
+        0.35
+    };
+    if bpm.is_none() && analysis.beats.is_empty() && analysis.downbeats.is_empty() {
+        return None;
+    }
+    Some(WindowBeat {
+        offset_secs,
+        beats: analysis.beats,
+        downbeats: analysis.downbeats,
+        bpm,
+        bpm_confidence,
+    })
+}
+
+fn merge_grids(windows: &[WindowBeat], duration_secs: f64, beats: bool) -> Vec<f32> {
+    let mut values = Vec::new();
+    for window in windows {
+        let points = if beats {
+            &window.beats
         } else {
-            Some(output)
+            &window.downbeats
+        };
+        for &point in points {
+            if !point.is_finite() {
+                continue;
+            }
+            let mut absolute = window.offset_secs + point;
+            if !absolute.is_finite() || absolute < 0.0 {
+                continue;
+            }
+            if duration_secs.is_finite() && duration_secs > 0.0 {
+                if f64::from(absolute) > duration_secs + 0.1 {
+                    continue;
+                }
+                if f64::from(absolute) > duration_secs {
+                    absolute = duration_secs as f32;
+                }
+            }
+            values.push(absolute);
+        }
+    }
+    values.sort_by(f32::total_cmp);
+    let mut merged: Vec<f32> = Vec::with_capacity(values.len());
+    for value in values {
+        if merged
+            .last()
+            .is_none_or(|last| (value - *last).abs() > GRID_DEDUP_TOLERANCE_SECS)
+        {
+            merged.push(value);
+        }
+    }
+    merged
+}
+
+/// Canonicalizes an estimated tempo into a DJ-friendly octave range (roughly 80..=180 BPM) so
+/// half-time detections (e.g. 75 BPM for a 150 BPM dub track) are displayed and compared at the
+/// pulse level DJs expect, while alternate octaves remain available for matching.
+fn canonical_tempo(bpm: f64) -> f64 {
+    if !bpm.is_finite() || bpm <= 0.0 {
+        return bpm;
+    }
+    let mut value = bpm;
+    while value < 80.0 && value * 2.0 <= 240.0 {
+        value *= 2.0;
+    }
+    while value > 180.0 && value / 2.0 >= 40.0 {
+        value /= 2.0;
+    }
+    value
+}
+
+fn tempo_alternates(canonical: Option<f64>, raw: Option<f64>) -> Vec<f64> {
+    let Some(canonical) = canonical.filter(|value| value.is_finite() && *value > 0.0) else {
+        return Vec::new();
+    };
+    let mut values = Vec::new();
+    for candidate in [canonical / 2.0, canonical * 2.0] {
+        if candidate.is_finite() && (45.0..=220.0).contains(&candidate) {
+            values.push(candidate);
+        }
+    }
+    if let Some(raw) = raw.filter(|value| value.is_finite() && *value > 0.0)
+        && (45.0..=220.0).contains(&raw)
+    {
+        values.push(raw);
+    }
+    values.sort_by(f64::total_cmp);
+    values.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+    values.retain(|value| (value - canonical).abs() > 0.01);
+    values
+}
+
+fn combine_window_bpm(windows: &[WindowBeat], expected_windows: usize) -> (Option<f64>, f32) {
+    let candidates: Vec<(f64, f32)> = windows
+        .iter()
+        .filter_map(|window| window.bpm.map(|bpm| (bpm, window.bpm_confidence)))
+        .collect();
+    match candidates.as_slice() {
+        [] => (None, 0.0),
+        [(bpm, confidence)] => {
+            let factor = if expected_windows > 1 { 0.85 } else { 1.0 };
+            (Some(*bpm), (*confidence * factor).clamp(0.0, 1.0))
+        }
+        [(first_bpm, first_conf), (second_bpm, second_conf), ..] => {
+            let reference = first_bpm.abs().max(second_bpm.abs()).max(1.0e-9);
+            let relative_difference = (first_bpm - second_bpm).abs() / reference;
+            if relative_difference <= 0.03 {
+                let bpm = (first_bpm + second_bpm) / 2.0;
+                let confidence = ((first_conf + second_conf) / 2.0).clamp(0.0, 1.0);
+                (Some(bpm), confidence)
+            } else {
+                // Intro and outro disagree on tempo: keep the more confident estimate but lower
+                // confidence so downstream Auto-DJ gating can avoid trusting the grid.
+                let (bpm, confidence) = if first_conf >= second_conf {
+                    (*first_bpm, *first_conf)
+                } else {
+                    (*second_bpm, *second_conf)
+                };
+                (Some(bpm), (confidence * 0.6).clamp(0.0, 1.0))
+            }
         }
     }
 }
 
-type PannsOutput = (Vec<f32>, Vec<String>, [f32; 4], f32);
-
-fn run_panns(model: &mut RtenModel, samples: &[f32], labels: &[String]) -> Option<PannsOutput> {
-    const WINDOW: usize = 160_000; // 10 s at 32 kHz
-    // Style is averaged over evenly spaced excerpts: 8 windows (80 s of audio) are plenty for a
-    // stable tag vector while keeping CPU cost bounded on low-power ARM party devices.
-    const MAX_WINDOWS: usize = 8;
-    if samples.is_empty() {
+fn read_valid_sidecar(sidecar: &Path, file_size: u64) -> Option<TrackAnalysisData> {
+    let metadata = fs::metadata(sidecar).ok()?;
+    if metadata.len() > MAX_SIDECAR_BYTES {
         return None;
     }
-    let total_windows = samples.len().div_ceil(WINDOW);
-    let window_count = total_windows.clamp(1, MAX_WINDOWS);
+    let text = fs::read_to_string(sidecar).ok()?;
+    let cached = serde_json::from_str::<TrackAnalysisData>(&text).ok()?;
+    is_valid_record(&cached, file_size).then_some(cached)
+}
+
+fn is_valid_record(record: &TrackAnalysisData, file_size: u64) -> bool {
+    let valid_key_string = |value: &Option<String>, max_len: usize| {
+        value
+            .as_ref()
+            .is_none_or(|text| !text.is_empty() && text.len() <= max_len)
+    };
+    record.version == ANALYSIS_VERSION
+        && record.file_size == file_size
+        && record.models_version == MODELS_VERSION
+        && record.duration_secs.is_finite()
+        && record.duration_secs >= 0.0
+        && record.bpm.is_none_or(f64::is_finite)
+        && record.bpm_confidence.is_finite()
+        && record.beats.len() <= MAX_CACHED_GRID_POINTS
+        && record.downbeats.len() <= MAX_CACHED_GRID_POINTS
+        && record.beats.iter().all(|value| value.is_finite())
+        && record.downbeats.iter().all(|value| value.is_finite())
+        && record.intro_cue_secs.is_none_or(f64::is_finite)
+        && record.outro_cue_secs.is_none_or(f64::is_finite)
+        && record.energy.is_none_or(f32::is_finite)
+        && record.low_band_energy.is_finite()
+        && record.brightness.is_finite()
+        && record.style_scores.len() <= 1024
+        && record.style_scores.iter().all(|value| value.is_finite())
+        && record.style_vector.len() <= 64
+        && record.style_vector.iter().all(|value| value.is_finite())
+        && record.style_tags.len() <= 64
+        && record.confidence.is_finite()
+        && record.intro_energy.is_none_or(f32::is_finite)
+        && record.outro_energy.is_none_or(f32::is_finite)
+        && record.energy_curve.len() <= dsp::MAX_ENERGY_CURVE_POINTS
+        && record.energy_curve.iter().all(|value| value.is_finite())
+        && record.rms_dbfs.is_none_or(f32::is_finite)
+        && record.peak_dbfs.is_none_or(f32::is_finite)
+        && valid_key_string(&record.key_camelot, MAX_KEY_STRING_BYTES)
+        && valid_key_string(&record.key_name, MAX_KEY_NAME_BYTES)
+        && record
+            .key_confidence
+            .is_none_or(|value| value.is_finite() && (0.0..=1.0).contains(&value))
+        && record
+            .vocal_score
+            .is_none_or(|value| value.is_finite() && (0.0..=1.0).contains(&value))
+        && record
+            .bpm_raw
+            .is_none_or(|value| value.is_finite() && value > 0.0)
+        && record.bpm_alternates.len() <= 4
+        && record
+            .bpm_alternates
+            .iter()
+            .all(|value| value.is_finite() && *value > 0.0)
+}
+
+fn write_sidecar_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = PathBuf::from(tmp_name);
+    match fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, path)) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = fs::remove_file(&tmp);
+            Err(error)
+        }
+    }
+}
+
+fn emit_stage(progress: &mut Option<&mut dyn FnMut(AnalysisStage)>, stage: AnalysisStage) {
+    if let Some(callback) = progress.as_mut() {
+        callback(stage);
+    }
+}
+
+fn emit_partial(
+    partial: &mut Option<&mut dyn FnMut(&TrackAnalysisData)>,
+    data: &TrackAnalysisData,
+) {
+    if let Some(callback) = partial.as_mut() {
+        callback(data);
+    }
+}
+
+type PannsOutput = (Vec<f32>, Vec<String>, [f32; 4], f32, f32);
+
+fn run_panns(
+    model: &mut RtenModel,
+    windows: &[Vec<f32>],
+    labels: &[String],
+    cancel: Option<&AtomicBool>,
+) -> Option<PannsOutput> {
+    // The PANNs model's fixed input is 160,000 samples (5 s at 32 kHz). Each distributed 5 s
+    // analysis window is evaluated as one model input and averaged.
+    const MODEL_WINDOW: usize = 160_000;
+    if windows.is_empty() || is_cancelled(cancel) {
+        return None;
+    }
     let mut sums = vec![0.0_f32; labels.len()];
     let mut used = 0_usize;
-    for window_index in 0..window_count {
-        if window_index > 0 {
-            // Cooperative pause between inference windows so the UI and audio threads stay
-            // responsive on single-core/low-power hosts.
-            std::thread::sleep(Duration::from_millis(5));
+    let mut call_index = 0_usize;
+    for source in windows {
+        if is_cancelled(cancel) {
+            return None;
         }
-        let start = if total_windows <= 1 {
-            0
-        } else {
-            window_index * (samples.len().saturating_sub(WINDOW)) / (window_count - 1).max(1)
-        };
-        let start = start.min(samples.len().saturating_sub(1));
-        let mut window = vec![0.0_f32; WINDOW];
-        let end = (start + WINDOW).min(samples.len());
-        let slice = &samples[start..end];
-        window[..slice.len()].copy_from_slice(slice);
-        let input = Tensor {
-            shape: vec![1, WINDOW],
-            data: window,
-        };
-        let result = match model.run(&[("wave", &input)]) {
-            Ok(result) => result,
-            Err(error) => {
-                eprintln!("panns inference failed: {error}");
+        if source.is_empty() {
+            continue;
+        }
+        for chunk in source.chunks(MODEL_WINDOW) {
+            if is_cancelled(cancel) {
                 return None;
             }
-        };
-        let Some(probs) = result.get("probs") else {
-            eprintln!(
-                "panns output missing probs; keys={:?}",
-                result.keys().collect::<Vec<_>>()
-            );
-            return None;
-        };
-        if probs.data.len() < sums.len() {
-            eprintln!(
-                "panns output too small: {} < {}",
-                probs.data.len(),
-                sums.len()
-            );
-            return None;
+            if call_index > 0 {
+                // Cooperative pause between inference windows so the UI and audio threads stay
+                // responsive on single-core/low-power hosts.
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            call_index += 1;
+            let mut window = vec![0.0_f32; MODEL_WINDOW];
+            let take = chunk.len().min(MODEL_WINDOW);
+            window[..take].copy_from_slice(&chunk[..take]);
+            let input = Tensor {
+                shape: vec![1, MODEL_WINDOW],
+                data: window,
+            };
+            let result = match model.run(&[("wave", &input)]) {
+                Ok(result) => result,
+                Err(error) => {
+                    if !is_cancelled(cancel) {
+                        eprintln!("panns inference failed: {error}");
+                    }
+                    return None;
+                }
+            };
+            if is_cancelled(cancel) {
+                return None;
+            }
+            let Some(probs) = result.get("probs") else {
+                eprintln!(
+                    "panns output missing probs; keys={:?}",
+                    result.keys().collect::<Vec<_>>()
+                );
+                return None;
+            };
+            if probs.data.len() < sums.len() {
+                eprintln!(
+                    "panns output too small: {} < {}",
+                    probs.data.len(),
+                    sums.len()
+                );
+                return None;
+            }
+            for (index, value) in sums.iter_mut().enumerate() {
+                *value += probs.data[index].max(0.0);
+            }
+            used += 1;
         }
-        for (index, value) in sums.iter_mut().enumerate() {
-            *value += probs.data[index].max(0.0);
-        }
-        used += 1;
     }
-    if used == 0 {
+    if used == 0 || is_cancelled(cancel) {
         return None;
     }
     let probs: Vec<f32> = sums.into_iter().map(|value| value / used as f32).collect();
     let (tags, categories) = classify_style(&probs, labels);
     let energy = category_energy(&categories, &probs);
-    Some((probs, tags, categories, energy))
+    let vocal_score = vocal_score_from_probs(&probs, labels);
+    Some((probs, tags, categories, energy, vocal_score))
 }
 
-#[derive(Default)]
-struct LocalResult {
-    bpm: Option<f64>,
-    bpm_confidence: f32,
-    beats: Vec<f32>,
-    downbeats: Vec<f32>,
-    intro_cue_secs: Option<f64>,
-    outro_cue_secs: Option<f64>,
-    energy: Option<f32>,
-    style_scores: Vec<f32>,
-    style_tags: Vec<String>,
-    category_scores: [f32; 4],
-    confidence: f32,
+fn vocal_score_from_probs(probs: &[f32], labels: &[String]) -> f32 {
+    let mut sum = 0.0_f32;
+    for (index, label) in labels.iter().enumerate() {
+        let lower = label.to_lowercase();
+        let is_vocal = (lower.contains("singing") && !lower.contains("bowl"))
+            || lower.contains("speech")
+            || (lower.contains("vocal") && !lower.contains("vocalization"))
+            || lower.contains("rapping")
+            || lower.contains("choir")
+            || lower.contains("humming")
+            || lower.contains("whistling");
+        if !is_vocal {
+            continue;
+        }
+        let prob = probs.get(index).copied().unwrap_or(0.0);
+        if prob.is_finite() && prob > 0.0 {
+            sum += prob;
+        }
+    }
+    sum.clamp(0.0, 1.0)
 }
 
 fn apply_recco(data: &mut TrackAnalysisData, recco: &ReccoFeatures) {
@@ -695,15 +1327,33 @@ fn category_energy(categories: &[f32; 4], probs: &[f32]) -> f32 {
     (max * 0.7 + music * 0.3).clamp(0.0, 1.0)
 }
 
-fn ensure_model(dir: &Path, name: &str, url: &str, sha256: &str) -> Result<PathBuf, String> {
+fn ensure_model(
+    dir: &Path,
+    name: &str,
+    url: &str,
+    sha256: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<PathBuf, String> {
+    if is_cancelled(cancel) {
+        return Err(cancelled_error());
+    }
     let path = dir.join(name);
     if path.is_file() {
-        let bytes =
-            fs::read(&path).map_err(|error| format!("cannot read model {name}: {error}"))?;
-        if sha256_hex(&bytes) == sha256 {
-            return Ok(path);
+        let metadata =
+            fs::metadata(&path).map_err(|error| format!("cannot read model {name}: {error}"))?;
+        if metadata.len() > MAX_MODEL_BYTES {
+            let _ = fs::remove_file(&path);
+        } else {
+            let bytes =
+                fs::read(&path).map_err(|error| format!("cannot read model {name}: {error}"))?;
+            if sha256_hex(&bytes) == sha256 {
+                return Ok(path);
+            }
+            let _ = fs::remove_file(&path);
         }
-        let _ = fs::remove_file(&path);
+    }
+    if is_cancelled(cancel) {
+        return Err(cancelled_error());
     }
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(60)))
@@ -720,18 +1370,42 @@ fn ensure_model(dir: &Path, name: &str, url: &str, sha256: &str) -> Result<PathB
             response.status().as_u16()
         ));
     }
+    if is_cancelled(cancel) {
+        return Err(cancelled_error());
+    }
     let mut bytes = Vec::new();
-    response
-        .body_mut()
-        .as_reader()
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("model download read failed ({name}): {error}"))?;
+    let mut reader = response.body_mut().as_reader();
+    let mut buf = [0_u8; 64 * 1024];
+    loop {
+        if is_cancelled(cancel) {
+            return Err(cancelled_error());
+        }
+        let read = reader
+            .read(&mut buf)
+            .map_err(|error| format!("model download read failed ({name}): {error}"))?;
+        if read == 0 {
+            break;
+        }
+        if (bytes.len() as u64).saturating_add(read as u64) > MAX_MODEL_BYTES {
+            return Err(format!("model download too large ({name})"));
+        }
+        bytes.extend_from_slice(&buf[..read]);
+    }
+    if is_cancelled(cancel) {
+        return Err(cancelled_error());
+    }
     if sha256_hex(&bytes) != sha256 {
         return Err(format!("model checksum mismatch ({name})"));
     }
+    if is_cancelled(cancel) {
+        return Err(cancelled_error());
+    }
     let tmp = dir.join(format!("{name}.part"));
     fs::write(&tmp, &bytes).map_err(|error| format!("cannot write model {name}: {error}"))?;
-    fs::rename(&tmp, &path).map_err(|error| format!("cannot install model {name}: {error}"))?;
+    if let Err(error) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot install model {name}: {error}"));
+    }
     Ok(path)
 }
 
@@ -752,6 +1426,7 @@ pub fn sidecar_path(audio_path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn sidecar_path_is_next_to_audio_file() {
@@ -803,6 +1478,28 @@ mod tests {
     }
 
     #[test]
+    fn bounded_audio_preview_truncates_long_inputs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../party-audio/tests/fixtures/opus_stereo_tone.webm");
+        let audio_path = dir.path().join("opus_stereo_tone.webm");
+        fs::copy(&fixture, &audio_path).expect("copy fixture");
+
+        let full = audio::load_audio(&audio_path, false).expect("full fixture");
+        assert!(!full.truncated);
+        let preview = audio::load_audio_bounded(&audio_path, false, 0.2).expect("bounded fixture");
+        assert!(preview.truncated);
+        assert!(
+            preview.samples_32k.len() < full.samples_32k.len(),
+            "bounded preview should be shorter than the full track"
+        );
+        assert!(
+            preview.samples_32k.len() as f64 / f64::from(audio::TARGET_SAMPLE_RATE) <= 0.25,
+            "preview must respect the duration cap"
+        );
+    }
+
+    #[test]
     fn style_classification_keeps_genre_labels_and_categories() {
         let labels: Vec<String> = AUIDOSET_LABELS.lines().map(str::to_owned).collect();
         let mut probs = vec![0.0_f32; labels.len()];
@@ -815,5 +1512,399 @@ mod tests {
         let (tags, categories) = classify_style(&probs, &labels);
         assert!(tags.iter().any(|tag| tag.contains("House")));
         assert!(categories[0] > 0.5);
+    }
+
+    #[test]
+    fn pre_cancelled_analysis_and_decode_return_cancelled_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../party-audio/tests/fixtures/opus_stereo_tone.webm");
+        let audio_path = dir.path().join("opus_stereo_tone.webm");
+        fs::copy(&fixture, &audio_path).expect("copy fixture");
+        let cancel = AtomicBool::new(true);
+        let mut engine = AnalysisEngine::new(AnalysisOptions {
+            models_dir: dir.path().join("models"),
+            reccobeats_enabled: false,
+            local_models_enabled: false,
+            allow_audio_upload: false,
+        });
+        let error = engine
+            .analyze_file_cancellable(&audio_path, "Tone", None, Some(&cancel))
+            .expect_err("pre-cancelled analysis must stop");
+        assert_eq!(error, ANALYSIS_CANCELLED_ERROR);
+        let error = audio::load_audio_cancellable(&audio_path, false, Some(&cancel))
+            .expect_err("pre-cancelled decode must stop");
+        assert_eq!(error, ANALYSIS_CANCELLED_ERROR);
+        assert!(
+            !sidecar_path(&audio_path).exists(),
+            "cancelled analysis must not write a sidecar"
+        );
+    }
+
+    #[test]
+    fn metadata_only_cancellation_skips_network() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cancel = AtomicBool::new(true);
+        let mut engine = AnalysisEngine::new(AnalysisOptions {
+            models_dir: dir.path().join("models"),
+            reccobeats_enabled: true,
+            local_models_enabled: false,
+            allow_audio_upload: false,
+        });
+        let data = engine.metadata_only_cancellable("Track", Some("Artist"), Some(&cancel));
+        assert_eq!(data.source, "none");
+    }
+
+    #[test]
+    fn malformed_audio_fails_bounded_without_sidecar() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let audio_path = dir.path().join("broken.webm");
+        fs::write(&audio_path, vec![0x7f_u8; 4096]).expect("write malformed fixture");
+        let mut engine = AnalysisEngine::new(AnalysisOptions {
+            models_dir: dir.path().join("models"),
+            reccobeats_enabled: false,
+            local_models_enabled: false,
+            allow_audio_upload: false,
+        });
+        let result = engine.analyze_file(&audio_path, "Broken", None);
+        assert!(result.is_err(), "malformed audio must not produce analysis");
+        let error = result.expect_err("malformed audio error");
+        assert!(
+            error.len() < 1024,
+            "error must stay bounded, got {} bytes",
+            error.len()
+        );
+        assert!(!sidecar_path(&audio_path).exists());
+    }
+
+    #[test]
+    fn bounded_decode_sanitizes_invalid_and_extreme_duration_limits() {
+        assert_eq!(
+            audio::bounded_max_seconds(f64::NAN),
+            audio::MAX_ANALYSIS_SECONDS
+        );
+        assert_eq!(
+            audio::bounded_max_seconds(f64::INFINITY),
+            audio::MAX_ANALYSIS_SECONDS
+        );
+        assert_eq!(
+            audio::bounded_max_seconds(-1.0),
+            audio::MAX_ANALYSIS_SECONDS
+        );
+        assert_eq!(audio::bounded_max_seconds(0.2), 0.2);
+        assert_eq!(
+            audio::bounded_max_seconds(1.0e9),
+            audio::MAX_ANALYSIS_SECONDS
+        );
+    }
+
+    #[test]
+    fn corrupted_sidecar_is_rejected_and_regenerated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../party-audio/tests/fixtures/opus_stereo_tone.webm");
+        let audio_path = dir.path().join("opus_stereo_tone.webm");
+        fs::copy(&fixture, &audio_path).expect("copy fixture");
+        let mut engine = AnalysisEngine::new(AnalysisOptions {
+            models_dir: dir.path().join("models"),
+            reccobeats_enabled: false,
+            local_models_enabled: false,
+            allow_audio_upload: false,
+        });
+        let first = engine
+            .analyze_file(&audio_path, "Tone", None)
+            .expect("initial analysis");
+        let sidecar = sidecar_path(&audio_path);
+        let mut cached: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&sidecar).expect("read sidecar"))
+                .expect("parse sidecar");
+        cached["duration_secs"] = serde_json::json!(-5.0);
+        fs::write(&sidecar, cached.to_string()).expect("write");
+        let refreshed = engine
+            .analyze_file(&audio_path, "Tone", None)
+            .expect("regenerated analysis");
+        assert_eq!(refreshed.source, first.source);
+        assert!(refreshed.duration_secs.is_finite());
+    }
+
+    #[test]
+    fn stage_names_and_progress_values_are_stable() {
+        let stages = [
+            AnalysisStage::Decoding,
+            AnalysisStage::Dsp,
+            AnalysisStage::Rhythm,
+            AnalysisStage::Style,
+            AnalysisStage::Metadata,
+            AnalysisStage::Done,
+        ];
+        assert_eq!(
+            stages.map(AnalysisStage::as_str),
+            ["decoding", "dsp", "rhythm", "style", "metadata", "done"]
+        );
+        assert_eq!(AnalysisStage::Decoding.progress(), 0.05);
+        assert_eq!(AnalysisStage::Done.progress(), 1.0);
+    }
+
+    #[test]
+    fn dsp_partial_callback_emits_dsp_record_before_final_sidecar() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../party-audio/tests/fixtures/opus_stereo_tone.webm");
+        let audio_path = dir.path().join("opus_stereo_tone.webm");
+        fs::copy(&fixture, &audio_path).expect("copy fixture");
+        let mut engine = AnalysisEngine::new(AnalysisOptions {
+            models_dir: dir.path().join("models"),
+            reccobeats_enabled: false,
+            local_models_enabled: false,
+            allow_audio_upload: false,
+        });
+        let mut stages = Vec::new();
+        let mut partials = Vec::new();
+        let mut progress_callback = |stage: AnalysisStage| stages.push(stage);
+        let mut partial_callback = |record: &TrackAnalysisData| {
+            if record.source == "dsp" {
+                assert!(
+                    !sidecar_path(&audio_path).exists(),
+                    "DSP partial must not be persisted as the final sidecar"
+                );
+            }
+            partials.push(record.clone());
+        };
+        let data = {
+            let progress_callback_ref: &mut dyn FnMut(AnalysisStage) = &mut progress_callback;
+            let partial_callback_ref: &mut dyn FnMut(&TrackAnalysisData) = &mut partial_callback;
+            engine
+                .analyze_file_with_cache_and_progress(
+                    &audio_path,
+                    None,
+                    "Tone",
+                    None,
+                    None,
+                    Some(progress_callback_ref),
+                    Some(partial_callback_ref),
+                )
+                .expect("analysis should succeed")
+        };
+        assert_eq!(
+            stages,
+            vec![
+                AnalysisStage::Decoding,
+                AnalysisStage::Dsp,
+                AnalysisStage::Rhythm,
+                AnalysisStage::Style,
+                AnalysisStage::Metadata,
+                AnalysisStage::Done,
+            ]
+        );
+        let partial = partials.first().expect("DSP partial callback fired");
+        assert_eq!(partial.source, "dsp");
+        assert!(partial.energy.is_some());
+        assert!(partial.intro_energy.is_some());
+        assert!(partial.outro_energy.is_some());
+        assert!(!partial.energy_curve.is_empty());
+        assert!(partial.energy_curve.len() <= dsp::MAX_ENERGY_CURVE_POINTS);
+        assert!(partial.rms_dbfs.is_some());
+        assert!(partial.peak_dbfs.is_some());
+        assert!(data.duration_secs > 0.4);
+        assert!(sidecar_path(&audio_path).exists());
+    }
+
+    #[test]
+    fn cache_sidecar_roundtrip_and_fallback_after_primary_invalid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../party-audio/tests/fixtures/opus_stereo_tone.webm");
+        let audio_path = dir.path().join("opus_stereo_tone.webm");
+        fs::copy(&fixture, &audio_path).expect("copy fixture");
+        let cache_path = dir.path().join("nested/cache/analysis.json");
+        let mut engine = AnalysisEngine::new(AnalysisOptions {
+            models_dir: dir.path().join("models"),
+            reccobeats_enabled: false,
+            local_models_enabled: false,
+            allow_audio_upload: false,
+        });
+        let first = engine
+            .analyze_file_with_cache_and_progress(
+                &audio_path,
+                Some(&cache_path),
+                "Tone",
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("initial analysis");
+        let primary = sidecar_path(&audio_path);
+        assert!(primary.is_file());
+        assert!(cache_path.is_file(), "cache sidecar should be written");
+
+        let mut cached: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&primary).expect("read primary"))
+                .expect("parse primary");
+        cached["version"] = serde_json::json!(1);
+        fs::write(&primary, cached.to_string()).expect("write invalid primary");
+
+        // Make the audio undecodable while keeping its size unchanged; the cache sidecar must
+        // still satisfy the lookup without decoding.
+        let size = fs::metadata(&audio_path).expect("metadata").len() as usize;
+        fs::write(&audio_path, vec![0_u8; size]).expect("overwrite audio");
+        let second = engine
+            .analyze_file_with_cache_and_progress(
+                &audio_path,
+                Some(&cache_path),
+                "Tone",
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("cache-sidecar fallback");
+        assert_eq!(second, first);
+    }
+
+    #[test]
+    fn read_valid_sidecar_file_validates_new_fields_and_caps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sidecar = dir.path().join("track.webm.analysis.v1");
+        let record = TrackAnalysisData {
+            file_size: 4096,
+            duration_secs: 180.0,
+            confidence: 0.8,
+            intro_energy: Some(0.2),
+            outro_energy: Some(0.4),
+            energy_curve: vec![0.25; 16],
+            rms_dbfs: Some(-14.0),
+            peak_dbfs: Some(-1.0),
+            key_camelot: Some("8A".to_owned()),
+            key_name: Some("A minor".to_owned()),
+            key_confidence: Some(0.8),
+            vocal_score: Some(0.35),
+            ..TrackAnalysisData::default()
+        };
+        fs::write(&sidecar, serde_json::to_string(&record).expect("serialize"))
+            .expect("write sidecar");
+        assert!(AnalysisEngine::read_valid_sidecar_file(&sidecar, 4096).is_some());
+        assert!(AnalysisEngine::read_valid_sidecar_file(&sidecar, 4095).is_none());
+
+        let mut too_long = record.clone();
+        too_long.energy_curve = vec![0.0; dsp::MAX_ENERGY_CURVE_POINTS + 1];
+        fs::write(
+            &sidecar,
+            serde_json::to_string(&too_long).expect("serialize"),
+        )
+        .expect("write sidecar");
+        assert!(AnalysisEngine::read_valid_sidecar_file(&sidecar, 4096).is_none());
+
+        let mut bad_key = record.clone();
+        bad_key.key_camelot = Some("x".repeat(MAX_KEY_STRING_BYTES + 1));
+        fs::write(
+            &sidecar,
+            serde_json::to_string(&bad_key).expect("serialize"),
+        )
+        .expect("write sidecar");
+        assert!(AnalysisEngine::read_valid_sidecar_file(&sidecar, 4096).is_none());
+
+        let mut non_finite = record;
+        non_finite.vocal_score = Some(f32::NAN);
+        assert!(!is_valid_record(&non_finite, 4096));
+        non_finite.vocal_score = Some(0.2);
+        non_finite.rms_dbfs = Some(f32::INFINITY);
+        assert!(!is_valid_record(&non_finite, 4096));
+    }
+
+    #[test]
+    fn vocal_score_maps_vocal_labels_and_ignores_non_vocal_lookalikes() {
+        let labels: Vec<String> = AUIDOSET_LABELS.lines().map(str::to_owned).collect();
+        let mut probs = vec![0.0_f32; labels.len()];
+        for label in ["Singing", "Speech", "Rapping"] {
+            let index = labels
+                .iter()
+                .position(|candidate| candidate == label)
+                .expect("AudioSet label present");
+            probs[index] = 0.2;
+        }
+        for label in [
+            "Singing bowl",
+            "Bird vocalization, bird call, bird song",
+            "Whale vocalization",
+        ] {
+            if let Some(index) = labels.iter().position(|candidate| candidate == label) {
+                probs[index] = 0.9;
+            }
+        }
+        let score = vocal_score_from_probs(&probs, &labels);
+        assert!(
+            (score - 0.6).abs() < 1.0e-5,
+            "expected 0.6 from three vocal labels, got {score}"
+        );
+        let mut clamped = vec![0.0_f32; labels.len()];
+        if let Some(index) = labels.iter().position(|label| label == "Singing") {
+            clamped[index] = 0.9;
+        }
+        if let Some(index) = labels.iter().position(|label| label == "Speech") {
+            clamped[index] = 0.8;
+        }
+        assert_eq!(vocal_score_from_probs(&clamped, &labels), 1.0);
+    }
+
+    #[test]
+    fn streaming_dsp_builds_energy_curve_intro_outro_and_dbfs() {
+        let sample_rate = 32_000_u32;
+        let quiet = vec![0.01_f32; sample_rate as usize];
+        let loud = vec![0.5_f32; sample_rate as usize];
+        let mut accumulator = dsp::DspAccumulator::new(sample_rate);
+        for chunk in [&quiet, &loud, &loud, &quiet] {
+            accumulator.push(chunk);
+        }
+        let summary = accumulator.finish_cancellable(None).expect("summary");
+        assert!((summary.duration_secs - 4.0).abs() < 0.01);
+        assert!(
+            summary.energy_curve.len() >= 7 && summary.energy_curve.len() <= 9,
+            "expected ~2 Hz curve over 4 s, got {}",
+            summary.energy_curve.len()
+        );
+        assert!(
+            summary
+                .energy_curve
+                .iter()
+                .all(|value| (0.0..=1.0).contains(value))
+        );
+        let rms = summary.rms_dbfs.expect("rms dBFS");
+        let peak = summary.peak_dbfs.expect("peak dBFS");
+        assert!(rms.is_finite() && peak.is_finite());
+        assert!(rms < 0.0 && peak > rms);
+        let intro = dsp::edge_energy(&quiet, sample_rate, false, 15.0).expect("intro energy");
+        let outro = dsp::edge_energy(&loud, sample_rate, true, 15.0).expect("outro energy");
+        assert!(intro < 0.1);
+        assert!(outro > 0.9);
+    }
+
+    #[test]
+    fn analysis_duration_ignores_short_fragmented_mp4_hint() {
+        // SoundCloud fragmented M4A headers can report the init segment (~10 s) while the decoded
+        // stream spans minutes; the decoded span must win.
+        assert!(
+            (audio::resolve_analysis_duration_secs(Some(10.0078), 251.03) - 251.03).abs() < 1e-6
+        );
+        assert!((audio::resolve_analysis_duration_secs(Some(251.03), 251.0) - 251.03).abs() < 1e-6);
+        assert!((audio::resolve_analysis_duration_secs(None, 214.07) - 214.07).abs() < 1e-6);
+        assert_eq!(audio::resolve_analysis_duration_secs(Some(0.0), 0.0), 0.0);
+    }
+
+    #[test]
+    fn canonical_tempo_normalizes_half_time_and_keeps_alternates() {
+        assert!((canonical_tempo(75.0) - 150.0).abs() < 1e-9);
+        assert!((canonical_tempo(142.857) - 142.857).abs() < 1e-9);
+        assert!((canonical_tempo(190.0) - 95.0).abs() < 1e-9);
+        let alternates = tempo_alternates(Some(150.0), Some(75.0));
+        assert!(alternates.contains(&75.0));
+        assert!(alternates.iter().all(|value| (value - 150.0).abs() > 0.01));
+        let alternates = tempo_alternates(Some(142.857), Some(142.857));
+        assert!(
+            alternates
+                .iter()
+                .any(|value| (*value - 71.4285).abs() < 0.01)
+        );
+        assert!(tempo_alternates(Some(150.0), None).contains(&75.0));
     }
 }

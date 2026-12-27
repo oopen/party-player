@@ -49,13 +49,16 @@
   .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 
   .shell {
-    min-height: 100vh;
+    height: 100vh;
+    height: 100dvh;
+    min-height: 0;
     display: grid;
-    grid-template-rows: auto 1fr auto;
-    gap: clamp(14px, 1.8vw, 26px);
-    padding: clamp(16px, 2.6vw, 40px);
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    gap: clamp(10px, 1.4vh, 22px) clamp(14px, 1.8vw, 26px);
+    padding: clamp(14px, 2.1vh, 32px) clamp(16px, 2.6vw, 40px);
     max-width: 1920px;
     margin: 0 auto;
+    overflow: hidden;
   }
 
   header {
@@ -70,14 +73,11 @@
     width: clamp(46px, 3.6vw, 58px);
     height: clamp(46px, 3.6vw, 58px);
     flex-shrink: 0;
-    border-radius: 18px;
     display: grid;
     place-items: center;
-    color: #fff;
-    background-image: var(--accent);
-    box-shadow: 0 18px 36px -16px rgba(217, 70, 239, 0.75), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+    line-height: 0;
   }
-  .brand-mark svg { width: 52%; height: 52%; }
+  .brand-mark svg { width: 100%; height: 100%; display: block; }
   .eyebrow {
     font-size: clamp(10px, 0.8vw, 12px);
     font-weight: 800;
@@ -143,10 +143,19 @@
   main {
     display: grid;
     grid-template-columns: minmax(0, 1.68fr) minmax(330px, 1fr);
-    gap: clamp(16px, 2vw, 30px);
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      "hero queue"
+      "lyrics queue"
+      "invite queue";
+    gap: clamp(10px, 1.4vh, 20px) clamp(14px, 1.8vw, 26px);
     align-items: stretch;
     min-height: 0;
   }
+  #now-card { grid-area: hero; }
+  .lyrics-panel { grid-area: lyrics; }
+  .invite-panel { grid-area: invite; }
+  .side { grid-area: queue; }
   .panel {
     position: relative;
     border: 1px solid var(--line);
@@ -160,9 +169,9 @@
   .hero {
     display: flex;
     flex-direction: column;
-    gap: clamp(16px, 1.7vw, 24px);
-    padding: clamp(20px, 2.4vw, 38px);
-    min-height: min(72vh, 680px);
+    gap: clamp(6px, 0.7vh, 12px);
+    padding: clamp(10px, 1.1vh, 16px) clamp(14px, 1.6vw, 24px);
+    min-height: 0;
     overflow: hidden;
     background-size: cover;
     background-position: center;
@@ -172,23 +181,23 @@
     box-shadow: 0 32px 76px -38px rgba(0, 0, 0, 0.95);
   }
   .hero > * { position: relative; z-index: 1; }
-  .hero-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-  .badges { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .hero-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
   .badge {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
-    min-height: 34px;
-    padding: 0 13px;
+    gap: 6px;
+    min-height: 28px;
+    padding: 0 11px;
     border-radius: 999px;
     border: 1px solid var(--line);
     background: rgba(255, 255, 255, 0.045);
     color: rgba(255, 255, 255, 0.62);
-    font-size: clamp(11px, 0.85vw, 13px);
+    font-size: clamp(10px, 0.78vw, 12px);
     font-weight: 650;
     white-space: nowrap;
   }
-  .badge svg { width: 15px; height: 15px; flex-shrink: 0; }
+  .badge svg { width: 13px; height: 13px; flex-shrink: 0; }
   .badge-fuchsia {
     border-color: rgba(232, 121, 249, 0.24);
     background: rgba(217, 70, 239, 0.12);
@@ -196,9 +205,9 @@
     font-weight: 800;
     letter-spacing: 0.16em;
     text-transform: uppercase;
-    font-size: clamp(10px, 0.78vw, 12px);
+    font-size: clamp(9.5px, 0.72vw, 11px);
   }
-  .skip-pill { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; padding: 8px 13px; border-radius: 999px; border: 1px solid var(--line); font-size: clamp(11px, 0.85vw, 13px); font-weight: 650; }
+  .skip-pill { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; padding: 6px 11px; border-radius: 999px; border: 1px solid var(--line); font-size: clamp(10px, 0.8vw, 12px); font-weight: 650; }
   .skip-pill.is-open { border-color: rgba(196, 181, 253, 0.28); background: rgba(139, 92, 246, 0.13); color: #ede9fe; }
   .skip-pill.is-passed { border-color: rgba(52, 211, 153, 0.28); background: rgba(52, 211, 153, 0.1); color: #a7f3d0; }
   .skip-pill.is-rejected { border-color: rgba(251, 113, 133, 0.28); background: rgba(251, 113, 133, 0.1); color: #fecdd3; }
@@ -207,21 +216,21 @@
   .hero-body {
     display: flex;
     align-items: center;
-    gap: clamp(22px, 3vw, 50px);
-    flex: 1;
+    gap: clamp(14px, 1.8vw, 28px);
+    flex: 0 0 auto;
     min-height: 0;
   }
   .art {
     position: relative;
-    width: clamp(178px, 20vw, 320px);
+    width: clamp(92px, min(12vw, 15vh), 190px);
     aspect-ratio: 1;
     flex-shrink: 0;
-    border-radius: clamp(28px, 2.4vw, 42px);
+    border-radius: clamp(18px, 1.6vw, 28px);
     overflow: hidden;
     display: grid;
     place-items: center;
     background: linear-gradient(135deg, #7c3aed, #db2777 55%, #f97316);
-    box-shadow: 0 36px 76px -34px rgba(0, 0, 0, 0.92), inset 0 1px 0 rgba(255, 255, 255, 0.26);
+    box-shadow: 0 24px 52px -26px rgba(0, 0, 0, 0.92), inset 0 1px 0 rgba(255, 255, 255, 0.26);
     ring: 1px solid rgba(255, 255, 255, 0.15);
   }
   .art img, .qthumb img {
@@ -236,38 +245,38 @@
     transition: opacity 0.22s ease;
   }
   .art img.is-loaded, .qthumb img.is-loaded { opacity: 1; }
-  .art-initials { position: relative; z-index: 1; font-size: clamp(46px, 5.4vw, 86px); font-weight: 900; letter-spacing: -0.05em; color: rgba(255, 255, 255, 0.92); }
+  .art-initials { position: relative; z-index: 1; font-size: clamp(32px, 4vw, 64px); font-weight: 900; letter-spacing: -0.05em; color: rgba(255, 255, 255, 0.92); }
   .track { min-width: 0; flex: 1; }
-  .track .eyebrow { margin-bottom: 8px; }
+  .track .eyebrow { margin-bottom: 4px; }
   .title {
-    font-size: clamp(32px, 4.2vw, 76px);
-    line-height: 1.01;
+    font-size: clamp(22px, min(3vw, 4.2vh), 54px);
+    line-height: 1.04;
     letter-spacing: -0.045em;
     font-weight: 860;
     overflow-wrap: anywhere;
     display: -webkit-box;
-    -webkit-line-clamp: 4;
+    -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow: hidden;
   }
   .track-meta {
-    margin-top: clamp(12px, 1.4vw, 20px);
+    margin-top: clamp(5px, 0.6vh, 9px);
     display: flex;
     align-items: center;
-    gap: 11px;
+    gap: 8px;
     color: var(--muted);
-    font-size: clamp(14px, 1.25vw, 20px);
+    font-size: clamp(12px, 0.95vw, 16px);
     min-width: 0;
   }
   .avatar {
-    width: clamp(32px, 2.8vw, 44px);
-    height: clamp(32px, 2.8vw, 44px);
+    width: clamp(24px, 2vw, 34px);
+    height: clamp(24px, 2vw, 34px);
     border-radius: 50%;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     color: #fff;
-    font-size: clamp(11px, 0.95vw, 14px);
+    font-size: clamp(10px, 0.78vw, 12px);
     font-weight: 800;
     text-transform: uppercase;
     flex-shrink: 0;
@@ -276,36 +285,36 @@
   .track-meta span { overflow-wrap: anywhere; }
   .track-meta strong { color: rgba(255, 255, 255, 0.92); font-weight: 650; }
 
-  .progress-wrap { margin-top: clamp(16px, 2vw, 28px); }
-  .wave { width: 100%; height: clamp(58px, 7.4vw, 104px); display: block; }
-  .bar { height: 10px; border-radius: 999px; background: rgba(255, 255, 255, 0.09); overflow: hidden; }
+  .progress-wrap { margin-top: clamp(8px, 1vh, 14px); }
+  .wave { width: 100%; height: clamp(30px, 4vw, 58px); display: block; }
+  .bar { height: 8px; border-radius: 999px; background: rgba(255, 255, 255, 0.09); overflow: hidden; }
   .bar > i { display: block; height: 100%; width: 0%; border-radius: 999px; background-image: var(--accent); transition: width 0.25s linear; }
-  .times { display: flex; justify-content: space-between; gap: 12px; margin-top: 10px; font-family: var(--mono); font-size: clamp(13px, 1.1vw, 18px); font-weight: 700; color: rgba(255, 255, 255, 0.82); font-variant-numeric: tabular-nums; }
+  .times { display: flex; justify-content: space-between; gap: 12px; margin-top: 6px; font-family: var(--mono); font-size: clamp(11px, 0.9vw, 14px); font-weight: 700; color: rgba(255, 255, 255, 0.82); font-variant-numeric: tabular-nums; }
   .times .dim { color: rgba(255, 255, 255, 0.34); }
-  .state-text { display: inline-flex; align-items: center; gap: 8px; font-family: inherit; font-size: clamp(12px, 0.95vw, 15px); font-weight: 650; }
+  .state-text { display: inline-flex; align-items: center; gap: 8px; font-family: inherit; font-size: clamp(11px, 0.85vw, 13px); font-weight: 650; }
   .state-text.is-playing { color: #a7f3d0; }
   .state-text.is-paused { color: #fde68a; }
   .state-text.is-loading { color: #f5d0fe; }
   .state-text.is-idle { color: rgba(255, 255, 255, 0.4); }
-  .eq { display: inline-flex; align-items: flex-end; gap: 3px; height: 14px; }
+  .eq { display: inline-flex; align-items: flex-end; gap: 3px; height: 12px; }
   .eq span { width: 3px; border-radius: 999px; background: currentColor; }
   .eq span:nth-child(1) { height: 100%; }
   .eq span:nth-child(2) { height: 66%; }
   .eq span:nth-child(3) { height: 82%; }
 
   .hero-empty {
-    flex: 1;
+    flex: 0 0 auto;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
     text-align: center;
-    padding: 20px 10px;
+    padding: 10px 10px;
   }
   .empty-orb {
-    width: clamp(76px, 7vw, 104px);
-    height: clamp(76px, 7vw, 104px);
-    border-radius: 30px;
+    width: clamp(54px, 4.8vw, 76px);
+    height: clamp(54px, 4.8vw, 76px);
+    border-radius: 22px;
     border: 1px solid rgba(255, 255, 255, 0.1);
     background: rgba(255, 255, 255, 0.05);
     display: grid;
@@ -313,41 +322,123 @@
     color: rgba(255, 255, 255, 0.55);
   }
   .empty-orb svg { width: 44%; height: 44%; }
-  .hero-empty .eyebrow { margin-top: 20px; }
+  .hero-empty .eyebrow { margin-top: 10px; }
   .hero-empty h2 {
-    margin-top: 12px;
+    margin-top: 6px;
     max-width: 760px;
-    font-size: clamp(30px, 3.8vw, 62px);
-    line-height: 1.02;
+    font-size: clamp(22px, 2.5vw, 42px);
+    line-height: 1.04;
     letter-spacing: -0.04em;
     font-weight: 860;
     text-wrap: balance;
   }
-  .hero-empty p { margin-top: 14px; max-width: 480px; color: var(--muted); font-size: clamp(14px, 1.15vw, 18px); line-height: 1.5; }
+  .hero-empty p { margin-top: 8px; max-width: 480px; color: var(--muted); font-size: clamp(12px, 0.98vw, 15px); line-height: 1.45; }
 
   .hero-footer {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 10px 24px;
+    gap: 6px 18px;
     border-top: 1px solid rgba(255, 255, 255, 0.075);
-    padding-top: clamp(12px, 1.2vw, 18px);
+    padding-top: clamp(6px, 0.7vw, 10px);
     color: var(--muted);
-    font-size: clamp(12px, 0.9vw, 14px);
+    font-size: clamp(11px, 0.82vw, 13px);
   }
-  .footer-left, .footer-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
-  .footer-item { display: inline-flex; align-items: center; gap: 6px; }
-  .footer-item svg { width: 16px; height: 16px; opacity: 0.7; }
+  .footer-left, .footer-right { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+  .footer-item { display: inline-flex; align-items: center; gap: 5px; }
+  .footer-item svg { width: 14px; height: 14px; opacity: 0.7; }
   .avatar-stack { display: flex; align-items: center; }
   .avatar-stack .avatar { width: 24px; height: 24px; font-size: 9px; margin-left: -6px; border: 2px solid #0b0912; box-shadow: none; }
   .avatar-stack .avatar:first-child { margin-left: 0; }
   .avatar-more { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border-radius: 50%; margin-left: -6px; border: 2px solid #0b0912; background: rgba(255, 255, 255, 0.12); font-size: 9px; font-weight: 800; color: rgba(255, 255, 255, 0.75); }
   .strong { color: rgba(255, 255, 255, 0.86); font-weight: 650; }
 
+  /* ---------- Lyrics ---------- */
+  .lyrics-panel {
+    height: 100%;
+    padding: clamp(10px, 1.1vh, 16px) clamp(14px, 1.6vw, 22px);
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .lyrics-panel.is-idle .lyrics-body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    overflow-y: hidden;
+  }
+  .lyrics-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+  .lyrics-head .panel-icon {
+    width: 36px;
+    height: 36px;
+    border-radius: 13px;
+    color: var(--fuchsia);
+  }
+  .lyrics-head .panel-icon svg { width: 17px; height: 17px; }
+  .lyrics-head h2 { font-size: clamp(15px, 1.25vw, 20px); letter-spacing: -0.025em; font-weight: 820; }
+  .lyrics-source {
+    height: 26px;
+    padding: 0 10px;
+    font-size: 11px;
+    color: #f5d0fe;
+    border-color: rgba(232, 121, 249, 0.24);
+    background: rgba(217, 70, 239, 0.1);
+  }
+  .lyrics-body {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    margin-top: 8px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+  }
+  .lyrics-message {
+    color: var(--muted);
+    font-size: clamp(12px, 0.95vw, 14px);
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+  }
+  .lyrics-message:empty { display: none; }
+  .lyrics-lines {
+    list-style: none;
+    margin: 0;
+    padding: 4px 2px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: clamp(4px, 0.55vh, 8px);
+  }
+  .lyrics-line {
+    color: rgba(247, 244, 251, 0.58);
+    font-size: clamp(14px, 1.15vw, 19px);
+    line-height: 1.35;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+    overflow-wrap: anywhere;
+    opacity: 0.78;
+    transition: color 0.16s ease, opacity 0.16s ease;
+  }
+  .lyrics-lines.is-plain .lyrics-line { opacity: 1; color: rgba(247, 244, 251, 0.84); }
+  .lyrics-line.is-instrumental { opacity: 0.35; font-weight: 600; }
+  .lyrics-line.is-active {
+    color: #fff;
+    opacity: 1;
+    font-weight: 800;
+    text-shadow: 0 0 22px rgba(232, 121, 249, 0.35);
+  }
+
   /* ---------- Side panels ---------- */
   .side { display: flex; flex-direction: column; gap: clamp(14px, 1.6vw, 22px); min-width: 0; min-height: 0; }
-  .queue-panel { flex: 1; min-height: 230px; display: flex; flex-direction: column; padding: clamp(16px, 1.7vw, 24px); }
+  .queue-panel { flex: 1; height: 100%; min-height: 0; overflow: hidden; display: flex; flex-direction: column; padding: clamp(16px, 1.7vw, 24px); }
   .panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
   .panel-title-wrap { display: flex; align-items: center; gap: 12px; min-width: 0; }
   .panel-icon {
@@ -464,16 +555,23 @@
   .queue-empty span { margin-top: 4px; max-width: 240px; color: var(--muted); font-size: 12px; line-height: 1.45; }
   .queue-more { margin-top: 8px; text-align: center; color: var(--faint); font-size: 12px; }
 
-  .invite-panel { padding: clamp(16px, 1.7vw, 24px); display: flex; flex-direction: column; gap: 14px; }
-  .invite-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
-  .invite-body { display: flex; flex-direction: column; align-items: center; gap: 14px; }
+  .invite-panel {
+    padding: clamp(12px, 1.3vw, 18px) clamp(14px, 1.6vw, 22px);
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .invite-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+  .invite-head h2 { font-size: clamp(15px, 1.25vw, 19px); letter-spacing: -0.02em; }
+  .invite-body { display: flex; align-items: center; gap: clamp(12px, 1.5vw, 20px); min-width: 0; }
   .qr-frame {
-    width: min(100%, clamp(200px, 21vw, 330px));
+    width: clamp(88px, 8.4vw, 124px);
     aspect-ratio: 1;
-    padding: clamp(9px, 0.8vw, 13px);
-    border-radius: 28px;
+    flex-shrink: 0;
+    padding: 7px;
+    border-radius: 20px;
     background: #fff;
-    box-shadow: 0 24px 50px -24px rgba(0, 0, 0, 0.9), 0 0 0 1px rgba(255, 255, 255, 0.18);
+    box-shadow: 0 18px 36px -22px rgba(0, 0, 0, 0.9), 0 0 0 1px rgba(255, 255, 255, 0.18);
     display: grid;
     place-items: center;
   }
@@ -486,39 +584,41 @@
     transition: opacity 0.2s ease;
   }
   .qr-frame img.is-visible { opacity: 1; }
-  .qr-placeholder { font-size: 12px; font-weight: 650; color: #64748b; text-align: center; }
-  .invite-caption { color: var(--muted); font-size: clamp(12px, 0.9vw, 14px); line-height: 1.45; text-align: center; max-width: 300px; }
+  .qr-placeholder { font-size: 10px; font-weight: 650; color: #64748b; text-align: center; }
+  .invite-copy { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 7px; }
+  .invite-caption { color: var(--muted); font-size: clamp(11px, 0.82vw, 12.5px); line-height: 1.4; text-align: left; }
+  .invite-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
   .route-toggle {
-    width: min(100%, 330px);
-    display: grid;
+    display: inline-grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 4px;
-    padding: 4px;
-    border-radius: 16px;
+    gap: 3px;
+    padding: 3px;
+    border-radius: 14px;
     border: 1px solid rgba(255, 255, 255, 0.07);
     background: rgba(0, 0, 0, 0.22);
   }
   .route-btn {
-    min-height: 36px;
-    border-radius: 12px;
+    min-height: 30px;
+    padding: 0 11px;
+    border-radius: 10px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 6px;
+    gap: 5px;
     color: var(--muted);
-    font-size: 12px;
+    font-size: 11.5px;
     font-weight: 750;
     transition: background-color 0.15s ease, color 0.15s ease;
   }
-  .route-btn svg { width: 14px; height: 14px; }
+  .route-btn svg { width: 13px; height: 13px; }
   .route-btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.06); color: #fff; }
   .route-btn.is-active { background-image: var(--accent); color: #fff; box-shadow: 0 8px 20px -10px rgba(217, 70, 239, 0.85); }
   .route-btn:disabled { opacity: 0.34; cursor: not-allowed; }
-  .route-hint { min-height: 17px; color: var(--faint); font-size: 11.5px; text-align: center; }
-  .invite-actions { width: min(100%, 330px); display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .route-hint { min-height: 0; color: var(--faint); font-size: 11px; text-align: left; }
+  .invite-actions { display: inline-flex; gap: 6px; }
   .action-btn {
-    min-height: 42px;
-    padding: 0 14px;
+    min-height: 34px;
+    padding: 0 12px;
     border-radius: 999px;
     display: inline-flex;
     align-items: center;
@@ -536,7 +636,8 @@
   .action-btn svg { width: 15px; height: 15px; }
   .action-btn.is-primary { border-color: transparent; background-image: var(--accent); color: #fff; box-shadow: 0 12px 28px -12px rgba(217, 70, 239, 0.75); }
   .action-btn.is-primary:hover { filter: brightness(1.08); }
-  .invite-feedback { min-height: 17px; color: #a7f3d0; font-size: 12px; font-weight: 650; text-align: center; }
+  .invite-feedback { min-height: 0; color: #a7f3d0; font-size: 11px; font-weight: 650; text-align: left; }
+  .invite-feedback:empty { display: none; }
 
   footer {
     display: flex;
@@ -558,18 +659,38 @@
     .hero-body { gap: 20px; }
   }
   @media (max-width: 920px) {
-    main { grid-template-columns: 1fr; }
+    .shell {
+      height: auto;
+      min-height: 100vh;
+      min-height: 100dvh;
+      overflow: visible;
+    }
+    main {
+      grid-template-columns: 1fr;
+      grid-template-rows: auto;
+      grid-template-areas:
+        "hero"
+        "lyrics"
+        "invite"
+        "queue";
+    }
+    .hero { min-height: 0; }
+    .lyrics-panel { height: clamp(240px, 55vh, 600px); }
     .side { display: grid; grid-template-columns: 1fr; }
+    .queue-panel { height: auto; min-height: 300px; max-height: 70vh; }
     .hero-body { flex-direction: column; align-items: flex-start; }
     .track { width: 100%; }
     .brand h1 { max-width: 70vw; }
   }
   @media (max-width: 560px) {
     .shell { padding: 14px; }
-    .hero, .queue-panel, .invite-panel { border-radius: 26px; padding: 16px; }
+    .hero, .lyrics-panel, .queue-panel, .invite-panel { border-radius: 26px; padding: 16px; }
+    .lyrics-line { font-size: 15px; }
+    .invite-body { align-items: flex-start; }
+    .qr-frame { width: 82px; padding: 6px; border-radius: 16px; }
     .hero-body { align-items: center; text-align: center; }
     .track-meta { justify-content: center; }
-    .art { width: 160px; }
+    .art { width: clamp(88px, 26vw, 120px); }
     .clock { display: none; }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -589,7 +710,48 @@
   <header>
     <div class="brand">
       <div class="brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><circle cx="12" cy="12" r="2.4"/><path d="M12 2.5a9.5 9.5 0 0 1 9.5 9.5"/></svg>
+        <svg viewBox="0 0 1024 1024" width="100%" height="100%" focusable="false" aria-hidden="true">
+          <defs>
+            <linearGradient id="ppLogoBg" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#4C1D95"/>
+              <stop offset="0.35" stop-color="#7C3AED"/>
+              <stop offset="0.68" stop-color="#DB2777"/>
+              <stop offset="1" stop-color="#FB923C"/>
+            </linearGradient>
+            <radialGradient id="ppLogoGlow" cx="0.75" cy="0.15" r="0.8">
+              <stop offset="0" stop-color="#FDE68A" stop-opacity="0.28"/>
+              <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0.05"/>
+              <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+            </radialGradient>
+            <radialGradient id="ppLogoVinyl" cx="0.38" cy="0.32" r="0.78">
+              <stop offset="0" stop-color="#241A44"/>
+              <stop offset="0.6" stop-color="#120C26"/>
+              <stop offset="1" stop-color="#080413"/>
+            </radialGradient>
+            <linearGradient id="ppLogoLabel" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#FDE68A"/>
+              <stop offset="0.55" stop-color="#FB923C"/>
+              <stop offset="1" stop-color="#F0ABFC"/>
+            </linearGradient>
+          </defs>
+          <rect width="1024" height="1024" rx="228" fill="url(#ppLogoBg)"/>
+          <rect x="26" y="26" width="972" height="972" rx="204" fill="none" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="8"/>
+          <rect width="1024" height="1024" rx="228" fill="url(#ppLogoGlow)"/>
+          <circle cx="512" cy="512" r="384" fill="none" stroke="#FFFFFF" stroke-opacity="0.20" stroke-width="10"/>
+          <path d="M 260.07 222.19 A 384 384 0 0 1 763.93 222.19" fill="none" stroke="#C4B5FD" stroke-width="14" stroke-linecap="round" opacity="0.95"/>
+          <path d="M 888.94 438.73 A 384 384 0 0 1 637.02 875.08" fill="none" stroke="#FDBA74" stroke-width="14" stroke-linecap="round" opacity="0.95"/>
+          <path d="M 386.98 875.08 A 384 384 0 0 1 135.06 438.73" fill="none" stroke="#F9A8D4" stroke-width="14" stroke-linecap="round" opacity="0.95"/>
+          <circle cx="512" cy="512" r="268" fill="url(#ppLogoVinyl)" stroke="#FFFFFF" stroke-opacity="0.26" stroke-width="10"/>
+          <circle cx="512" cy="512" r="222" fill="none" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="8"/>
+          <circle cx="512" cy="512" r="176" fill="none" stroke="#FFFFFF" stroke-opacity="0.13" stroke-width="8"/>
+          <circle cx="512" cy="512" r="130" fill="none" stroke="#FFFFFF" stroke-opacity="0.17" stroke-width="8"/>
+          <path d="M 260.16 420.34 A 268 268 0 0 1 612.39 263.51" fill="none" stroke="#FFFFFF" stroke-opacity="0.32" stroke-width="12" stroke-linecap="round"/>
+          <circle cx="512" cy="512" r="78" fill="url(#ppLogoLabel)" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="6"/>
+          <path d="M494 480 Q494 472 502 476 L556 503 Q564 508 556 513 L502 540 Q494 544 494 536 Z" fill="#2A145F"/>
+          <g><circle cx="512.00" cy="128.00" r="62" fill="#6D28D9" stroke="#FFF7ED" stroke-opacity="0.92" stroke-width="8"/><g fill="#FFF7ED"><circle cx="512.00" cy="104.72" r="18.60"/><path d="M 481.00 169.20 L 481.00 150.60 C 481.00 138.20 493.40 132.00 512.00 132.00 C 530.60 132.00 543.00 138.20 543.00 150.60 L 543.00 169.20 Z"/></g></g>
+          <g><circle cx="844.55" cy="704.00" r="62" fill="#DB2777" stroke="#FFF7ED" stroke-opacity="0.92" stroke-width="8"/><g fill="#FFF7ED"><circle cx="844.55" cy="680.72" r="18.60"/><path d="M 813.55 745.20 L 813.55 726.60 C 813.55 714.20 825.95 708.00 844.55 708.00 C 863.15 708.00 875.55 714.20 875.55 726.60 L 875.55 745.20 Z"/></g></g>
+          <g><circle cx="179.45" cy="704.00" r="62" fill="#EA580C" stroke="#FFF7ED" stroke-opacity="0.92" stroke-width="8"/><g fill="#FFF7ED"><circle cx="179.45" cy="680.72" r="18.60"/><path d="M 148.45 745.20 L 148.45 726.60 C 148.45 714.20 160.85 708.00 179.45 708.00 C 198.05 708.00 210.45 714.20 210.45 726.60 L 210.45 745.20 Z"/></g></g>
+        </svg>
       </div>
       <div style="min-width:0">
         <p class="eyebrow">Party screen</p>
@@ -620,6 +782,7 @@
           </span>
           <span id="round-badge" class="badge" hidden></span>
           <span id="provider-badge" class="badge" hidden></span>
+          <span id="like-badge" class="badge" hidden></span>
         </div>
         <div id="skip-pill" class="skip-pill" hidden></div>
       </div>
@@ -672,6 +835,68 @@
       </div>
     </section>
 
+    <section id="lyrics-panel" class="panel lyrics-panel is-idle" aria-label="Lyrics">
+      <div class="lyrics-head">
+        <div class="panel-title-wrap">
+          <span class="panel-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+          </span>
+          <div style="min-width:0">
+            <p class="eyebrow">Lyrics</p>
+            <h2 style="margin-top:2px">Sing along</h2>
+          </div>
+        </div>
+        <span id="lyrics-source" class="count-pill lyrics-source" hidden></span>
+      </div>
+      <div id="lyrics-body" class="lyrics-body" aria-live="polite">
+        <p id="lyrics-message" class="lyrics-message">Lyrics appear here when a track plays.</p>
+        <ol id="lyrics-lines" class="lyrics-lines" hidden></ol>
+      </div>
+    </section>
+
+    <section class="panel invite-panel" aria-label="Invite">
+      <div class="invite-body">
+        <div class="qr-frame" id="qr-frame">
+            <img id="qr-img" alt="Invite QR code">
+            <span id="qr-placeholder" class="qr-placeholder">Loading QR…</span>
+          </div>
+        <div class="invite-copy">
+          <div class="invite-head">
+            <div>
+              <p class="eyebrow">Invite</p>
+              <h2 style="margin-top:2px">Scan to join</h2>
+            </div>
+            <span id="invite-status" class="count-pill">Opening…</span>
+          </div>
+          <p class="invite-caption">Search YouTube or SoundCloud from your phone and queue a song — no app needed.</p>
+          <div class="invite-controls">
+            <div class="route-toggle" role="group" aria-label="Invite route">
+            <button id="route-lan" class="route-btn" type="button" aria-pressed="false" disabled>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg>
+              LAN
+            </button>
+            <button id="route-tunnel" class="route-btn" type="button" aria-pressed="false" disabled>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 0 20"/><path d="M12 2a15.3 15.3 0 0 0 0 20"/></svg>
+              Tunnel
+            </button>
+          </div>
+            <p id="route-hint" class="route-hint">Works on this Wi-Fi</p>
+            <div class="invite-actions">
+            <button id="copy-invite-btn" class="action-btn is-primary" type="button">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              Copy
+            </button>
+            <button id="share-invite-btn" class="action-btn" type="button">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><path d="M16 6l-4-4-4 4"/><path d="M12 2v13"/></svg>
+              Share
+            </button>
+          </div>
+          </div>
+          <p id="invite-feedback" class="invite-feedback" role="status" aria-live="polite"></p>
+        </div>
+      </div>
+    </section>
+
     <aside class="side">
       <section class="panel queue-panel" aria-label="Up next">
         <div class="panel-head">
@@ -694,45 +919,6 @@
             <span>Scan the QR code to add the next song.</span>
           </div>
           <p id="queue-more" class="queue-more" hidden></p>
-        </div>
-      </section>
-
-      <section class="panel invite-panel" aria-label="Invite">
-        <div class="invite-head">
-          <div>
-            <p class="eyebrow">Invite</p>
-            <h2 style="margin-top:4px">Scan to join</h2>
-          </div>
-          <span id="invite-status" class="count-pill">Opening…</span>
-        </div>
-        <div class="invite-body">
-          <div class="qr-frame" id="qr-frame">
-            <img id="qr-img" alt="Invite QR code">
-            <span id="qr-placeholder" class="qr-placeholder">Loading QR…</span>
-          </div>
-          <p class="invite-caption">Search YouTube or SoundCloud from your phone and queue a song — no app needed.</p>
-          <div class="route-toggle" role="group" aria-label="Invite route">
-            <button id="route-lan" class="route-btn is-active" type="button" aria-pressed="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg>
-              LAN
-            </button>
-            <button id="route-tunnel" class="route-btn" type="button" aria-pressed="false" disabled>
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 0 20"/><path d="M12 2a15.3 15.3 0 0 0 0 20"/></svg>
-              Tunnel
-            </button>
-          </div>
-          <p id="route-hint" class="route-hint">Works on this Wi-Fi</p>
-          <div class="invite-actions">
-            <button id="copy-invite-btn" class="action-btn is-primary" type="button">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-              Copy
-            </button>
-            <button id="share-invite-btn" class="action-btn" type="button">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><path d="M16 6l-4-4-4 4"/><path d="M12 2v13"/></svg>
-              Share
-            </button>
-          </div>
-          <p id="invite-feedback" class="invite-feedback" role="status" aria-live="polite"></p>
         </div>
       </section>
     </aside>
@@ -765,6 +951,7 @@
     nowEmpty: document.getElementById('now-empty'),
     roundBadge: document.getElementById('round-badge'),
     providerBadge: document.getElementById('provider-badge'),
+    likeBadge: document.getElementById('like-badge'),
     skipPill: document.getElementById('skip-pill'),
     art: document.getElementById('art'),
     artImg: document.getElementById('art-img'),
@@ -793,6 +980,11 @@
     queueList: document.getElementById('queue-list'),
     queueEmpty: document.getElementById('queue-empty'),
     queueMore: document.getElementById('queue-more'),
+    lyricsPanel: document.getElementById('lyrics-panel'),
+    lyricsSource: document.getElementById('lyrics-source'),
+    lyricsBody: document.getElementById('lyrics-body'),
+    lyricsMessage: document.getElementById('lyrics-message'),
+    lyricsLines: document.getElementById('lyrics-lines'),
     inviteStatus: document.getElementById('invite-status'),
     qrFrame: document.getElementById('qr-frame'),
     qrImg: document.getElementById('qr-img'),
@@ -832,7 +1024,17 @@
     anchorAt: 0,
     anchorRunning: false,
     lastArtKey: '',
-    selectedRoute: 'lan',
+    lyricsKey: '',
+    lyricsStatus: 'idle',
+    lyricsData: null,
+    lyricsCache: new Map(),
+    lyricsRequestId: 0,
+    lyricsFetchingKey: '',
+    lyricsFailedKey: '',
+    lyricsLineNodes: [],
+    lyricsActiveIndex: -1,
+    /* 'auto' prefers the public tunnel when available; 'lan'/'tunnel' are explicit user choices. */
+    routePreference: 'auto',
     queueNodes: new Map(),
     feedbackTimer: null,
     token: null,
@@ -1067,9 +1269,19 @@
     el.footerStatus.textContent = state.connected ? 'Read-only party screen' : 'Reconnecting to the party host…';
   }
 
+  function tunnelAvailable(invite) {
+    return Boolean(invite && invite.public_invite_url && invite.public_qr_svg);
+  }
+
+  function activeRoute() {
+    if (!tunnelAvailable(state.invite)) return 'lan';
+    if (state.routePreference === 'lan') return 'lan';
+    return 'tunnel';
+  }
+
   function renderNetwork() {
     var invite = state.invite;
-    var publicAvailable = Boolean(invite && invite.public_invite_url && invite.public_qr_svg);
+    var publicAvailable = tunnelAvailable(invite);
     if (publicAvailable) {
       el.networkPill.className = 'pill pill-sky';
       el.networkLabel.textContent = 'Internet ready';
@@ -1151,6 +1363,18 @@
       } else {
         el.roundBadge.hidden = true;
       }
+      var likeCount = typeof current.like_count === 'number' && isFinite(current.like_count)
+        ? Math.max(0, Math.floor(current.like_count))
+        : 0;
+      if (likeCount > 0) {
+        el.likeBadge.textContent = '♥ ' + likeCount;
+        el.likeBadge.setAttribute('aria-label', likeCount + (likeCount === 1 ? ' like' : ' likes'));
+        el.likeBadge.hidden = false;
+      } else {
+        el.likeBadge.textContent = '';
+        el.likeBadge.removeAttribute('aria-label');
+        el.likeBadge.hidden = true;
+      }
       el.progressWrap.hidden = false;
       renderSkip(current);
     } else {
@@ -1159,6 +1383,7 @@
       el.progressWrap.hidden = true;
       el.roundBadge.hidden = true;
       el.providerBadge.hidden = true;
+      el.likeBadge.hidden = true;
       el.skipPill.hidden = true;
       el.artImg.classList.remove('is-loaded');
       el.artImg.removeAttribute('src');
@@ -1399,25 +1624,36 @@
       el.qrPlaceholder.textContent = 'Loading QR…';
       el.routeLan.disabled = true;
       el.routeTunnel.disabled = true;
+      el.routeLan.classList.remove('is-active');
+      el.routeTunnel.classList.remove('is-active');
+      el.routeLan.setAttribute('aria-pressed', 'false');
+      el.routeTunnel.setAttribute('aria-pressed', 'false');
       el.routeHint.textContent = 'Waiting for the invite…';
       el.copyInviteBtn.disabled = true;
       el.shareInviteBtn.disabled = true;
       return;
     }
-    var hasTunnel = Boolean(invite.public_invite_url && invite.public_qr_svg);
-    if (state.selectedRoute === 'tunnel' && !hasTunnel) state.selectedRoute = 'lan';
-    var selected = state.selectedRoute === 'tunnel' ? 'tunnel' : 'lan';
+    var hasTunnel = tunnelAvailable(invite);
+    var selected = activeRoute();
     var svg = selected === 'tunnel' ? invite.public_qr_svg : invite.lan_qr_svg;
-    el.inviteStatus.textContent = hasTunnel ? 'LAN + Tunnel' : 'LAN';
+    el.inviteStatus.textContent = selected === 'tunnel'
+      ? 'Tunnel'
+      : (hasTunnel ? 'LAN + Tunnel' : 'LAN');
     el.routeLan.disabled = false;
     el.routeTunnel.disabled = !hasTunnel;
     el.routeLan.classList.toggle('is-active', selected === 'lan');
     el.routeTunnel.classList.toggle('is-active', selected === 'tunnel');
     el.routeLan.setAttribute('aria-pressed', selected === 'lan' ? 'true' : 'false');
     el.routeTunnel.setAttribute('aria-pressed', selected === 'tunnel' ? 'true' : 'false');
-    el.routeHint.textContent = selected === 'tunnel'
-      ? 'Works from anywhere with an internet connection'
-      : (hasTunnel ? 'Works on this Wi-Fi · Tunnel also available' : 'Works for everyone on this Wi-Fi');
+    if (selected === 'tunnel') {
+      el.routeHint.textContent = 'Works from anywhere with an internet connection';
+    } else if (hasTunnel) {
+      el.routeHint.textContent = 'Works on this Wi-Fi · Tunnel also available';
+    } else if (state.routePreference === 'tunnel') {
+      el.routeHint.textContent = 'Tunnel unavailable — using this Wi-Fi';
+    } else {
+      el.routeHint.textContent = 'Works for everyone on this Wi-Fi';
+    }
     el.copyInviteBtn.disabled = false;
     el.shareInviteBtn.disabled = false;
     if (svg) {
@@ -1442,10 +1678,278 @@
     renderNetwork();
   }
 
+  function lyricsKeyFor(current) {
+    if (!current) return '';
+    var sourceId = typeof current.source_id === 'string' ? current.source_id : '';
+    return providerFor(current) + ':' + sourceId + ':' + (current.title || '');
+  }
+
+  function lyricsPosition() {
+    var pos = state.anchorPos;
+    if (typeof pos !== 'number' || !isFinite(pos)) return null;
+    if (state.anchorRunning) pos += Math.max(0, (Date.now() - state.anchorAt) / 1000);
+    var p = state.playback;
+    var duration = p && typeof p.duration_secs === 'number' && p.duration_secs > 0 ? p.duration_secs : null;
+    return duration ? Math.min(pos, duration) : pos;
+  }
+
+  function clearLyricsLines() {
+    clearChildren(el.lyricsLines);
+    state.lyricsLineNodes = [];
+    state.lyricsActiveIndex = -1;
+    el.lyricsLines.hidden = true;
+    el.lyricsLines.classList.remove('is-plain');
+  }
+
+  function setLyricsSource(source) {
+    if (source) {
+      el.lyricsSource.hidden = false;
+      text(el.lyricsSource, 'via ' + source);
+    } else {
+      el.lyricsSource.hidden = true;
+      text(el.lyricsSource, '');
+    }
+  }
+
+  function renderLyricsIdle() {
+    el.lyricsPanel.classList.add('is-idle');
+    clearLyricsLines();
+    el.lyricsMessage.hidden = false;
+    text(el.lyricsMessage, 'Lyrics appear here when a track plays.');
+    setLyricsSource('');
+  }
+
+  function renderLyricsLoading() {
+    el.lyricsPanel.classList.remove('is-idle');
+    clearLyricsLines();
+    el.lyricsMessage.hidden = false;
+    text(el.lyricsMessage, 'Loading lyrics…');
+    setLyricsSource('');
+  }
+
+  function renderLyricsError() {
+    el.lyricsPanel.classList.remove('is-idle');
+    clearLyricsLines();
+    el.lyricsMessage.hidden = false;
+    text(el.lyricsMessage, 'Lyrics are unavailable right now — retrying automatically.');
+    setLyricsSource('');
+  }
+
+  function renderLyricsMessage(message, source) {
+    el.lyricsPanel.classList.remove('is-idle');
+    clearLyricsLines();
+    el.lyricsMessage.hidden = false;
+    text(el.lyricsMessage, message);
+    setLyricsSource(source);
+  }
+
+  function renderLyricsLines(data, synced, source) {
+    el.lyricsPanel.classList.remove('is-idle');
+    clearLyricsLines();
+    el.lyricsMessage.hidden = true;
+    text(el.lyricsMessage, '');
+    setLyricsSource(source);
+    state.lyricsStatus = synced ? 'synced' : 'plain';
+    el.lyricsLines.hidden = false;
+    el.lyricsLines.classList.toggle('is-plain', !synced);
+    var nodes = [];
+    for (var i = 0; i < data.lines.length; i += 1) {
+      var raw = data.lines[i];
+      if (!raw || typeof raw.text !== 'string') continue;
+      var marker = !raw.text.trim();
+      var li = document.createElement('li');
+      li.className = marker ? 'lyrics-line is-instrumental' : 'lyrics-line';
+      li.textContent = marker ? '♪' : raw.text;
+      li._lyricTime = synced && typeof raw.time_secs === 'number' && isFinite(raw.time_secs) ? raw.time_secs : null;
+      li._lyricMarker = marker;
+      el.lyricsLines.appendChild(li);
+      nodes.push(li);
+    }
+    state.lyricsLineNodes = nodes;
+    state.lyricsActiveIndex = -1;
+    if (nodes.length === 0) {
+      renderLyricsMessage('No lyrics available for this track.', source);
+      return;
+    }
+    el.lyricsBody.scrollTop = 0;
+    updateLyricsSync();
+  }
+
+  function renderLyricsData(data) {
+    if (!data || typeof data !== 'object') {
+      renderLyricsMessage('No lyrics available for this track.', '');
+      return;
+    }
+    var status = typeof data.status === 'string' ? data.status : 'not_found';
+    var source = typeof data.source === 'string' && data.source ? data.source : 'LRCLIB';
+    var lines = Array.isArray(data.lines) ? data.lines : [];
+    if (status === 'instrumental') {
+      renderLyricsMessage('Instrumental track — no lyrics to show.', source);
+      return;
+    }
+    if (status === 'not_found') {
+      renderLyricsMessage('No lyrics found on ' + source + '.', source);
+      return;
+    }
+    if ((status === 'synced' || status === 'plain') && lines.length > 0) {
+      var hasTimes = status === 'synced' && lines.some(function (line) {
+        return line && typeof line.time_secs === 'number' && isFinite(line.time_secs);
+      });
+      renderLyricsLines(data, hasTimes, source);
+      return;
+    }
+    renderLyricsMessage('No lyrics available for this track.', source);
+  }
+
+  function normalizeLyrics(raw) {
+    var status = raw && typeof raw.status === 'string' ? raw.status : 'not_found';
+    if (status !== 'synced' && status !== 'plain' && status !== 'instrumental' && status !== 'not_found') {
+      status = 'not_found';
+    }
+    var source = raw && typeof raw.source === 'string' && raw.source ? raw.source.slice(0, 80) : 'LRCLIB';
+    var lines = [];
+    if (raw && Array.isArray(raw.lines)) {
+      for (var i = 0; i < raw.lines.length && lines.length < 1200; i += 1) {
+        var line = raw.lines[i];
+        if (!line || typeof line.text !== 'string') continue;
+        lines.push({
+          time_secs: typeof line.time_secs === 'number' && isFinite(line.time_secs) ? line.time_secs : null,
+          text: line.text.slice(0, 500)
+        });
+      }
+    }
+    if (status === 'instrumental' || status === 'not_found') {
+      lines = [];
+    } else if (lines.length === 0) {
+      status = 'not_found';
+    } else if (status === 'synced' && !lines.some(function (item) { return item.time_secs != null; })) {
+      status = 'plain';
+    }
+    return {
+      status: status,
+      source: source,
+      track_name: raw && typeof raw.track_name === 'string' ? raw.track_name.slice(0, 200) : null,
+      artist_name: raw && typeof raw.artist_name === 'string' ? raw.artist_name.slice(0, 200) : null,
+      lines: lines
+    };
+  }
+
+  function updateLyricsSync() {
+    if (state.lyricsStatus !== 'synced') return;
+    var nodes = state.lyricsLineNodes;
+    if (!nodes || nodes.length === 0) return;
+    var pos = lyricsPosition();
+    var active = 0;
+    if (pos != null) {
+      active = -1;
+      for (var i = 0; i < nodes.length; i += 1) {
+        var at = nodes[i]._lyricTime;
+        if (at == null) continue;
+        if (at <= pos + 0.05) active = i;
+        else break;
+      }
+      if (active < 0) active = 0;
+    }
+    if (active >= 0 && nodes[active]._lyricMarker) active = -1;
+    if (active === state.lyricsActiveIndex) return;
+    state.lyricsActiveIndex = active;
+    for (var j = 0; j < nodes.length; j += 1) {
+      var isActive = j === active;
+      nodes[j].classList.toggle('is-active', isActive);
+      if (isActive) nodes[j].setAttribute('aria-current', 'true');
+      else nodes[j].removeAttribute('aria-current');
+    }
+    if (active < 0) return;
+    var line = nodes[active];
+    var body = el.lyricsBody;
+    var top = line.offsetTop - Math.max(0, (body.clientHeight - line.offsetHeight) / 2);
+    body.scrollTop = Math.max(0, top);
+  }
+
+  function syncLyrics(allowRetry) {
+    var current = state.snapshot && state.snapshot.current_playback;
+    if (!current) {
+      if (state.lyricsKey || state.lyricsStatus !== 'idle') {
+        state.lyricsKey = '';
+        state.lyricsStatus = 'idle';
+        state.lyricsData = null;
+        state.lyricsFetchingKey = '';
+        state.lyricsFailedKey = '';
+        state.lyricsRequestId += 1;
+        renderLyricsIdle();
+      }
+      return;
+    }
+    var key = lyricsKeyFor(current);
+    if (key !== state.lyricsKey) {
+      state.lyricsKey = key;
+      state.lyricsStatus = 'idle';
+      state.lyricsData = null;
+      state.lyricsFetchingKey = '';
+      state.lyricsFailedKey = '';
+      state.lyricsActiveIndex = -1;
+      state.lyricsRequestId += 1;
+    }
+    var cached = state.lyricsCache.get(key);
+    if (cached) {
+      if (state.lyricsData !== cached || state.lyricsStatus !== (cached.status || 'plain')) {
+        state.lyricsData = cached;
+        state.lyricsStatus = cached.status || 'plain';
+        renderLyricsData(cached);
+      }
+      return;
+    }
+    if (state.lyricsFetchingKey === key) return;
+    if (state.lyricsFailedKey === key && !allowRetry) return;
+    state.lyricsFetchingKey = key;
+    state.lyricsStatus = 'loading';
+    state.lyricsData = null;
+    state.lyricsActiveIndex = -1;
+    renderLyricsLoading();
+    var requestId = ++state.lyricsRequestId;
+    fetchJson('/api/lyrics/current').then(function (result) {
+      if (state.disposed) return;
+      if (requestId !== state.lyricsRequestId || state.lyricsKey !== key) return;
+      if (state.lyricsFetchingKey === key) state.lyricsFetchingKey = '';
+      if (result && result.response && result.response.status === 404) {
+        var missing = {
+          status: 'not_found',
+          source: 'LRCLIB',
+          track_name: null,
+          artist_name: null,
+          lines: []
+        };
+        state.lyricsCache.set(key, missing);
+        state.lyricsStatus = 'not_found';
+        state.lyricsData = missing;
+        state.lyricsFailedKey = '';
+        renderLyricsData(missing);
+        return;
+      }
+      if (result && result.response && result.response.ok && result.data && typeof result.data === 'object') {
+        var data = normalizeLyrics(result.data);
+        state.lyricsCache.set(key, data);
+        if (state.lyricsCache.size > 40) {
+          var oldestKey = state.lyricsCache.keys().next().value;
+          state.lyricsCache.delete(oldestKey);
+        }
+        state.lyricsStatus = data.status;
+        state.lyricsData = data;
+        state.lyricsFailedKey = '';
+        renderLyricsData(data);
+        return;
+      }
+      state.lyricsFailedKey = key;
+      state.lyricsStatus = 'error';
+      state.lyricsData = null;
+      renderLyricsError();
+    });
+  }
+
   function selectedInviteUrl() {
     var invite = state.invite;
     if (!invite) return '';
-    if (state.selectedRoute === 'tunnel' && invite.public_invite_url) return invite.public_invite_url;
+    if (activeRoute() === 'tunnel' && invite.public_invite_url) return invite.public_invite_url;
     return invite.lan_invite_url || '';
   }
 
@@ -1582,6 +2086,7 @@
       el.progressBar.hidden = false;
       el.progressFill.style.width = pct + '%';
     }
+    updateLyricsSync();
   }
 
   function renderDate() {
@@ -1601,6 +2106,7 @@
     el.partyName.title = name;
     document.title = name === 'Party Player' ? 'Party Player · Party screen' : name + ' · Party screen';
     renderHero(snapshot);
+    syncLyrics(false);
     renderPresence();
     updatePlayback();
   }
@@ -1665,6 +2171,7 @@
       if (results[1].data) applyPlayback(results[1].data);
       if (results[2].data) applyPresence(results[2].data);
       if (results[3].data) applyInvite(results[3].data);
+      syncLyrics(true);
     } finally {
       state.fallbackBusy = false;
     }
@@ -1726,6 +2233,7 @@
       el.connectionPill.appendChild(dot);
       el.connectionPill.appendChild(label);
       el.footerStatus.textContent = 'Read-only party screen';
+      syncLyrics(true);
     };
     socket.onmessage = function (event) {
       var message;
@@ -1904,14 +2412,13 @@
   }
 
   el.routeLan.addEventListener('click', function () {
-    if (state.selectedRoute === 'lan') return;
-    state.selectedRoute = 'lan';
+    if (state.routePreference === 'lan') return;
+    state.routePreference = 'lan';
     renderInvite();
   });
   el.routeTunnel.addEventListener('click', function () {
-    var invite = state.invite;
-    if (!invite || !invite.public_invite_url || !invite.public_qr_svg) return;
-    state.selectedRoute = 'tunnel';
+    if (!tunnelAvailable(state.invite)) return;
+    state.routePreference = 'tunnel';
     renderInvite();
   });
   el.copyInviteBtn.addEventListener('click', function () { void copyInviteUrl(); });

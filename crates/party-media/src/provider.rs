@@ -120,6 +120,15 @@ pub struct SearchResult {
     pub thumbnail_url: Option<String>,
 }
 
+/// Authoritative track metadata resolved from a provider for a known source id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackMetadata {
+    /// Track/video title when available.
+    pub title: Option<String>,
+    /// Artist/channel/uploader name when available.
+    pub artist: Option<String>,
+}
+
 /// One page of provider search results with an opaque continuation cursor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchPage {

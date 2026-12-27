@@ -2,6 +2,7 @@
 name = "party-tunnel"
 description = "Opt-in OpenTunnel provider exposing the local guest server to remote guests"
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true

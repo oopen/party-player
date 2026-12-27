@@ -13,6 +13,8 @@
 //! - `GET /api/presence` returns the lightweight online/last-seen list for approved members.
 //! - `POST /api/search` runs a guest query through an optional host-provided
 //!   [`GuestSearchProvider`] (or returns 503 when none is configured).
+//! - `GET /api/lyrics/current` returns lyrics for the currently playing track through an
+//!   optional host-provided [`GuestLyricsProvider`] (or returns 503 when none is configured).
 //! - `GET /ws` upgrades to a WebSocket that pushes snapshots and accepts guest actions: `join`,
 //!   `submit_proposal` (manual or external with `source_id`), `vote`, `request_skip` and
 //!   `refresh`. Host/admin operations are not exposed.
@@ -59,6 +61,7 @@
 mod actions;
 mod error;
 mod http;
+mod lyrics;
 mod mdns;
 mod net;
 mod qr;
@@ -78,6 +81,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 
 pub use error::ServerError;
+pub use lyrics::{GuestLyrics, GuestLyricsLine, GuestLyricsProvider};
 pub use qr::qr_svg;
 pub use search::{
     GuestSearchItem, GuestSearchPage, GuestSearchProvider, GuestThumbnail, GuestThumbnailProvider,
@@ -375,15 +379,19 @@ impl GuestServer {
         config: GuestServerConfig,
         search: Option<Arc<dyn GuestSearchProvider>>,
     ) -> Result<GuestServerHandle, ServerError> {
-        Self::start_with_services(party, config, search, None)
+        Self::start_with_services(party, config, search, None, None)
     }
 
-    /// Starts the server with optional host-provided search and thumbnail backends.
+    /// Starts the server with optional host-provided search, thumbnail and lyrics backends.
+    ///
+    /// When `lyrics` is `None`, `GET /api/lyrics/current` is answered with HTTP 503 and the party
+    /// screen shows the unavailable state for the current track.
     pub fn start_with_services(
         party: Arc<Mutex<PartyService>>,
         config: GuestServerConfig,
         search: Option<Arc<dyn GuestSearchProvider>>,
-        thumbnails: Option<Arc<dyn search::GuestThumbnailProvider>>,
+        thumbnails: Option<Arc<dyn GuestThumbnailProvider>>,
+        lyrics: Option<Arc<dyn GuestLyricsProvider>>,
     ) -> Result<GuestServerHandle, ServerError> {
         let advertised_host = config
             .advertised_host
@@ -453,6 +461,7 @@ impl GuestServer {
             shutdown: shutdown.clone(),
             search,
             thumbnails,
+            lyrics,
             search_gate: search::SearchGate::new(),
         };
         let app = build_router(state.clone());
@@ -656,6 +665,8 @@ mod tests {
         assert_send_sync::<GuestServerConfig>();
         assert_send_sync::<GuestPresence>();
         assert_send_sync::<GuestInviteView>();
+        assert_send_sync::<GuestLyrics>();
+        assert_send_sync::<GuestLyricsLine>();
         assert_send_sync::<ServerError>();
     }
 

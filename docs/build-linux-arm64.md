@@ -2,40 +2,88 @@
 
 **Date**: 2026-12-26 · **Host**: Fedora 45 aarch64 · **Target**: `aarch64-unknown-linux-gnu`
 
-The host ships WebKitGTK runtime libraries but not the `-devel` packages required to link Tauri,
-and passwordless `sudo` is unavailable. Builds therefore run in a rootless Podman container
-based on `fedora:45` with the Tauri Linux prerequisites installed.
+## Primary workflow: native host development (008)
 
-## Reproduce
-
-Fast iteration: [`scripts/dev-linux-arm64.sh`](../scripts/dev-linux-arm64.sh) (or
-`just dev-linux`) creates/reuses a persistent `party-builder` Podman container and runs
-`pnpm tauri build --debug --no-bundle` (debug binary only, no rpm/deb). Release bundles use
-[`scripts/build-linux-arm64.sh`](../scripts/build-linux-arm64.sh) (`just release-linux`), which
-reuses the same persistent container and installs `rpm-build`/`dpkg` when needed. Manually:
+The host now provides GTK3/WebKit2GTK4.1/libsoup3/JavaScriptCore/librsvg/OpenSSL development
+packages; only `alsa.pc` is missing. Daily development should therefore run natively on the host
+with incremental Cargo and Vite HMR (no container overhead):
 
 ```bash
-podman run --rm --security-opt label=disable \
-  -v "$PWD":/workspace -w /workspace/apps/master docker.io/library/fedora:45 bash -lc '
-    dnf install -y --setopt=install_weak_deps=False \
-      gcc gcc-c++ make cmake pkgconf-pkg-config webkit2gtk4.1-devel gtk3-devel \
-      libsoup3-devel javascriptcoregtk4.1-devel librsvg2-devel openssl-devel \
-      alsa-lib-devel curl tar xz file rpm-build dpkg nodejs npm patchelf which
-    curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-    export PATH=/root/.cargo/bin:$PATH
-    npm install -g pnpm@12.30.1
-    pnpm install --frozen-lockfile
-    pnpm tauri build
-  '
+scripts/host-env.sh        # detects ALSA; otherwise bootstraps cached alsa-lib-devel sysroot
+scripts/dev-native.sh      # Tauri dev with incremental Cargo + Vite HMR
 ```
 
-Notes:
+`scripts/host-env.sh` downloads `alsa-lib-devel` once with `dnf download` and extracts it into
+`~/.cache/party-player/alsa-sysroot` (no root, no global installs), or uses system ALSA when
+available. `scripts/dev-native.sh` uses the pinned root `rust-toolchain.toml` (Rust 1.101.0) and
+can wrap cargo with `sccache` when present. The workspace now has one root `Cargo.lock` and one
+root `target/` directory (the Tauri crate is a workspace member).
+
+## Cached clean Podman release builds (008)
+
+Release bundles keep using a clean rootless-Podman environment, but the builder image is pinned
+by digest in [`Containerfile`](../Containerfile) (`fedora:45`, Rust 1.101.0, pnpm 12.30.1,
+sccache and all Tauri OS prerequisites preinstalled). Builds reuse persistent named volumes and
+never delete them:
+
+- `party-cargo-registry`, `party-cargo-git` — Cargo downloads
+- `party-rustup` — pinned Rust toolchain cache
+- `party-pnpm-store` — pnpm content-addressable store
+- `party-sccache` — compiler cache
+- `party-cargo-target` — root Cargo target directory
+- `party-node-modules`, `party-master-node-modules` — container-local node_modules
+
+```bash
+scripts/build-linux-arm64.sh   # release binary + deb/rpm -> dist/linux-arm64/ + SHA256SUMS
+scripts/dev-linux-arm64.sh     # fast debug binary in the same persistent container
+```
+
+Recreating/removing the `party-builder` container preserves all named volumes; a warm second
+build skips the system/Rust/pnpm downloads and reuses compiled dependencies.
+
+Verified locally on 2026-12-26: the cold `scripts/build-linux-arm64.sh` run (pinned image build
+plus release compilation) took `real 718.92s` and compiled 505 crates. After
+`podman rm -f party-builder` (all 8 named volumes remained), the script recreated the container
+and rebuilt in `real 99.96s` with only `party-player-master` recompiled (1 crate, no dependency
+downloads), producing `dist/linux-arm64/{party-player-master,*.deb,*.rpm}` and a verified
+`SHA256SUMS`.
+
+## Android local builds (008)
+
+The local Android SDK is completed once under `$HOME/Android/Sdk` (command-line tools 19.0,
+platform-tools, platforms/build-tools 36/37.0) with a cached JDK 21 LTS under
+`~/.cache/party-player/toolchains` and Gradle cache under `~/.cache/party-player/gradle`.
+The existing arm64 NDK r31-beta1 is used by default; CI/local hosts without it bootstrap pinned
+stable NDK `28.2.13676358` through `sdkmanager`.
+
+```bash
+scripts/android-env.sh                         # prepare/export JAVA_HOME, ANDROID_HOME, NDK_HOME
+scripts/build-android-apk.sh --debug           # debug-signed installable APK (arm64) -> dist/android/
+scripts/build-android-apk.sh --release         # release (signed if keystore env is set; else unsigned)
+scripts/build-android-apk.sh --release --debug-sign  # optimized release signed with local debug key for testing
+```
+
+Scripts support `--target aarch64|armv7|i686|x86_64`, `--all-targets` and `--aab`. Release
+signing uses temporary `gen/android/keystore.properties` generated from `ANDROID_KEYSTORE_PATH`,
+`ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`; keystores/secrets are
+never committed.
+
+App and executable icons come from `src-tauri/app-icon*.svg` + `app-icon.json`; regenerate all
+desktop PNG/ICO/ICNS/Windows Store assets and Android legacy/adaptive/monochrome resources, then
+sync `gen/android/app/src/main/res`, with `scripts/generate-app-icons.sh` (`just icons`).
+
+## Legacy container notes
+
+The earlier rootless Podman notes remain useful for understanding the environment: the host
+originally shipped WebKitGTK runtime libraries without the `-devel` packages required to link
+Tauri, and passwordless `sudo` was unavailable, so builds ran in a `fedora:45` Podman container.
+The behaviors below still apply:
 
 - SELinux blocks a plain bind mount; use `--security-opt label=disable` (or `:Z` on the volume).
-- Node 22.23.4 (Fedora package) satisfies SvelteKit's `>=22.17` engine requirement.
+- Node 22.23.4+ satisfies SvelteKit's `>=22.17` engine requirement.
 - Tauri bundles targeted: `rpm` and `deb` (no AppImage yet).
 - Tauri Linux prerequisites follow the official guide: WebKitGTK 4.1, GTK 3, libsoup 3,
-  librsvg, OpenSSL, `pkg-config`, a C compiler and Rust stable.
+  librsvg, OpenSSL, `pkg-config`, a C compiler and Rust 1.101.0.
 - MPRIS2 desktop media controls use `souvlaki` with its pure-Rust `zbus` backend (no C D-Bus
   development packages are required); they are skipped non-fatally when no session bus is available.
 

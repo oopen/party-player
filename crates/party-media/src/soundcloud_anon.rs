@@ -30,7 +30,7 @@ use url::Url;
 
 use crate::download::DownloadSummary;
 use crate::provider::{
-    MediaError, MediaProvider, SearchPage, SearchRequest, SearchResult, clamp_limit,
+    MediaError, MediaProvider, SearchPage, SearchRequest, SearchResult, TrackMetadata, clamp_limit,
     normalize_query, trimmed_non_empty,
 };
 use crate::streaming::{GrowingFile, GrowingFileWriter};
@@ -320,6 +320,26 @@ impl SoundCloudAnonProvider {
                 ))
             })?;
         Ok(soundcloud_thumbnail_url(track.track.artwork_url.as_deref()))
+    }
+
+    /// Resolves authoritative title/uploader metadata for a SoundCloud track id.
+    pub fn track_metadata(&self, source_id: &str) -> Result<Option<TrackMetadata>, MediaError> {
+        let track_id = parse_source_id(source_id)?;
+        let track = self
+            .runtime
+            .block_on(self.client.get_track(ResourceId::Id(track_id)))
+            .map_err(|error| {
+                MediaError::Upstream(format!(
+                    "SoundCloud track lookup failed: {}",
+                    bounded_error(&error.to_string())
+                ))
+            })?;
+        let title = trimmed_non_empty(&track.track.title).map(str::to_owned);
+        let artist = trimmed_non_empty(&track.user.username).map(str::to_owned);
+        if title.is_none() && artist.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(TrackMetadata { title, artist }))
     }
 
     /// Resolves the best unencrypted stream URL for a SoundCloud track id.

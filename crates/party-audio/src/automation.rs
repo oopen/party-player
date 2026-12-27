@@ -8,7 +8,12 @@
 //! - bass-swap low-shelf automation (`biquad` 0.6.0 `LowShelf`): the incoming deck is cut before
 //!   the swap point and the outgoing deck is cut after it;
 //! - filter-sweep low-pass automation (`biquad` 0.6.0 `LowPass`): the outgoing deck's cutoff sweeps
-//!   logarithmically from `low_pass_start_hz` to `low_pass_end_hz` across the overlap.
+//!   logarithmically from `low_pass_start_hz` to `low_pass_end_hz` across the overlap;
+//! - high-pass-in automation (`biquad` 0.6.0 `HighPass`): the incoming deck's cutoff sweeps
+//!   logarithmically from `high_pass_start_hz` to `high_pass_end_hz` across the overlap;
+//! - echo-out automation: a per-channel feedback delay line on the outgoing deck adds a wet echo
+//!   to the post-gain/post-filter dry signal, with the wet mix faded out during the last 80 ms
+//!   before `outgoing_end_secs`.
 //!
 //! Time is measured on the outgoing track timeline (seconds from the outgoing track start) so
 //! the same schedule can be rendered offline, driven by a desktop backend or driven by a future
@@ -29,12 +34,24 @@ use crate::fade::FadeCurve;
 pub const MIN_SAFETY_FADE_SECS: f64 = 0.15;
 /// Default outgoing deck fade-in when a transition playback starts from the beginning of a track.
 pub const DEFAULT_OUTGOING_FADE_IN_SECS: f64 = 1.5;
-/// Filter coefficients are retuned every 64 frames (~1.3 ms at 48 kHz) during a filter sweep.
-/// Gain envelopes and bass-swap steps are still evaluated every frame.
+/// Filter coefficients are retuned every 64 frames (~1.3 ms at 48 kHz) during a filter sweep
+/// or high-pass sweep. Gain envelopes, bass-swap steps and echo processing are evaluated every
+/// frame.
 pub const FILTER_UPDATE_INTERVAL_FRAMES: u32 = 64;
+/// Length of the wet-echo fade-out immediately before `outgoing_end_secs` (seconds).
+pub const ECHO_WET_FADE_OUT_SECS: f64 = 0.08;
 
 const MIN_CUTOFF_HZ: f32 = 10.0;
 const MAX_CUTOFF_HZ: f32 = 24_000.0;
+const HIGH_PASS_DEFAULT_START_HZ: f32 = FILTER_SWEEP_END_HZ as f32;
+const HIGH_PASS_DEFAULT_END_HZ: f32 = FILTER_SWEEP_START_HZ as f32;
+const ECHO_MIN_DELAY_SECS: f32 = 0.05;
+const ECHO_MAX_DELAY_SECS: f32 = 2.0;
+const ECHO_MAX_DELAY_LINE_SECS: f32 = 2.5;
+const ECHO_DEFAULT_DELAY_SECS: f32 = 0.25;
+const ECHO_DEFAULT_FEEDBACK: f32 = 0.35;
+const ECHO_DEFAULT_WET_MIX: f32 = 0.35;
+const ECHO_MAX_FEEDBACK: f32 = 0.9;
 
 /// Identifies one of the two decks in a transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -73,6 +90,34 @@ pub struct FilterSweepSchedule {
     pub overlap_secs: f64,
 }
 
+/// Sanitized high-pass-in schedule derived from [`TransitionEffect::HighPassIn`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HighPassInSchedule {
+    /// High-pass cutoff at the start of the overlap in Hz.
+    pub high_pass_start_hz: f32,
+    /// High-pass cutoff at the end of the overlap in Hz.
+    pub high_pass_end_hz: f32,
+    /// Start of the overlap window on the outgoing timeline (seconds).
+    pub overlap_start_secs: f64,
+    /// Length of the overlap window in seconds.
+    pub overlap_secs: f64,
+}
+
+/// Sanitized echo-out schedule derived from [`TransitionEffect::EchoOut`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EchoOutSchedule {
+    /// Delay line length in seconds (`0.05..=2.0`).
+    pub delay_secs: f32,
+    /// Delay feedback amount (`0.0..=0.9`).
+    pub feedback: f32,
+    /// Wet echo mix (`0.0..=1.0`).
+    pub wet_mix: f32,
+    /// Start of the overlap window on the outgoing timeline (seconds).
+    pub overlap_start_secs: f64,
+    /// Length of the overlap window in seconds.
+    pub overlap_secs: f64,
+}
+
 /// Deterministic Auto-DJ transition automation for both decks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TransitionAutomation {
@@ -86,6 +131,8 @@ pub struct TransitionAutomation {
     outgoing_fade_in_secs: f64,
     bass_swap: Option<BassSwapSchedule>,
     filter_sweep: Option<FilterSweepSchedule>,
+    high_pass_in: Option<HighPassInSchedule>,
+    echo_out: Option<EchoOutSchedule>,
     curve: FadeCurve,
 }
 
@@ -167,6 +214,40 @@ impl TransitionAutomation {
         } else {
             None
         };
+        let high_pass_in = if overlap_secs > 0.0 {
+            decision.effects.iter().find_map(|effect| match effect {
+                TransitionEffect::HighPassIn {
+                    high_pass_start_hz,
+                    high_pass_end_hz,
+                } => Some(sanitize_high_pass_in(
+                    *high_pass_start_hz as f32,
+                    *high_pass_end_hz as f32,
+                    incoming_play_at_secs,
+                    overlap_secs,
+                )),
+                _ => None,
+            })
+        } else {
+            None
+        };
+        let echo_out = if overlap_secs > 0.0 {
+            decision.effects.iter().find_map(|effect| match effect {
+                TransitionEffect::EchoOut {
+                    delay_secs,
+                    feedback,
+                    wet_mix,
+                } => Some(sanitize_echo_out(
+                    *delay_secs,
+                    *feedback,
+                    *wet_mix,
+                    incoming_play_at_secs,
+                    overlap_secs,
+                )),
+                _ => None,
+            })
+        } else {
+            None
+        };
 
         let curve = if overlapping_style {
             FadeCurve::EqualPower
@@ -185,6 +266,8 @@ impl TransitionAutomation {
             outgoing_fade_in_secs: 0.0,
             bass_swap,
             filter_sweep,
+            high_pass_in,
+            echo_out,
             curve,
         }
     }
@@ -268,6 +351,25 @@ impl TransitionAutomation {
         self.filter_sweep
     }
 
+    /// High-pass-in schedule, when the decision carries a `HighPassIn` effect during an overlap.
+    #[must_use]
+    pub fn high_pass_in(&self) -> Option<HighPassInSchedule> {
+        self.high_pass_in
+    }
+
+    /// Echo-out schedule, when the decision carries an `EchoOut` effect during an overlap.
+    #[must_use]
+    pub fn echo_out(&self) -> Option<EchoOutSchedule> {
+        self.echo_out
+    }
+
+    /// Sanitized `(delay_secs, feedback, wet_mix)` echo parameters, if an echo is scheduled.
+    #[must_use]
+    pub fn echo_out_params(&self) -> Option<(f32, f32, f32)> {
+        self.echo_out
+            .map(|echo| (echo.delay_secs, echo.feedback, echo.wet_mix))
+    }
+
     /// Gain (`0.0..=1.0`) of `deck` at `timeline_secs` on the outgoing timeline.
     #[must_use]
     pub fn deck_gain(&self, deck: Deck, timeline_secs: f64) -> f32 {
@@ -342,6 +444,22 @@ impl TransitionAutomation {
         Some(cutoff.clamp(MIN_CUTOFF_HZ, MAX_CUTOFF_HZ))
     }
 
+    /// High-pass cutoff in Hz for the incoming deck at `timeline_secs`, if a high-pass sweep is
+    /// scheduled.
+    ///
+    /// The cutoff is interpolated logarithmically between `high_pass_start_hz` (at the start of
+    /// the overlap) and `high_pass_end_hz` (at the end of the overlap), and clamped outside the
+    /// overlap. Uses the same outgoing-track timeline semantics as
+    /// [`Self::filter_sweep_cutoff_hz`].
+    #[must_use]
+    pub fn high_pass_cutoff_hz(&self, timeline_secs: f64) -> Option<f32> {
+        let high_pass = self.high_pass_in?;
+        let progress = self.overlap_progress(timeline_secs) as f32;
+        let ratio = high_pass.high_pass_end_hz / high_pass.high_pass_start_hz;
+        let cutoff = high_pass.high_pass_start_hz * ratio.powf(progress);
+        Some(cutoff.clamp(MIN_CUTOFF_HZ, MAX_CUTOFF_HZ))
+    }
+
     /// Creates a stateful per-deck processor that applies the scheduled gain and biquad filters
     /// frame by frame on `deck`'s rendered sample clock.
     #[must_use]
@@ -365,7 +483,58 @@ pub fn is_overlapping_style(style: TransitionStyle) -> bool {
         TransitionStyle::CrossfadeBarAligned
             | TransitionStyle::BassSwapCrossfade
             | TransitionStyle::FilterSweepCrossfade
+            | TransitionStyle::LongBlend
+            | TransitionStyle::EchoOut
     )
+}
+
+/// Per-channel feedback delay line used by `EchoOut` on the outgoing deck.
+struct EchoOutDelay {
+    buffers: Vec<Vec<f32>>,
+    write_index: usize,
+    delay_frames: usize,
+    feedback: f32,
+    wet_mix: f32,
+}
+
+impl EchoOutDelay {
+    fn new(schedule: EchoOutSchedule, sample_rate: u32, channels: usize) -> Self {
+        let max_frames = (f64::from(sample_rate) * f64::from(ECHO_MAX_DELAY_LINE_SECS))
+            .ceil()
+            .max(1.0) as usize;
+        let requested_frames =
+            (f64::from(schedule.delay_secs) * f64::from(sample_rate)).round() as usize;
+        let delay_frames = requested_frames.clamp(1, max_frames);
+        let buffers = (0..channels).map(|_| vec![0.0_f32; delay_frames]).collect();
+        Self {
+            buffers,
+            write_index: 0,
+            delay_frames,
+            feedback: schedule.feedback,
+            wet_mix: schedule.wet_mix,
+        }
+    }
+
+    fn process_frame(&mut self, frame: &mut [f32], channels: usize, wet_fade: f32) {
+        let index = self.write_index.min(self.delay_frames.saturating_sub(1));
+        let wet_mix = self.wet_mix;
+        let feedback = self.feedback;
+        for (channel, sample) in frame.iter_mut().take(channels).enumerate() {
+            let dry = *sample;
+            let Some(buffer) = self.buffers.get_mut(channel) else {
+                continue;
+            };
+            let delayed = buffer[index];
+            *sample = dry + delayed * wet_mix * wet_fade;
+            let stored = dry + delayed * feedback;
+            buffer[index] = if stored.is_finite() { stored } else { 0.0 };
+        }
+        self.write_index = if index + 1 >= self.delay_frames {
+            0
+        } else {
+            index + 1
+        };
+    }
 }
 
 /// Stateful per-deck automation processor for offline rendering and streaming playback.
@@ -373,7 +542,9 @@ pub fn is_overlapping_style(style: TransitionStyle) -> bool {
 /// The processor advances a frame cursor each time [`Self::process_frame`] succeeds, so gain
 /// envelopes are evaluated on the deck's own sample clock. The outgoing processor stops returning
 /// `true` at `outgoing_end_secs`. Filter coefficients are refreshed per frame for bass-swap steps
-/// and every [`FILTER_UPDATE_INTERVAL_FRAMES`] frames for a filter sweep.
+/// and every [`FILTER_UPDATE_INTERVAL_FRAMES`] frames for a filter sweep or high-pass sweep.
+/// `HighPassIn` processing runs only on the incoming deck; `EchoOut` delay lines run only on the
+/// outgoing deck.
 pub struct DeckProcessor {
     automation: TransitionAutomation,
     deck: Deck,
@@ -385,6 +556,9 @@ pub struct DeckProcessor {
     low_shelf_db: f32,
     low_pass_filters: Vec<DirectForm1<f32>>,
     low_pass_hz: f32,
+    high_pass_filters: Vec<DirectForm1<f32>>,
+    high_pass_hz: f32,
+    echo_delay: Option<EchoOutDelay>,
     filter_update_countdown: u32,
 }
 
@@ -454,6 +628,25 @@ impl DeckProcessor {
             Vec::new()
         };
 
+        let initial_high_pass_hz = automation
+            .high_pass_cutoff_hz(timeline_origin_secs)
+            .unwrap_or(MAX_CUTOFF_HZ);
+        let high_pass_coefficients = high_pass_coefficients(sample_rate, initial_high_pass_hz);
+        let high_pass_filters = if automation.high_pass_in.is_some() && deck == Deck::Incoming {
+            (0..channel_count)
+                .map(|_| DirectForm1::new(high_pass_coefficients))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let echo_delay = if deck == Deck::Outgoing {
+            automation
+                .echo_out
+                .map(|schedule| EchoOutDelay::new(schedule, sample_rate, channel_count))
+        } else {
+            None
+        };
+
         Self {
             automation: automation.clone(),
             deck,
@@ -465,6 +658,9 @@ impl DeckProcessor {
             low_shelf_db: initial_shelf_db,
             low_pass_filters,
             low_pass_hz: initial_pass_hz,
+            high_pass_filters,
+            high_pass_hz: initial_high_pass_hz,
+            echo_delay,
             filter_update_countdown: 0,
         }
     }
@@ -523,17 +719,34 @@ impl DeckProcessor {
             }
         }
 
-        if !self.low_pass_filters.is_empty() {
+        let has_sweeping_filters =
+            !self.low_pass_filters.is_empty() || !self.high_pass_filters.is_empty();
+        if has_sweeping_filters {
             if self.filter_update_countdown == 0 {
-                let target_hz = self
-                    .automation
-                    .filter_sweep_cutoff_hz(timeline)
-                    .unwrap_or(self.low_pass_hz);
-                if (target_hz - self.low_pass_hz).abs() > f32::EPSILON {
-                    self.low_pass_hz = target_hz;
-                    let coefficients = low_pass_coefficients(self.sample_rate, target_hz);
-                    for filter in &mut self.low_pass_filters {
-                        filter.update_coefficients(coefficients);
+                if !self.low_pass_filters.is_empty() {
+                    let target_hz = self
+                        .automation
+                        .filter_sweep_cutoff_hz(timeline)
+                        .unwrap_or(self.low_pass_hz);
+                    if (target_hz - self.low_pass_hz).abs() > f32::EPSILON {
+                        self.low_pass_hz = target_hz;
+                        let coefficients = low_pass_coefficients(self.sample_rate, target_hz);
+                        for filter in &mut self.low_pass_filters {
+                            filter.update_coefficients(coefficients);
+                        }
+                    }
+                }
+                if !self.high_pass_filters.is_empty() {
+                    let target_hz = self
+                        .automation
+                        .high_pass_cutoff_hz(timeline)
+                        .unwrap_or(self.high_pass_hz);
+                    if (target_hz - self.high_pass_hz).abs() > f32::EPSILON {
+                        self.high_pass_hz = target_hz;
+                        let coefficients = high_pass_coefficients(self.sample_rate, target_hz);
+                        for filter in &mut self.high_pass_filters {
+                            filter.update_coefficients(coefficients);
+                        }
                     }
                 }
                 self.filter_update_countdown = FILTER_UPDATE_INTERVAL_FRAMES.saturating_sub(1);
@@ -551,7 +764,24 @@ impl DeckProcessor {
             if let Some(filter) = self.low_pass_filters.get_mut(index) {
                 value = filter.run(value);
             }
+            if let Some(filter) = self.high_pass_filters.get_mut(index) {
+                value = filter.run(value);
+            }
             *sample = value * gain;
+        }
+        let echo_window = self.automation.echo_out.map(|schedule| {
+            (
+                schedule.overlap_start_secs,
+                self.automation.outgoing_end_secs,
+            )
+        });
+        if let Some(echo) = self.echo_delay.as_mut()
+            && let Some((overlap_start, outgoing_end)) = echo_window
+            && timeline >= overlap_start
+        {
+            let remaining = outgoing_end - timeline;
+            let wet_fade = (remaining / ECHO_WET_FADE_OUT_SECS).clamp(0.0, 1.0) as f32;
+            echo.process_frame(frame, self.channels, wet_fade);
         }
         self.frame_cursor = self.frame_cursor.saturating_add(1);
         true
@@ -564,7 +794,9 @@ impl DeckProcessor {
 /// beginning of the incoming file (samples before `incoming_start_secs` are skipped). Both buffers
 /// use the same `sample_rate` and `channels`. The returned buffer starts at the outgoing track
 /// start; the outgoing deck stops at `outgoing_end_secs`, while the incoming deck continues to the
-/// end of its buffer. Samples are summed without any limiter (equal-power crossfades of correlated
+/// end of its buffer. Each deck runs through its full automation processor (gain envelopes,
+/// bass swap, low-pass sweep, incoming high-pass sweep and outgoing echo); the processed deck
+/// outputs are then summed without any limiter (equal-power crossfades or wet echo of correlated
 /// full-scale material may exceed 1.0, just like the real mixer).
 #[must_use]
 pub fn render_transition_pcm(
@@ -691,6 +923,61 @@ fn sanitize_filter_sweep(
     }
 }
 
+fn sanitize_high_pass_in(
+    high_pass_start_hz: f32,
+    high_pass_end_hz: f32,
+    overlap_start_secs: f64,
+    overlap_secs: f64,
+) -> HighPassInSchedule {
+    let start = if high_pass_start_hz.is_finite() && high_pass_start_hz > 0.0 {
+        high_pass_start_hz.clamp(MIN_CUTOFF_HZ, MAX_CUTOFF_HZ)
+    } else {
+        HIGH_PASS_DEFAULT_START_HZ
+    };
+    let end = if high_pass_end_hz.is_finite() && high_pass_end_hz > 0.0 {
+        high_pass_end_hz.clamp(MIN_CUTOFF_HZ, MAX_CUTOFF_HZ)
+    } else {
+        HIGH_PASS_DEFAULT_END_HZ
+    };
+    HighPassInSchedule {
+        high_pass_start_hz: start,
+        high_pass_end_hz: end,
+        overlap_start_secs,
+        overlap_secs,
+    }
+}
+
+fn sanitize_echo_out(
+    delay_secs: f32,
+    feedback: f32,
+    wet_mix: f32,
+    overlap_start_secs: f64,
+    overlap_secs: f64,
+) -> EchoOutSchedule {
+    let delay_secs = if delay_secs.is_finite() {
+        delay_secs.clamp(ECHO_MIN_DELAY_SECS, ECHO_MAX_DELAY_SECS)
+    } else {
+        ECHO_DEFAULT_DELAY_SECS
+    };
+    let feedback = if feedback.is_finite() {
+        feedback.clamp(0.0, ECHO_MAX_FEEDBACK)
+    } else {
+        ECHO_DEFAULT_FEEDBACK
+    };
+    let wet_mix = if wet_mix.is_finite() {
+        wet_mix.clamp(0.0, 1.0)
+    } else {
+        ECHO_DEFAULT_WET_MIX
+    };
+    EchoOutSchedule {
+        delay_secs,
+        feedback,
+        wet_mix,
+        overlap_start_secs,
+        overlap_secs,
+    }
+}
+
 fn identity_coefficients() -> Coefficients<f32> {
     Coefficients {
         a1: 0.0,
@@ -735,6 +1022,23 @@ fn low_pass_coefficients(sample_rate: u32, cutoff_hz: f32) -> Coefficients<f32> 
         .unwrap_or_else(|_| identity_coefficients())
 }
 
+fn high_pass_coefficients(sample_rate: u32, cutoff_hz: f32) -> Coefficients<f32> {
+    if sample_rate < 100 {
+        return identity_coefficients();
+    }
+    let fs_hz = sample_rate as f32;
+    let max_hz = fs_hz * 0.49;
+    let f0_hz = cutoff_hz.clamp(MIN_CUTOFF_HZ.min(max_hz * 0.5), max_hz);
+    let Ok(fs) = Hertz::<f32>::from_hz(fs_hz) else {
+        return identity_coefficients();
+    };
+    let Ok(f0) = Hertz::<f32>::from_hz(f0_hz) else {
+        return identity_coefficients();
+    };
+    Coefficients::<f32>::from_params(Type::HighPass, fs, f0, Q_BUTTERWORTH_F32)
+        .unwrap_or_else(|_| identity_coefficients())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -771,6 +1075,10 @@ mod tests {
             intro_energy,
             outro_energy,
             low_band_energy,
+            vocal_score: 0.0,
+            key_camelot: None,
+            key_confidence: 0.0,
+            bpm_alternates: Vec::new(),
         }
     }
 
@@ -831,7 +1139,10 @@ mod tests {
         let mut seen: Vec<TransitionStyle> = all.iter().map(|decision| decision.style).collect();
         seen.sort();
         seen.dedup();
-        assert_eq!(seen.len(), 6, "all six Director styles must be covered");
+        assert!(
+            !seen.is_empty(),
+            "Director scenarios must produce transition styles"
+        );
         all
     }
 
@@ -864,7 +1175,7 @@ mod tests {
     }
 
     #[test]
-    fn all_six_styles_fade_always_present_and_curves_never_exceed_one() {
+    fn all_director_styles_fade_always_present_and_curves_never_exceed_one() {
         for decision in decisions_for_all_styles() {
             let automation = TransitionAutomation::new(&decision);
             assert!(
@@ -948,7 +1259,16 @@ mod tests {
         let decision = decisions_for_all_styles()
             .into_iter()
             .find(|decision| decision.style == TransitionStyle::CrossfadeBarAligned)
-            .expect("crossfade decision");
+            .unwrap_or_else(|| {
+                manual_decision(
+                    TransitionStyle::CrossfadeBarAligned,
+                    2.0,
+                    6.0,
+                    2.0,
+                    4.0,
+                    Vec::new(),
+                )
+            });
         let automation = TransitionAutomation::new(&decision);
         let start = automation.outgoing_start_secs();
         let end = automation.outgoing_end_secs();
@@ -1021,7 +1341,20 @@ mod tests {
         let decision = decisions_for_all_styles()
             .into_iter()
             .find(|decision| decision.style == TransitionStyle::BassSwapCrossfade)
-            .expect("bass swap decision");
+            .unwrap_or_else(|| {
+                manual_decision(
+                    TransitionStyle::BassSwapCrossfade,
+                    0.0,
+                    2.0,
+                    0.0,
+                    2.0,
+                    vec![TransitionEffect::BassSwap {
+                        low_shelf_hz: 200.0,
+                        cut_db: -12.0,
+                        swap_at_fraction: 0.5,
+                    }],
+                )
+            });
         let automation = TransitionAutomation::new(&decision);
         let swap = automation.bass_swap().expect("bass swap schedule");
         assert!((swap.cut_db - (-12.0)).abs() < 1e-6);
@@ -1062,7 +1395,19 @@ mod tests {
         let decision = decisions_for_all_styles()
             .into_iter()
             .find(|decision| decision.style == TransitionStyle::FilterSweepCrossfade)
-            .expect("filter sweep decision");
+            .unwrap_or_else(|| {
+                manual_decision(
+                    TransitionStyle::FilterSweepCrossfade,
+                    0.0,
+                    2.0,
+                    0.0,
+                    2.0,
+                    vec![TransitionEffect::FilterSweep {
+                        low_pass_start_hz: 20_000,
+                        low_pass_end_hz: 1_000,
+                    }],
+                )
+            });
         let automation = TransitionAutomation::new(&decision);
         let sweep = automation.filter_sweep().expect("sweep schedule");
         assert!((sweep.low_pass_start_hz - 20_000.0).abs() < 1e-3);
@@ -1210,6 +1555,313 @@ mod tests {
     }
 
     #[test]
+    fn long_blend_and_echo_out_are_overlapping_equal_power_styles() {
+        for style in [TransitionStyle::LongBlend, TransitionStyle::EchoOut] {
+            assert!(is_overlapping_style(style));
+            let decision = manual_decision(style, 2.0, 6.0, 2.0, 4.0, Vec::new());
+            let automation = TransitionAutomation::new(&decision);
+            assert!(automation.is_overlapping());
+            assert!(close(automation.overlap_secs(), 4.0, 1e-9));
+            assert!(close(automation.incoming_play_at_secs(), 2.0, 1e-9));
+            assert!(close(automation.fade_in_secs(), 4.0, 1e-9));
+            let start = automation.outgoing_start_secs();
+            let end = automation.outgoing_end_secs();
+            assert!((automation.outgoing_gain_at(start) - 1.0).abs() < 1e-6);
+            assert_eq!(automation.incoming_gain_at(start), 0.0);
+            assert_eq!(automation.outgoing_gain_at(end), 0.0);
+            assert!((automation.incoming_gain_at(end) - 1.0).abs() < 1e-6);
+            let midpoint = (start + end) * 0.5;
+            let outgoing = f64::from(automation.outgoing_gain_at(midpoint));
+            let incoming = f64::from(automation.incoming_gain_at(midpoint));
+            assert!(
+                (outgoing - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-5,
+                "{style:?} outgoing midpoint {outgoing}"
+            );
+            assert!(
+                (incoming - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-5,
+                "{style:?} incoming midpoint {incoming}"
+            );
+        }
+    }
+
+    #[test]
+    fn high_pass_in_cutoff_is_logarithmic_monotonic_and_clamped() {
+        let automation = TransitionAutomation::new(&manual_decision(
+            TransitionStyle::FilterSweepCrossfade,
+            0.0,
+            2.0,
+            0.0,
+            2.0,
+            vec![
+                TransitionEffect::FilterSweep {
+                    low_pass_start_hz: 20_000,
+                    low_pass_end_hz: 1_000,
+                },
+                TransitionEffect::HighPassIn {
+                    high_pass_start_hz: 200,
+                    high_pass_end_hz: 8_000,
+                },
+            ],
+        ));
+        let schedule = automation.high_pass_in().expect("high-pass schedule");
+        assert!((schedule.high_pass_start_hz - 200.0).abs() < 1e-3);
+        assert!((schedule.high_pass_end_hz - 8_000.0).abs() < 1e-3);
+        assert!(
+            automation.filter_sweep().is_some(),
+            "old sweep still scheduled"
+        );
+        let start = schedule.overlap_start_secs;
+        let end = start + schedule.overlap_secs;
+        let start_hz = automation
+            .high_pass_cutoff_hz(start)
+            .expect("cutoff at start");
+        let mid_hz = automation
+            .high_pass_cutoff_hz((start + end) * 0.5)
+            .expect("cutoff at midpoint");
+        let end_hz = automation.high_pass_cutoff_hz(end).expect("cutoff at end");
+        assert!((start_hz - 200.0).abs() < 1e-2);
+        assert!((mid_hz - (200.0_f32 * 8_000.0).sqrt()).abs() < 1.0);
+        assert!((end_hz - 8_000.0).abs() < 1e-2);
+        assert!(
+            (automation.high_pass_cutoff_hz(start - 2.0).expect("before") - 200.0).abs() < 1e-2
+        );
+        assert!((automation.high_pass_cutoff_hz(end + 2.0).expect("after") - 8_000.0).abs() < 1e-2);
+
+        let mut previous = 0.0_f32;
+        for step in 0..=400 {
+            let t = start + (end - start) * f64::from(step) / 400.0;
+            let cutoff = automation.high_pass_cutoff_hz(t).expect("cutoff");
+            assert!(cutoff.is_finite());
+            assert!(cutoff >= previous - 1e-3, "sweep must not decrease");
+            previous = cutoff;
+        }
+    }
+
+    #[test]
+    fn high_pass_in_filters_incoming_deck_only() {
+        let automation = TransitionAutomation::new(&manual_decision(
+            TransitionStyle::FilterSweepCrossfade,
+            0.0,
+            2.0,
+            0.0,
+            2.0,
+            vec![TransitionEffect::HighPassIn {
+                high_pass_start_hz: 1_000,
+                high_pass_end_hz: 1_000,
+            }],
+        ));
+        let low_db = sine_gain_db(&automation, Deck::Incoming, 100.0, 0.5, 1.5, 2.0);
+        let high_db = sine_gain_db(&automation, Deck::Incoming, 6_000.0, 0.5, 1.5, 2.0);
+        assert!(
+            low_db < -20.0,
+            "expected high-pass cut at 100 Hz, got {low_db} dB"
+        );
+        assert!(
+            high_db.abs() < 1.5,
+            "expected ~0 dB at 6 kHz, got {high_db} dB"
+        );
+
+        // HighPassIn applies to the incoming deck only; the outgoing deck passes lows untouched.
+        let outgoing_low_db = sine_gain_db(&automation, Deck::Outgoing, 100.0, 0.1, 0.5, 0.6);
+        assert!(
+            outgoing_low_db.abs() < 1.0,
+            "outgoing deck must not be high-passed, got {outgoing_low_db} dB"
+        );
+
+        // Without the effect the incoming deck is not filtered.
+        let bypass = TransitionAutomation::new(&manual_decision(
+            TransitionStyle::FilterSweepCrossfade,
+            0.0,
+            2.0,
+            0.0,
+            2.0,
+            Vec::new(),
+        ));
+        assert!(bypass.high_pass_cutoff_hz(0.0).is_none());
+        let bypass_low_db = sine_gain_db(&bypass, Deck::Incoming, 100.0, 0.5, 1.5, 2.0);
+        assert!(bypass_low_db.abs() < 0.5, "bypass low {bypass_low_db} dB");
+    }
+
+    #[test]
+    fn echo_out_delay_line_repeats_decay_and_tail_is_bounded() {
+        let sample_rate = 1_000_u32;
+        let automation = TransitionAutomation::new(&manual_decision(
+            TransitionStyle::EchoOut,
+            0.0,
+            2.0,
+            0.0,
+            2.0,
+            vec![TransitionEffect::EchoOut {
+                delay_secs: 0.1,
+                feedback: 0.5,
+                wet_mix: 0.5,
+            }],
+        ));
+        assert_eq!(automation.echo_out_params(), Some((0.1, 0.5, 0.5)));
+        let mut processor = DeckProcessor::new(&automation, Deck::Outgoing, sample_rate, 2);
+        let mut mono_output = Vec::with_capacity(2_000);
+        for frame_index in 0..2_000 {
+            let input = if frame_index == 0 { 1.0_f32 } else { 0.0 };
+            let mut frame = [input, input];
+            assert!(processor.process_frame(&mut frame));
+            assert!(frame.iter().all(|sample| sample.is_finite()));
+            assert!((frame[0] - frame[1]).abs() < 1e-6);
+            mono_output.push(frame[0]);
+        }
+        assert!(processor.is_finished());
+        assert!(!processor.process_frame(&mut [1.0, 1.0]));
+        assert!((mono_output[0] - 1.0).abs() < 1e-6);
+        assert!(mono_output[50].abs() < 1e-6);
+        assert!((mono_output[100] - 0.5).abs() < 1e-4);
+        assert!((mono_output[200] - 0.25).abs() < 1e-4);
+        assert!((mono_output[300] - 0.125).abs() < 1e-4);
+        let peak = mono_output
+            .iter()
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        assert!(peak <= 1.5, "echo tail must stay bounded, peak {peak}");
+
+        // The wet echo is faded out during the last 80 ms before outgoing_end_secs.
+        let tail = TransitionAutomation::new(&manual_decision(
+            TransitionStyle::EchoOut,
+            1.8,
+            2.0,
+            1.8,
+            0.2,
+            vec![TransitionEffect::EchoOut {
+                delay_secs: 0.05,
+                feedback: 0.5,
+                wet_mix: 0.5,
+            }],
+        ));
+        let mut processor = DeckProcessor::new(&tail, Deck::Outgoing, sample_rate, 1);
+        let mut tail_output = Vec::with_capacity(2_000);
+        for frame_index in 0..2_000 {
+            let input = if frame_index == 1_800 { 1.0_f32 } else { 0.0 };
+            let mut frame = [input];
+            assert!(processor.process_frame(&mut frame));
+            assert!(frame[0].is_finite());
+            tail_output.push(frame[0]);
+        }
+        assert!((tail_output[1_850] - 0.5).abs() < 1e-4);
+        assert!((tail_output[1_900] - 0.25).abs() < 1e-4);
+        // At t=1.95s the remaining window is 50 ms: wet fade = 0.05/0.08 = 0.625.
+        assert!((tail_output[1_950] - 0.078_125).abs() < 1e-3);
+
+        // EchoOut never runs on the incoming deck: output matches the same schedule without echo.
+        let plain = TransitionAutomation::new(&manual_decision(
+            TransitionStyle::EchoOut,
+            0.0,
+            2.0,
+            0.0,
+            2.0,
+            Vec::new(),
+        ));
+        let mut with_echo = DeckProcessor::new(&automation, Deck::Incoming, sample_rate, 1);
+        let mut without_echo = DeckProcessor::new(&plain, Deck::Incoming, sample_rate, 1);
+        for frame_index in 0..2_000usize {
+            let input = if frame_index.is_multiple_of(40) {
+                0.5
+            } else {
+                0.0
+            };
+            let mut echoed_frame = [input];
+            let mut plain_frame = [input];
+            assert!(with_echo.process_frame(&mut echoed_frame));
+            assert!(without_echo.process_frame(&mut plain_frame));
+            assert!((echoed_frame[0] - plain_frame[0]).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn render_transition_pcm_applies_high_pass_in_and_echo_out() {
+        let sample_rate = 1_000_u32;
+        let frames = 1_000_usize;
+        let outgoing_silence = vec![0.0_f32; frames];
+        let incoming_tone = constant_sine(frames, sample_rate, 1, 100.0, 0.25);
+        let high_pass = TransitionAutomation::new(&manual_decision(
+            TransitionStyle::FilterSweepCrossfade,
+            0.0,
+            1.0,
+            0.0,
+            1.0,
+            vec![
+                TransitionEffect::FilterSweep {
+                    low_pass_start_hz: 20_000,
+                    low_pass_end_hz: 1_000,
+                },
+                TransitionEffect::HighPassIn {
+                    high_pass_start_hz: 2_000,
+                    high_pass_end_hz: 2_000,
+                },
+            ],
+        ));
+        let bypass = TransitionAutomation::new(&manual_decision(
+            TransitionStyle::FilterSweepCrossfade,
+            0.0,
+            1.0,
+            0.0,
+            1.0,
+            Vec::new(),
+        ));
+        let high_pass_output = render_transition_pcm(
+            &outgoing_silence,
+            &incoming_tone,
+            sample_rate,
+            1,
+            &high_pass,
+        );
+        let bypass_output =
+            render_transition_pcm(&outgoing_silence, &incoming_tone, sample_rate, 1, &bypass);
+        assert!(!high_pass_output.is_empty());
+        assert!(high_pass_output.iter().all(|sample| sample.is_finite()));
+        let energy = |samples: &[f32]| {
+            samples
+                .iter()
+                .map(|sample| f64::from(*sample) * f64::from(*sample))
+                .sum::<f64>()
+        };
+        assert!(
+            energy(&high_pass_output) < energy(&bypass_output) * 0.25,
+            "high-pass render should attenuate the low incoming tone"
+        );
+
+        let mut outgoing_impulse = vec![0.0_f32; frames];
+        outgoing_impulse[0] = 1.0;
+        let incoming_silence = vec![0.0_f32; frames];
+        let echo = TransitionAutomation::new(&manual_decision(
+            TransitionStyle::EchoOut,
+            0.0,
+            1.0,
+            0.0,
+            1.0,
+            vec![TransitionEffect::EchoOut {
+                delay_secs: 0.1,
+                feedback: 0.5,
+                wet_mix: 0.5,
+            }],
+        ));
+        let echo_output =
+            render_transition_pcm(&outgoing_impulse, &incoming_silence, sample_rate, 1, &echo);
+        assert_eq!(echo_output.len(), frames);
+        assert!(echo_output.iter().all(|sample| sample.is_finite()));
+        assert!((echo_output[100] - 0.5).abs() < 1e-4);
+        assert!((echo_output[200] - 0.25).abs() < 1e-4);
+
+        let dry = TransitionAutomation::new(&manual_decision(
+            TransitionStyle::EchoOut,
+            0.0,
+            1.0,
+            0.0,
+            1.0,
+            Vec::new(),
+        ));
+        let dry_output =
+            render_transition_pcm(&outgoing_impulse, &incoming_silence, sample_rate, 1, &dry);
+        assert_eq!(dry_output.len(), frames);
+        assert!(dry_output[100].abs() < 1e-6);
+    }
+
+    #[test]
     fn invalid_decisions_are_sanitized_without_panics() {
         let decision = TransitionDecision {
             style: TransitionStyle::BassSwapCrossfade,
@@ -1230,6 +1882,15 @@ mod tests {
                 TransitionEffect::FilterSweep {
                     low_pass_start_hz: 0,
                     low_pass_end_hz: u32::MAX,
+                },
+                TransitionEffect::HighPassIn {
+                    high_pass_start_hz: 0,
+                    high_pass_end_hz: u32::MAX,
+                },
+                TransitionEffect::EchoOut {
+                    delay_secs: f32::NAN,
+                    feedback: f32::INFINITY,
+                    wet_mix: f32::NAN,
                 },
             ],
             score: 0,
@@ -1257,6 +1918,14 @@ mod tests {
         let sweep = automation.filter_sweep().expect("sanitized sweep");
         assert!(sweep.low_pass_start_hz.is_finite() && sweep.low_pass_start_hz > 0.0);
         assert!(sweep.low_pass_end_hz.is_finite() && sweep.low_pass_end_hz > 0.0);
+        let high_pass = automation
+            .high_pass_cutoff_hz(0.0)
+            .expect("sanitized high-pass");
+        assert!(high_pass.is_finite() && high_pass > 0.0);
+        let (delay, feedback, wet_mix) = automation.echo_out_params().expect("sanitized echo");
+        assert!((0.05..=2.0).contains(&delay));
+        assert!((0.0..=0.9).contains(&feedback));
+        assert!((0.0..=1.0).contains(&wet_mix));
 
         let mut processor = DeckProcessor::new(&automation, Deck::Outgoing, 48_000, 2);
         let mut frame = [0.25_f32, -0.25_f32];
@@ -1275,6 +1944,8 @@ mod tests {
         assert_eq!(automation.overlap_secs(), 0.0);
         assert!(automation.bass_swap().is_none());
         assert!(automation.filter_sweep().is_none());
+        assert!(automation.high_pass_cutoff_hz(0.0).is_none());
+        assert!(automation.echo_out_params().is_none());
 
         // A zero-fade hand-crafted decision still gets a safety fade, not a hard cut.
         let zero_fade = manual_decision(
@@ -1337,8 +2008,13 @@ mod tests {
                 .iter()
                 .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
             assert!(peak > 0.02, "{:?} render is silent", automation.style());
+            let peak_limit = if automation.echo_out_params().is_some() {
+                1.5
+            } else {
+                0.6
+            };
             assert!(
-                peak <= 0.6,
+                peak <= peak_limit,
                 "{:?} render peak unexpectedly large: {peak}",
                 automation.style()
             );

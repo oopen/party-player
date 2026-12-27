@@ -16,16 +16,16 @@ pub const MAX_THUMBNAIL_BYTES: u64 = 2 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 16 * 1024;
 const THUMBNAIL_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 
-/// Builds the predictable YouTube thumbnail URL for a video id (highest available resolution).
+/// Builds the preferred YouTube thumbnail URL for a video id (smallest reliable variant).
 pub fn youtube_thumbnail_url(source_id: &str) -> Result<String, MediaError> {
     youtube_thumbnail_urls(source_id).map(|urls| urls[0].clone())
 }
 
-/// Builds YouTube thumbnail URLs ordered from highest to lowest resolution so callers can fall
-/// back when `maxresdefault`/`hqdefault` is unavailable for a video.
+/// Builds YouTube thumbnail URLs ordered from smallest reliable variant to largest so callers can
+/// fetch compact thumbnails first and fall back to higher resolutions when needed.
 pub fn youtube_thumbnail_urls(source_id: &str) -> Result<Vec<String>, MediaError> {
     let video_id = normalize_video_id(source_id)?;
-    Ok(["maxresdefault", "hqdefault", "mqdefault"]
+    Ok(["hqdefault", "mqdefault", "maxresdefault"]
         .into_iter()
         .map(|variant| format!("https://i.ytimg.com/vi/{video_id}/{variant}.jpg"))
         .collect())
@@ -188,14 +188,14 @@ mod tests {
     fn builds_youtube_thumbnail_and_validates_hosts() {
         assert_eq!(
             youtube_thumbnail_url("A2VpR8HahKc").unwrap(),
-            "https://i.ytimg.com/vi/A2VpR8HahKc/maxresdefault.jpg"
+            "https://i.ytimg.com/vi/A2VpR8HahKc/hqdefault.jpg"
         );
         assert_eq!(
             youtube_thumbnail_urls("A2VpR8HahKc").unwrap(),
             vec![
-                "https://i.ytimg.com/vi/A2VpR8HahKc/maxresdefault.jpg",
                 "https://i.ytimg.com/vi/A2VpR8HahKc/hqdefault.jpg",
                 "https://i.ytimg.com/vi/A2VpR8HahKc/mqdefault.jpg",
+                "https://i.ytimg.com/vi/A2VpR8HahKc/maxresdefault.jpg",
             ]
         );
         assert!(youtube_thumbnail_url("../evil").is_err());

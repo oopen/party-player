@@ -407,14 +407,29 @@ recorded in [ADR 0001](adr/0001-foundation-decisions.md).
   (`Off`/`Smooth`/`Smart`, Smart default) and ReccoBeats toggle. Smart mode plans intro/outro cuts
   up to `min(60 s, 40 % duration)` on trusted downbeats, applies intro cut on complete files and
   early outro completion with fade fallback when analysis or the next file is not ready.
-- **Seek concurrency**: `AudioPlayer` keeps a monotonic generation token. `seek` snapshots the
-  active single-track metadata under a short lock, opens/seeks/prebuffers outside the lock, then
-  commits only if the token and active generation still match. Streaming sources are non-seekable
-  (`PlaybackStatus.seekable = false`) until `relink_stream_path` swaps in the completed cache
-  file; transitions are non-seekable. `status()`, pause, stop and volume stay responsive while a
-  slow seek is preparing, and stale seeks cannot revive stopped playback.
-- **Waveform pipeline**: `party_audio::analyze_waveform_with_duration` returns normalized peaks
-  plus a duration measured from decoded frames. The vendored `opus-decoder` 0.1.1 copy in
+- **Seek concurrency & Opus fast seek**: `AudioPlayer` keeps a monotonic generation token and a
+  cancellable seek token. `seek_detailed` snapshots the active track/transition metadata under a
+  short lock, opens/seeks/prebuffers outside the lock (4 chunks ~340 ms initial cushion, producer
+  continues filling the 12-chunk window), then commits only if the token and active generation
+  still match. A newer seek cancels the previous preparation (`SeekFailed("seek cancelled")`), and
+  timeouts call `cancel_seek` so late work can never commit; stale seeks cannot revive stopped
+  playback. Opus seeks demux packets by TOC frame duration to `target - 250 ms`, reset/decode only
+  the pre-roll window and exact-skip to the target frame (sub-second seeks deep into long WebM
+  files). Streaming sources remain non-seekable (`seekable=false`) until `relink_stream_path`
+  swaps in the completed file. Active Auto-DJ transitions are seekable in every phase:
+  OutgoingOnly/Overlapping cancel the scheduler and incoming deck and seek the outgoing track as
+  single playback; IncomingOnly promotes the incoming deck, seeks its absolute timeline and the
+  backend advances party state to that next playback (waveform/controller ids updated); plans are
+  cleared and recomputed from the new position with any next-track override preserved where
+  applicable. A controller tick skips while `active_seeks > 0` to avoid promotion races.
+- **Waveform pipeline v4**: `party_audio::analyze_waveform_with_duration_cancellable` returns
+  normalized peaks + duration. Long (>30 s) WebM/Ogg Opus tracks are decoded only in bounded
+  time-range windows (48×0.15 s desktop / 24×0.15 s Android) via packet-timestamp range decoding
+  and interpolated to 128 bars, avoiding multi-minute full decodes; fast Symphonia formats keep
+  full streaming with cancellation checks. Master keeps a single cancellable waveform task per
+  generation, cancels on track change/reset/timeout, bumps sidecar v4, and falls back to the
+  analysis `energy_curve` when decoding fails (linear fallback still available). Analysis uses
+  one lane during active playback and two when stopped/paused. The vendored `opus-decoder` 0.1.1 copy in
   `vendor/opus-decoder` patches an upstream debug-build shift overflow (`mask |= 1 << i` on a
   `u8`) that panicked on long live Opus sessions (including the No Logo Live Session). The
   Master stores waveform state
@@ -453,26 +468,166 @@ recorded in [ADR 0001](adr/0001-foundation-decisions.md).
   `Cross-Origin-Resource-Policy: cross-origin` plus immutable browser caching; guest/screen
   images fade in over fallbacks instead of starting `hidden` while lazy-loading. Ping was
   removed entirely (UI, command and WebSocket message).
-- **Local analysis decoding & resilience**: `party-analysis` decodes each audio file once,
-  using `party-audio`'s pure-Rust streaming Opus decoder for WebM/Ogg (YouTube) and Symphonia
-  for MP3/AAC/M4A (SoundCloud), resampling to 32 kHz/22.05 kHz with bounded buffers before DSP,
-  PANNs and Beat This! ONNX. The analysis worker recovers poisoned mutexes and converts panics
-  into per-track errors so a malformed track cannot freeze the app or block playback. Models are
-  warmed at startup in the background; cached audio is analyzed locally as soon as it lands,
-  ahead of ReccoBeats metadata lookups.
-- **Anticipatory preparation & real Auto-DJ**: the prefetch loop no longer depends on playback
-  playing/paused; it prioritizes current startup, then downloads pending tracks in queue order
-  (moving to the next uncached pending track once one completes). Smart/Smooth Auto-DJ plans are
-  computed as soon as the current and next tracks are cached and analyzed, then attached to the
-  playing single track via `AudioPlayer::start_tail_transition` (dynamic automation hook on the
-  live outgoing source + paused incoming deck). Tracker-based scheduling starts the incoming track
-  at `incoming_play_at_secs`, applies intro cues/fades/effects, stops outgoing at
-  `outgoing_end_secs`, and promotes the incoming deck to normal single playback so every following
-  transition chains without restarting audio. Queue changes cancel unstarted transitions; missing
-  readiness falls back to plain fades; `TrackInsightDto` over `party://insights` exposes cache,
-  analysis, BPM/style and transition plan details to Master badges.
+- **Local analysis v2, resilience & caching**: `party-analysis` (schema v2,
+  `full-window-v6`) analyzes full-track structure with bounded memory instead of keeping a
+  60/120 s preview: it retains intro/outro windows (20 s each; desktop and Android) for Beat
+  This! beat/downbeat grids and actual intro/outro energies, four/three distributed 5 s style
+  windows across the whole track for PANNs AudioSet probabilities + vocal score, a full-track
+  energy/RMS/peak summary and a pure-Rust chroma/Krumhansl key estimate (Camelot). SoundCloud
+  fragmented M4A files get their real duration from packet timestamps / decoded frames instead
+  of the short init-segment header; BPM is octave-normalized into ~80–180 BPM (`bpm_raw` and
+  `bpm_alternates` retained) so half-time 75 BPM detections are compared/matched as 150 BPM.
+  Opus/WebM decoding is windowed: packet timestamps are demuxed and only packets overlapping the needed
+  windows are decoded (skipping the rest cuts long-track decode time substantially); other
+  containers stream through Symphonia. Analysis-grade resampling is a lightweight streaming
+  linear interpolator instead of a costly sinc, DSP partial results are emitted immediately
+  (stage callbacks: decoding/dsp/rhythm/style/metadata/done), and cancellation during heavy
+  models returns the DSP result. Sidecars are written atomically next to audio and mirrored
+  under app-data `analysis/` so audio-cache eviction does not discard features. The Master
+  awaits analysis to completion (no 120 s kill/discard), exposes stage/progress in
+  `TrackInsightDto`, supports retry via `analyze_track_now`, skips heavy work during
+  loading/transitions, and shares a one-permit `heavy_cpu` semaphore between waveform decoding
+  and local analysis. Models are warmed at startup; ReccoBeats metadata lookups remain
+  optional/cached/circuit-broken.
+- **Anticipatory preparation, transition panel & real Auto-DJ**: the prefetch loop prioritizes
+  current startup, then downloads pending tracks in queue order. Auto-DJ Director v2 exposes
+  eight styles via `TransitionStyle::ALL`/`label` and `plan_with_options(..., forced_style)`:
+  fade out/in, beat-aligned fade, crossfade, bass-swap crossfade, filter fade (outgoing LPF +
+  incoming HPF), downbeat cut, long blend (8/16 bars), and echo out (outgoing feedback delay).
+  It selects the best eligible phrase/downbeat instead of always the last one, normalizes
+  half/double-time BPM across all analysis-provided octave candidates (reporting normalized
+  differences instead of raw octave gaps), guards overlap drift (`max_bpm_drift_secs`), and
+  applies Camelot/key and vocal-overlap gates (`KEY_CONFIDENCE_THRESHOLD`,
+  `vocal_overlap_threshold`). Transition attach failures now carry a friendly
+  `failure_reason` shown in the badge and options sheet instead of a generic fallback. Plans use
+  actual intro/outro energies from analysis. `party-audio` executes the new effects with
+  per-deck DSP processors, preserves static per-track gain through seek/stream relink/promotion
+  (Master derives a safe RMS/peak gain), and automation supports the longer overlaps. Master
+  exposes `TransitionInsightDto` (`next_title`, style, readiness, override, timings, reasons),
+  `get_transition_options` and `set_transition_override` so the UI shows the upcoming mix with
+  the next track and lets the host force any feasible style before the handoff. Queue changes
+  cancel unstarted transitions; missing readiness falls back to plain fades; `party://insights`
+  carries cache/analysis progress/stage, key, energies, vocal, dBFS and transition details.
+- **Priority analysis, waveform and Auto-DJ seek**: analysis runs in 1 Android / 2 desktop
+  lanes with priority current → active round → newest other-round submissions → remaining
+  pending, cache sidecar preload without workers, prefetch even with no playback, obsolete-job
+  cancellation and a 240 s watchdog/retry. Waveform decoding is isolated from analysis CPU
+  permits with a whole-task timeout and linear fallback. Auto-DJ tail transitions attach 8 s
+  before the mix window; seeking is available in all transition phases (interrupts the mix,
+  promotes/seeks the outgoing or incoming deck, replans and keeps overrides for unchanged next
+  tracks). Transition plans expose `incoming_play_at_secs`; the waveform overlays the mix window
+  markers and the UI provides an Auto-DJ On/Off toggle.
+- **Guest Now Playing, likes and history outcomes**: guest sheet includes lyrics from
+  `/api/lyrics/current` (synced active line using the guest playback clock, plain/instrumental/
+  not-found states, cache/stale protection), a per-participant like toggle via WS `toggle_like`
+  and counts; `/screen` shows likes read-only. PartyService stores likes, populates
+  `PlaybackView.like_count/liked_by`, and marks `PlaybackOutcome` in history (completed,
+  skipped_by_vote with tally, skipped_by_host, failed). Master persists `likes.json` and updates
+  `TrackHistoryEntryDto` (`outcome`, `liked`, `like_count`, skip counts) with serde-default
+  migration; History UI shows hearts and skip badges. Skip-vote grace is removed (`GraceWindow`
+  zero, immediate opening).
 - **Guest/screen polish**: reconnect/offline banner, safe-area padding, remembered nickname,
   swipe-down/tap sheet dismissal and optional haptics; party-screen fullscreen controls with
   auto-hidden cursor. The TV page remains read-only public-style access via invite session.
-  Chromecast/DLNA/native casting stay out of scope; Android SDK/NDK build remains blocked by the
-  host environment.
+  Chromecast/DLNA/native casting stay out of scope.
+- **008 layout, moderation, build & mobile**:
+  - `/screen` uses a two-column grid with areas `hero`/`invite` on the left and full-height
+    `queue` on the right; the compact horizontal invite strip (small QR, caption, LAN/Tunnel,
+    Copy/Share) sits directly below Now playing, and narrow viewports stack hero → invite → queue.
+  - Master **Skip** (dock, expanded modal, `S`) now calls the ordinary skip-vote flow
+    (`PartyService::request_skip_vote`): opens the motion with elapsed playback time and casts
+    host Yes, joins an open vote with Yes, or reports a clear closed/grace/already-voted message.
+    `SkipView.host_vote` drives disabled/Keep states and vote counts are shown in the dock/modal.
+    A separate danger-style **Remove** action uses `moderate_skip_current`/`host_skip_current`
+    (confirmation dialog, `HostOverride::SkipCurrent` audit) and is distinct from voting.
+  - The Tauri crate is part of the root Cargo workspace (single lockfile/target) and the Rust
+    toolchain is pinned to 1.101.0. `scripts/host-env.sh` + `scripts/dev-native.sh` provide the
+    primary native dev path with cached ALSA metadata, while `Containerfile` + named Podman
+    volumes give clean cached Linux release builds.
+  - Android scaffolding lives in `apps/master/src-tauri/gen/android` (minSdk 26, essential
+    permissions, desktop-only `media_controls`/kiosk code cfg-gated, Android-only rquickjs
+    bindgen feature). `scripts/android-env.sh`/`build-android-apk.sh` bootstrap cached JDK 21,
+    SDK/NDK, Gradle and build signed/unsigned APKs/AABs. Android background playback (foreground
+    media service, MediaStyle notification/MediaSession, audio focus, partial wake lock,
+    POST_NOTIFICATIONS and `adjustResize`) is now implemented; iOS remains deferred/community-only
+    and any further mobile runtime polish stays a follow-up.
+  - CI runs Linux fmt/clippy/workspace tests/rodio tests/JS checks/Tauri debug build; the release
+    workflow builds Linux x64/arm64, Windows x64, macOS x64/arm64 and Android artifacts with
+    checksums and a CycloneDX SBOM. Project licensing is AGPL-3.0-or-later (`LICENSE`,
+    `THIRD_PARTY_NOTICES.md`, Settings source link).
+  - **Mobile media/analysis hardening**: local analysis decodes/analyzes a bounded 120 s preview
+    (real duration when the container exposes it; no bogus outro cue on truncated previews), PANNs
+    uses at most four 10 s windows, and the Tauri analysis worker skips initial playback loading
+    and times out (120 s) instead of leaving "Analyzing…" stuck. Streaming prebuffers were raised
+    to 64 KiB/12 decode chunks and the Opus decoder skips bounded corrupted packets, reducing
+    stutters on slow/long streams.
+  - **Community app icon & executable integration**: the master icon (`app-icon.svg`) is the
+    "Vinyle communautaire" mark — concentric vinyl grooves with three connected community
+    member badges on an orbit — with dedicated adaptive background/foreground/monochrome SVG
+    layers (`app-icon.json`). `scripts/generate-app-icons.sh` (`just icons`) regenerates desktop
+    PNG/ICO/ICNS/Windows Store assets, Android legacy + adaptive resources (including themed
+    monochrome), and syncs `gen/android/app/src/main/res`; `AndroidManifest.xml` declares
+    `roundIcon`, the unused default Tauri launcher vectors are removed, and the master favicon
+    matches the new mark.
+  - **Master thumbnails & lyrics**: the Android release manifest references
+    `res/xml/network_security_config.xml`, which keeps cleartext disabled by default but allows
+    loopback HTTP (`localhost`, `127.0.0.1`) so the WebView can load Master thumbnails from the
+    embedded server's `/api/thumbnail/...` proxy in release builds. Master lyrics use a new
+    `party-media::lyrics` LRCLIB client (User-Agent identification, sequential pacing,
+    `Retry-After` backoff, LRC parsing with offsets/multi-timestamps and timestamped empty-line
+    break markers, strict title/artist/duration gates, pure-Rust mock-server tests); artist
+    metadata comes from search results/proposals (`PartyService::track_artists`), persisted
+    history, parsed "Artist - Title" or provider fallback (YouTube oEmbed / SoundCloud track
+    metadata). The Tauri `get_lyrics` command caches results on disk with TTLs under cache key
+    version v3 (including resolved artist) so stale wrong matches are not reused. The expanded Now Playing modal renders a Lyrics panel with synced-line
+    highlighting/auto-scroll, click-to-seek, plain fallback, instrumental/not-found/error
+    states, refresh, and LRCLIB attribution; the compact dock captions button and `L` shortcut
+    open it. The guest server exposes protected `GET /api/lyrics/current` via
+    `GuestLyricsProvider`, and `/screen` shows the same synced/plain/instrumental/not-found
+    lyrics between hero and invite.
+  - **Analysis resilience & UI error boundaries**: `party-analysis` supports cooperative
+    cancellation through decode/resample/DSP/model stages (`analyze_file_cancellable`), limits
+    Android previews to 60 s, validates sidecars atomically and keeps DSP fallback results when
+    models fail or cancel. The Master analysis loop serializes heavy jobs behind a single-worker
+    gate, cancels and awaits timed-out blocking work before reusing the slot, surfaces concise
+    errors and never blocks playback/navigation. `+layout.svelte` wraps the app in a
+    `<svelte:boundary>` with `AppErrorFallback` (Try again/Reload) and `+error.svelte` replaces
+    blocking raw 500 pages.
+  - **Android background playback**: `MediaPlaybackService` (foreground `mediaPlayback` type)
+    and the `MediaPlugin` Tauri mobile bridge are driven by `android_media.rs` from the monitor
+    loop: persistent MediaStyle notification + MediaSession with play/pause/next/stop/headset
+    actions, `USAGE_MEDIA` audio focus, partial wake lock, POST_NOTIFICATIONS request and
+    safe desktop stubs. `MainActivity` disables native WebView zoom; the activity uses
+    `adjustResize`.
+  - **Mobile UI/UX**: viewport/touch disable pinch zoom; suggestions, recent searches,
+    submissions, workspace switches and result actions blur inputs to close the Android
+    keyboard. Mobile uses a 52 px one-row header, sticky in-tab search, no persistent Up next
+    banner or empty "Waiting for the first track" dock, compact 64 px player and 55 px bottom
+    nav, a full-screen Now Playing sheet, segmented Share tabs and collapsible compact
+    Room/Settings cards while keeping the desktop layout unchanged.
+  - **Cross-session history, provider resilience & UI polish**: Master persists playback history
+    in app data (`history.json` via app data dir, cap 500) exposed through `get_history` /
+    `party://history`, with History search filtering, cached/offline badges and offline-safe
+    replay. Provider health/circuit breaker (`get_provider_health`, `check_provider_health`,
+    `party://providers`) marks YouTube unavailable on repeated 403/network failures, skips
+    YouTube in search/prefetch while blocked, shows SoundCloud fallback results/banner and
+    automatically re-probes with backoff until recovery; `InnertubeProvider` supports optional
+    `INNERTUBE_COOKIE(S)` and `INNERTUBE_PO_TOKEN`/`POT`, sends `pot`/Cookie on media requests,
+    expands fallback clients and exposes a lightweight probe. 403/playback failures emit
+    friendly deduplicated notices and advance once without retry loops; seeks have backend
+    (8 s) and frontend (9 s) timeouts, optimistic non-freezing progress, click/tap fallback and
+    pointer cleanup. The new app logo is used across Master/guest/screen; mobile header shows
+    `Up next` text, compact status dot, hides desktop-only kiosk button and omits `Live` text;
+    OpenTunnel QR/links default when active; mobile Now Playing dock is grid-structured and
+    expanded lyrics allocate all remaining height. Android notification/MediaSession artwork
+    loads cached thumbnails off the UI thread with a monochrome logo small icon.
+  - **Now Playing/lyrics/waveform/search polish**: LRCLIB selection prefers synced records for
+    strong title/artist matches within duration tolerance (`La confession`), lyrics cache key
+    version `v3` invalidates legacy entries and keys by resolved artist, plain lyrics scroll proportionally, synced
+    line clicks are non-selectable and seek optimistically while auto-follow pauses on manual
+    scroll; waveform loading/unavailable always exposes an interactive linear seek bar until
+    peaks arrive, backed by a 45 s/30 s waveform watchdog with generation guards. Search results
+    deduplicate `provider:source_id`, cap auto-loading at 120, throttle scroll loads, keep
+    results on errors and prefer lighter YouTube thumbnails (`hqdefault`/`mqdefault`). `/screen`
+    gives lyrics the flexible left-column height (`1fr`) with a compact hero and a
+    `clamp(240px, 55vh, 600px)` lyrics panel on mobile.

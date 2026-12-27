@@ -10,7 +10,8 @@
 //! URLs reject separate generic HTTP clients (403), so downloads always travel through the
 //! session client that obtained the URL. On 403 the downloader retries the default client once
 //! with a fresh URL, then falls back across alternate InnerTube clients (VISIONOS, ANDROID_VR,
-//! iOS, ANDROID, MWEB, TV) and the audio formats they expose.
+//! ANDROID, ANDROID_MUSIC, MWEB, iOS, TVHTML5, WEB_EMBEDDED_PLAYER) and the audio formats they
+//! expose.
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -21,7 +22,7 @@ use innertube_rs::endpoints::player::resolve_stream_url_full;
 use innertube_rs::models::search::SearchVideoItem;
 use innertube_rs::{
     FormatFilter, FormatType, GetVideoInfoOptions, Innertube, QualityPreference, SearchResultItem,
-    StreamingFormat, constants::clients,
+    SessionOptions, StreamingFormat, constants::clients,
 };
 use sha2::{Digest, Sha256};
 use tokio::runtime::{Builder, Runtime};
@@ -38,14 +39,24 @@ const PROVIDER_NAME: &str = "innertube";
 const STREAM_ACCEPT: &str = "*/*";
 const MAX_DIAGNOSTIC_CHARS: usize = 320;
 const MAX_FORMATS_PER_CLIENT: usize = 2;
+const PROBE_VIDEO_ID: &str = "jNQXAC9IVRw";
+const PROBE_RANGE_END: u64 = 1023;
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Alternate clients tried when the default session can resolve formats but the media URL is
 /// refused (403). Explicit clients use `innertube-rs`' own client context adjustment and media
-/// headers.
+/// headers. Some constants use legacy names; [`resolve_client_alias`] maps them to the aliases
+/// accepted by `innertube-rs` (`ANDROID_MUSIC` -> `YTMUSIC_ANDROID`, `TVHTML5` -> `TV`,
+/// `WEB_EMBEDDED_PLAYER` -> `WEB_EMBEDDED`).
 const FALLBACK_CLIENTS: &[&str] = &[
     clients::VISIONOS_NAME,
     clients::ANDROID_VR_NAME,
+    clients::ANDROID_NAME,
+    clients::ANDROID_MUSIC_NAME,
+    clients::MWEB_NAME,
     clients::IOS_NAME,
+    clients::TV_NAME,
+    clients::WEB_EMBEDDED_NAME,
 ];
 
 /// A resolved audio-only stream for a YouTube video.
@@ -318,7 +329,7 @@ impl InnertubeProvider {
                 MediaError::ProviderUnavailable(format!("innertube runtime: {error}"))
             })?;
         let client = runtime
-            .block_on(Innertube::new())
+            .block_on(Innertube::with_options(session_options_from_env()))
             .map_err(|error| MediaError::ProviderUnavailable(format!("innertube init: {error}")))?;
         Ok(Self { runtime, client })
     }
@@ -569,6 +580,88 @@ impl InnertubeProvider {
         }
     }
 
+    /// Probes whether the current session can fetch a tiny audio range from YouTube.
+    ///
+    /// Resolves a fixed public test video through the same stream resolution path as downloads,
+    /// then requests only the first 1 KiB of the audio stream with the same User-Agent, PO token,
+    /// Cookie and Range handling. Returns `Ok(true)` when the media endpoint serves bytes,
+    /// `Ok(false)` when it responds with HTTP 403 (provider blocked), and an error for resolve
+    /// or network/transport failures.
+    pub fn probe_youtube_access(&self) -> Result<bool, MediaError> {
+        let video_id = normalize_video_id(PROBE_VIDEO_ID)?;
+        let stream = self.resolve_audio_stream(&video_id)?;
+        let user_agent = self.client_user_agent(None);
+        let (header_url, query_url) = self.stream_download_urls(&stream.url, PROBE_RANGE_END);
+        let header_range = format!("bytes=0-{PROBE_RANGE_END}");
+        self.runtime.block_on(async {
+            let cookie = self.cookie_header();
+            for style in 0..2_u8 {
+                let request = if style == 0 {
+                    self.client
+                        .session
+                        .http_client
+                        .get(&header_url)
+                        .header("User-Agent", &user_agent)
+                        .header("Accept", STREAM_ACCEPT)
+                        .header("Range", &header_range)
+                } else {
+                    self.client
+                        .session
+                        .http_client
+                        .get(&query_url)
+                        .header("Accept", STREAM_ACCEPT)
+                        .header("Origin", "https://www.youtube.com")
+                        .header("Referer", "https://www.youtube.com")
+                        .header("DNT", "?1")
+                };
+                let request = if let Some(cookie) = cookie {
+                    request.header("Cookie", cookie)
+                } else {
+                    request
+                };
+                let mut response =
+                    request
+                        .timeout(PROBE_TIMEOUT)
+                        .send()
+                        .await
+                        .map_err(|error| {
+                            MediaError::Transport(format!(
+                                "youtube probe failed: {}",
+                                error.without_url()
+                            ))
+                        })?;
+                let status = response.status();
+                if status.as_u16() == 403 {
+                    if style == 0 {
+                        continue;
+                    }
+                    return Ok(false);
+                }
+                if !status.is_success() {
+                    return Err(MediaError::Transport(format!(
+                        "youtube probe failed: http status: {}",
+                        status.as_u16()
+                    )));
+                }
+                match response.chunk().await {
+                    Ok(Some(chunk)) if !chunk.is_empty() => return Ok(true),
+                    Ok(_) => {
+                        return Err(MediaError::Upstream(
+                            "youtube probe returned an empty audio stream".to_owned(),
+                        ));
+                    }
+                    Err(error) => {
+                        return Err(MediaError::Transport(format!(
+                            "youtube probe read failed: {}",
+                            error.without_url()
+                        )));
+                    }
+                }
+            }
+            Ok(false)
+        })
+    }
+
     /// Resolves a primary audio stream and prepares a progressive download job.
     ///
     /// The returned [`InnertubeDownloadJob`] owns a [`GrowingFile`] whose bytes can be decoded
@@ -634,7 +727,7 @@ impl InnertubeProvider {
         container: Option<&str>,
     ) -> Result<Vec<InnertubeAudioStream>, MediaError> {
         let options = GetVideoInfoOptions {
-            client: Some(client_name.to_owned()),
+            client: Some(resolve_client_alias(client_name).to_owned()),
             ..Default::default()
         };
         let info = self
@@ -694,14 +787,27 @@ impl InnertubeProvider {
     }
 
     fn client_user_agent(&self, client: Option<&str>) -> String {
-        match client.map(str::to_ascii_uppercase).as_deref() {
-            Some("VISIONOS") => clients::VISIONOS_USER_AGENT.to_owned(),
-            Some("ANDROID_VR") => clients::ANDROID_VR_USER_AGENT.to_owned(),
-            Some("IOS") => clients::IOS_USER_AGENT.to_owned(),
-            Some("ANDROID") => clients::ANDROID_USER_AGENT.to_owned(),
-            Some("MWEB") => clients::MWEB_USER_AGENT.to_owned(),
-            _ => self.client.session.context.client.user_agent.clone(),
-        }
+        client
+            .and_then(client_user_agent_constant)
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.client.session.context.client.user_agent.clone())
+    }
+
+    fn po_token(&self) -> Option<&str> {
+        self.client
+            .session
+            .po_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+    }
+
+    fn cookie_header(&self) -> Option<&str> {
+        cookie_header_value(self.client.session.cookie.as_deref())
+    }
+
+    fn stream_download_urls(&self, url: &str, range_end: u64) -> (String, String) {
+        build_stream_urls(url, self.po_token(), range_end)
     }
 
     fn attempt_download(
@@ -759,7 +865,8 @@ impl InnertubeProvider {
             _ => max_bytes.saturating_sub(1),
         };
         let header_range = format!("bytes=0-{range_end}");
-        let query_range_url = format!("{}&range=0-{range_end}", stream.url);
+        let (stream_url, query_range_url) = self.stream_download_urls(&stream.url, range_end);
+        let cookie = self.cookie_header();
         self.runtime.block_on(async {
             let mut last_detail = String::new();
             for style in 0..2_u8 {
@@ -767,7 +874,7 @@ impl InnertubeProvider {
                     self.client
                         .session
                         .http_client
-                        .get(&stream.url)
+                        .get(&stream_url)
                         .header("User-Agent", user_agent)
                         .header("Accept", STREAM_ACCEPT)
                         .header("Range", &header_range)
@@ -782,6 +889,11 @@ impl InnertubeProvider {
                         .header("Origin", "https://www.youtube.com")
                         .header("Referer", "https://www.youtube.com")
                         .header("DNT", "?1")
+                };
+                let request = if let Some(cookie) = cookie {
+                    request.header("Cookie", cookie)
+                } else {
+                    request
                 };
                 let mut response = request.send().await.map_err(|error| {
                     StreamFetchError::Fatal(MediaError::Transport(format!(
@@ -871,7 +983,8 @@ async fn fetch_stream_to_growing(
         _ => max_bytes.saturating_sub(1),
     };
     let header_range = format!("bytes=0-{range_end}");
-    let query_range_url = format!("{}&range=0-{range_end}", stream.url);
+    let (stream_url, query_range_url) = provider.stream_download_urls(&stream.url, range_end);
+    let cookie = provider.cookie_header();
     let mut last_detail = String::new();
     for style in 0..2_u8 {
         let request = if style == 0 {
@@ -879,7 +992,7 @@ async fn fetch_stream_to_growing(
                 .client
                 .session
                 .http_client
-                .get(&stream.url)
+                .get(&stream_url)
                 .header("User-Agent", user_agent)
                 .header("Accept", STREAM_ACCEPT)
                 .header("Range", &header_range)
@@ -893,6 +1006,11 @@ async fn fetch_stream_to_growing(
                 .header("Origin", "https://www.youtube.com")
                 .header("Referer", "https://www.youtube.com")
                 .header("DNT", "?1")
+        };
+        let request = if let Some(cookie) = cookie {
+            request.header("Cookie", cookie)
+        } else {
+            request
         };
         let mut response = request.send().await.map_err(|error| {
             StreamFetchError::Fatal(MediaError::Transport(format!(
@@ -981,6 +1099,125 @@ enum AttemptOutcome {
     Success(DownloadedAudio),
     Forbidden(String),
     Fatal(MediaError),
+}
+
+fn first_env_value(names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    })
+}
+
+fn session_options_from_env() -> SessionOptions {
+    let cookie_present = std::env::var_os("INNERTUBE_COOKIE").is_some()
+        || std::env::var_os("INNERTUBE_COOKIES").is_some();
+    let cookie = first_env_value(&["INNERTUBE_COOKIE", "INNERTUBE_COOKIES"])
+        .or_else(|| cookie_present.then(String::new));
+    SessionOptions {
+        cookie,
+        po_token: first_env_value(&["INNERTUBE_PO_TOKEN", "POT"]),
+        ..Default::default()
+    }
+}
+
+fn resolve_client_alias(client_name: &str) -> &str {
+    if client_name.eq_ignore_ascii_case("ANDROID_MUSIC") {
+        "YTMUSIC_ANDROID"
+    } else if client_name.eq_ignore_ascii_case("ANDROID_CREATOR") {
+        "YTSTUDIO_ANDROID"
+    } else if client_name.eq_ignore_ascii_case("TVHTML5") {
+        "TV"
+    } else if client_name.eq_ignore_ascii_case("TVHTML5_SIMPLY_EMBEDDED_PLAYER") {
+        "TV_EMBEDDED"
+    } else if client_name.eq_ignore_ascii_case("WEB_EMBEDDED_PLAYER") {
+        "WEB_EMBEDDED"
+    } else if client_name.eq_ignore_ascii_case("WEB_REMIX") {
+        "YTMUSIC"
+    } else {
+        client_name
+    }
+}
+
+fn client_user_agent_constant(client: &str) -> Option<&'static str> {
+    match client.to_ascii_uppercase().as_str() {
+        "VISIONOS" => Some(clients::VISIONOS_USER_AGENT),
+        "ANDROID_VR" => Some(clients::ANDROID_VR_USER_AGENT),
+        "IOS" => Some(clients::IOS_USER_AGENT),
+        "ANDROID" | "ANDROID_MUSIC" | "YTMUSIC_ANDROID" | "ANDROID_CREATOR"
+        | "YTSTUDIO_ANDROID" => Some(clients::ANDROID_USER_AGENT),
+        "MWEB" => Some(clients::MWEB_USER_AGENT),
+        "TVHTML5" | "TV" => Some(clients::TV_USER_AGENT),
+        "WEB" | "WEB_EMBEDDED_PLAYER" | "WEB_EMBEDDED" => Some(clients::WEB_USER_AGENT),
+        _ => None,
+    }
+}
+
+fn query_part(url: &str) -> Option<&str> {
+    let before_fragment = url.split_once('#').map_or(url, |(before, _)| before);
+    before_fragment.split_once('?').map(|(_, query)| query)
+}
+
+fn has_query_param(url: &str, key: &str) -> bool {
+    query_part(url).is_some_and(|query| {
+        url::form_urlencoded::parse(query.as_bytes()).any(|(name, _)| name == key)
+    })
+}
+
+fn append_query_param(url: &str, key: &str, value: &str) -> String {
+    let encoded_value: String = url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
+    let (base, fragment) = match url.split_once('#') {
+        Some((base, fragment)) => (base, Some(fragment)),
+        None => (url, None),
+    };
+    let separator = if !base.contains('?') {
+        "?"
+    } else if base.ends_with('?') || base.ends_with('&') {
+        ""
+    } else {
+        "&"
+    };
+    let mut result = String::with_capacity(base.len() + key.len() + encoded_value.len() + 2);
+    result.push_str(base);
+    result.push_str(separator);
+    result.push_str(key);
+    result.push('=');
+    result.push_str(&encoded_value);
+    if let Some(fragment) = fragment {
+        result.push('#');
+        result.push_str(fragment);
+    }
+    result
+}
+
+fn inject_pot_into_url(url: &str, po_token: Option<&str>) -> String {
+    let Some(po_token) = po_token.map(str::trim).filter(|token| !token.is_empty()) else {
+        return url.to_owned();
+    };
+    if has_query_param(url, "pot") {
+        return url.to_owned();
+    }
+    append_query_param(url, "pot", po_token)
+}
+
+fn build_stream_urls(url: &str, po_token: Option<&str>, range_end: u64) -> (String, String) {
+    let stream_url = inject_pot_into_url(url, po_token);
+    let range_url = append_query_param(&stream_url, "range", &format!("0-{range_end}"));
+    (stream_url, range_url)
+}
+
+fn cookie_header_value(cookie: Option<&str>) -> Option<&str> {
+    let cookie = cookie?.trim();
+    if cookie.is_empty()
+        || cookie
+            .bytes()
+            .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+    {
+        None
+    } else {
+        Some(cookie)
+    }
 }
 
 fn format_matches_container(format: &StreamingFormat, container: Option<&str>) -> bool {
@@ -1376,5 +1613,141 @@ mod tests {
         assert!(name.starts_with(".audio-"));
         assert!(name.ends_with(".part"));
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn injects_pot_query_param_preserving_existing_url_parts() {
+        assert_eq!(
+            inject_pot_into_url("https://media.example/videoplayback", Some("token")),
+            "https://media.example/videoplayback?pot=token"
+        );
+        assert_eq!(
+            inject_pot_into_url(
+                "https://media.example/videoplayback?expire=1&sig=abc",
+                Some("token")
+            ),
+            "https://media.example/videoplayback?expire=1&sig=abc&pot=token"
+        );
+        assert_eq!(
+            inject_pot_into_url("https://media.example/videoplayback?", Some("token")),
+            "https://media.example/videoplayback?pot=token"
+        );
+        assert_eq!(
+            inject_pot_into_url("https://media.example/videoplayback?a=1&", Some("token")),
+            "https://media.example/videoplayback?a=1&pot=token"
+        );
+        assert_eq!(
+            inject_pot_into_url(
+                "https://media.example/videoplayback?a=1#fragment",
+                Some("token")
+            ),
+            "https://media.example/videoplayback?a=1&pot=token#fragment"
+        );
+        assert_eq!(
+            inject_pot_into_url(
+                "https://media.example/videoplayback#fragment",
+                Some("token")
+            ),
+            "https://media.example/videoplayback?pot=token#fragment"
+        );
+        assert_eq!(
+            inject_pot_into_url("https://media.example/videoplayback", Some("  ")),
+            "https://media.example/videoplayback"
+        );
+        assert_eq!(
+            inject_pot_into_url("https://media.example/videoplayback", None),
+            "https://media.example/videoplayback"
+        );
+    }
+
+    #[test]
+    fn pot_injection_encodes_and_does_not_duplicate_existing_token() {
+        let url = inject_pot_into_url(
+            "https://media.example/videoplayback?expire=1",
+            Some("tok+en/with=chars"),
+        );
+        let parsed = url::Url::parse(&url).expect("valid URL");
+        let pot = parsed
+            .query_pairs()
+            .find(|(key, _)| key == "pot")
+            .map(|(_, value)| value.into_owned());
+        assert_eq!(pot.as_deref(), Some("tok+en/with=chars"));
+        assert!(url.contains("pot=tok%2Ben%2Fwith%3Dchars"), "{url}");
+
+        let existing = "https://media.example/videoplayback?expire=1&pot=existing#frag";
+        assert_eq!(inject_pot_into_url(existing, Some("new")), existing);
+        let fragment_only = "https://media.example/videoplayback?expire=1#pot=fragment";
+        assert_eq!(
+            inject_pot_into_url(fragment_only, Some("new")),
+            "https://media.example/videoplayback?expire=1&pot=new#pot=fragment"
+        );
+    }
+
+    #[test]
+    fn stream_urls_apply_pot_and_range_without_malformed_query() {
+        assert_eq!(
+            build_stream_urls("https://media.example/videoplayback", Some("tok"), 1023),
+            (
+                "https://media.example/videoplayback?pot=tok".to_owned(),
+                "https://media.example/videoplayback?pot=tok&range=0-1023".to_owned()
+            )
+        );
+        assert_eq!(
+            build_stream_urls(
+                "https://media.example/videoplayback?expire=1#frag",
+                Some("tok"),
+                1023
+            ),
+            (
+                "https://media.example/videoplayback?expire=1&pot=tok#frag".to_owned(),
+                "https://media.example/videoplayback?expire=1&pot=tok&range=0-1023#frag".to_owned()
+            )
+        );
+        assert_eq!(
+            build_stream_urls(
+                "https://media.example/videoplayback?pot=already&expire=1",
+                Some("new"),
+                1023
+            ),
+            (
+                "https://media.example/videoplayback?pot=already&expire=1".to_owned(),
+                "https://media.example/videoplayback?pot=already&expire=1&range=0-1023".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn cookie_header_is_trimmed_and_rejects_blank_or_invalid_values() {
+        assert_eq!(
+            cookie_header_value(Some("  SID=abc; HSID=def  ")),
+            Some("SID=abc; HSID=def")
+        );
+        assert_eq!(cookie_header_value(Some("   ")), None);
+        assert_eq!(cookie_header_value(None), None);
+        assert_eq!(cookie_header_value(Some("SID=abc\r\nX-Evil: 1")), None);
+    }
+
+    #[test]
+    fn fallback_clients_have_aliases_and_user_agents() {
+        for client in FALLBACK_CLIENTS {
+            let alias = resolve_client_alias(client).to_ascii_uppercase();
+            assert!(
+                innertube_rs::constants::SUPPORTED_CLIENTS.contains(&alias.as_str()),
+                "{client} maps to unsupported client {alias}"
+            );
+            assert!(
+                client_user_agent_constant(client).is_some(),
+                "{client} has no user-agent mapping"
+            );
+        }
+        assert_eq!(
+            client_user_agent_constant(clients::TV_NAME),
+            Some(clients::TV_USER_AGENT)
+        );
+        assert_eq!(
+            client_user_agent_constant(clients::ANDROID_MUSIC_NAME),
+            Some(clients::ANDROID_USER_AGENT)
+        );
+        assert_eq!(client_user_agent_constant("UNKNOWN_CLIENT"), None);
     }
 }

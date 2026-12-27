@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="vinylB" cx="0.38" cy="0.32" r="0.78">
+      <stop offset="0" stop-color="#241A44"/>
+      <stop offset="0.6" stop-color="#120C26"/>
+      <stop offset="1" stop-color="#080413"/>
+    </radialGradient>
+    <linearGradient id="labelB" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FDE68A"/>
+      <stop offset="0.55" stop-color="#FB923C"/>
+      <stop offset="1" stop-color="#F0ABFC"/>
+    </linearGradient>
+  </defs>
+  <circle cx="512" cy="512" r="268" fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="8"/>
+  <path d="M 373.97 282.28 A 268 268 0 0 1 650.03 282.28" fill="none" stroke="#C4B5FD" stroke-width="11" stroke-linecap="round" opacity="0.95"/><path d="M 779.96 507.32 A 268 268 0 0 1 641.93 746.40" fill="none" stroke="#FDBA74" stroke-width="11" stroke-linecap="round" opacity="0.95"/><path d="M 382.07 746.40 A 268 268 0 0 1 244.04 507.32" fill="none" stroke="#F9A8D4" stroke-width="11" stroke-linecap="round" opacity="0.95"/>
+  <circle cx="512" cy="512" r="214" fill="url(#vinylB)" stroke="#FFFFFF" stroke-opacity="0.26" stroke-width="8"/>
+  <circle cx="512" cy="512" r="176" fill="none" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="6"/>
+  <circle cx="512" cy="512" r="139" fill="none" stroke="#FFFFFF" stroke-opacity="0.13" stroke-width="6"/>
+  <circle cx="512" cy="512" r="103" fill="none" stroke="#FFFFFF" stroke-opacity="0.17" stroke-width="6"/>
+  <path d="M 310.91 438.81 A 214 214 0 0 1 592.17 313.58" fill="none" stroke="#FFFFFF" stroke-opacity="0.32" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="512" cy="512" r="62" fill="url(#labelB)" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="5"/>
+  <path d="M498 487 Q498 480 505 484 L548 505 Q555 509 548 513 L505 534 Q498 538 498 531 Z" fill="#2A145F"/>
+  <g><circle cx="512.00" cy="244.00" r="44" fill="#6D28D9" stroke="#FFF7ED" stroke-opacity="0.94" stroke-width="6"/><g fill="#FFF7ED"><circle cx="512.00" cy="227.64" r="13.20"/><path d="M 490.00 273.40 L 490.00 260.20 C 490.00 251.40 498.80 247.00 512.00 247.00 C 525.20 247.00 534.00 251.40 534.00 260.20 L 534.00 273.40 Z"/></g></g><g><circle cx="744.09" cy="646.00" r="44" fill="#DB2777" stroke="#FFF7ED" stroke-opacity="0.94" stroke-width="6"/><g fill="#FFF7ED"><circle cx="744.09" cy="629.64" r="13.20"/><path d="M 722.09 675.40 L 722.09 662.20 C 722.09 653.40 730.89 649.00 744.09 649.00 C 757.29 649.00 766.09 653.40 766.09 662.20 L 766.09 675.40 Z"/></g></g><g><circle cx="279.91" cy="646.00" r="44" fill="#EA580C" stroke="#FFF7ED" stroke-opacity="0.94" stroke-width="6"/><g fill="#FFF7ED"><circle cx="279.91" cy="629.64" r="13.20"/><path d="M 257.91 675.40 L 257.91 662.20 C 257.91 653.40 266.71 649.00 279.91 649.00 C 293.11 649.00 301.91 653.40 301.91 662.20 L 301.91 675.40 Z"/></g></g>
+</svg>
