@@ -41,7 +41,7 @@ tauri-plugin-updater.workspace = true
 [target.'cfg(target_os = "android")'.dependencies]
 # innertube-rs uses rquickjs; 0.14 has no checked-in Android bindings, so generate
 # them with bindgen for the Android build (the host desktop build keeps bundled ones).
-rquickjs = { version = "0.14.0", features = ["bindgen"] }
+rquickjs = { version = "0.15.0", features = ["bindgen"] }
 
 # Workspace member of the repository root: shares one Cargo.lock and root target/ directory.
 # (The opus-decoder patch lives in the root workspace [patch.crates-io].)
