@@ -16,6 +16,7 @@ The Rust workspace depends on the crates recorded in `Cargo.lock`. Major compone
 | Component | License |
 |---|---|
 | Tauri, Wry, Tao, tauri-runtime-wry, tauri-utils | MIT OR Apache-2.0 |
+| `tauri-plugin-updater`, `tauri-plugin-opener` (desktop/Android update plumbing) | MIT OR Apache-2.0 |
 | serde, serde_json, tokio, axum, tower, hyper, reqwest, rustls | MIT OR Apache-2.0 |
 | rodio | MIT OR Apache-2.0 |
 | cpal | Apache-2.0 |

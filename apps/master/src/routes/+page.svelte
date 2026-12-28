@@ -6,6 +6,7 @@
 		Check,
 		ChevronDown,
 		Copy,
+		Download,
 		Globe,
 		Heart,
 		History as HistoryIcon,
@@ -45,7 +46,9 @@
 		analyzeTrackNow,
 		approveJoin,
 		auditSummary,
+		checkForUpdate,
 		checkProviderHealth,
+		downloadAndInstallAndroidUpdate,
 		errorMessage,
 		formatDuration,
 		getAppInfo,
@@ -60,12 +63,14 @@
 		getSnapshot,
 		getTrackInsights,
 		getTransitionOptions,
+		installSelfUpdate,
 		hostAddTrack,
 		hostVoteSkip,
 		kickParticipant,
 		makeQrSvg,
 		moderateSkipCurrent,
 		openKioskWindow,
+		openUpdateUrl,
 		pausePlayback,
 		publicInviteUrl,
 		rejectJoin,
@@ -104,6 +109,8 @@
 		type TrackInsight,
 		type TrackLyrics,
 		type TransitionOptions,
+		type UpdateEvent,
+		type UpdateStatus,
 		type Waveform as WaveformData
 	} from '../lib/api';
 	import appLogoUrl from '../lib/assets/app-logo.svg';
@@ -117,6 +124,7 @@
 	import TrackStatusBadges from '../lib/components/TrackStatusBadges.svelte';
 	import TrackThumb from '../lib/components/TrackThumb.svelte';
 	import TransitionSheet from '../lib/components/TransitionSheet.svelte';
+	import UpdateBanner from '../lib/components/UpdateBanner.svelte';
 	import VolumeControl from '../lib/components/VolumeControl.svelte';
 	import Waveform from '../lib/components/Waveform.svelte';
 
@@ -333,11 +341,47 @@
 	let disposed = false;
 	let unlistenEvents: (() => void) | null = null;
 
+	// App release checks and self-update state
+	const UPDATE_STATE_KEY = 'party-player.update-status';
+	const UPDATE_LAST_CHECK_KEY = 'party-player.update-last-check';
+	const UPDATE_DISMISSED_TAG_KEY = 'party-player.dismissed-update-tag';
+	const UPDATE_AUTO_INTERVAL_MS = 24 * 60 * 60 * 1000;
+	let updateStatus = $state<UpdateStatus | null>(null);
+	let updateChecking = $state(false);
+	let updateInstalling = $state(false);
+	let updateProgress = $state<{ downloaded: number; total: number | null } | null>(null);
+	let updateError = $state<string | null>(null);
+	let updateLastCheckedAt = $state<number | null>(null);
+	let updateDismissedTag = $state<string | null>(null);
+	let updateAutoTimer: ReturnType<typeof setTimeout> | undefined;
+
 	// -----------------------------------------------------------------------
 	// Derived view data
 	// -----------------------------------------------------------------------
 
 	const partyName = $derived(snapshot?.party_name?.trim() || 'Party Player');
+	const updateBannerVisible = $derived(
+		Boolean(
+			updateStatus?.update_available &&
+				updateStatus.latest_tag &&
+				updateStatus.latest_tag !== updateDismissedTag
+		)
+	);
+	const updateProgressPercent = $derived.by(() => {
+		if (!updateProgress || !updateProgress.total || updateProgress.total <= 0) return null;
+		return Math.max(0, Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100)));
+	});
+	const updateProgressLabel = $derived.by(() => {
+		if (!updateInstalling) return null;
+		if (updateProgressPercent != null) return `Downloading update… ${updateProgressPercent}%`;
+		if (updateProgress) {
+			return `Downloading update… ${Math.max(1, Math.round(updateProgress.downloaded / 1024))} KB`;
+		}
+		return 'Preparing update…';
+	});
+	const updateProgressWidth = $derived(
+		updateProgressPercent ?? (updateInstalling ? 5 : 0)
+	);
 	const current = $derived(snapshot?.current_playback ?? null);
 	const currentSkip = $derived.by<SkipView | null>(() => {
 		const skip = snapshot?.skip ?? null;
@@ -1421,6 +1465,7 @@
 		};
 		document.addEventListener('pointerdown', handleOutsidePointerDown, true);
 		loadSearchHistory();
+		loadUpdateLocalState();
 		void connect();
 		const pollTimer = setInterval(() => void pollPlayback(), 3000);
 		// Presence arrives over `party://presence`; this low-frequency poll is only a safety net.
@@ -1443,6 +1488,7 @@
 			if (waveformTimer) clearInterval(waveformTimer);
 			if (suggestTimer) clearTimeout(suggestTimer);
 			if (lyricsManualScrollTimer) clearTimeout(lyricsManualScrollTimer);
+			if (updateAutoTimer) clearTimeout(updateAutoTimer);
 			cancelScheduledLoadMore();
 			unlistenEvents?.();
 			unlistenEvents = null;
@@ -1723,6 +1769,223 @@
 		await bootstrap();
 	}
 
+	function loadUpdateLocalState() {
+		if (typeof localStorage === 'undefined') return;
+		try {
+			const raw = localStorage.getItem(UPDATE_STATE_KEY);
+			if (raw) {
+				const parsed = JSON.parse(raw) as Partial<UpdateStatus> | null;
+				if (
+					parsed &&
+					typeof parsed.current_version === 'string' &&
+					typeof parsed.target === 'string' &&
+					typeof parsed.update_available === 'boolean'
+				) {
+					updateStatus = {
+						current_version: parsed.current_version,
+						target: parsed.target,
+						latest_version: typeof parsed.latest_version === 'string' ? parsed.latest_version : null,
+						latest_tag: typeof parsed.latest_tag === 'string' ? parsed.latest_tag : null,
+						update_available: parsed.update_available,
+						release_url: typeof parsed.release_url === 'string' ? parsed.release_url : null,
+						published_at: typeof parsed.published_at === 'string' ? parsed.published_at : null,
+						notes: typeof parsed.notes === 'string' ? parsed.notes : null,
+						download_url: typeof parsed.download_url === 'string' ? parsed.download_url : null,
+						download_label:
+							typeof parsed.download_label === 'string' ? parsed.download_label : null,
+						download_asset_name:
+							typeof parsed.download_asset_name === 'string'
+								? parsed.download_asset_name
+								: null,
+						download_asset_sha256:
+							typeof parsed.download_asset_sha256 === 'string'
+								? parsed.download_asset_sha256
+								: null,
+						download_asset_size:
+							typeof parsed.download_asset_size === 'number'
+								? parsed.download_asset_size
+								: null,
+						install_method:
+							parsed.install_method === 'desktop-updater' ||
+							parsed.install_method === 'android-apk'
+								? parsed.install_method
+								: 'none',
+						updater_error:
+							typeof parsed.updater_error === 'string' ? parsed.updater_error : null,
+						checked_at_secs:
+							typeof parsed.checked_at_secs === 'number' ? parsed.checked_at_secs : 0
+					};
+				}
+			}
+			const last = Number(localStorage.getItem(UPDATE_LAST_CHECK_KEY));
+			if (Number.isFinite(last) && last > 0) updateLastCheckedAt = last;
+			updateDismissedTag = localStorage.getItem(UPDATE_DISMISSED_TAG_KEY);
+		} catch {
+			// Stored update metadata is a convenience cache only.
+		}
+	}
+
+	function persistUpdateStatus(status: UpdateStatus) {
+		updateStatus = status;
+		updateLastCheckedAt = Date.now();
+		try {
+			localStorage.setItem(UPDATE_STATE_KEY, JSON.stringify(status));
+			localStorage.setItem(UPDATE_LAST_CHECK_KEY, String(updateLastCheckedAt));
+		} catch {
+			// Storage may be unavailable; the in-memory status remains usable.
+		}
+	}
+
+	function formatUpdateCheckTime(timestampMs: number): string {
+		try {
+			return new Intl.DateTimeFormat(undefined, {
+				dateStyle: 'medium',
+				timeStyle: 'short'
+			}).format(new Date(timestampMs));
+		} catch {
+			return new Date(timestampMs).toLocaleString();
+		}
+	}
+
+	function scheduleAutomaticUpdateCheck() {
+		if (disposed || updateAutoTimer || updateChecking) return;
+		const now = Date.now();
+		const fresh =
+			updateLastCheckedAt != null && now - updateLastCheckedAt < UPDATE_AUTO_INTERVAL_MS;
+		if (fresh && updateStatus) return;
+		updateAutoTimer = setTimeout(() => {
+			updateAutoTimer = undefined;
+			if (!disposed) void checkForUpdates(false);
+		}, 2500);
+	}
+
+	async function checkForUpdates(manual = true) {
+		if (updateChecking || updateInstalling) return;
+		updateChecking = true;
+		if (manual) updateError = null;
+		try {
+			const status = await checkForUpdate();
+			if (disposed) return;
+			persistUpdateStatus(status);
+			updateError = null;
+			if (manual) {
+				if (status.update_available) {
+					toasts.info(
+						`Party Player ${status.latest_tag ?? status.latest_version ?? 'update'} is available`,
+						`You're on v${status.current_version}.`
+					);
+				} else {
+					toasts.success(
+						'You are up to date',
+						status.latest_version
+							? `Party Player v${status.latest_version} is the latest release.`
+							: undefined
+					);
+				}
+			}
+		} catch (err) {
+			if (disposed) return;
+			if (manual) {
+				const message = errorMessage(err);
+				updateError = message;
+				toasts.error("Couldn't check for updates", message);
+			}
+		} finally {
+			if (!disposed) updateChecking = false;
+		}
+	}
+
+	function dismissUpdateBanner() {
+		const tag = updateStatus?.latest_tag;
+		if (!tag) return;
+		updateDismissedTag = tag;
+		try {
+			localStorage.setItem(UPDATE_DISMISSED_TAG_KEY, tag);
+		} catch {
+			// Ignore storage failures.
+		}
+	}
+
+	async function openStoredUpdateUrl(url: string | null | undefined) {
+		if (!url) return;
+		try {
+			await openUpdateUrl(url);
+		} catch (err) {
+			toasts.error("Couldn't open the link", errorMessage(err));
+		}
+	}
+
+	function handleUpdateEvent(event: UpdateEvent) {
+		switch (event.event) {
+			case 'started':
+				updateProgress = { downloaded: 0, total: event.content_length ?? null };
+				break;
+			case 'progress':
+				updateProgress = {
+					downloaded: (updateProgress?.downloaded ?? 0) + event.chunk_length,
+					total: updateProgress?.total ?? null
+				};
+				break;
+			case 'finished':
+				if (updateProgress) {
+					updateProgress = {
+						downloaded: updateProgress.downloaded,
+						total: updateProgress.total ?? updateProgress.downloaded
+					};
+				}
+				break;
+			case 'installing':
+			case 'permission_required':
+				break;
+		}
+	}
+
+	async function installUpdate() {
+		if (!updateStatus || updateInstalling || updateChecking) return;
+		if (updateStatus.install_method === 'none') {
+			await openStoredUpdateUrl(updateStatus.download_url ?? updateStatus.release_url);
+			return;
+		}
+		updateInstalling = true;
+		updateProgress = null;
+		updateError = null;
+		try {
+			if (updateStatus.install_method === 'android-apk') {
+				const url = updateStatus.download_url;
+				const sha256 = updateStatus.download_asset_sha256;
+				const version = updateStatus.latest_version ?? updateStatus.latest_tag ?? '';
+				if (!url || !sha256 || !version) {
+					throw new Error('The release manifest is missing the Android update details.');
+				}
+				const result = await downloadAndInstallAndroidUpdate(
+					url,
+					sha256,
+					version,
+					handleUpdateEvent
+				);
+				if (result === 'permission_required') {
+					toasts.info(
+						'Allow installs from Party Player',
+						'Enable "Install unknown apps", then return to Party Player to continue.'
+					);
+				} else {
+					toasts.info('Android installer opened', 'Confirm the update in the system dialog.');
+				}
+			} else {
+				await installSelfUpdate(handleUpdateEvent);
+			}
+		} catch (err) {
+			const message = errorMessage(err);
+			updateError = message;
+			toasts.error("Couldn't install the update", message);
+		} finally {
+			if (!disposed) {
+				updateInstalling = false;
+				updateProgress = null;
+			}
+		}
+	}
+
 	async function bootstrap() {
 		booting = true;
 		try {
@@ -1759,6 +2022,7 @@
 			if (!disposed) {
 				booted = true;
 				booting = false;
+				scheduleAutomaticUpdateCheck();
 			}
 		}
 	}
@@ -3553,6 +3817,19 @@
 			</div>
 		</header>
 
+		{#if updateBannerVisible && updateStatus}
+			<UpdateBanner
+				status={updateStatus}
+				busy={updateInstalling}
+				progress={updateProgressPercent}
+				progressLabel={updateProgressLabel}
+				oninstall={() => void installUpdate()}
+				ondownload={() => void openStoredUpdateUrl(updateStatus?.download_url)}
+				onrelease={() => void openStoredUpdateUrl(updateStatus?.release_url)}
+				ondismiss={dismissUpdateBanner}
+			/>
+		{/if}
+
 		<div class="flex min-h-0 flex-1">
 			<!-- Left sidebar: desktop navigation + sticky-bottom Invite card -->
 			<aside
@@ -4930,6 +5207,132 @@
 									{/if}
 								</div>
 							</details>
+
+							<!-- App updates -->
+							<section
+								aria-labelledby="settings-updates-title"
+								class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6"
+							>
+								<div class="flex flex-wrap items-start justify-between gap-3">
+									<div class="flex min-w-0 items-start gap-2.5 sm:gap-3">
+										<span class="{ICON_TILE} text-fuchsia-200">
+											<Download class="h-5 w-5" />
+										</span>
+										<div class="min-w-0">
+											<h3
+												id="settings-updates-title"
+												class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
+											>
+												App updates
+											</h3>
+											<p class="mt-0.5 text-[11px] leading-relaxed text-white/50 sm:mt-1 sm:text-xs">
+												Check GitHub Releases for a newer Party Player build.
+											</p>
+										</div>
+									</div>
+									<button
+										type="button"
+										class={buttonClass('secondary', 'sm')}
+										onclick={() => void checkForUpdates(true)}
+										disabled={updateChecking || updateInstalling}
+										data-update-check
+									>
+										{#if updateChecking}
+											<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+										{:else}
+											<RefreshCw class="h-3.5 w-3.5" />
+										{/if}
+										{updateChecking ? 'Checking…' : 'Check for updates'}
+									</button>
+								</div>
+								<div class="mt-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:mt-4 sm:p-4">
+									{#if updateStatus?.update_available}
+										<p class="text-sm font-semibold text-white">
+											Party Player {updateStatus.latest_tag ?? updateStatus.latest_version} is available
+										</p>
+										<p class="mt-0.5 text-xs leading-relaxed text-white/50">
+											You're on v{updateStatus.current_version}.
+											{#if updateStatus.published_at}
+												Published {updateStatus.published_at.slice(0, 10)}.
+											{/if}
+										</p>
+										<div class="mt-2.5 flex flex-wrap items-center gap-1.5">
+											{#if updateStatus.install_method !== 'none'}
+												<button
+													type="button"
+													class={buttonClass('primary', 'sm')}
+													onclick={() => void installUpdate()}
+													disabled={updateInstalling || updateChecking}
+													data-update-install
+												>
+													{#if updateInstalling}
+														<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+														{updateProgressLabel ?? 'Installing…'}
+													{:else}
+														<Download class="h-3.5 w-3.5" />
+														Install update
+													{/if}
+												</button>
+											{/if}
+											{#if updateStatus.download_url}
+												<button
+													type="button"
+													class={buttonClass(
+														updateStatus.install_method !== 'none' ? 'secondary' : 'primary',
+														'sm'
+													)}
+													onclick={() => void openStoredUpdateUrl(updateStatus?.download_url)}
+													disabled={updateInstalling}
+													data-update-download
+												>
+													<Download class="h-3.5 w-3.5" />
+													{updateStatus.download_label ?? 'Download'}
+												</button>
+											{/if}
+											<button
+												type="button"
+												class={buttonClass('secondary', 'sm')}
+												onclick={() => void openStoredUpdateUrl(updateStatus?.release_url)}
+												disabled={updateInstalling}
+												data-update-release
+											>
+												Release page
+											</button>
+										</div>
+										{#if updateInstalling}
+											<div class="mt-2.5">
+												<p class="text-[11px] text-white/55">
+													{updateProgressLabel ?? 'Preparing update…'}
+												</p>
+												<div class="mt-1.5 h-1.5 overflow-hidden rounded-full bg-white/10" aria-hidden="true">
+													<div
+														class="h-full rounded-full bg-accent-gradient transition-[width] duration-200"
+														style="width: {updateProgressWidth}%"
+													></div>
+												</div>
+											</div>
+										{/if}
+									{:else if updateError}
+										<p class="text-xs leading-relaxed text-rose-100/80">
+											Couldn't check for updates: {updateError}
+										</p>
+									{:else if updateStatus}
+										<p class="text-sm font-semibold text-emerald-100">You're up to date</p>
+										<p class="mt-0.5 text-xs leading-relaxed text-white/50">
+											Party Player v{updateStatus.latest_version ?? updateStatus.current_version} is the latest release.
+											{#if updateLastCheckedAt}
+												Last checked {formatUpdateCheckTime(updateLastCheckedAt)}.
+											{/if}
+										</p>
+									{:else if updateChecking}
+										<p class="text-xs text-white/50">Checking GitHub for the latest release…</p>
+									{:else}
+										<p class="text-xs text-white/50">
+											Not checked yet. Automatic checks run at most once a day.
+										</p>
+									{/if}
+								</div>
+							</section>
 
 							<!-- App info -->
 							<section

@@ -1,6 +1,6 @@
 [package]
 name = "party-player-master"
-version = "0.1.0"
+version = "0.1.1"
 description = "Party Player Master desktop app"
 authors = ["party-player contributors"]
 edition = "2024"
@@ -20,6 +20,12 @@ tauri = { version = "2.13.1", features = [] }
 tokio = { version = "1.55.0", features = ["sync", "time"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0"
+ureq.workspace = true
+semver.workspace = true
+sha2.workspace = true
+hex.workspace = true
+url.workspace = true
+tauri-plugin-opener.workspace = true
 party-core = { path = "../../../crates/party-core" }
 party-node = { path = "../../../crates/party-node" }
 party-media = { path = "../../../crates/party-media" }
@@ -30,6 +36,7 @@ party-tunnel = { path = "../../../crates/party-tunnel" }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
+tauri-plugin-updater.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 # innertube-rs uses rquickjs; 0.14 has no checked-in Android bindings, so generate
