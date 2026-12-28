@@ -11,6 +11,8 @@ if (errors.length > 0) {
 	console.error(`\nVersion check failed with ${errors.length} error(s).`);
 	process.exit(1);
 }
-console.log(
-	`Version check passed: ${state.workspaceVersion} (Android versionCode ${state.androidVersionCode}).`,
-);
+const androidNote =
+	state.androidVersionCode === null
+		? 'Android generated properties not present (skipped)'
+		: `Android versionCode ${state.androidVersionCode}`;
+console.log(`Version check passed: ${state.workspaceVersion} (${androidNote}).`);

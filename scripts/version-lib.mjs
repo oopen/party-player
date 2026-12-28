@@ -46,19 +46,27 @@ export function readVersions(root) {
 	const rootPackage = JSON.parse(read(root, 'package.json'));
 	const masterPackage = JSON.parse(read(root, 'apps/master/package.json'));
 	const tauriConf = JSON.parse(read(root, 'apps/master/src-tauri/tauri.conf.json'));
-	const androidProperties = read(root, 'apps/master/src-tauri/gen/android/app/tauri.properties');
-	const androidVersionName = capture(
-		androidProperties,
-		/^tauri\.android\.versionName=(.+)$/m,
-		'Android versionName',
-	).trim();
-	const androidVersionCode = Number(
-		capture(
-			androidProperties,
-			/^tauri\.android\.versionCode=(\d+)$/m,
-			'Android versionCode',
-		),
+	const androidPropertiesPath = path.join(
+		root,
+		'apps/master/src-tauri/gen/android/app/tauri.properties',
 	);
+	let androidVersionName = null;
+	let androidVersionCode = null;
+	if (fs.existsSync(androidPropertiesPath)) {
+		const androidProperties = fs.readFileSync(androidPropertiesPath, 'utf8');
+		androidVersionName = capture(
+			androidProperties,
+			/^tauri\.android\.versionName=(.+)$/m,
+			'Android versionName',
+		).trim();
+		androidVersionCode = Number(
+			capture(
+				androidProperties,
+				/^tauri\.android\.versionCode=(\d+)$/m,
+				'Android versionCode',
+			),
+		);
+	}
 	const cargoLock = read(root, 'Cargo.lock');
 	const lockVersions = {};
 	for (const block of cargoLock.split(/\n(?=\[\[package\]\])/)) {
@@ -86,8 +94,13 @@ export function collectVersionErrors(state) {
 		['package.json', state.rootPackageVersion],
 		['apps/master/package.json', state.masterPackageVersion],
 		['apps/master/src-tauri/tauri.conf.json', state.tauriConfVersion],
-		['apps/master/src-tauri/gen/android/app/tauri.properties versionName', state.androidVersionName],
 	];
+	if (state.androidVersionName !== null) {
+		checks.push([
+			'apps/master/src-tauri/gen/android/app/tauri.properties versionName',
+			state.androidVersionName,
+		]);
+	}
 	for (const [label, value] of checks) {
 		if (value !== expected) errors.push(`${label}: ${value} (expected ${expected})`);
 	}
@@ -103,7 +116,11 @@ export function collectVersionErrors(state) {
 	} catch (error) {
 		errors.push(String(error.message ?? error));
 	}
-	if (expectedCode !== undefined && state.androidVersionCode !== expectedCode) {
+	if (
+		expectedCode !== undefined &&
+		state.androidVersionCode !== null &&
+		state.androidVersionCode !== expectedCode
+	) {
 		errors.push(
 			`Android versionCode: ${state.androidVersionCode} (expected ${expectedCode} for ${expected})`,
 		);
@@ -161,6 +178,7 @@ export function writeVersions(root, version) {
 		},
 		{
 			file: 'apps/master/src-tauri/gen/android/app/tauri.properties',
+			optional: true,
 			apply: (text) => {
 				let next = replaceFirst(
 					text,
@@ -190,6 +208,10 @@ export function writeVersions(root, version) {
 
 	for (const update of updates) {
 		const full = path.join(root, update.file);
+		if (!fs.existsSync(full)) {
+			if (update.optional) continue;
+			throw new Error(`Missing version manifest: ${update.file}`);
+		}
 		const before = fs.readFileSync(full, 'utf8');
 		const after = update.apply(before);
 		fs.writeFileSync(full, after);
