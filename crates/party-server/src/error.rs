@@ -24,4 +24,8 @@ pub enum ServerError {
     /// The configuration is invalid.
     #[error("invalid guest server configuration: {0}")]
     Config(String),
+
+    /// Persisted server state could not be written.
+    #[error("failed to persist guest server state: {0}")]
+    State(String),
 }

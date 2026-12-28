@@ -10,6 +10,9 @@ pub mod audio;
 pub mod dsp;
 mod key;
 pub mod reccobeats;
+mod scheduling;
+
+pub use scheduling::lower_current_thread_priority;
 
 use std::collections::HashSet;
 use std::fs;
@@ -90,6 +93,58 @@ const MAX_KEY_STRING_BYTES: usize = 16;
 const MAX_KEY_NAME_BYTES: usize = 32;
 /// Tolerance used when merging beat/downbeat grids from intro and outro windows.
 const GRID_DEDUP_TOLERANCE_SECS: f32 = 0.05;
+/// Upper bound for intra-inference Rayon worker threads on desktop hosts.
+const MAX_DESKTOP_INFERENCE_THREADS: usize = 2;
+
+/// Number of Rayon worker threads used for local ONNX inference.
+///
+/// Mobile stays single-threaded; desktop uses at most two workers and leaves at least one
+/// logical core free so playback and UI stay responsive under CPU pressure.
+fn inference_thread_count() -> usize {
+    #[cfg(target_os = "android")]
+    {
+        1
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let cores = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1);
+        if cores <= 2 {
+            1
+        } else {
+            MAX_DESKTOP_INFERENCE_THREADS.min(cores - 1)
+        }
+    }
+}
+
+fn build_inference_pool() -> Option<rayon::ThreadPool> {
+    let threads = inference_thread_count();
+    match rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|index| format!("party-analysis-{index}"))
+        .start_handler(|_| {
+            let _ = lower_current_thread_priority();
+        })
+        .build()
+    {
+        Ok(pool) => Some(pool),
+        Err(error) => {
+            eprintln!("analysis inference pool unavailable ({threads} threads): {error}");
+            None
+        }
+    }
+}
+
+fn run_in_inference_pool<R: Send>(
+    pool: Option<&rayon::ThreadPool>,
+    task: impl FnOnce() -> R + Send,
+) -> R {
+    match pool {
+        Some(pool) => pool.install(task),
+        None => task(),
+    }
+}
 
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
@@ -270,6 +325,7 @@ pub struct AnalysisEngine {
     models_error: Option<String>,
     recco: ReccoClient,
     labels: Vec<String>,
+    inference_pool: Option<rayon::ThreadPool>,
 }
 
 impl AnalysisEngine {
@@ -287,7 +343,16 @@ impl AnalysisEngine {
                 .map(|line| line.trim().to_owned())
                 .filter(|line| !line.is_empty())
                 .collect(),
+            inference_pool: build_inference_pool(),
         }
+    }
+
+    /// Number of threads available to local ONNX inference.
+    #[must_use]
+    pub fn inference_thread_count(&self) -> usize {
+        self.inference_pool
+            .as_ref()
+            .map_or(1, rayon::ThreadPool::current_num_threads)
     }
 
     /// Returns the last model bootstrap error, if any.
@@ -381,10 +446,11 @@ impl AnalysisEngine {
         read_valid_sidecar(path, expected_file_size)
     }
 
-    /// Like [`Self::analyze_file`], with cooperative cancellation and graceful degradation:
-    /// cancellation before decode/DSP completes returns an error, while cancellation during
-    /// heavy model stages stops remaining models and returns the completed DSP (or best
-    /// completed) result instead of failing hard.
+    /// Like [`Self::analyze_file`], with cooperative cancellation.
+    ///
+    /// Cancellation returns [`ANALYSIS_CANCELLED_ERROR`] and never finalizes or persists an
+    /// incomplete sidecar. Partial progress records may still be delivered through the
+    /// partial callback while decoding/DSP runs.
     pub fn analyze_file_cancellable(
         &mut self,
         path: &Path,
@@ -410,8 +476,39 @@ impl AnalysisEngine {
         title: &str,
         artist: Option<&str>,
         cancel: Option<&AtomicBool>,
+        progress: Option<&mut dyn FnMut(AnalysisStage)>,
+        partial: Option<&mut dyn FnMut(&TrackAnalysisData)>,
+    ) -> Result<TrackAnalysisData, String> {
+        self.analyze_file_with_options(
+            path,
+            cache_sidecar,
+            title,
+            artist,
+            cancel,
+            progress,
+            partial,
+            false,
+            true,
+        )
+    }
+
+    /// Like [`Self::analyze_file_with_cache_and_progress`], with explicit sidecar policy.
+    ///
+    /// `force` bypasses valid cached sidecars (used by collection reanalysis) and
+    /// `write_primary_sidecar` can be set to `false` so local user folders are never modified;
+    /// in that mode only `cache_sidecar` is written.
+    #[allow(clippy::too_many_arguments)]
+    pub fn analyze_file_with_options(
+        &mut self,
+        path: &Path,
+        cache_sidecar: Option<&Path>,
+        title: &str,
+        artist: Option<&str>,
+        cancel: Option<&AtomicBool>,
         mut progress: Option<&mut dyn FnMut(AnalysisStage)>,
         mut partial: Option<&mut dyn FnMut(&TrackAnalysisData)>,
+        force: bool,
+        write_primary_sidecar: bool,
     ) -> Result<TrackAnalysisData, String> {
         if is_cancelled(cancel) {
             return Err(cancelled_error());
@@ -419,15 +516,17 @@ impl AnalysisEngine {
         let metadata = fs::metadata(path).map_err(|error| format!("analysis metadata: {error}"))?;
         let file_size = metadata.len();
         let sidecar = sidecar_path(path);
-        if let Some(cached) = Self::read_valid_sidecar_file(&sidecar, file_size) {
-            emit_stage(&mut progress, AnalysisStage::Done);
-            return Ok(cached);
-        }
-        if let Some(cache_path) = cache_sidecar
-            && let Some(cached) = Self::read_valid_sidecar_file(cache_path, file_size)
-        {
-            emit_stage(&mut progress, AnalysisStage::Done);
-            return Ok(cached);
+        if !force {
+            if let Some(cached) = Self::read_valid_sidecar_file(&sidecar, file_size) {
+                emit_stage(&mut progress, AnalysisStage::Done);
+                return Ok(cached);
+            }
+            if let Some(cache_path) = cache_sidecar
+                && let Some(cached) = Self::read_valid_sidecar_file(cache_path, file_size)
+            {
+                emit_stage(&mut progress, AnalysisStage::Done);
+                return Ok(cached);
+            }
         }
         if is_cancelled(cancel) {
             return Err(cancelled_error());
@@ -525,24 +624,29 @@ impl AnalysisEngine {
         };
         emit_partial(&mut partial, &data);
 
-        let mut cancelled = is_cancelled(cancel);
-        let dsp_fallback = data.clone();
+        if is_cancelled(cancel) {
+            return Err(cancelled_error());
+        }
 
         // Rhythm stage: Beat This! on intro and outro windows.
         let rhythm_started = Instant::now();
         emit_stage(&mut progress, AnalysisStage::Rhythm);
-        if self.options.local_models_enabled && !cancelled && !is_cancelled(cancel) {
+        if self.options.local_models_enabled && !is_cancelled(cancel) {
             self.ensure_models(cancel);
             if is_cancelled(cancel) {
-                cancelled = true;
-            } else if let Some(rhythm) = run_rhythm_stage(
-                self.beat_engine.as_mut(),
-                &audio.intro_22k,
-                &audio.outro_22k,
-                audio.outro_offset_secs,
-                duration_secs,
-                cancel,
-            ) {
+                return Err(cancelled_error());
+            }
+            let beat_engine = self.beat_engine.as_mut();
+            if let Some(rhythm) = run_in_inference_pool(self.inference_pool.as_ref(), || {
+                run_rhythm_stage(
+                    beat_engine,
+                    &audio.intro_22k,
+                    &audio.outro_22k,
+                    audio.outro_offset_secs,
+                    duration_secs,
+                    cancel,
+                )
+            }) {
                 if let Some(bpm) = rhythm.bpm {
                     data.bpm = Some(bpm);
                     data.bpm_confidence = rhythm.bpm_confidence;
@@ -558,7 +662,7 @@ impl AnalysisEngine {
                 emit_partial(&mut partial, &data);
             }
             if is_cancelled(cancel) {
-                cancelled = true;
+                return Err(cancelled_error());
             }
         }
         if log_timings {
@@ -571,38 +675,37 @@ impl AnalysisEngine {
         // Style stage: PANNs AudioSet averaged over distributed windows.
         let style_started = Instant::now();
         emit_stage(&mut progress, AnalysisStage::Style);
-        if self.options.local_models_enabled && !cancelled && !is_cancelled(cancel) {
+        if self.options.local_models_enabled && !is_cancelled(cancel) {
             let labels = &self.labels;
-            if let Some(model) = self.panns_model.as_mut() {
-                match run_panns(model, &audio.style_windows_32k, labels, cancel) {
-                    Some((probs, tags, categories, energy, vocal_score)) => {
-                        if !is_cancelled(cancel) {
-                            data.style_scores = probs;
-                            data.style_tags = tags;
-                            for (offset, value) in categories.iter().enumerate() {
-                                if offset + 8 < data.style_vector.len() {
-                                    data.style_vector[offset + 8] = *value;
-                                }
-                            }
-                            data.energy = Some(energy);
-                            data.style_vector[0] = energy;
-                            data.vocal_score = Some(vocal_score);
-                            data.confidence = data.confidence.max(0.72);
-                            if data.source == "dsp" || data.source == "none" {
-                                data.source = "local".to_owned();
-                            }
-                            emit_partial(&mut partial, &data);
-                        }
-                    }
-                    None => {
-                        if !is_cancelled(cancel) {
-                            eprintln!("panns analysis returned no probabilities");
-                        }
+            let panns_model = self.panns_model.as_mut();
+            let panns = run_in_inference_pool(self.inference_pool.as_ref(), || {
+                panns_model
+                    .and_then(|model| run_panns(model, &audio.style_windows_32k, labels, cancel))
+            });
+            if let Some((probs, tags, categories, energy, vocal_score)) = panns {
+                if is_cancelled(cancel) {
+                    return Err(cancelled_error());
+                }
+                data.style_scores = probs;
+                data.style_tags = tags;
+                for (offset, value) in categories.iter().enumerate() {
+                    if offset + 8 < data.style_vector.len() {
+                        data.style_vector[offset + 8] = *value;
                     }
                 }
+                data.energy = Some(energy);
+                data.style_vector[0] = energy;
+                data.vocal_score = Some(vocal_score);
+                data.confidence = data.confidence.max(0.72);
+                if data.source == "dsp" || data.source == "none" {
+                    data.source = "local".to_owned();
+                }
+                emit_partial(&mut partial, &data);
+            } else if !is_cancelled(cancel) {
+                eprintln!("panns analysis returned no probabilities");
             }
             if is_cancelled(cancel) {
-                cancelled = true;
+                return Err(cancelled_error());
             }
         }
         if log_timings {
@@ -615,8 +718,7 @@ impl AnalysisEngine {
         // Metadata stage: optional ReccoBeats enrichment after local stages.
         let metadata_started = Instant::now();
         emit_stage(&mut progress, AnalysisStage::Metadata);
-        if !cancelled
-            && !is_cancelled(cancel)
+        if !is_cancelled(cancel)
             && let Some(recco) = self.recco_lookup(title, artist)
         {
             apply_recco(&mut data, &recco);
@@ -634,20 +736,23 @@ impl AnalysisEngine {
             );
         }
         if is_cancelled(cancel) {
-            cancelled = true;
-        }
-        if cancelled {
-            // Cancellation during heavy model stages stops remaining models and returns the
-            // completed DSP result; incomplete model updates are not persisted or returned.
-            data = dsp_fallback;
+            return Err(cancelled_error());
         }
 
-        // Heuristic cues are snapped to downbeats only when a beat grid is available.
+        // Combine full-curve refinement (which can see long intros/outros beyond the retained
+        // head/tail windows) with the window heuristics, then snap cues to downbeats when a
+        // beat grid is available.
+        let (intro_cue, outro_cue) = dsp::refine_cue_secs(
+            &data.energy_curve,
+            duration_secs,
+            heuristic_cues.0,
+            heuristic_cues.1,
+        );
         if !data.downbeats.is_empty() {
-            if let Some(value) = heuristic_cues.0 {
+            if let Some(value) = intro_cue {
                 data.intro_cue_secs = Some(dsp::snap_to_grid(value, &data.downbeats));
             }
-            if let Some(value) = heuristic_cues.1 {
+            if let Some(value) = outro_cue {
                 data.outro_cue_secs = Some(dsp::snap_to_grid(value, &data.downbeats));
             }
         } else {
@@ -655,13 +760,12 @@ impl AnalysisEngine {
             data.outro_cue_secs = None;
         }
 
-        if !cancelled
-            && !is_cancelled(cancel)
-            && let Ok(text) = serde_json::to_string(&data)
-        {
-            let _ = write_sidecar_atomic(&sidecar, &text);
+        if let Ok(text) = serde_json::to_string(&data) {
+            if write_primary_sidecar {
+                let _ = write_sidecar_atomic(&sidecar, &text);
+            }
             if let Some(cache_path) = cache_sidecar
-                && cache_path != sidecar
+                && (!write_primary_sidecar || cache_path != sidecar)
             {
                 let _ = write_sidecar_atomic(cache_path, &text);
             }
@@ -677,7 +781,8 @@ impl AnalysisEngine {
         if is_cancelled(cancel) {
             return;
         }
-        // Mark attempted once so a cancelled/slow bootstrap does not retry on every track.
+        // Mark attempted once so a slow/failed bootstrap does not retry on every track;
+        // cancellation resets this below so the next analysis can retry.
         self.models_attempted = true;
         let result = (|| -> Result<(PathBuf, PathBuf, PathBuf), String> {
             if is_cancelled(cancel) {
@@ -709,6 +814,7 @@ impl AnalysisEngine {
             Ok((beat, mel, panns))
         })();
         if is_cancelled(cancel) {
+            self.reset_models();
             self.models_error = Some(ANALYSIS_CANCELLED_ERROR.to_owned());
             return;
         }
@@ -720,6 +826,7 @@ impl AnalysisEngine {
             }
         };
         if is_cancelled(cancel) {
+            self.reset_models();
             self.models_error = Some(ANALYSIS_CANCELLED_ERROR.to_owned());
             return;
         }
@@ -730,6 +837,7 @@ impl AnalysisEngine {
             }
         }
         if is_cancelled(cancel) {
+            self.reset_models();
             self.models_error = Some(ANALYSIS_CANCELLED_ERROR.to_owned());
             return;
         }
@@ -1542,6 +1650,71 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_after_dsp_partial_does_not_persist_incomplete_sidecars() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../party-audio/tests/fixtures/opus_stereo_tone.webm");
+        let audio_path = dir.path().join("opus_stereo_tone.webm");
+        fs::copy(&fixture, &audio_path).expect("copy fixture");
+        let cache_sidecar = dir.path().join("store").join("local-test.analysis.v1");
+        let cancel = AtomicBool::new(false);
+        let mut partial = |record: &TrackAnalysisData| {
+            if record.source == "dsp" {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        };
+        let mut engine = AnalysisEngine::new(AnalysisOptions {
+            models_dir: dir.path().join("models"),
+            reccobeats_enabled: false,
+            local_models_enabled: false,
+            allow_audio_upload: false,
+        });
+        let partial_callback: &mut dyn FnMut(&TrackAnalysisData) = &mut partial;
+        let error = engine
+            .analyze_file_with_options(
+                &audio_path,
+                Some(&cache_sidecar),
+                "Tone",
+                None,
+                Some(&cancel),
+                None,
+                Some(partial_callback),
+                false,
+                false,
+            )
+            .expect_err("cancelled analysis must not return a completed record");
+        assert_eq!(error, ANALYSIS_CANCELLED_ERROR);
+        assert!(
+            !sidecar_path(&audio_path).exists(),
+            "cancelled analysis must not write the primary sidecar"
+        );
+        assert!(
+            !cache_sidecar.exists(),
+            "cancelled analysis must not write the cache sidecar"
+        );
+    }
+
+    #[test]
+    fn inference_pool_bounds_worker_threads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = AnalysisEngine::new(AnalysisOptions {
+            models_dir: dir.path().join("models"),
+            reccobeats_enabled: false,
+            local_models_enabled: false,
+            allow_audio_upload: false,
+        });
+        let expected = inference_thread_count();
+        assert!((1..=2).contains(&expected));
+        assert_eq!(engine.inference_thread_count(), expected);
+        let active = engine
+            .inference_pool
+            .as_ref()
+            .expect("inference pool should be available in tests")
+            .install(rayon::current_num_threads);
+        assert_eq!(active, expected);
+    }
+
+    #[test]
     fn metadata_only_cancellation_skips_network() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cancel = AtomicBool::new(true);
@@ -1596,6 +1769,74 @@ mod tests {
             audio::bounded_max_seconds(1.0e9),
             audio::MAX_ANALYSIS_SECONDS
         );
+    }
+
+    #[test]
+    fn analyze_file_with_options_respects_cache_and_force_policy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../party-audio/tests/fixtures/opus_stereo_tone.webm");
+        let audio_path = dir.path().join("opus_stereo_tone.webm");
+        fs::copy(&fixture, &audio_path).expect("copy fixture");
+        let cache_sidecar = dir.path().join("store").join("local-test.analysis.v1");
+        let mut engine = AnalysisEngine::new(AnalysisOptions {
+            models_dir: dir.path().join("models"),
+            reccobeats_enabled: false,
+            local_models_enabled: false,
+            allow_audio_upload: false,
+        });
+        let first = engine
+            .analyze_file_with_options(
+                &audio_path,
+                Some(&cache_sidecar),
+                "Tone",
+                Some("Artist"),
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
+            .expect("analysis with cache-only sidecar");
+        assert!(!sidecar_path(&audio_path).exists());
+        assert!(cache_sidecar.is_file());
+
+        // A valid cached sidecar is reused unless force is requested.
+        let mut payload: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cache_sidecar).expect("read sidecar"))
+                .expect("parse sidecar");
+        payload["duration_secs"] = serde_json::json!(999.0);
+        fs::write(&cache_sidecar, payload.to_string()).expect("write modified sidecar");
+        let cached = engine
+            .analyze_file_with_options(
+                &audio_path,
+                Some(&cache_sidecar),
+                "Tone",
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
+            .expect("cached analysis");
+        assert_eq!(cached.duration_secs, 999.0);
+        let forced = engine
+            .analyze_file_with_options(
+                &audio_path,
+                Some(&cache_sidecar),
+                "Tone",
+                None,
+                None,
+                None,
+                None,
+                true,
+                false,
+            )
+            .expect("forced analysis");
+        assert_ne!(forced.duration_secs, 999.0);
+        assert!(!sidecar_path(&audio_path).exists());
+        assert_eq!(forced.source, first.source);
     }
 
     #[test]
@@ -1810,6 +2051,47 @@ mod tests {
         non_finite.vocal_score = Some(0.2);
         non_finite.rms_dbfs = Some(f32::INFINITY);
         assert!(!is_valid_record(&non_finite, 4096));
+    }
+
+    #[test]
+    fn legacy_sidecars_without_curve_refinement_fields_still_validate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sidecar = dir.path().join("legacy.analysis.v1");
+        let legacy = serde_json::json!({
+            "version": ANALYSIS_VERSION,
+            "file_size": 1024,
+            "models_version": MODELS_VERSION,
+            "duration_secs": 180.0,
+            "bpm": 120.0,
+            "bpm_confidence": 0.8,
+            "beats": [0.5, 1.0],
+            "downbeats": [0.5],
+            "intro_cue_secs": 2.0,
+            "outro_cue_secs": 170.0,
+            "energy": 0.6,
+            "low_band_energy": 0.4,
+            "brightness": 0.3,
+            "style_scores": [],
+            "style_vector": [],
+            "style_tags": [],
+            "confidence": 0.8,
+            "source": "local"
+        });
+        fs::write(&sidecar, legacy.to_string()).expect("write legacy sidecar");
+        let record = AnalysisEngine::read_valid_sidecar_file(&sidecar, 1024)
+            .expect("legacy sidecar without newer optional fields must validate");
+        assert_eq!(record.intro_cue_secs, Some(2.0));
+        assert_eq!(record.outro_cue_secs, Some(170.0));
+        assert!(record.energy_curve.is_empty());
+        assert_eq!(
+            dsp::refine_cue_secs(
+                &record.energy_curve,
+                record.duration_secs,
+                record.intro_cue_secs,
+                record.outro_cue_secs,
+            ),
+            (Some(2.0), Some(170.0))
+        );
     }
 
     #[test]

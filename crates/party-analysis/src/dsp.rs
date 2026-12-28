@@ -373,6 +373,184 @@ pub fn reference_energy(curve: &[f32]) -> f32 {
     values[(values.len() * 95 / 100).min(values.len() - 1)].max(0.02)
 }
 
+/// Maximum intro cut duration (seconds) considered by full-curve cue refinement.
+const MAX_CURVE_INTRO_CUT_SECS: f64 = 60.0;
+/// Maximum intro cut fraction of the total track duration.
+const MAX_CURVE_INTRO_CUT_FRACTION: f64 = 0.40;
+/// Maximum outro cut duration (seconds) considered by full-curve cue refinement.
+const MAX_CURVE_OUTRO_CUT_SECS: f64 = 90.0;
+/// Maximum outro cut fraction of the total track duration.
+const MAX_CURVE_OUTRO_CUT_FRACTION: f64 = 0.50;
+/// Minimum quiet edge duration (seconds) needed to trust a curve cue transition.
+const MIN_CURVE_QUIET_EDGE_SECS: f64 = 1.0;
+/// Minimum sustained body duration (seconds) used to reject transient spikes.
+const MIN_CURVE_BODY_SUSTAIN_SECS: f64 = 2.0;
+/// Minimum share of a quiet edge that must stay below the body threshold.
+const MIN_CURVE_QUIET_RATIO: f64 = 0.70;
+/// Fraction of the robust reference energy required for the musical body.
+const CURVE_BODY_THRESHOLD_RATIO: f32 = 0.55;
+
+struct CurveCues {
+    intro: Option<f64>,
+    outro: Option<f64>,
+}
+
+fn sanitized_curve(curve: &[f32]) -> Vec<f32> {
+    curve
+        .iter()
+        .map(|value| {
+            if value.is_finite() {
+                value.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
+fn curve_cues_from_energy(energy_curve: &[f32], duration_secs: f64) -> CurveCues {
+    if energy_curve.is_empty() || !duration_secs.is_finite() || duration_secs <= 0.0 {
+        return CurveCues {
+            intro: None,
+            outro: None,
+        };
+    }
+    let sample_secs = 1.0 / ENERGY_CURVE_HZ;
+    let max_samples_by_duration = (duration_secs / sample_secs).ceil() as usize;
+    let sample_count = energy_curve
+        .len()
+        .min(max_samples_by_duration)
+        .min(MAX_ENERGY_CURVE_POINTS);
+    if sample_count == 0 {
+        return CurveCues {
+            intro: None,
+            outro: None,
+        };
+    }
+    let curve = &energy_curve[..sample_count];
+    let reference = reference_energy(curve);
+    let threshold = reference.max(0.02) * CURVE_BODY_THRESHOLD_RATIO;
+    // Light 3-point smoothing (about 1 s at 2 Hz) keeps the transition between quiet
+    // edges and the sustained body from flickering on noisy curves.
+    let smoothed: Vec<f32> = (0..sample_count)
+        .map(|index| {
+            let start = index.saturating_sub(1);
+            let end = (index + 2).min(sample_count);
+            let sum: f64 = curve[start..end]
+                .iter()
+                .map(|&value| f64::from(value))
+                .sum();
+            (sum / (end - start) as f64) as f32
+        })
+        .collect();
+    let run_samples = ((MIN_CURVE_BODY_SUSTAIN_SECS / sample_secs).ceil() as usize).max(1);
+    let min_quiet_samples = ((MIN_CURVE_QUIET_EDGE_SECS / sample_secs).ceil() as usize).max(1);
+    let is_body = |value: f32| value >= threshold;
+
+    let mut intro = None;
+    let mut run_start = None;
+    for (index, &value) in smoothed.iter().enumerate() {
+        if is_body(value) {
+            let start = *run_start.get_or_insert(index);
+            if index + 1 - start >= run_samples {
+                let start_time = start as f64 * sample_secs;
+                let max_intro_cut =
+                    (duration_secs * MAX_CURVE_INTRO_CUT_FRACTION).min(MAX_CURVE_INTRO_CUT_SECS);
+                let quiet_prefix = smoothed[..start]
+                    .iter()
+                    .filter(|&&sample| !is_body(sample))
+                    .count();
+                let quiet_ratio = if start == 0 {
+                    0.0
+                } else {
+                    quiet_prefix as f64 / start as f64
+                };
+                if start >= min_quiet_samples
+                    && start_time <= max_intro_cut + 1.0e-6
+                    && quiet_ratio >= MIN_CURVE_QUIET_RATIO
+                {
+                    intro = Some(start_time);
+                    break;
+                }
+                // The first sustained body starts too early or too late to be cut safely.
+                break;
+            }
+        } else {
+            run_start = None;
+        }
+    }
+
+    let mut last_body_end = None;
+    let mut body_run_start = None;
+    for (index, &value) in smoothed.iter().enumerate() {
+        if is_body(value) {
+            let start = *body_run_start.get_or_insert(index);
+            if index + 1 - start >= run_samples {
+                last_body_end = Some(index + 1);
+            }
+        } else {
+            body_run_start = None;
+        }
+    }
+    let outro = last_body_end.and_then(|end_index| {
+        let curve_end_time = (sample_count as f64 * sample_secs).min(duration_secs);
+        let covers_tail = duration_secs - curve_end_time <= sample_secs + 1.0e-6;
+        if !covers_tail {
+            return None;
+        }
+        let end_time = (end_index as f64 * sample_secs).min(duration_secs);
+        let suffix_samples = sample_count - end_index;
+        if suffix_samples == 0 {
+            return None;
+        }
+        let quiet_suffix = smoothed[end_index..]
+            .iter()
+            .filter(|&&sample| !is_body(sample))
+            .count();
+        let quiet_ratio = quiet_suffix as f64 / suffix_samples as f64;
+        let outro_cut = duration_secs - end_time;
+        let max_outro_cut =
+            (duration_secs * MAX_CURVE_OUTRO_CUT_FRACTION).min(MAX_CURVE_OUTRO_CUT_SECS);
+        (suffix_samples >= min_quiet_samples
+            && quiet_ratio >= MIN_CURVE_QUIET_RATIO
+            && outro_cut + 1.0e-6 >= MIN_CURVE_QUIET_EDGE_SECS
+            && outro_cut <= max_outro_cut + 1.0e-6)
+            .then_some(end_time)
+    });
+
+    CurveCues { intro, outro }
+}
+
+/// Refines or detects intro/outro cue timestamps from the full-track energy curve.
+///
+/// `energy_curve` is the normalized (`0.0..=1.0`) curve produced by [`DspAccumulator`] at
+/// [`ENERGY_CURVE_HZ`] (~2 Hz, one point per 0.5 s), and `duration_secs` is the track duration.
+/// The helper looks for a sustained musical body relative to the 95th-percentile reference
+/// energy and returns absolute timestamps near the body start (intro cue) and body end (outro
+/// cue). Intro cuts are bounded to `min(60 s, 40% of duration)` and outro cuts to
+/// `min(90 s, 50% of duration)`.
+///
+/// When a confident transition is found for an edge it replaces the supplied existing hint.
+/// Empty, short, silent, constant or noisy curves that do not show a sustained body and quiet
+/// edge preserve the finite non-negative `existing_intro`/`existing_outro` values. Non-finite
+/// curve values are treated as silence and never produce non-finite results.
+#[must_use]
+pub fn refine_cue_secs(
+    energy_curve: &[f32],
+    duration_secs: f64,
+    existing_intro: Option<f64>,
+    existing_outro: Option<f64>,
+) -> (Option<f64>, Option<f64>) {
+    let existing_intro = existing_intro.filter(|value| value.is_finite() && *value >= 0.0);
+    let existing_outro = existing_outro.filter(|value| value.is_finite() && *value >= 0.0);
+    if energy_curve.is_empty() || !duration_secs.is_finite() || duration_secs <= 0.0 {
+        return (existing_intro, existing_outro);
+    }
+    let curve = sanitized_curve(energy_curve);
+    let cues = curve_cues_from_energy(&curve, duration_secs);
+    (cues.intro.or(existing_intro), cues.outro.or(existing_outro))
+}
+
 /// Heuristic intro/outro cues derived from retained head/tail window envelopes.
 pub fn heuristic_cues_from_windows(
     intro: &[f32],
@@ -698,5 +876,140 @@ mod tests {
         assert!(analyze_mono_cancellable(&samples, 32_000, Some(&cancel)).is_none());
         assert!(heuristic_cues_cancellable(&samples, 32_000, Some(&cancel)).is_none());
         assert!(analyze_mono_cancellable(&samples, 32_000, None).is_some());
+    }
+
+    fn curve_with_edges(
+        duration_secs: f64,
+        intro_secs: f64,
+        outro_secs: f64,
+        quiet: f32,
+        body: f32,
+    ) -> Vec<f32> {
+        let len = (duration_secs * ENERGY_CURVE_HZ).round() as usize;
+        let intro_len = (intro_secs * ENERGY_CURVE_HZ).round() as usize;
+        let outro_len = (outro_secs * ENERGY_CURVE_HZ).round() as usize;
+        (0..len)
+            .map(|index| {
+                if index < intro_len || index >= len.saturating_sub(outro_len) {
+                    quiet
+                } else {
+                    body
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn curve_refinement_detects_long_intro_and_outro_cues() {
+        let curve = curve_with_edges(219.0, 20.0, 70.0, 0.04, 0.82);
+        let (intro, outro) = refine_cue_secs(&curve, 219.0, None, None);
+        let intro = intro.expect("long intro should be detected");
+        let outro = outro.expect("long outro should be detected");
+        assert!(
+            (intro - 20.0).abs() <= 1.0,
+            "expected intro near 20 s, got {intro}"
+        );
+        assert!(
+            (outro - 149.0).abs() <= 1.0,
+            "expected outro near 149 s, got {outro}"
+        );
+        assert!(intro < outro);
+
+        // Confident curve transitions replace coarse window hints.
+        let (refined_intro, refined_outro) = refine_cue_secs(&curve, 219.0, Some(8.0), Some(205.0));
+        assert!(refined_intro.is_some_and(|value| (value - 20.0).abs() <= 1.0));
+        assert!(refined_outro.is_some_and(|value| (value - 149.0).abs() <= 1.0));
+    }
+
+    #[test]
+    fn curve_refinement_preserves_existing_cues_without_clear_transition() {
+        let alternating: Vec<f32> = (0..438)
+            .map(|index| if index % 2 == 0 { 0.0 } else { 1.0 })
+            .collect();
+        let constant = vec![0.5_f32; 438];
+        let silent = vec![0.0_f32; 438];
+        for curve in [Vec::new(), silent, constant, alternating] {
+            let (intro, outro) = refine_cue_secs(&curve, 219.0, Some(4.5), Some(210.0));
+            assert_eq!(intro, Some(4.5));
+            assert_eq!(outro, Some(210.0));
+        }
+    }
+
+    #[test]
+    fn curve_refinement_is_safe_for_short_and_invalid_inputs() {
+        for (curve, duration) in [
+            (vec![0.8_f32], 0.5_f64),
+            (vec![0.8_f32; 3], 1.5),
+            (vec![0.0_f32; 4], 2.0),
+            (vec![0.1_f32; 8], 4.0),
+        ] {
+            let (intro, outro) = refine_cue_secs(&curve, duration, None, None);
+            for cue in [intro, outro].into_iter().flatten() {
+                assert!(cue.is_finite());
+                assert!((0.0..=duration).contains(&cue));
+            }
+        }
+        assert_eq!(refine_cue_secs(&[], 219.0, None, None), (None, None));
+        assert_eq!(
+            refine_cue_secs(&[], 219.0, Some(f64::NAN), Some(f64::INFINITY)),
+            (None, None)
+        );
+        assert_eq!(
+            refine_cue_secs(&[0.5; 8], f64::NAN, Some(2.0), Some(3.0)),
+            (Some(2.0), Some(3.0))
+        );
+    }
+
+    #[test]
+    fn curve_refinement_handles_non_finite_samples_and_caps_cut_lengths() {
+        let mut curve = curve_with_edges(219.0, 20.0, 70.0, 0.04, 0.82);
+        curve[5] = f32::NAN;
+        curve[12] = f32::INFINITY;
+        curve[20] = f32::NEG_INFINITY;
+        let (intro, outro) = refine_cue_secs(&curve, 219.0, None, None);
+        assert!(intro.is_some_and(|value| (value - 20.0).abs() <= 1.5));
+        assert!(outro.is_some_and(|value| (value - 149.0).abs() <= 1.0));
+
+        let mut all_non_finite = vec![f32::NAN; 438];
+        for (index, value) in all_non_finite.iter_mut().enumerate() {
+            if index % 2 == 0 {
+                *value = f32::INFINITY;
+            }
+        }
+        assert_eq!(
+            refine_cue_secs(&all_non_finite, 219.0, Some(6.0), Some(190.0)),
+            (Some(6.0), Some(190.0))
+        );
+
+        // A body starting after the 60 s intro cap or ending before the 90 s outro limit is
+        // not proposed, because cutting that much would exceed the supported limits.
+        let late_intro = curve_with_edges(219.0, 70.0, 0.0, 0.04, 0.8);
+        assert_eq!(refine_cue_secs(&late_intro, 219.0, None, None).0, None);
+        let long_outro = curve_with_edges(219.0, 0.0, 100.0, 0.04, 0.8);
+        assert_eq!(refine_cue_secs(&long_outro, 219.0, None, None).1, None);
+    }
+
+    #[test]
+    fn window_heuristic_cues_remain_unchanged() {
+        let sample_rate = 8_000_u32;
+        let seconds = 4.0_f64;
+        let len = (seconds * f64::from(sample_rate)) as usize;
+        let mut intro = vec![0.8_f32; len];
+        intro[..sample_rate as usize].fill(0.0);
+        let mut outro = vec![0.8_f32; len];
+        let quiet_start = len - sample_rate as usize;
+        outro[quiet_start..].fill(0.0);
+        let reference = 0.8_f32;
+        let (intro_cue, outro_cue) =
+            heuristic_cues_from_windows(&intro, 0.0, &outro, 0.0, sample_rate, reference, None)
+                .expect("heuristics");
+        assert!(
+            intro_cue.is_some_and(|value| (value - 1.0).abs() <= 0.1),
+            "intro cue was {intro_cue:?}"
+        );
+        assert!(
+            outro_cue.is_some_and(|value| (value - 3.0).abs() <= 0.1),
+            "outro cue was {outro_cue:?}"
+        );
     }
 }

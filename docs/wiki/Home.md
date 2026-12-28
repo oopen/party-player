@@ -1,6 +1,6 @@
 # Party Player Wiki
 
-**Good music, fair turns.**
+**Fair play. Loud.**
 
 Party Player turns a computer into the heart of a collaborative party playlist. The
 Master app plays music through the speakers while friends join from their phones with a

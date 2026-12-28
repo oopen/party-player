@@ -230,8 +230,7 @@
     display: grid;
     place-items: center;
     background: linear-gradient(135deg, #7c3aed, #db2777 55%, #f97316);
-    box-shadow: 0 24px 52px -26px rgba(0, 0, 0, 0.92), inset 0 1px 0 rgba(255, 255, 255, 0.26);
-    ring: 1px solid rgba(255, 255, 255, 0.15);
+    box-shadow: 0 24px 52px -26px rgba(0, 0, 0, 0.92), inset 0 1px 0 rgba(255, 255, 255, 0.26), 0 0 0 1px rgba(255, 255, 255, 0.15);
   }
   .art img, .qthumb img {
     position: absolute;
@@ -925,7 +924,7 @@
   </main>
 
   <footer>
-    <span>Party Player · Good music, fair turns</span>
+    <span>Party Player · Fair play. Loud.</span>
     <span id="footer-status">Read-only party screen</span>
   </footer>
 </div>
@@ -1007,17 +1006,24 @@
     'linear-gradient(135deg, #a21caf, #fb7185)'
   ];
 
+  var RECONNECT_BASE_MS = 1000;
+  var RECONNECT_MAX_MS = 20000;
+  var WS_CLOSE_PARTY_STOPPED = 4001;
+  var WS_CLOSE_SESSION_ENDED = 4003;
+
   var state = {
     snapshot: null,
     playback: null,
+    waveform: null,
     presence: [],
     invite: null,
     connected: false,
     ws: null,
-    wsRetryMs: 1000,
+    wsRetryMs: RECONNECT_BASE_MS,
     reconnectTimer: null,
     fallbackTimer: null,
     fallbackBusy: false,
+    retryAfterMs: 0,
     tickTimer: null,
     clockTimer: null,
     anchorPos: null,
@@ -1054,6 +1060,7 @@
 
   function showError(message) {
     state.disposed = true;
+    state.connected = false;
     stopTimers();
     if (state.ws) {
       try { state.ws.close(); } catch (e) {}
@@ -1062,6 +1069,22 @@
     text(el.errorMessage, message);
     el.errorView.hidden = false;
     el.app.hidden = true;
+  }
+
+  function handleTerminalClose(code, reason) {
+    if (code === WS_CLOSE_PARTY_STOPPED) {
+      state.token = null;
+      showError('The host stopped the party.');
+      return;
+    }
+    state.token = null;
+    if (reason === 'removed') {
+      showError('This party screen was removed by the host. Reopen a fresh link from the Master.');
+    } else if (reason === 'left') {
+      showError('This party screen session ended. Reopen the link from the Master.');
+    } else {
+      showError('This party screen session was revoked. Reopen a fresh link from the Master.');
+    }
   }
 
   function formatDuration(value) {
@@ -1118,7 +1141,8 @@
 
   function thumbUrlFor(provider, sourceId) {
     if (!sourceId) return '';
-    var safeProvider = provider || (/^\d+$/.test(sourceId) ? 'soundcloud' : 'youtube');
+    var safeProvider = String(provider || (/^\d+$/.test(sourceId) ? 'soundcloud' : 'youtube')).toLowerCase();
+    if (safeProvider !== 'youtube' && safeProvider !== 'soundcloud') return '';
     return '/api/thumbnail/' + encodeURIComponent(safeProvider) + '/' + encodeURIComponent(sourceId);
   }
 
@@ -1355,7 +1379,7 @@
       renderMeta(current);
       var provider = providerFor(current);
       el.providerBadge.hidden = false;
-      text(el.providerBadge, provider === 'soundcloud' ? 'SoundCloud' : provider === 'youtube' ? 'YouTube' : provider);
+      text(el.providerBadge, provider === 'soundcloud' ? 'SoundCloud' : provider === 'youtube' ? 'YouTube' : provider === 'local' ? 'Local' : provider);
       var roundNumber = typeof current.round === 'number' ? current.round : round;
       if (roundNumber != null) {
         text(el.roundBadge, 'Round ' + roundNumber);
@@ -2024,6 +2048,26 @@
     updatePlayback();
   }
 
+  function applyWaveform(w) {
+    var id = w && typeof w.playback_id === 'string' && w.playback_id ? w.playback_id : null;
+    var peaks = w && Array.isArray(w.peaks) ? w.peaks : [];
+    var hasPeaks = Boolean(id) && peaks.some(function (value) {
+      return typeof value === 'number' && isFinite(value) && value > 0;
+    });
+    state.waveform = hasPeaks ? { playback_id: id, peaks: peaks } : null;
+    updatePlayback();
+  }
+
+  function currentWaveform() {
+    var current = state.snapshot && state.snapshot.current_playback;
+    var waveform = state.waveform;
+    if (!current || !waveform || !Array.isArray(waveform.peaks)) return null;
+    if (typeof current.playback_id === 'string' && current.playback_id && waveform.playback_id !== current.playback_id) {
+      return null;
+    }
+    return waveform;
+  }
+
   function updatePlayback() {
     var snapshot = state.snapshot;
     var current = snapshot && snapshot.current_playback;
@@ -2073,14 +2117,11 @@
     if (mode === 'loading' && p.prepare_progress != null) {
       pct = Math.max(0, Math.min(100, p.prepare_progress * 100));
     }
-    var peaks = Array.isArray(p.peaks) ? p.peaks : [];
-    var hasPeaks = peaks.some(function (value) {
-      return typeof value === 'number' && isFinite(value) && value > 0;
-    });
-    if (hasPeaks) {
+    var waveform = currentWaveform();
+    if (waveform) {
       el.waveform.hidden = false;
       el.progressBar.hidden = true;
-      drawWaveform(el.waveform, peaks, pct / 100);
+      drawWaveform(el.waveform, waveform.peaks, pct / 100);
     } else {
       el.waveform.hidden = true;
       el.progressBar.hidden = false;
@@ -2123,12 +2164,26 @@
     renderInvite();
   }
 
+  function applySync(data) {
+    if (!data || typeof data !== 'object') return;
+    if (data.snapshot) render(data.snapshot);
+    if (data.playback) applyPlayback(data.playback);
+    if ('waveform' in data) applyWaveform(data.waveform);
+    if (data.presence) applyPresence(data.presence);
+    if ('invite' in data) applyInvite(data.invite);
+    syncLyrics(true);
+  }
+
   function handleMessage(message) {
     if (!message || typeof message !== 'object') return;
-    if (message.type === 'snapshot' && message.data) {
+    if (message.type === 'sync' && message.data) {
+      applySync(message.data);
+    } else if (message.type === 'snapshot' && message.data) {
       render(message.data);
     } else if (message.type === 'playback') {
       applyPlayback(message.data);
+    } else if (message.type === 'waveform') {
+      applyWaveform(message.data);
     } else if (message.type === 'presence') {
       applyPresence(message.data);
     } else if (message.type === 'invite') {
@@ -2152,26 +2207,36 @@
     }
   }
 
+  function retryAfterMs(response) {
+    if (!response || response.status !== 429) return 0;
+    var header = response.headers && typeof response.headers.get === 'function'
+      ? response.headers.get('Retry-After')
+      : null;
+    if (!header) return 0;
+    var trimmed = String(header).trim();
+    var seconds = Number(trimmed);
+    if (isFinite(seconds) && seconds >= 0) return Math.round(seconds * 1000);
+    var date = Date.parse(trimmed);
+    if (!isNaN(date)) return Math.max(0, date - Date.now());
+    return 0;
+  }
+
   async function refreshFallback() {
     if (state.disposed || state.fallbackBusy || state.connected) return;
     state.fallbackBusy = true;
     try {
-      var results = await Promise.all([
-        fetchJson('/api/state'),
-        fetchJson('/api/playback'),
-        fetchJson('/api/presence'),
-        fetchJson('/api/invite')
-      ]);
+      var result = await fetchJson('/api/sync');
       if (state.disposed || state.connected) return;
-      if (results[0].unauthorized) {
+      if (result.unauthorized) {
         showError('This party screen session has expired. Reopen the link from the Master.');
         return;
       }
-      if (results[0].data) render(results[0].data);
-      if (results[1].data) applyPlayback(results[1].data);
-      if (results[2].data) applyPresence(results[2].data);
-      if (results[3].data) applyInvite(results[3].data);
-      syncLyrics(true);
+      if (result.response && result.response.status === 429) {
+        var retryAfter = retryAfterMs(result.response);
+        if (retryAfter > 0) scheduleReconnect(retryAfter);
+        return;
+      }
+      if (result.data) applySync(result.data);
     } finally {
       state.fallbackBusy = false;
     }
@@ -2189,14 +2254,56 @@
     }
   }
 
-  function scheduleReconnect() {
-    if (state.disposed || state.reconnectTimer) return;
-    var delay = state.wsRetryMs;
-    state.wsRetryMs = Math.min(state.wsRetryMs * 2, 5000);
+  function nextReconnectDelay() {
+    var base = Math.min(state.wsRetryMs, RECONNECT_MAX_MS);
+    var jittered = Math.round(base * (0.5 + Math.random() * 0.5));
+    state.wsRetryMs = Math.min(state.wsRetryMs * 2, RECONNECT_MAX_MS);
+    return Math.max(250, jittered);
+  }
+
+  function scheduleReconnect(overrideDelayMs) {
+    if (state.disposed) return;
+    var hasOverride = typeof overrideDelayMs === 'number' && overrideDelayMs > 0;
+    if (state.reconnectTimer) {
+      if (!hasOverride) return;
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = null;
+    }
+    if (hasOverride) state.retryAfterMs = overrideDelayMs;
+    var delay = state.retryAfterMs > 0 ? state.retryAfterMs : nextReconnectDelay();
+    state.retryAfterMs = 0;
     state.reconnectTimer = setTimeout(function () {
       state.reconnectTimer = null;
       connectWebSocket();
-    }, delay);
+    }, Math.max(0, delay));
+  }
+
+  function retryNow() {
+    if (state.disposed) return;
+    if (state.reconnectTimer) {
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = null;
+    }
+    state.wsRetryMs = RECONNECT_BASE_MS;
+    state.retryAfterMs = 0;
+    if (!state.ws || state.ws.readyState === WebSocket.CLOSED || state.ws.readyState === WebSocket.CLOSING) {
+      connectWebSocket();
+    }
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      void refreshFallback();
+    }
+  }
+
+  function markConnectionLive() {
+    state.connected = true;
+    state.wsRetryMs = RECONNECT_BASE_MS;
+    state.retryAfterMs = 0;
+    if (state.reconnectTimer) {
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = null;
+    }
+    stopFallbackPolling();
+    renderConnection();
   }
 
   function connectWebSocket() {
@@ -2205,7 +2312,7 @@
     var scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
     var socket;
     try {
-      socket = new WebSocket(scheme + '//' + location.host + '/ws');
+      socket = new WebSocket(scheme + '//' + location.host + '/ws?screen=1');
     } catch (err) {
       state.connected = false;
       renderConnection();
@@ -2216,23 +2323,10 @@
     state.ws = socket;
     socket.onopen = function () {
       if (state.ws !== socket) return;
-      state.connected = true;
-      state.wsRetryMs = 1000;
-      if (state.reconnectTimer) {
-        clearTimeout(state.reconnectTimer);
-        state.reconnectTimer = null;
-      }
       stopFallbackPolling();
-      el.connectionPill.className = 'pill pill-live';
-      clearChildren(el.connectionPill);
-      var dot = document.createElement('span');
-      dot.className = 'dot dot-live';
-      dot.setAttribute('aria-hidden', 'true');
-      var label = document.createElement('span');
-      label.textContent = 'Live';
-      el.connectionPill.appendChild(dot);
-      el.connectionPill.appendChild(label);
-      el.footerStatus.textContent = 'Read-only party screen';
+      // Resume through /api/sync as well as the WebSocket sync bootstrap; the Live state is
+      // only shown after the sync message arrives.
+      void refreshFallback();
       syncLyrics(true);
     };
     socket.onmessage = function (event) {
@@ -2243,23 +2337,23 @@
         return;
       }
       handleMessage(message);
+      if (message && message.type === 'sync' && message.data && state.ws === socket) {
+        markConnectionLive();
+      }
     };
-    socket.onclose = function () {
+    socket.onclose = function (event) {
+      var code = event && typeof event.code === 'number' ? event.code : 0;
+      var reason = event && event.reason ? String(event.reason) : '';
       if (state.ws === socket) state.ws = null;
       if (state.disposed) return;
       state.connected = false;
-      el.connectionPill.className = 'pill pill-warn';
-      clearChildren(el.connectionPill);
-      var spinner = document.createElement('span');
-      spinner.className = 'spinner';
-      spinner.setAttribute('aria-hidden', 'true');
-      var label = document.createElement('span');
-      label.textContent = 'Reconnecting…';
-      el.connectionPill.appendChild(spinner);
-      el.connectionPill.appendChild(label);
-      el.footerStatus.textContent = 'Reconnecting to the party host…';
+      if (code === WS_CLOSE_PARTY_STOPPED || code === WS_CLOSE_SESSION_ENDED) {
+        handleTerminalClose(code, reason);
+        return;
+      }
+      renderConnection();
       startFallbackPolling();
-      scheduleReconnect();
+      if (!state.ws) scheduleReconnect();
     };
     socket.onerror = function () {
       try { socket.close(); } catch (err) {}
@@ -2344,7 +2438,9 @@
       setArtSubscription();
       startClock();
       updateQueueLimit();
-      state.tickTimer = setInterval(updatePlayback, 250);
+      state.tickTimer = setInterval(function () {
+        if (!document.hidden) updatePlayback();
+      }, 250);
       state.clockTimer = state.clockTimer || setInterval(function () {
         text(el.clock, new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
       }, 15000);
@@ -2431,10 +2527,13 @@
   document.addEventListener('visibilitychange', function () {
     if (!document.hidden && !state.disposed) {
       if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
-        void refreshFallback();
+        retryNow();
       }
       updatePlayback();
     }
+  });
+  window.addEventListener('online', function () {
+    if (!state.disposed) retryNow();
   });
 
   connect();

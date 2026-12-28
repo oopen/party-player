@@ -18,6 +18,7 @@ web app served by the Master. See `docs/developer/architecture.md`.
 - The guest listener must never expose host/admin operations or trust loopback,
   `Host` or forwarding headers.
 - Code, comments, commits, documentation, specs and issues are in English.
+- Prefer stable releases for tools and dependencies; do not adopt alpha/beta/RC/nightly versions unless explicitly approved and documented in `docs/developer/versions.md`.
 - User-facing strings stay externalized and i18n-ready with English as source locale.
 - Never commit secrets, passwords, private keys, keystores or local filesystem paths.
 - Never write a local path to a private signing-key directory in any tracked file.

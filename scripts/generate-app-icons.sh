@@ -20,6 +20,10 @@ fi
 rm -rf "$ANDROID_SRC"
 pnpm --dir "$APP" tauri icon "$TAURI_DIR/app-icon.json" -o "$ICONS_DIR"
 
+# Provide standard non-retina and large hicolor sizes for desktop bundles/AppImage.
+cp "$ICONS_DIR/128x128@2x.png" "$ICONS_DIR/256x256.png"
+cp "$ICONS_DIR/icon.png" "$ICONS_DIR/512x512.png"
+
 # Tauri 2.13 writes Android resources directly into the generated project when it exists;
 # older/sandboxed layouts may emit them under icons/android instead. Support both.
 if [[ -d "$ANDROID_DEST" ]]; then

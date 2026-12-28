@@ -213,6 +213,23 @@
 		--fill: 50%;
 	}
 
+	@media (pointer: coarse) {
+		.range {
+			height: 36px;
+		}
+
+		.range::-webkit-slider-thumb {
+			width: 22px;
+			height: 22px;
+			margin-top: -8px;
+		}
+
+		.range::-moz-range-thumb {
+			width: 22px;
+			height: 22px;
+		}
+	}
+
 	.range::-webkit-slider-runnable-track {
 		height: 6px;
 		border-radius: 999px;

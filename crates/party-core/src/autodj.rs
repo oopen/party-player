@@ -30,7 +30,8 @@ pub const DEFAULT_BPM_TOLERANCE_PCT: f64 = 4.0;
 pub const DEFAULT_MIN_GRID_CONFIDENCE: f64 = 0.70;
 /// Default minimum confidence for an intro cut cue.
 pub const DEFAULT_MIN_INTRO_CUE_CONFIDENCE: f64 = 0.80;
-/// Default maximum amount of outgoing tail that Auto-DJ may cut early (seconds).
+/// Default maximum amount of outgoing tail that Auto-DJ may cut early in fallback paths
+/// (seconds). Smart cue-driven cuts use [`SMART_MAX_OUTRO_CUT_SECS`] instead.
 pub const DEFAULT_MAX_EARLY_CUT_SECS: f64 = 60.0;
 /// Default maximum tolerated BPM drift over an overlapping transition (seconds).
 pub const DEFAULT_MAX_BPM_DRIFT_SECS: f64 = 0.12;
@@ -47,8 +48,35 @@ pub const MAX_CROSSFADE_SECS: f64 = 6.0;
 pub const MAX_INTRO_CUT_SECS: f64 = 60.0;
 /// Maximum intro cut as a fraction of the incoming track duration.
 pub const MAX_INTRO_CUT_FRACTION: f64 = 0.40;
-/// Maximum outro cut as a fraction of the outgoing track duration.
+/// Maximum outro cut as a fraction of the outgoing track duration in fallback paths.
 pub const MAX_OUTRO_CUT_FRACTION: f64 = 0.40;
+/// Maximum Smart cue-driven early outro cut in seconds.
+pub const SMART_MAX_OUTRO_CUT_SECS: f64 = 90.0;
+/// Maximum Smart cue-driven early outro cut as a fraction of the outgoing duration.
+pub const SMART_MAX_OUTRO_CUT_FRACTION: f64 = 0.50;
+/// Maximum Smart intro cut in seconds.
+pub const SMART_MAX_INTRO_CUT_SECS: f64 = MAX_INTRO_CUT_SECS;
+/// Maximum Smart intro cut as a fraction of the incoming duration.
+pub const SMART_MAX_INTRO_CUT_FRACTION: f64 = MAX_INTRO_CUT_FRACTION;
+/// Smart minimum-played floor in seconds: outgoing handoffs never cut the main body earlier
+/// than `max(90 s, 55% of duration)` (clamped to the track duration).
+pub const SMART_MIN_PLAYED_FLOOR_SECS: f64 = 90.0;
+/// Smart minimum-played fraction of the outgoing duration.
+pub const SMART_MIN_PLAYED_FRACTION: f64 = 0.55;
+/// Default minimum confidence for an outro cut cue (reuses the intro cue threshold).
+pub const DEFAULT_MIN_OUTRO_CUE_CONFIDENCE: f64 = DEFAULT_MIN_INTRO_CUE_CONFIDENCE;
+/// Maximum distance between a cue timestamp and an outgoing downbeat for quantization (seconds).
+pub const CUE_QUANTIZATION_TOLERANCE_SECS: f64 = 0.05;
+/// Bounded search window around a trusted outro cue, expressed in outgoing bars.
+pub const OUTRO_CUE_TOLERANCE_BARS: f64 = 1.0;
+/// Small lead margin used to keep planned handoffs strictly in the future of the current
+/// playback position when planning from a live position.
+pub const FUTURE_HANDOFF_MARGIN_SECS: f64 = 0.5;
+/// Tie-break score bonus for a phrase-boundary downbeat within the outro cue tolerance window.
+const OUTRO_CUE_PHRASE_BONUS: i32 = 2;
+/// Base score bonus for a downbeat selected by cue-aware Smart selection. Large enough that a
+/// cue-aligned candidate cannot lose to a late phrase-boundary fallback from another style.
+const OUTRO_CUE_ALIGNED_BONUS: i32 = 40;
 /// Minimum low-band energy (0..=1) on both tracks for a bass swap.
 pub const LOW_BAND_THRESHOLD: f64 = 0.35;
 /// Minimum outgoing outro energy (0..=1) for filter sweep and downbeat cut.
@@ -200,6 +228,10 @@ pub struct TrackAnalysis {
     pub grid: Option<BeatGrid>,
     /// Optional estimated end of the intro (must be downbeat-quantized when used).
     pub intro_cue: Option<CuePoint>,
+    /// Optional estimated start of the outro tail / end of the main body (must be
+    /// downbeat-quantized and trusted before Smart uses it for an early handoff).
+    #[serde(default)]
+    pub outro_cue: Option<CuePoint>,
     /// Energy of the beginning of the track (0..=1).
     pub intro_energy: f32,
     /// Energy of the end of the track (0..=1).
@@ -518,6 +550,15 @@ struct DownbeatPick {
 }
 
 impl AutoDjDirector {
+    /// Returns the trusted incoming intro cut for single-track playback, matching the
+    /// Director's own incoming-start rule (Smart limits `min(60 s, 40%)`, quantized cue and
+    /// confidence gate).
+    #[must_use]
+    pub fn intro_cut_secs(incoming: &TrackAnalysis, settings: &AutoDjSettings) -> f64 {
+        let resolved = Resolved::from_settings(settings);
+        effective_incoming_start(incoming, &resolved).0
+    }
+
     /// Plans the transition between `outgoing` and `incoming`.
     ///
     /// This function is deterministic, never fails and always returns a valid decision. When no
@@ -543,11 +584,37 @@ impl AutoDjDirector {
         settings: &AutoDjSettings,
         forced_style: Option<TransitionStyle>,
     ) -> TransitionPlan {
+        Self::plan_with_options_at_position(outgoing, incoming, settings, forced_style, None)
+    }
+
+    /// Like [`Self::plan_with_options`], with the current outgoing playback position.
+    ///
+    /// The planner stays pure: `position_secs` is supplied by the caller (for example the
+    /// Master controller) and is only used to keep the planned mix start strictly in the
+    /// future. When a cue target or mix window has already started, the planner selects a later
+    /// valid downbeat or falls back to a future-safe timed fade.
+    #[must_use]
+    pub fn plan_with_options_at_position(
+        outgoing: &TrackAnalysis,
+        incoming: &TrackAnalysis,
+        settings: &AutoDjSettings,
+        forced_style: Option<TransitionStyle>,
+        position_secs: Option<f64>,
+    ) -> TransitionPlan {
         let resolved = Resolved::from_settings(settings);
         let duration_out = valid_duration(outgoing.duration_secs);
         let (incoming_start, cue_reason) = effective_incoming_start(incoming, &resolved);
+        let future_floor = position_secs
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .map(|value| value + FUTURE_HANDOFF_MARGIN_SECS);
 
-        let fallback = fade_out_in(&resolved, duration_out, incoming_start, &cue_reason);
+        let fallback = fade_out_in(
+            &resolved,
+            duration_out,
+            incoming_start,
+            &cue_reason,
+            future_floor,
+        );
         let crossfade_context = CrossfadeContext::evaluate(
             outgoing,
             incoming,
@@ -555,6 +622,7 @@ impl AutoDjDirector {
             duration_out,
             incoming_start,
             &cue_reason,
+            future_floor,
         );
 
         let mut outcomes: Vec<(TransitionStyle, Result<Candidate, String>)> =
@@ -574,6 +642,7 @@ impl AutoDjDirector {
                         duration_out,
                         incoming_start,
                         &cue_reason,
+                        future_floor,
                     ),
                     TransitionStyle::CrossfadeBarAligned => match &crossfade_context {
                         Ok(context) => context.plain(),
@@ -594,6 +663,7 @@ impl AutoDjDirector {
                         duration_out,
                         incoming_start,
                         &cue_reason,
+                        future_floor,
                     ),
                     TransitionStyle::LongBlend => long_blend(
                         outgoing,
@@ -602,6 +672,7 @@ impl AutoDjDirector {
                         duration_out,
                         incoming_start,
                         &cue_reason,
+                        future_floor,
                     ),
                     TransitionStyle::EchoOut => echo_out(
                         outgoing,
@@ -609,6 +680,7 @@ impl AutoDjDirector {
                         duration_out,
                         incoming_start,
                         &cue_reason,
+                        future_floor,
                     ),
                 }
             };
@@ -773,6 +845,32 @@ fn allowed_outro_cut(resolved: &Resolved, duration_out: f64) -> f64 {
         .min(valid_duration(duration_out) * MAX_OUTRO_CUT_FRACTION)
 }
 
+/// Smart cue-driven early outro cut limit: `min(90 s, 50% of outgoing duration)`.
+#[must_use]
+pub fn smart_outro_cut_limit(duration_secs: f64) -> f64 {
+    SMART_MAX_OUTRO_CUT_SECS.min(valid_duration(duration_secs) * SMART_MAX_OUTRO_CUT_FRACTION)
+}
+
+/// Smart minimum played duration before an outgoing handoff:
+/// `min(duration, max(90 s, 55% of duration))`.
+#[must_use]
+pub fn smart_min_played_duration(duration_secs: f64) -> f64 {
+    let duration = valid_duration(duration_secs);
+    if duration <= 0.0 {
+        return 0.0;
+    }
+    SMART_MIN_PLAYED_FLOOR_SECS
+        .max(duration * SMART_MIN_PLAYED_FRACTION)
+        .min(duration)
+}
+
+fn future_min_handoff(base_min: f64, future_floor: Option<f64>, pre_handoff_lead: f64) -> f64 {
+    match future_floor {
+        Some(floor) => base_min.max(floor + pre_handoff_lead.max(0.0)),
+        None => base_min,
+    }
+}
+
 fn effective_incoming_start(incoming: &TrackAnalysis, resolved: &Resolved) -> (f64, String) {
     if !resolved.intro_cut_enabled {
         return (
@@ -781,18 +879,18 @@ fn effective_incoming_start(incoming: &TrackAnalysis, resolved: &Resolved) -> (f
         );
     }
     let duration = valid_duration(incoming.duration_secs);
-    let max_cut = MAX_INTRO_CUT_SECS.min(duration * MAX_INTRO_CUT_FRACTION);
+    let max_cut = SMART_MAX_INTRO_CUT_SECS.min(duration * SMART_MAX_INTRO_CUT_FRACTION);
     if let Some(cue) = incoming.intro_cue
         && cue.time_secs.is_finite()
         && cue.time_secs > 0.0
         && cue.time_secs <= max_cut + EPSILON
         && cue.confidence.is_finite()
-        && cue.confidence >= resolved.min_intro_confidence
+        && cue.confidence >= resolved.min_intro_confidence - EPSILON
     {
         let quantized = usable_grid(incoming, 0.0).is_some_and(|grid| {
-            valid_downbeats(grid, duration)
-                .iter()
-                .any(|(_, downbeat)| (downbeat - cue.time_secs).abs() <= 0.05)
+            valid_downbeats(grid, duration).iter().any(|(_, downbeat)| {
+                (downbeat - cue.time_secs).abs() <= CUE_QUANTIZATION_TOLERANCE_SECS + EPSILON
+            })
         });
         if quantized {
             return (
@@ -819,9 +917,16 @@ fn fade_out_in(
     duration_out: f64,
     incoming_start: f64,
     cue_reason: &str,
+    future_floor: Option<f64>,
 ) -> TransitionDecision {
     let fade_out = resolved.fade_out.min(duration_out);
-    let outgoing_start = (duration_out - fade_out).max(0.0);
+    let normal_start = (duration_out - fade_out).max(0.0);
+    // When planning from a live position after the normal fade start, fade from the future
+    // floor to the track end instead of scheduling a past/mid-fade window.
+    let outgoing_start = match future_floor {
+        Some(floor) if floor > normal_start => floor.min(duration_out),
+        _ => normal_start,
+    };
     let actual_fade_out = duration_out - outgoing_start;
     let intro_note = if resolved.intro_cut_enabled {
         format!("; {cue_reason}")
@@ -1092,12 +1197,276 @@ fn select_best_downbeat(
     best
 }
 
+#[derive(Clone, Copy, Debug)]
+struct OutroCueWindow {
+    time_secs: f64,
+    tolerance_secs: f64,
+}
+
+fn select_cue_aligned_downbeat(
+    grid: &BeatGrid,
+    duration_out: f64,
+    allowed_cut: f64,
+    overlap_secs: f64,
+    energy_bonus: i32,
+    min_time: f64,
+    cue_window: OutroCueWindow,
+) -> Option<DownbeatPick> {
+    let cue_time = cue_window.time_secs;
+    let tolerance_secs = cue_window.tolerance_secs;
+    let max_handoff = duration_out - overlap_secs;
+    if max_handoff < -EPSILON {
+        return None;
+    }
+    let max_handoff = max_handoff.max(0.0);
+    let downbeats = valid_downbeats(grid, max_handoff);
+    let confidence_bonus = (grid.confidence.clamp(0.0, 1.0) * 10.0).round() as i32;
+    let mut best: Option<(f64, bool, DownbeatPick)> = None;
+    for (index, time) in downbeats {
+        if time < min_time - EPSILON {
+            continue;
+        }
+        let end = time + overlap_secs;
+        let early_cut = duration_out - end;
+        if early_cut < -EPSILON {
+            continue;
+        }
+        let early_cut = early_cut.max(0.0);
+        if early_cut > allowed_cut + EPSILON {
+            continue;
+        }
+        let distance = (time - cue_time).abs();
+        if distance > tolerance_secs + EPSILON {
+            continue;
+        }
+        let before_or_at = time <= cue_time + EPSILON;
+        let phrase_boundary = is_phrase_boundary(index);
+        let proximity_penalty = ((distance / tolerance_secs).clamp(0.0, 1.0) * 10.0).round() as i32;
+        let after_penalty = i32::from(!before_or_at);
+        let score = confidence_bonus
+            + energy_bonus
+            + OUTRO_CUE_ALIGNED_BONUS
+            + if phrase_boundary {
+                OUTRO_CUE_PHRASE_BONUS
+            } else {
+                0
+            }
+            - proximity_penalty
+            - after_penalty;
+        let candidate = DownbeatPick {
+            time,
+            early_cut,
+            phrase_boundary,
+            score,
+        };
+        let replace = match &best {
+            None => true,
+            Some((best_distance, best_before_or_at, current)) => {
+                let closer = distance < *best_distance - EPSILON;
+                let same_distance = (distance - *best_distance).abs() <= EPSILON;
+                if closer {
+                    true
+                } else if same_distance {
+                    if before_or_at != *best_before_or_at {
+                        before_or_at
+                    } else if phrase_boundary != current.phrase_boundary {
+                        // Phrase boundaries only break distance ties inside the cue tolerance.
+                        phrase_boundary
+                    } else {
+                        candidate.early_cut < current.early_cut - EPSILON
+                    }
+                } else {
+                    false
+                }
+            }
+        };
+        if replace {
+            best = Some((distance, before_or_at, candidate));
+        }
+    }
+    best.map(|(_, _, pick)| pick)
+}
+
+enum SmartOutroCue {
+    Trusted { cue: CuePoint, tolerance_secs: f64 },
+    Ignored(String),
+}
+
+fn smart_outro_cue(
+    outgoing: &TrackAnalysis,
+    resolved: &Resolved,
+    grid: &BeatGrid,
+    duration_out: f64,
+) -> SmartOutroCue {
+    let Some(cue) = outgoing.outro_cue else {
+        return SmartOutroCue::Ignored("missing".to_owned());
+    };
+    if !cue.time_secs.is_finite() || cue.time_secs <= 0.0 || cue.time_secs > duration_out + EPSILON
+    {
+        return SmartOutroCue::Ignored(format!("invalid time {:.2}s", cue.time_secs));
+    }
+    if !cue.confidence.is_finite() || cue.confidence < resolved.min_intro_confidence - EPSILON {
+        return SmartOutroCue::Ignored(format!(
+            "low confidence {:.2} < {:.2}",
+            cue.confidence, resolved.min_intro_confidence
+        ));
+    }
+    let quantized = valid_downbeats(grid, duration_out)
+        .iter()
+        .any(|(_, downbeat)| {
+            (downbeat - cue.time_secs).abs() <= CUE_QUANTIZATION_TOLERANCE_SECS + EPSILON
+        });
+    if !quantized {
+        return SmartOutroCue::Ignored(format!(
+            "not quantized to an outgoing downbeat (tolerance {:.2}s)",
+            CUE_QUANTIZATION_TOLERANCE_SECS
+        ));
+    }
+    let bar_secs = 4.0 * 60.0 / grid.bpm;
+    let tolerance_secs = bar_secs * OUTRO_CUE_TOLERANCE_BARS;
+    if !tolerance_secs.is_finite() || tolerance_secs <= 0.0 {
+        return SmartOutroCue::Ignored("invalid outgoing grid tempo".to_owned());
+    }
+    SmartOutroCue::Trusted {
+        cue,
+        tolerance_secs,
+    }
+}
+
+struct SelectedOutroDownbeat {
+    pick: DownbeatPick,
+    cue_note: Option<String>,
+}
+
+fn select_outro_downbeat(
+    outgoing: &TrackAnalysis,
+    resolved: &Resolved,
+    grid: &BeatGrid,
+    duration_out: f64,
+    overlap_secs: f64,
+    energy_bonus: i32,
+    min_handoff: f64,
+) -> Option<SelectedOutroDownbeat> {
+    let legacy_allowed_cut = allowed_outro_cut(resolved, duration_out);
+    if resolved.profile != AutoDjProfile::Smart {
+        return select_best_downbeat(
+            grid,
+            duration_out,
+            legacy_allowed_cut,
+            overlap_secs,
+            energy_bonus,
+            min_handoff,
+        )
+        .map(|pick| SelectedOutroDownbeat {
+            pick,
+            cue_note: None,
+        });
+    }
+    match smart_outro_cue(outgoing, resolved, grid, duration_out) {
+        SmartOutroCue::Trusted {
+            cue,
+            tolerance_secs,
+        } => {
+            let allowed_cut = smart_outro_cut_limit(duration_out);
+            let min_play = smart_min_played_duration(duration_out);
+            let cue_min_handoff = min_handoff.max(min_play);
+            if let Some(pick) = select_cue_aligned_downbeat(
+                grid,
+                duration_out,
+                allowed_cut,
+                overlap_secs,
+                energy_bonus,
+                cue_min_handoff,
+                OutroCueWindow {
+                    time_secs: cue.time_secs,
+                    tolerance_secs,
+                },
+            ) {
+                let cue_note = format!(
+                    "outro cue target {:.2}s (confidence {:.2}, downbeat-quantized; tolerance +/-{:.2}s) -> handoff downbeat {:.2}s (early cut {:.2}s <= {:.2}s, min-play guard {:.2}s)",
+                    cue.time_secs,
+                    cue.confidence,
+                    tolerance_secs,
+                    pick.time,
+                    pick.early_cut,
+                    allowed_cut,
+                    min_play
+                );
+                return Some(SelectedOutroDownbeat {
+                    pick,
+                    cue_note: Some(cue_note),
+                });
+            }
+            // No downbeat satisfies the cue window + Smart limits/guard/future floor: fall back
+            // to the legacy 60 s / 40% limits, still respecting the minimum-play guard.
+            select_best_downbeat(
+                grid,
+                duration_out,
+                legacy_allowed_cut,
+                overlap_secs,
+                energy_bonus,
+                cue_min_handoff,
+            )
+            .map(|pick| {
+                let cue_note = format!(
+                    "outro cue target {:.2}s (confidence {:.2}) has no valid downbeat within +/-{:.2}s, Smart cut limit {:.2}s and min-play guard {:.2}s; using guarded fallback downbeat at {:.2}s (early cut {:.2}s)",
+                    cue.time_secs,
+                    cue.confidence,
+                    tolerance_secs,
+                    allowed_cut,
+                    min_play,
+                    pick.time,
+                    pick.early_cut
+                );
+                SelectedOutroDownbeat {
+                    pick,
+                    cue_note: Some(cue_note),
+                }
+            })
+        }
+        SmartOutroCue::Ignored(reason) => {
+            // Preserve the legacy fallback behavior, but honor the Smart minimum-play guard
+            // whenever room exists after the guard. Only short tracks whose guard covers the
+            // whole track keep the unguarded legacy selection.
+            let guard = smart_min_played_duration(duration_out);
+            let guarded_min = min_handoff.max(guard);
+            let pick = match select_best_downbeat(
+                grid,
+                duration_out,
+                legacy_allowed_cut,
+                overlap_secs,
+                energy_bonus,
+                guarded_min,
+            ) {
+                Some(pick) => pick,
+                None if guard >= duration_out - EPSILON => select_best_downbeat(
+                    grid,
+                    duration_out,
+                    legacy_allowed_cut,
+                    overlap_secs,
+                    energy_bonus,
+                    min_handoff,
+                )?,
+                None => return None,
+            };
+            Some(SelectedOutroDownbeat {
+                pick,
+                cue_note: Some(format!(
+                    "outro cue ignored ({reason}); using fallback downbeat selection at {:.2}s (early cut {:.2}s)",
+                    pick.time, pick.early_cut
+                )),
+            })
+        }
+    }
+}
+
 fn beat_aligned_fade(
     outgoing: &TrackAnalysis,
     resolved: &Resolved,
     duration_out: f64,
     incoming_start: f64,
     cue_reason: &str,
+    future_floor: Option<f64>,
 ) -> Result<Candidate, String> {
     let grid = usable_grid(outgoing, resolved.min_grid_confidence).ok_or_else(|| {
         format!(
@@ -1108,10 +1477,20 @@ fn beat_aligned_fade(
     let allowed_cut = allowed_outro_cut(resolved, duration_out);
     let outro_energy = clamp01(outgoing.outro_energy);
     let energy_fit = (outro_energy * 5.0).round() as i32;
-    let pick = select_best_downbeat(grid, duration_out, allowed_cut, 0.0, energy_fit, EPSILON)
-        .ok_or_else(|| {
-            format!("no outgoing downbeat within allowed early-cut tail {allowed_cut:.2}s")
-        })?;
+    let min_handoff = future_min_handoff(EPSILON, future_floor, resolved.fade_out);
+    let selected = select_outro_downbeat(
+        outgoing,
+        resolved,
+        grid,
+        duration_out,
+        0.0,
+        energy_fit,
+        min_handoff,
+    )
+    .ok_or_else(|| {
+        format!("no outgoing downbeat within allowed early-cut tail {allowed_cut:.2}s")
+    })?;
+    let pick = selected.pick;
 
     let outgoing_start = (pick.time - resolved.fade_out).max(0.0);
     let fade_out = pick.time - outgoing_start;
@@ -1128,6 +1507,9 @@ fn beat_aligned_fade(
     )];
     if pick.phrase_boundary {
         reasons.push("outgoing downbeat is a phrase boundary".to_owned());
+    }
+    if let Some(note) = selected.cue_note {
+        reasons.push(note);
     }
     reasons.push(format!("outro energy {:.2}", outro_energy));
     reasons.push(cue_reason.to_owned());
@@ -1156,6 +1538,7 @@ struct CrossfadeContext {
     handoff: f64,
     early_cut: f64,
     phrase_boundary: bool,
+    cue_note: Option<String>,
     crossfade_secs: f64,
     bars: u8,
     average_confidence: f64,
@@ -1180,6 +1563,7 @@ impl CrossfadeContext {
         duration_out: f64,
         incoming_start: f64,
         cue_reason: &str,
+        future_floor: Option<f64>,
     ) -> Result<Self, String> {
         let out_grid = usable_grid(outgoing, resolved.min_grid_confidence).ok_or_else(|| {
             format!(
@@ -1231,13 +1615,15 @@ impl CrossfadeContext {
         let outro_energy = clamp01(outgoing.outro_energy);
         let intro_energy = clamp01(incoming.intro_energy);
         let energy_fit = (((outro_energy + intro_energy) / 2.0) * 4.0).round() as i32;
-        let pick = select_best_downbeat(
+        let min_handoff = future_min_handoff(0.0, future_floor, 0.0);
+        let selected = select_outro_downbeat(
+            outgoing,
+            resolved,
             out_grid,
             duration_out,
-            allowed_cut,
             crossfade_secs,
             energy_fit,
-            0.0,
+            min_handoff,
         )
         .ok_or_else(|| {
             format!(
@@ -1245,6 +1631,7 @@ impl CrossfadeContext {
                 crossfade_secs, allowed_cut
             )
         })?;
+        let pick = selected.pick;
 
         let key_relation = key_relation(outgoing, incoming);
         let outgoing_vocal = clamp01(outgoing.vocal_score);
@@ -1290,6 +1677,7 @@ impl CrossfadeContext {
             handoff: pick.time,
             early_cut: pick.early_cut,
             phrase_boundary: pick.phrase_boundary,
+            cue_note: selected.cue_note,
             crossfade_secs,
             bars,
             average_confidence,
@@ -1320,6 +1708,9 @@ impl CrossfadeContext {
         ];
         if self.phrase_boundary {
             reasons.push("outgoing handoff is a phrase boundary".to_owned());
+        }
+        if let Some(note) = &self.cue_note {
+            reasons.push(note.clone());
         }
         if let Some(note) = self.key_relation.reason() {
             reasons.push(note);
@@ -1475,6 +1866,7 @@ fn downbeat_cut(
     duration_out: f64,
     incoming_start: f64,
     cue_reason: &str,
+    future_floor: Option<f64>,
 ) -> Result<Candidate, String> {
     let out_grid = usable_grid(outgoing, resolved.min_grid_confidence).ok_or_else(|| {
         format!(
@@ -1499,17 +1891,20 @@ fn downbeat_cut(
 
     let allowed_cut = allowed_outro_cut(resolved, duration_out);
     let energy_fit = (outro_energy * 5.0).round() as i32 + (intro_energy * 5.0).round() as i32;
-    let pick = select_best_downbeat(
+    let min_handoff = future_min_handoff(EPSILON, future_floor, DOWNBEAT_CUT_FADE_OUT_SECS);
+    let selected = select_outro_downbeat(
+        outgoing,
+        resolved,
         out_grid,
         duration_out,
-        allowed_cut,
         0.0,
         energy_fit,
-        EPSILON,
+        min_handoff,
     )
     .ok_or_else(|| {
         format!("no outgoing downbeat within allowed early-cut tail {allowed_cut:.2}s")
     })?;
+    let pick = selected.pick;
 
     let outgoing_start = (pick.time - DOWNBEAT_CUT_FADE_OUT_SECS).max(0.0);
     let fade_out = pick.time - outgoing_start;
@@ -1526,6 +1921,9 @@ fn downbeat_cut(
     )];
     if pick.phrase_boundary {
         reasons.push("outgoing downbeat is a phrase boundary".to_owned());
+    }
+    if let Some(note) = selected.cue_note {
+        reasons.push(note);
     }
     reasons.push(format!(
         "energetic outro {:.2} and intro {:.2}",
@@ -1559,6 +1957,7 @@ fn echo_out(
     duration_out: f64,
     incoming_start: f64,
     cue_reason: &str,
+    future_floor: Option<f64>,
 ) -> Result<Candidate, String> {
     let grid = usable_grid(outgoing, resolved.min_grid_confidence).ok_or_else(|| {
         format!(
@@ -1578,13 +1977,15 @@ fn echo_out(
     let allowed_cut = allowed_outro_cut(resolved, duration_out);
     let outro_energy = clamp01(outgoing.outro_energy);
     let energy_fit = (outro_energy * 8.0).round() as i32;
-    let pick = select_best_downbeat(
+    let min_handoff = future_min_handoff(EPSILON, future_floor, 0.0);
+    let selected = select_outro_downbeat(
+        outgoing,
+        resolved,
         grid,
         duration_out,
-        allowed_cut,
         overlap_secs,
         energy_fit,
-        EPSILON,
+        min_handoff,
     )
     .ok_or_else(|| {
         format!(
@@ -1592,6 +1993,7 @@ fn echo_out(
             overlap_secs, allowed_cut
         )
     })?;
+    let pick = selected.pick;
 
     let mut reasons = vec![
         format!(
@@ -1605,6 +2007,9 @@ fn echo_out(
     ];
     if pick.phrase_boundary {
         reasons.push("outgoing handoff is a phrase boundary".to_owned());
+    }
+    if let Some(note) = selected.cue_note {
+        reasons.push(note);
     }
     reasons.push(format!(
         "outro energy {:.2}; key/BPM compatibility not required for echo out",
@@ -1643,6 +2048,7 @@ fn long_blend(
     duration_out: f64,
     incoming_start: f64,
     cue_reason: &str,
+    future_floor: Option<f64>,
 ) -> Result<Candidate, String> {
     let out_grid = usable_grid(outgoing, resolved.min_grid_confidence).ok_or_else(|| {
         format!(
@@ -1723,17 +2129,20 @@ fn long_blend(
             continue;
         }
         any_drift_fit = true;
-        let Some(pick) = select_best_downbeat(
+        let min_handoff = future_min_handoff(0.0, future_floor, 0.0);
+        let Some(selected) = select_outro_downbeat(
+            outgoing,
+            resolved,
             out_grid,
             duration_out,
-            allowed_cut,
             overlap_secs,
             energy_fit,
-            0.0,
+            min_handoff,
         ) else {
             continue;
         };
         any_downbeat_fit = true;
+        let pick = selected.pick;
 
         let bars_bonus = if bars >= 16 { 4 } else { 2 };
         let score =
@@ -1775,6 +2184,9 @@ fn long_blend(
         ));
         if pick.phrase_boundary {
             reasons.push("outgoing handoff is a phrase boundary".to_owned());
+        }
+        if let Some(note) = selected.cue_note {
+            reasons.push(note);
         }
         if let Some(note) = key_relation.reason() {
             reasons.push(note);
@@ -1880,6 +2292,7 @@ mod tests {
             duration_secs: duration,
             grid: Some(make_grid(bpm, duration, grid_confidence)),
             intro_cue: None,
+            outro_cue: None,
             intro_energy,
             outro_energy,
             low_band_energy,
@@ -1896,6 +2309,30 @@ mod tests {
 
     fn incoming() -> TrackAnalysis {
         track(180.0, 123.0, 0.9, 0.8, 0.5, 0.7)
+    }
+
+    fn with_outro_cue(
+        mut analysis: TrackAnalysis,
+        time_secs: f64,
+        confidence: f64,
+    ) -> TrackAnalysis {
+        analysis.outro_cue = Some(CuePoint {
+            time_secs,
+            confidence,
+        });
+        analysis
+    }
+
+    fn secrets_like_outgoing(outro_cue: Option<(f64, f64)>) -> TrackAnalysis {
+        let mut analysis = track(219.0, 120.0, 0.9, 0.3, 0.35, 0.2);
+        if let Some((time_secs, confidence)) = outro_cue {
+            analysis = with_outro_cue(analysis, time_secs, confidence);
+        }
+        analysis
+    }
+
+    fn insomnia_like_incoming() -> TrackAnalysis {
+        track(191.0, 128.0, 0.9, 0.2, 0.3, 0.2)
     }
 
     fn option(plan: &TransitionPlan, style: TransitionStyle) -> &TransitionOption {
@@ -2324,6 +2761,7 @@ mod tests {
             duration_secs: -5.0,
             grid: None,
             intro_cue: None,
+            outro_cue: None,
             intro_energy: 0.0,
             outro_energy: 0.0,
             low_band_energy: 0.0,
@@ -2361,6 +2799,7 @@ mod tests {
         assert_eq!(parsed.vocal_score, 0.0);
         assert_eq!(parsed.key_camelot, None);
         assert_eq!(parsed.key_confidence, 0.0);
+        assert_eq!(parsed.outro_cue, None);
 
         let settings_json = r#"{
             "profile": "smart",
@@ -2904,5 +3343,275 @@ mod tests {
         assert!(json.contains("high_pass_in"));
         let back: TransitionPlan = serde_json::from_str(&json).expect("deserialize plan");
         assert_eq!(back, plan);
+    }
+
+    #[test]
+    fn smart_limits_and_minimum_play_guard_resolution() {
+        assert_eq!(SMART_MAX_OUTRO_CUT_SECS, 90.0);
+        assert_eq!(SMART_MAX_OUTRO_CUT_FRACTION, 0.50);
+        assert_eq!(SMART_MAX_INTRO_CUT_SECS, 60.0);
+        assert_eq!(SMART_MAX_INTRO_CUT_FRACTION, 0.40);
+        assert_eq!(SMART_MIN_PLAYED_FLOOR_SECS, 90.0);
+        assert_eq!(SMART_MIN_PLAYED_FRACTION, 0.55);
+
+        assert!((smart_outro_cut_limit(219.0) - 90.0).abs() < 1e-9);
+        assert!((smart_outro_cut_limit(100.0) - 50.0).abs() < 1e-9);
+        assert_eq!(smart_outro_cut_limit(f64::NAN), 0.0);
+        assert_eq!(smart_outro_cut_limit(-10.0), 0.0);
+
+        assert!((smart_min_played_duration(219.0) - 120.45).abs() < 1e-9);
+        assert!((smart_min_played_duration(160.0) - 90.0).abs() < 1e-9);
+        assert!((smart_min_played_duration(100.0) - 90.0).abs() < 1e-9);
+        assert!((smart_min_played_duration(59.0) - 59.0).abs() < 1e-9);
+        assert_eq!(smart_min_played_duration(f64::INFINITY), 0.0);
+        assert_eq!(smart_min_played_duration(-5.0), 0.0);
+    }
+
+    #[test]
+    fn smart_echo_out_aligns_to_outro_cue_before_legacy_limit() {
+        let out = secrets_like_outgoing(Some((148.0, 0.92)));
+        let inc = insomnia_like_incoming();
+        let plan = AutoDjDirector::plan_with_options(&out, &inc, &AutoDjSettings::default(), None);
+        let decision = &plan.decision;
+        assert_eq!(decision.style, TransitionStyle::EchoOut);
+        assert_eq!(plan.forced_style, None);
+        assert!((decision.outgoing_start_secs - 148.0).abs() < 1e-9);
+        assert!((decision.outgoing_end_secs - 149.0).abs() < 1e-9);
+        assert!((decision.incoming_play_at_secs - 148.0).abs() < 1e-9);
+        assert!((decision.overlap_secs - 1.0).abs() < 1e-9);
+        assert!(decision.outgoing_start_secs < 159.0);
+        assert!(decision.outgoing_start_secs < 219.0 - 60.0);
+        assert!(decision.reasons.iter().any(|reason| {
+            reason.contains("outro cue target 148.00s")
+                && reason.contains("handoff downbeat 148.00s")
+                && reason.contains("min-play guard 120.45s")
+        }));
+        assert!(matches!(
+            decision.effects.as_slice(),
+            [TransitionEffect::EchoOut {
+                delay_secs,
+                feedback: 0.35,
+                wet_mix: 0.45
+            }] if (*delay_secs - 0.5).abs() < 1e-6
+        ));
+        let echo_option = option(&plan, TransitionStyle::EchoOut);
+        assert!(echo_option.available);
+        assert!(
+            echo_option
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("outro cue target"))
+        );
+    }
+
+    #[test]
+    fn smart_outro_cue_alignment_applies_to_downbeat_anchored_styles() {
+        let out = with_outro_cue(track(219.0, 120.0, 0.9, 0.8, 0.8, 0.7), 148.0, 0.95);
+        let mut inc = track(191.0, 120.0, 0.9, 0.8, 0.5, 0.7);
+        inc.intro_cue = Some(CuePoint {
+            time_secs: 8.0,
+            confidence: 0.95,
+        });
+        let settings = AutoDjSettings {
+            max_bpm_drift_secs: 1.0,
+            ..AutoDjSettings::default()
+        };
+        for style in [
+            TransitionStyle::BeatAlignedFade,
+            TransitionStyle::CrossfadeBarAligned,
+            TransitionStyle::BassSwapCrossfade,
+            TransitionStyle::FilterSweepCrossfade,
+            TransitionStyle::DownbeatCut,
+            TransitionStyle::EchoOut,
+            TransitionStyle::LongBlend,
+        ] {
+            let plan = AutoDjDirector::plan_with_options(&out, &inc, &settings, Some(style));
+            assert_eq!(plan.decision.style, style, "{style:?} should be available");
+            let handoff = match style {
+                TransitionStyle::BeatAlignedFade | TransitionStyle::DownbeatCut => {
+                    plan.decision.outgoing_end_secs
+                }
+                _ => plan.decision.incoming_play_at_secs,
+            };
+            assert!(
+                (handoff - 148.0).abs() < 1e-9,
+                "{style:?} handoff was {handoff}"
+            );
+            assert!(
+                plan.decision
+                    .reasons
+                    .iter()
+                    .any(|reason| reason.contains("outro cue target 148.00s")),
+                "{style:?} reasons missing cue: {:?}",
+                plan.decision.reasons
+            );
+            assert!((plan.decision.incoming_start_secs - 8.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn smart_phrase_boundary_late_downbeat_loses_to_cue_aligned_handoff() {
+        let out_no_cue = secrets_like_outgoing(None);
+        let out_with_cue = secrets_like_outgoing(Some((146.0, 0.95)));
+        let inc = insomnia_like_incoming();
+
+        let smooth_no_cue = AutoDjDirector::plan(&out_no_cue, &inc, &smooth_settings());
+        let smooth_with_cue = AutoDjDirector::plan(&out_with_cue, &inc, &smooth_settings());
+        assert_eq!(smooth_with_cue, smooth_no_cue);
+        assert!(smooth_with_cue.outgoing_start_secs > 159.0);
+
+        let smart_with_cue = AutoDjDirector::plan(&out_with_cue, &inc, &AutoDjSettings::default());
+        assert_eq!(smart_with_cue.style, TransitionStyle::EchoOut);
+        assert!((smart_with_cue.outgoing_start_secs - 146.0).abs() < 1e-9);
+        assert!(smart_with_cue.outgoing_start_secs < smooth_with_cue.outgoing_start_secs);
+        assert!(
+            smart_with_cue
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("outro cue target 146.00s"))
+        );
+    }
+
+    #[test]
+    fn smart_minimum_play_guard_rejects_earlier_cue_downbeat() {
+        let out = with_outro_cue(track(160.0, 120.0, 0.9, 0.3, 0.35, 0.2), 88.0, 0.95);
+        let inc = insomnia_like_incoming();
+        let decision = AutoDjDirector::plan(&out, &inc, &AutoDjSettings::default());
+        let guard = smart_min_played_duration(160.0);
+        assert!((guard - 90.0).abs() < 1e-9);
+        assert!(
+            decision.outgoing_start_secs >= guard - EPSILON,
+            "handoff {} before guard {guard}",
+            decision.outgoing_start_secs
+        );
+        assert!((decision.outgoing_start_secs - 90.0).abs() < 1e-9);
+        assert_ne!(decision.outgoing_start_secs, 88.0);
+        assert!(
+            decision
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("min-play guard 90.00s"))
+        );
+    }
+
+    #[test]
+    fn smart_missing_cue_guard_rejects_pre_guard_cut_when_room_exists() {
+        let mut out = track(140.0, 120.0, 0.9, 0.8, 0.8, 0.7);
+        out.grid = Some(BeatGrid {
+            bpm: 120.0,
+            beats: Vec::new(),
+            downbeats: vec![0.0, 2.0, 4.0, 8.0, 80.0, 84.0, 86.0, 88.0],
+            confidence: 0.9,
+        });
+        let inc = incoming();
+        let decision = AutoDjDirector::plan(&out, &inc, &AutoDjSettings::default());
+        assert_eq!(decision.style, TransitionStyle::FadeOutIn);
+        assert!(decision.outgoing_start_secs >= smart_min_played_duration(140.0) - EPSILON);
+    }
+
+    #[test]
+    fn smart_short_track_with_trusted_cue_and_no_guard_room_has_no_outro_cut() {
+        let out = with_outro_cue(track(59.0, 120.0, 0.9, 0.8, 0.8, 0.7), 40.0, 0.95);
+        let inc = incoming();
+        let decision = AutoDjDirector::plan(&out, &inc, &AutoDjSettings::default());
+        assert_eq!(decision.style, TransitionStyle::FadeOutIn);
+        assert!((decision.outgoing_end_secs - 59.0).abs() < 1e-9);
+        assert!((decision.incoming_play_at_secs - 59.0).abs() < 1e-9);
+        assert_eq!(decision.overlap_secs, 0.0);
+    }
+
+    #[test]
+    fn smart_missing_low_confidence_nonquantized_and_invalid_cues_fall_back() {
+        let inc = insomnia_like_incoming();
+        let baseline = AutoDjDirector::plan(
+            &secrets_like_outgoing(None),
+            &inc,
+            &AutoDjSettings::default(),
+        );
+        assert!(baseline.outgoing_start_secs > 159.0);
+
+        let invalid_cues = [
+            secrets_like_outgoing(Some((148.0, 0.5))),
+            secrets_like_outgoing(Some((148.3, 0.95))),
+            secrets_like_outgoing(Some((f64::NAN, 0.95))),
+            secrets_like_outgoing(Some((-5.0, 0.95))),
+            secrets_like_outgoing(Some((300.0, 0.95))),
+        ];
+        for out in invalid_cues {
+            let decision = AutoDjDirector::plan(&out, &inc, &AutoDjSettings::default());
+            assert_eq!(decision.style, baseline.style);
+            assert!((decision.outgoing_start_secs - baseline.outgoing_start_secs).abs() < 1e-9);
+            assert!((decision.outgoing_end_secs - baseline.outgoing_end_secs).abs() < 1e-9);
+            assert_eq!(decision.score, baseline.score);
+            assert!(decision.outgoing_start_secs > 159.0);
+            assert!(
+                decision
+                    .reasons
+                    .iter()
+                    .any(|reason| reason.contains("outro cue ignored")),
+                "reasons were {:?}",
+                decision.reasons
+            );
+        }
+
+        // Low-confidence outgoing grid disables beat/downbeat styles and falls back to timed fade.
+        let mut low_grid = secrets_like_outgoing(Some((148.0, 0.95)));
+        low_grid.grid.as_mut().expect("grid").confidence = 0.2;
+        let decision = AutoDjDirector::plan(&low_grid, &inc, &AutoDjSettings::default());
+        assert_eq!(decision.style, TransitionStyle::FadeOutIn);
+    }
+
+    #[test]
+    fn smooth_and_off_ignore_smart_outro_cue_and_stay_unchanged() {
+        let out_no_cue = secrets_like_outgoing(None);
+        let out_with_cue = secrets_like_outgoing(Some((148.0, 0.95)));
+        let inc = insomnia_like_incoming();
+
+        let smooth_no_cue = AutoDjDirector::plan(&out_no_cue, &inc, &smooth_settings());
+        let smooth_with_cue = AutoDjDirector::plan(&out_with_cue, &inc, &smooth_settings());
+        assert_eq!(smooth_with_cue, smooth_no_cue);
+        assert!(smooth_with_cue.outgoing_start_secs > 159.0);
+        assert!(
+            !smooth_with_cue
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("outro cue"))
+        );
+
+        let off_settings = AutoDjSettings {
+            profile: Off,
+            ..AutoDjSettings::default()
+        };
+        let off_no_cue = AutoDjDirector::plan(&out_no_cue, &inc, &off_settings);
+        let off_with_cue = AutoDjDirector::plan(&out_with_cue, &inc, &off_settings);
+        assert_eq!(off_with_cue, off_no_cue);
+        assert_eq!(off_with_cue.style, TransitionStyle::FadeOutIn);
+    }
+
+    #[test]
+    fn smart_plan_from_position_replans_past_cue_to_future_downbeat_or_fade() {
+        let out = secrets_like_outgoing(Some((146.0, 0.95)));
+        let inc = insomnia_like_incoming();
+        let settings = AutoDjSettings::default();
+
+        let fresh =
+            AutoDjDirector::plan_with_options_at_position(&out, &inc, &settings, None, Some(140.0));
+        assert!((fresh.decision.outgoing_start_secs - 146.0).abs() < 1e-9);
+
+        let past_cue =
+            AutoDjDirector::plan_with_options_at_position(&out, &inc, &settings, None, Some(147.0));
+        assert_eq!(past_cue.decision.style, TransitionStyle::EchoOut);
+        assert!((past_cue.decision.outgoing_start_secs - 148.0).abs() < 1e-9);
+        assert!(past_cue.decision.outgoing_start_secs > 147.0);
+
+        let past_tolerance =
+            AutoDjDirector::plan_with_options_at_position(&out, &inc, &settings, None, Some(150.0));
+        assert!(past_tolerance.decision.outgoing_start_secs > 150.0);
+        assert!(past_tolerance.decision.outgoing_start_secs >= 219.0 - 60.0 - 1e-9);
+
+        let near_end =
+            AutoDjDirector::plan_with_options_at_position(&out, &inc, &settings, None, Some(218.8));
+        assert!(near_end.decision.outgoing_start_secs >= 218.8);
+        assert!(near_end.decision.outgoing_start_secs <= 219.0 + EPSILON);
     }
 }

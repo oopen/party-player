@@ -588,10 +588,27 @@ pub fn probe_audio_duration(path: &Path) -> Result<Option<f64>, AudioError> {
 }
 
 fn effective_duration_secs(total: Option<Duration>, hint: Option<f64>) -> Option<f64> {
-    total
+    let total = total
         .map(|duration| duration.as_secs_f64())
-        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-        .or_else(|| hint.filter(|seconds| seconds.is_finite() && *seconds > 0.0))
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0);
+    let hint = hint.filter(|seconds| seconds.is_finite() && *seconds > 0.0);
+    match (total, hint) {
+        (Some(total), Some(hint)) => Some(total.min(hint)),
+        (Some(total), None) => Some(total),
+        (None, Some(hint)) => Some(hint),
+        (None, None) => None,
+    }
+}
+
+fn seek_failure_message(path: &Path, target_secs: f64, error: &SeekError) -> String {
+    let reason = match error {
+        SeekError::NotSupported { .. } => "seeking is not supported for this audio file",
+        _ => "the audio data ends before that position or is damaged",
+    };
+    format!(
+        "cannot seek {} to {target_secs:.3}s: {reason}",
+        path.display()
+    )
 }
 
 /// Minimum static per-track linear gain accepted by the gain-aware playback APIs.
@@ -1050,13 +1067,15 @@ fn open_source_spec_cancellable(
 
 /// Frames decoded per chunk by the producer thread (~85 ms at 48 kHz).
 const DECODE_CHUNK_FRAMES: usize = 4096;
-/// Chunks pre-decoded before playback starts (~1 s at 48 kHz); also the bounded channel
-/// capacity so the producer fills the window and then blocks until the audio callback consumes.
-/// A deeper window protects mobile CPUs/streaming downloads from audible underrun gaps.
+/// Chunks pre-decoded before playback starts (~1 s at 48 kHz).
 const DECODE_PREBUFFER_CHUNKS: usize = 12;
+/// Bounded decode-ahead window (~3 s at 48 kHz). The producer keeps filling this cushion while
+/// playback runs, protecting against scheduler jitter and disk/network stalls even when the
+/// CPU is otherwise lightly loaded.
+const DECODE_BUFFER_CHUNKS: usize = 36;
 /// Initial chunks waited for before committing a seek (~340 ms at 48 kHz). The producer keeps
-/// filling the same bounded 12-chunk channel in the background, so seeks return quickly instead
-/// of waiting for a full ~1 s prebuffer while still starting with a safe cushion.
+/// filling the bounded decode-ahead channel in the background, so seeks return quickly while
+/// still starting with a safe cushion.
 const DECODE_SEEK_PREBUFFER_CHUNKS: usize = 4;
 
 /// Shared playback counters updated by a [`BufferedSource`] on the output callback thread.
@@ -1130,7 +1149,7 @@ impl BufferedSource {
         cancel: Option<Arc<AtomicBool>>,
         prebuffer_chunks: usize,
     ) -> Result<(Self, PlaybackTracker), AudioError> {
-        let prebuffer_chunks = prebuffer_chunks.clamp(1, DECODE_PREBUFFER_CHUNKS);
+        let prebuffer_chunks = prebuffer_chunks.clamp(1, DECODE_BUFFER_CHUNKS);
         let channels = source.channels();
         let sample_rate = source.sample_rate();
         let total_duration = source.total_duration();
@@ -1138,7 +1157,9 @@ impl BufferedSource {
         let chunk_samples = DECODE_CHUNK_FRAMES
             .saturating_mul(channel_count)
             .max(channel_count);
-        let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(DECODE_PREBUFFER_CHUNKS);
+        // The channel can hold a deeper decode-ahead cushion than the amount we wait for at
+        // startup/seek; the producer keeps filling it while the track plays.
+        let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(DECODE_BUFFER_CHUNKS);
         let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<f32>>(2);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
         let tracker = PlaybackTracker::new();
@@ -1818,6 +1839,9 @@ struct SingleActive {
     sample_rate: u32,
     base_secs: f64,
     duration_secs: Option<f64>,
+    /// Actual duration measured from decoded frames (waveform/analysis), overriding conflicting
+    /// container or metadata durations for status and seek clamping.
+    measured_duration_secs: Option<f64>,
     fade_in_secs: f64,
     fade_out_secs: f64,
     duration_hint_secs: Option<f64>,
@@ -1923,6 +1947,7 @@ fn cancel_transition_to_single(active: TransitionActive, generation: u64) -> Sin
         sample_rate: outgoing_sample_rate,
         base_secs: outgoing_base_secs,
         duration_secs: outgoing_duration_secs,
+        measured_duration_secs: None,
         fade_in_secs: 0.0,
         fade_out_secs: 2.0,
         duration_hint_secs: None,
@@ -2272,6 +2297,7 @@ impl AudioPlayer {
             sample_rate,
             base_secs: start_secs,
             duration_secs,
+            measured_duration_secs: None,
             fade_in_secs,
             fade_out_secs,
             duration_hint_secs,
@@ -2311,6 +2337,24 @@ impl AudioPlayer {
             // Keep the hint in sync so a later seek (which reopens the source without container
             // duration) preserves the measured duration for clamping, tail fade and status.
             active.duration_hint_secs = Some(duration_secs);
+            active.measured_duration_secs = Some(duration_secs);
+        }
+    }
+
+    /// Replaces the active track duration with the actual decoded duration measured by waveform
+    /// or analysis, overriding stale container headers (for example a truncated MP3 whose
+    /// Xing/Info header still claims the full track length).
+    pub fn set_measured_duration(&self, path: &Path, duration_secs: f64) {
+        if !duration_secs.is_finite() || duration_secs <= 0.0 {
+            return;
+        }
+        if let Ok(mut guard) = self.active.lock()
+            && let Some(Active::Single(active)) = guard.as_mut()
+            && active.spec.path == path
+        {
+            active.duration_secs = Some(duration_secs);
+            active.duration_hint_secs = Some(duration_secs);
+            active.measured_duration_secs = Some(duration_secs);
         }
     }
 
@@ -2649,6 +2693,7 @@ impl AudioPlayer {
             sample_rate: incoming_sample_rate,
             base_secs: incoming_base_secs,
             duration_secs: incoming_duration_secs,
+            measured_duration_secs: None,
             fade_in_secs: 0.0,
             fade_out_secs: 2.0,
             duration_hint_secs: None,
@@ -2764,6 +2809,7 @@ impl AudioPlayer {
             fade_in_secs: f64,
             fade_out_secs: f64,
             duration_hint_secs: Option<f64>,
+            measured_duration_secs: Option<f64>,
             previous_duration_secs: Option<f64>,
             gain: f32,
         }
@@ -2786,6 +2832,7 @@ impl AudioPlayer {
                         fade_in_secs: active.fade_in_secs,
                         fade_out_secs: active.fade_out_secs,
                         duration_hint_secs: active.duration_hint_secs,
+                        measured_duration_secs: active.measured_duration_secs,
                         previous_duration_secs: active.duration_secs,
                         gain: active.gain,
                     }
@@ -2808,6 +2855,7 @@ impl AudioPlayer {
                             fade_in_secs: 0.0,
                             fade_out_secs: 2.0,
                             duration_hint_secs: duration,
+                            measured_duration_secs: None,
                             previous_duration_secs: duration,
                             gain: active.outgoing_gain,
                         }
@@ -2823,6 +2871,7 @@ impl AudioPlayer {
                             fade_in_secs: 0.0,
                             fade_out_secs: 2.0,
                             duration_hint_secs: duration,
+                            measured_duration_secs: None,
                             previous_duration_secs: duration,
                             gain: active.incoming_gain,
                         }
@@ -2862,15 +2911,16 @@ impl AudioPlayer {
                 return Err(error);
             }
         };
-        let duration_secs =
-            effective_duration_secs(raw.total_duration(), target.duration_hint_secs).or_else(
-                || {
-                    target
-                        .previous_duration_secs
-                        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-                },
-            );
-        let target_secs =
+        let duration_secs = target
+            .measured_duration_secs
+            .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+            .or_else(|| effective_duration_secs(raw.total_duration(), target.duration_hint_secs))
+            .or_else(|| {
+                target
+                    .previous_duration_secs
+                    .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+            });
+        let mut target_secs =
             duration_secs.map_or(requested_secs, |duration| requested_secs.min(duration));
         if target_secs > 0.0 {
             let target_pos = Duration::try_from_secs_f64(target_secs).map_err(|error| {
@@ -2880,10 +2930,30 @@ impl AudioPlayer {
                 if let Some(result) = self.check_seek_abort(token, &cancel) {
                     return result;
                 }
-                return Err(AudioError::SeekFailed(format!(
-                    "cannot seek {} to {target_secs:.3}s: {error}",
-                    target.path.display()
-                )));
+                let retried = duration_secs
+                    .filter(|duration| target_secs >= duration - 0.05 && *duration > 0.5)
+                    .and_then(|duration| {
+                        let retry_secs = (duration - 0.25).max(0.0);
+                        let retry_pos = Duration::try_from_secs_f64(retry_secs).ok()?;
+                        let mut fresh =
+                            open_source_spec_cancellable(&target.spec, Some(Arc::clone(&cancel)))
+                                .ok()?;
+                        fresh.try_seek(retry_pos).ok()?;
+                        Some((fresh, retry_secs))
+                    });
+                if let Some((fresh, retry_secs)) = retried {
+                    raw = fresh;
+                    target_secs = retry_secs;
+                } else {
+                    if let Some(result) = self.check_seek_abort(token, &cancel) {
+                        return result;
+                    }
+                    return Err(AudioError::SeekFailed(seek_failure_message(
+                        &target.path,
+                        target_secs,
+                        &error,
+                    )));
+                }
             }
         }
         if let Some(result) = self.check_seek_abort(token, &cancel) {
@@ -2949,6 +3019,7 @@ impl AudioPlayer {
             sample_rate,
             base_secs: target_secs,
             duration_secs,
+            measured_duration_secs: target.measured_duration_secs,
             fade_in_secs: target.fade_in_secs,
             fade_out_secs: target.fade_out_secs,
             duration_hint_secs: target.duration_hint_secs,
@@ -3432,6 +3503,42 @@ mod tests {
         }
     }
 
+    struct CountingSource {
+        remaining: usize,
+        produced: Arc<AtomicU64>,
+    }
+
+    impl Iterator for CountingSource {
+        type Item = f32;
+
+        fn next(&mut self) -> Option<f32> {
+            if self.remaining == 0 {
+                return None;
+            }
+            self.remaining -= 1;
+            self.produced.fetch_add(1, Ordering::Relaxed);
+            Some(0.25)
+        }
+    }
+
+    impl Source for CountingSource {
+        fn current_span_len(&self) -> Option<usize> {
+            None
+        }
+
+        fn channels(&self) -> ChannelCount {
+            ChannelCount::new(1).expect("mono")
+        }
+
+        fn sample_rate(&self) -> SampleRate {
+            SampleRate::new(1_000).expect("rate")
+        }
+
+        fn total_duration(&self) -> Option<Duration> {
+            None
+        }
+    }
+
     fn transition_decision() -> TransitionDecision {
         TransitionDecision {
             style: TransitionStyle::CrossfadeBarAligned,
@@ -3690,6 +3797,7 @@ mod tests {
                 sample_rate,
                 base_secs: 0.0,
                 duration_secs: Some(0.1),
+                measured_duration_secs: None,
                 fade_in_secs: 0.0,
                 fade_out_secs: 0.0,
                 duration_hint_secs: None,
@@ -3749,6 +3857,7 @@ mod tests {
                 sample_rate,
                 base_secs: 0.0,
                 duration_secs: None,
+                measured_duration_secs: None,
                 fade_in_secs: 0.0,
                 fade_out_secs: 0.0,
                 duration_hint_secs: None,
@@ -3770,6 +3879,180 @@ mod tests {
                 panic!("single active expected");
             };
             assert_eq!(active.duration_hint_secs, Some(42.5));
+        }
+        player.stop_immediate();
+    }
+
+    #[test]
+    fn effective_duration_uses_shorter_known_duration() {
+        assert_eq!(
+            effective_duration_secs(Some(Duration::from_secs(172)), Some(29.7)),
+            Some(29.7)
+        );
+        assert_eq!(
+            effective_duration_secs(Some(Duration::from_secs(10)), Some(251.0)),
+            Some(10.0)
+        );
+        assert_eq!(
+            effective_duration_secs(Some(Duration::from_secs(2)), None),
+            Some(2.0)
+        );
+        assert_eq!(effective_duration_secs(None, Some(1.5)), Some(1.5));
+        assert_eq!(effective_duration_secs(None, None), None);
+    }
+
+    #[test]
+    fn seek_failure_message_omits_raw_decoder_errors() {
+        let not_supported = SeekError::NotSupported {
+            underlying_source: "test",
+        };
+        let message = seek_failure_message(Path::new("track.mp3"), 62.784, &not_supported);
+        assert!(message.contains("62.784"));
+        assert!(message.contains("not supported"));
+        let damaged = SeekError::Other(Arc::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Symphonia decoder returned an error",
+        )));
+        let message = seek_failure_message(Path::new("track.mp3"), 62.784, &damaged);
+        assert!(message.contains("cannot seek"));
+        assert!(!message.contains("Symphonia"));
+        assert!(!message.contains("decoder returned an error"));
+    }
+
+    #[test]
+    fn measured_duration_clamps_seek_on_truncated_mp3() {
+        let path = fixture_path("truncated_preview.mp3");
+        let wave = analyze_waveform_with_duration(&path, 32, None).expect("waveform");
+        let measured = wave.duration_secs;
+        assert!(measured > 1.0 && measured < 3.0, "measured {measured}");
+        let container = {
+            let raw = open_raw_source(&path).expect("open mp3");
+            raw.total_duration()
+                .expect("Xing header reports a duration")
+                .as_secs_f64()
+        };
+        assert!(
+            container > 5.0 && container > measured * 2.0,
+            "fixture must simulate a truncated MP3 whose header claims the full track \
+             (container={container}, measured={measured})"
+        );
+
+        let (mixer, _mixer_source) = rodio::mixer::mixer(
+            ChannelCount::new(2).expect("stereo"),
+            SampleRate::new(48_000).expect("rate"),
+        );
+        let player = AudioPlayer::new();
+        let raw = open_raw_source(&path).expect("open mp3");
+        let (buffered, tracker) =
+            spawn_buffered_faded_source(raw, 0.0, 0.0, Some(container), 0.0).expect("buffer");
+        let sample_rate = buffered.sample_rate().get();
+        let rodio_player = Player::connect_new(&mixer);
+        rodio_player.append(buffered);
+        {
+            let mut guard = player.active.lock().expect("active");
+            *guard = Some(Active::Single(SingleActive {
+                player: Arc::new(rodio_player),
+                mixer,
+                spec: RawSourceSpec::from_path(&path),
+                tracker,
+                sample_rate,
+                base_secs: 0.0,
+                duration_secs: Some(container),
+                measured_duration_secs: None,
+                fade_in_secs: 0.0,
+                fade_out_secs: 0.0,
+                duration_hint_secs: Some(container),
+                gain: 1.0,
+                generation: 0,
+                outgoing_hook: new_automation_hook(),
+            }));
+        }
+        assert_eq!(player.status().duration_secs, Some(container));
+
+        player.set_measured_duration(&path, measured);
+        let status = player.status();
+        assert!(
+            (status.duration_secs.expect("duration") - measured).abs() < 0.01,
+            "status must use measured duration: {status:?}"
+        );
+
+        let outcome = player
+            .seek_detailed(4.0)
+            .expect("seek past the real end clamps to the measured duration");
+        assert!(matches!(
+            outcome,
+            SeekOutcome::Applied {
+                origin: SeekOrigin::Single,
+                ..
+            }
+        ));
+        let status = player.status();
+        assert!(
+            (status.duration_secs.expect("duration") - measured).abs() < 0.01,
+            "duration must stay consistent after seek: {status:?}"
+        );
+        let position = status.position_secs.expect("position");
+        assert!(
+            position <= measured + 0.02 && position >= (measured - 0.4).max(0.0),
+            "seek should land near the real end: {status:?} (measured {measured})"
+        );
+
+        // A different path must not overwrite the active measured duration.
+        player.set_measured_duration(Path::new("other.mp3"), 99.0);
+        assert!(
+            (player.status().duration_secs.expect("duration") - measured).abs() < 0.01,
+            "unrelated path must not mutate active duration"
+        );
+        player.stop_immediate();
+    }
+
+    #[test]
+    fn seek_on_truncated_mp3_without_measurement_never_exposes_raw_decoder_error() {
+        let path = fixture_path("truncated_preview.mp3");
+        let container = {
+            let raw = open_raw_source(&path).expect("open mp3");
+            raw.total_duration()
+                .expect("Xing header reports a duration")
+                .as_secs_f64()
+        };
+        let (mixer, _mixer_source) = rodio::mixer::mixer(
+            ChannelCount::new(2).expect("stereo"),
+            SampleRate::new(48_000).expect("rate"),
+        );
+        let player = AudioPlayer::new();
+        let raw = open_raw_source(&path).expect("open mp3");
+        let (buffered, tracker) =
+            spawn_buffered_faded_source(raw, 0.0, 0.0, Some(container), 0.0).expect("buffer");
+        let sample_rate = buffered.sample_rate().get();
+        let rodio_player = Player::connect_new(&mixer);
+        rodio_player.append(buffered);
+        {
+            let mut guard = player.active.lock().expect("active");
+            *guard = Some(Active::Single(SingleActive {
+                player: Arc::new(rodio_player),
+                mixer,
+                spec: RawSourceSpec::from_path(&path),
+                tracker,
+                sample_rate,
+                base_secs: 0.0,
+                duration_secs: Some(container),
+                measured_duration_secs: None,
+                fade_in_secs: 0.0,
+                fade_out_secs: 0.0,
+                duration_hint_secs: Some(container),
+                gain: 1.0,
+                generation: 0,
+                outgoing_hook: new_automation_hook(),
+            }));
+        }
+        match player.seek_detailed(container - 0.5) {
+            Ok(_) => {}
+            Err(AudioError::SeekFailed(message)) => {
+                assert!(message.contains("cannot seek"), "{message}");
+                assert!(!message.contains("Symphonia"), "{message}");
+                assert!(!message.contains("decoder returned an error"), "{message}");
+            }
+            Err(other) => panic!("unexpected seek error: {other}"),
         }
         player.stop_immediate();
     }
@@ -3799,6 +4082,7 @@ mod tests {
                 sample_rate,
                 base_secs: 0.0,
                 duration_secs: Some(0.1),
+                measured_duration_secs: None,
                 fade_in_secs: 0.0,
                 fade_out_secs: 0.0,
                 duration_hint_secs: Some(0.1),
@@ -4315,6 +4599,7 @@ mod tests {
                 sample_rate,
                 base_secs: 0.0,
                 duration_secs: Some(0.1),
+                measured_duration_secs: None,
                 fade_in_secs: 0.0,
                 fade_out_secs: 0.0,
                 duration_hint_secs: Some(0.1),
@@ -4364,6 +4649,7 @@ mod tests {
                 sample_rate,
                 base_secs: 0.0,
                 duration_secs: Some(4.0),
+                measured_duration_secs: None,
                 fade_in_secs: 0.0,
                 fade_out_secs: 0.0,
                 duration_hint_secs: Some(4.0),
@@ -4691,6 +4977,33 @@ mod tests {
     }
 
     #[test]
+    fn buffered_source_maintains_deep_decode_ahead_cushion() {
+        const {
+            assert!(DECODE_BUFFER_CHUNKS > DECODE_PREBUFFER_CHUNKS);
+        }
+        let produced = Arc::new(AtomicU64::new(0));
+        let source = CountingSource {
+            remaining: 2_000_000,
+            produced: Arc::clone(&produced),
+        };
+        let (mut buffered, _tracker) =
+            BufferedSource::spawn(Box::new(source)).expect("spawn producer");
+        let minimum_ahead = ((DECODE_PREBUFFER_CHUNKS + 4) * DECODE_CHUNK_FRAMES) as u64;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while produced.load(Ordering::Relaxed) < minimum_ahead
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            produced.load(Ordering::Relaxed) >= minimum_ahead,
+            "producer should keep decoding ahead of the initial prebuffer"
+        );
+        assert_eq!(buffered.next(), Some(0.25));
+        drop(buffered);
+    }
+
+    #[test]
     fn buffered_source_prebuffers_and_stops_producer_when_dropped() {
         let dropped = Arc::new(AtomicBool::new(false));
         let source = FlagDropSource {
@@ -4794,6 +5107,7 @@ mod tests {
                 sample_rate,
                 base_secs: 0.0,
                 duration_secs,
+                measured_duration_secs: None,
                 fade_in_secs: 0.1,
                 fade_out_secs: 0.02,
                 duration_hint_secs: Some(0.2),
@@ -4959,6 +5273,7 @@ mod tests {
                 sample_rate,
                 base_secs: 0.0,
                 duration_secs: Some(4.0),
+                measured_duration_secs: None,
                 fade_in_secs: 0.0,
                 fade_out_secs: 0.0,
                 duration_hint_secs: Some(4.0),
@@ -5420,6 +5735,7 @@ mod tests {
                 sample_rate,
                 base_secs: 0.0,
                 duration_secs: Some(0.1),
+                measured_duration_secs: None,
                 fade_in_secs: 0.0,
                 fade_out_secs: 0.0,
                 duration_hint_secs: Some(0.1),
@@ -5495,6 +5811,7 @@ mod tests {
                 sample_rate,
                 base_secs: 0.0,
                 duration_secs: Some(0.1),
+                measured_duration_secs: None,
                 fade_in_secs: 0.0,
                 fade_out_secs: 0.0,
                 duration_hint_secs: Some(0.1),
@@ -5573,6 +5890,7 @@ mod tests {
                 sample_rate: 48_000,
                 base_secs: 0.0,
                 duration_secs: Some(238.0),
+                measured_duration_secs: None,
                 fade_in_secs: 0.0,
                 fade_out_secs: 2.0,
                 duration_hint_secs: Some(238.0),

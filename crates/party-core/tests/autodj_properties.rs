@@ -36,6 +36,7 @@ fn analysis_strategy() -> impl Strategy<Value = TrackAnalysis> {
                 duration_secs: duration,
                 grid: Some(grid_for(bpm, duration, confidence)),
                 intro_cue: None,
+                outro_cue: None,
                 intro_energy: intro,
                 outro_energy: outro,
                 low_band_energy: bass,

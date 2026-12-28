@@ -1,8 +1,8 @@
 //! Axum router, HTTP handlers and the WebSocket session loop.
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Extension, Path as AxumPath, Request, State};
+use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, Extension, Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -10,17 +10,24 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
+use party_core::ParticipantId;
+use party_core::events::{DomainEvent, DomainEventKind, EventBus};
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::actions::{ActionOutcome, ServerMessage, handle_guest_message};
+use crate::GUEST_PROTOCOL_VERSION;
+use crate::GuestServerTimings;
+use crate::actions::{ActionOutcome, ServerMessage, encode_server_message, handle_guest_message};
 use crate::search::{
     GuestSearchDurationFilter, GuestSearchItem, SEARCH_RESULT_LIMIT, sanitize_provider_error,
     validate_query, validate_source_id,
 };
-use crate::session::{SessionId, session_cookie_value, session_id_from_headers};
-use crate::state::{AppState, collect_presence};
+use crate::session::{SessionId, session_id_from_headers};
+use crate::state::{AppState, CLOSE_STALE_HEARTBEAT, collect_presence};
 
 /// Embedded self-contained guest page (HTML + CSS + JavaScript, no external assets).
 const GUEST_PAGE: &str = include_str!("guest/index.html");
@@ -105,8 +112,10 @@ fn unauthorized() -> Response {
 pub(crate) fn build_router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/api/state", get(api_state))
+        .route("/api/sync", get(api_sync))
         .route("/api/me", get(api_me))
         .route("/api/playback", get(api_playback))
+        .route("/api/waveform", get(api_waveform))
         .route("/api/lyrics/current", get(api_lyrics_current))
         .route("/api/presence", get(api_presence))
         .route("/api/invite", get(api_invite))
@@ -178,16 +187,13 @@ async fn require_session(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let Some(session_id) = session_id_from_headers(request.headers()) else {
+    let Some(raw_cookie) = session_id_from_headers(request.headers()) else {
         return unauthorized();
     };
-    if !state.sessions.exists(&session_id) {
+    let Some(session_id) = state.sessions.validate_cookie(&raw_cookie) else {
         return unauthorized();
-    }
-    // Any authenticated HTTP activity counts as presence for the session's participant.
-    if let Some(participant) = state.sessions.participant(&session_id) {
-        state.presence.touch(participant.as_str());
-    }
+    };
+    // Authenticated HTTP activity intentionally never grants or refreshes presence.
     request.extensions_mut().insert(SessionId(session_id));
     next.run(request).await
 }
@@ -221,19 +227,16 @@ async fn create_session(
         }
     };
 
-    if !state.invite_token.matches(&request.token) {
+    if !state.sessions.matches_invite(&request.token) {
         return error_response(StatusCode::UNAUTHORIZED, "invalid invite token");
     }
 
     // Reopening an invite link (or re-exchanging a token) in a browser that already has a valid
-    // session cookie must keep that session and its participant mapping instead of overwriting
-    // the cookie with a fresh session.
-    if let Some(existing_session) = session_id_from_headers(&headers)
-        && state.sessions.exists(&existing_session)
+    // signed session cookie must keep that session and its participant mapping instead of
+    // overwriting the cookie with a fresh session.
+    if let Some(existing_cookie) = session_id_from_headers(&headers)
+        && state.sessions.validate_cookie(&existing_cookie).is_some()
     {
-        if let Some(participant) = state.sessions.participant(&existing_session) {
-            state.presence.touch(participant.as_str());
-        }
         return (StatusCode::OK, Json(OkResponse { ok: true })).into_response();
     }
 
@@ -250,7 +253,7 @@ async fn create_session(
         }
     };
 
-    let cookie = match HeaderValue::from_str(&session_cookie_value(&session_id)) {
+    let cookie = match HeaderValue::from_str(&state.sessions.cookie_value(&session_id)) {
         Ok(cookie) => cookie,
         Err(_) => {
             return error_response(
@@ -288,12 +291,25 @@ async fn api_me(
     Json(MeResponse { participant }).into_response()
 }
 
-/// Returns the guest-safe playback view (progress, duration, preparing state, waveform peaks).
+/// Returns the complete atomic state used by WebSocket `sync` and REST fallback.
+async fn api_sync(State(state): State<AppState>) -> Response {
+    match state.sync_view() {
+        Ok(view) => Json(view).into_response(),
+        Err(message) => error_response(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
+
+/// Returns the lightweight guest-safe playback state and position anchor (no waveform peaks).
 async fn api_playback(State(state): State<AppState>) -> Response {
     match state.playback.lock() {
         Ok(guard) => Json(guard.clone()).into_response(),
         Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "playback is unavailable"),
     }
+}
+
+/// Returns the cached waveform peaks for the current playback, if ready.
+async fn api_waveform(State(state): State<AppState>) -> Response {
+    Json(state.current_waveform().unwrap_or_default()).into_response()
 }
 
 /// Looks up lyrics for the currently playing track through the host-provided backend.
@@ -343,7 +359,7 @@ async fn api_invite(State(state): State<AppState>) -> Response {
 
 /// Serves the LAN invite QR code as a same-origin SVG image.
 async fn api_qr(State(state): State<AppState>) -> Response {
-    let mut response = state.qr_svg.as_ref().to_owned().into_response();
+    let mut response = state.invite_view().lan_qr_svg.into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("image/svg+xml"),
@@ -493,66 +509,90 @@ async fn api_thumbnail(
     }
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct WsQuery {
+    #[serde(default)]
+    screen: Option<String>,
+}
+
+fn ws_query_is_screen(query: &WsQuery) -> bool {
+    matches!(
+        query.screen.as_deref().map(str::trim),
+        Some("1" | "true" | "yes")
+    )
+}
+
 /// Upgrades an authenticated request to a WebSocket and starts its session loop.
 async fn ws_handler(
     ws: WebSocketUpgrade,
+    Query(query): Query<WsQuery>,
     Extension(session_id): Extension<SessionId>,
     State(state): State<AppState>,
 ) -> Response {
+    let is_screen = ws_query_is_screen(&query);
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state, session_id))
+        .on_upgrade(move |socket| handle_socket(socket, state, session_id, is_screen))
 }
 
 /// Tracks the presence registration of one live WebSocket connection.
 struct WsPresence {
     state: AppState,
+    connection_id: u64,
+    session_id: SessionId,
+    is_screen: bool,
     participant: Option<String>,
 }
 
 impl WsPresence {
-    fn new(state: &AppState) -> Self {
+    fn new(state: &AppState, connection_id: u64, session_id: SessionId, is_screen: bool) -> Self {
+        if !is_screen {
+            state.presence.connect(connection_id, Instant::now());
+        }
         Self {
             state: state.clone(),
+            connection_id,
+            session_id,
+            is_screen,
             participant: None,
         }
     }
 
-    /// Synchronizes the tracked participant with the session (joining sets it, re-joining after
-    /// removal can change it) and refreshes `last_seen` on activity.
-    fn sync(&mut self, session_id: &SessionId) {
+    /// Synchronizes the tracked participant with the session (joining/leaving can change it).
+    /// Returns `true` when the connection binding changed.
+    fn sync(&mut self, now: Instant) -> bool {
+        if self.is_screen {
+            return false;
+        }
         let current = self
             .state
             .sessions
-            .participant(&session_id.0)
+            .participant(&self.session_id.0)
             .map(|participant| participant.as_str().to_owned());
-        if self.participant != current {
-            if let Some(previous) = &self.participant {
-                self.state.presence.ws_disconnected(previous);
-            }
-            if let Some(next) = &current {
-                self.state.presence.ws_connected(next);
-            }
-            self.participant = current;
-            self.state.broadcast_presence();
-        } else if let Some(participant) = &self.participant {
-            self.state.presence.touch(participant);
+        if self.participant == current {
+            return false;
         }
-    }
-
-    fn touch(&self) {
-        if let Some(participant) = &self.participant {
-            self.state.presence.touch(participant);
-        }
+        let changed =
+            self.state
+                .presence
+                .bind_participant(self.connection_id, current.as_deref(), now);
+        self.participant = current;
+        changed
     }
 }
 
 impl Drop for WsPresence {
     fn drop(&mut self) {
-        if let Some(participant) = &self.participant {
-            self.state.presence.ws_disconnected(participant);
-            self.state.broadcast_presence();
+        if !self.is_screen {
+            let went_offline = self
+                .state
+                .presence
+                .disconnect(self.connection_id, Instant::now());
+            if went_offline {
+                self.state.broadcast_presence();
+            }
         }
+        self.state.connections.unregister(self.connection_id);
     }
 }
 
@@ -564,16 +604,35 @@ async fn send_server_message(
     sink.send(Message::Text(text.into())).await.map_err(|_| ())
 }
 
-async fn send_current_snapshot(
+async fn send_encoded_message(
+    sink: &mut SplitSink<WebSocket, Message>,
+    encoded: Arc<String>,
+) -> Result<(), ()> {
+    sink.send(Message::Text((*encoded).clone().into()))
+        .await
+        .map_err(|_| ())
+}
+
+async fn send_close_frame(sink: &mut SplitSink<WebSocket, Message>, code: u16, reason: &str) {
+    let _ = sink
+        .send(Message::Close(Some(CloseFrame {
+            code,
+            reason: Utf8Bytes::from(reason.to_owned()),
+        })))
+        .await;
+}
+
+async fn send_current_sync(
     sink: &mut SplitSink<WebSocket, Message>,
     state: &AppState,
 ) -> Result<(), ()> {
-    match state.snapshot() {
-        Ok(snapshot) => {
+    match state.sync_view() {
+        Ok(data) => {
             send_server_message(
                 sink,
-                &ServerMessage::Snapshot {
-                    data: Box::new(snapshot),
+                &ServerMessage::Sync {
+                    protocol: GUEST_PROTOCOL_VERSION,
+                    data: Box::new(data),
                 },
             )
             .await
@@ -603,6 +662,14 @@ async fn send_current_playback(
     send_server_message(sink, &ServerMessage::Playback { data: playback }).await
 }
 
+async fn send_current_waveform(
+    sink: &mut SplitSink<WebSocket, Message>,
+    state: &AppState,
+) -> Result<(), ()> {
+    let waveform = state.current_waveform().unwrap_or_default();
+    send_server_message(sink, &ServerMessage::Waveform { data: waveform }).await
+}
+
 async fn send_current_invite(
     sink: &mut SplitSink<WebSocket, Message>,
     state: &AppState,
@@ -624,44 +691,71 @@ async fn send_current_presence(
     send_server_message(sink, &ServerMessage::Presence { data: presence }).await
 }
 
-const PRESENCE_TICK: Duration = Duration::from_secs(2);
-const HEARTBEAT_TICKS: u32 = 10;
-const HEARTBEAT_STALE: Duration = Duration::from_secs(70);
+/// Drains queued broadcast frames (latest wins) so a slow client receives the newest state
+/// instead of replaying intermediate updates.
+fn drain_latest(
+    receiver: &mut broadcast::Receiver<Arc<String>>,
+    mut latest: Arc<String>,
+) -> Arc<String> {
+    loop {
+        match receiver.try_recv() {
+            Ok(next) => latest = next,
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+            Err(
+                tokio::sync::broadcast::error::TryRecvError::Empty
+                | tokio::sync::broadcast::error::TryRecvError::Closed,
+            ) => break,
+        }
+    }
+    latest
+}
 
-/// Drives one guest WebSocket connection: initial snapshot/playback/presence/invite, then a
-/// `select!` over incoming guest messages and real-time broadcasts (snapshots, playback, presence,
-/// invite) plus presence expiry ticks and connection heartbeats.
-async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId) {
+/// Drives one guest or screen WebSocket connection: initial sync, incoming messages, real-time
+/// broadcasts, native Ping/Pong heartbeats, stale-heartbeat closes and active close commands.
+async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId, is_screen: bool) {
     let (mut sink, mut stream) = socket.split();
+    let (connection_id, mut control_rx) = state.connections.register(session_id.0.clone());
     let mut shutdown = state.shutdown.subscribe();
     let mut updates = state.updates.subscribe();
     let mut playback_updates = state.playback_updates.subscribe();
+    let mut waveform_updates = state.waveform_updates.subscribe();
     let mut invite_updates = state.invite_updates.subscribe();
     let mut presence_updates = state.presence_updates.subscribe();
-    let mut ws_presence = WsPresence::new(&state);
-    ws_presence.sync(&session_id);
+    let mut ws_presence = WsPresence::new(&state, connection_id, session_id.clone(), is_screen);
+    let now = Instant::now();
+    if ws_presence.sync(now) {
+        state.broadcast_presence();
+    }
 
-    if send_current_snapshot(&mut sink, &state).await.is_err() {
-        return;
-    }
-    if send_current_playback(&mut sink, &state).await.is_err() {
-        return;
-    }
-    if send_current_presence(&mut sink, &state).await.is_err() {
-        return;
-    }
-    if send_current_invite(&mut sink, &state).await.is_err() {
+    if send_current_sync(&mut sink, &state).await.is_err() {
         return;
     }
 
-    let mut ticker = tokio::time::interval(PRESENCE_TICK);
+    let check_period = state
+        .timings
+        .housekeeping_tick
+        .min(state.timings.ping_interval)
+        .min(state.timings.stale_timeout / 3)
+        .max(Duration::from_millis(1));
+    let mut ticker = tokio::time::interval(check_period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut heartbeat_ticks = 0u32;
-    let mut last_activity = std::time::Instant::now();
+    let mut last_pong_at = Instant::now();
+    let mut last_ping_at = Instant::now();
 
     loop {
         tokio::select! {
             biased;
+            control = control_rx.recv() => {
+                match control {
+                    Some(close) => {
+                        send_close_frame(&mut sink, close.code, &close.reason).await;
+                    }
+                    None => {
+                        let _ = sink.send(Message::Close(None)).await;
+                    }
+                }
+                break;
+            }
             changed = shutdown.changed() => {
                 let stopping = changed.is_err() || *shutdown.borrow();
                 let _ = sink.send(Message::Close(None)).await;
@@ -671,13 +765,11 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId
             }
             update = updates.recv() => {
                 let delivered = match update {
-                    Ok(snapshot) => {
-                        let message = ServerMessage::Snapshot {
-                            data: Box::new(snapshot),
-                        };
-                        send_server_message(&mut sink, &message).await
+                    Ok(encoded) => {
+                        let encoded = drain_latest(&mut updates, encoded);
+                        send_encoded_message(&mut sink, encoded).await
                     }
-                    Err(RecvError::Lagged(_)) => send_current_snapshot(&mut sink, &state).await,
+                    Err(RecvError::Lagged(_)) => send_current_sync(&mut sink, &state).await,
                     Err(RecvError::Closed) => break,
                 };
                 if delivered.is_err() {
@@ -687,8 +779,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId
             }
             playback = playback_updates.recv() => {
                 let delivered = match playback {
-                    Ok(view) => {
-                        send_server_message(&mut sink, &ServerMessage::Playback { data: view }).await
+                    Ok(encoded) => {
+                        let encoded = drain_latest(&mut playback_updates, encoded);
+                        send_encoded_message(&mut sink, encoded).await
                     }
                     Err(RecvError::Lagged(_)) => send_current_playback(&mut sink, &state).await,
                     Err(RecvError::Closed) => break,
@@ -697,10 +790,24 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId
                     break;
                 }
             }
+            waveform = waveform_updates.recv() => {
+                let delivered = match waveform {
+                    Ok(encoded) => {
+                        let encoded = drain_latest(&mut waveform_updates, encoded);
+                        send_encoded_message(&mut sink, encoded).await
+                    }
+                    Err(RecvError::Lagged(_)) => send_current_waveform(&mut sink, &state).await,
+                    Err(RecvError::Closed) => break,
+                };
+                if delivered.is_err() {
+                    break;
+                }
+            }
             invite = invite_updates.recv() => {
                 let delivered = match invite {
-                    Ok(view) => {
-                        send_server_message(&mut sink, &ServerMessage::Invite { data: view }).await
+                    Ok(encoded) => {
+                        let encoded = drain_latest(&mut invite_updates, encoded);
+                        send_encoded_message(&mut sink, encoded).await
                     }
                     Err(RecvError::Lagged(_)) => send_current_invite(&mut sink, &state).await,
                     Err(RecvError::Closed) => break,
@@ -711,8 +818,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId
             }
             presence = presence_updates.recv() => {
                 let delivered = match presence {
-                    Ok(list) => {
-                        send_server_message(&mut sink, &ServerMessage::Presence { data: list }).await
+                    Ok(encoded) => {
+                        let encoded = drain_latest(&mut presence_updates, encoded);
+                        send_encoded_message(&mut sink, encoded).await
                     }
                     Err(RecvError::Lagged(_)) => send_current_presence(&mut sink, &state).await,
                     Err(RecvError::Closed) => break,
@@ -722,16 +830,16 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId
                 }
             }
             _ = ticker.tick() => {
-                state.broadcast_presence();
-                heartbeat_ticks = heartbeat_ticks.wrapping_add(1);
-                if heartbeat_ticks >= HEARTBEAT_TICKS {
-                    heartbeat_ticks = 0;
+                let now = Instant::now();
+                if now.saturating_duration_since(last_pong_at) > state.timings.stale_timeout {
+                    send_close_frame(&mut sink, CLOSE_STALE_HEARTBEAT, "stale-heartbeat").await;
+                    break;
+                }
+                if now.saturating_duration_since(last_ping_at) >= state.timings.ping_interval {
+                    last_ping_at = now;
                     if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
                         break;
                     }
-                }
-                if last_activity.elapsed() > HEARTBEAT_STALE {
-                    break;
                 }
             }
             incoming = stream.next() => {
@@ -741,43 +849,39 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId
                 let Ok(message) = incoming else {
                     break;
                 };
-                last_activity = std::time::Instant::now();
+                let now = Instant::now();
                 match message {
                     Message::Text(text) => {
-                        ws_presence.touch();
                         let outcome = handle_guest_message(&state, &session_id, text.as_str());
-                        // A join message may have attached a participant to the session.
-                        ws_presence.sync(&session_id);
+                        let changed = ws_presence.sync(now);
+                        if changed {
+                            state.broadcast_presence();
+                        }
                         match outcome {
                             ActionOutcome::Broadcast(snapshot) => {
-                                if let Err(tokio::sync::broadcast::error::SendError(snapshot)) =
-                                    state.updates.send(*snapshot)
+                                let encoded = encode_server_message(&ServerMessage::Snapshot {
+                                    data: snapshot,
+                                });
+                                if let Some(encoded) = encoded
+                                    && state.updates.send(Arc::clone(&encoded)).is_err()
+                                    && send_encoded_message(&mut sink, encoded).await.is_err()
                                 {
-                                    // No receivers left (race with disconnect): reply directly.
-                                    let message = ServerMessage::Snapshot {
-                                        data: Box::new(snapshot),
-                                    };
-                                    if send_server_message(&mut sink, &message).await.is_err() {
-                                        break;
-                                    }
+                                    break;
                                 }
                             }
                             ActionOutcome::BroadcastWithAck { snapshot, ack } => {
                                 // The join has already mutated server state: broadcast the snapshot
                                 // even if sending the direct acknowledgement fails.
                                 let ack_sent = send_server_message(&mut sink, &ack).await.is_ok();
-                                if let Err(tokio::sync::broadcast::error::SendError(snapshot)) =
-                                    state.updates.send(*snapshot)
+                                let encoded = encode_server_message(&ServerMessage::Snapshot {
+                                    data: snapshot,
+                                });
+                                if let Some(encoded) = encoded
+                                    && state.updates.send(Arc::clone(&encoded)).is_err()
+                                    && ack_sent
+                                    && send_encoded_message(&mut sink, encoded).await.is_err()
                                 {
-                                    // No receivers left (race with disconnect): reply directly.
-                                    let message = ServerMessage::Snapshot {
-                                        data: Box::new(snapshot),
-                                    };
-                                    if ack_sent
-                                        && send_server_message(&mut sink, &message).await.is_err()
-                                    {
-                                        break;
-                                    }
+                                    break;
                                 }
                                 if !ack_sent {
                                     break;
@@ -795,10 +899,25 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId
                                     break;
                                 }
                             }
+                            ActionOutcome::Close {
+                                snapshot,
+                                code,
+                                reason,
+                            } => {
+                                if let Some(snapshot) = snapshot {
+                                    let encoded = encode_server_message(&ServerMessage::Snapshot {
+                                        data: snapshot,
+                                    });
+                                    if let Some(encoded) = encoded {
+                                        let _ = state.updates.send(encoded);
+                                    }
+                                }
+                                send_close_frame(&mut sink, code, reason).await;
+                                break;
+                            }
                         }
                     }
                     Message::Binary(_) => {
-                        ws_presence.touch();
                         let message = ServerMessage::Error {
                             message: "binary messages are not supported".to_owned(),
                         };
@@ -807,10 +926,132 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId
                         }
                     }
                     Message::Close(_) => break,
-                    Message::Ping(_) | Message::Pong(_) => {
-                        ws_presence.touch();
+                    Message::Pong(_) => {
+                        last_pong_at = now;
+                        if !is_screen {
+                            state.presence.pong(connection_id, now);
+                        }
+                    }
+                    Message::Ping(_) => {
+                        // Client Ping frames do not refresh heartbeat liveness.
                     }
                 }
+            }
+        }
+    }
+}
+
+fn unix_millis_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+fn party_names_and_bus(
+    party: &crate::state::SharedParty,
+) -> (HashMap<String, String>, Option<Arc<EventBus>>) {
+    let guard = match party.lock() {
+        Ok(guard) => guard,
+        Err(_) => return (HashMap::new(), None),
+    };
+    let snapshot = guard.snapshot();
+    let event_bus = guard.event_bus();
+    let mut names = HashMap::new();
+    for member in snapshot.members {
+        names.insert(member.participant.as_str().to_owned(), member.display_name);
+    }
+    for pending in snapshot.pending_joins {
+        names
+            .entry(pending.participant.as_str().to_owned())
+            .or_insert(pending.display_name);
+    }
+    (names, Some(event_bus))
+}
+
+fn publish_offline_events(state: &AppState, participants: &[String]) {
+    let (names, event_bus) = party_names_and_bus(&state.party);
+    let Some(event_bus) = event_bus else {
+        return;
+    };
+    let timestamp_secs = unix_millis_now();
+    for participant in participants {
+        let Some(display_name) = names.get(participant) else {
+            continue;
+        };
+        let event = DomainEvent::new(timestamp_secs, DomainEventKind::GuestOffline)
+            .with_actor(participant.clone(), Some(display_name.clone()));
+        event_bus.publish(event);
+    }
+}
+
+fn expire_offline_participant(state: &AppState, participant: &str) {
+    state.forget_known_member(participant);
+    // Preserve the session and cookie, but clear the stale participant mapping so a return
+    // re-enters under the current join policy.
+    state
+        .sessions
+        .clear_participant_for_participant(participant);
+    state.presence.forget_participant(participant);
+    let removed_snapshot = {
+        let mut party = match state.party.lock() {
+            Ok(party) => party,
+            Err(_) => return,
+        };
+        match party.remove_offline_participant(&ParticipantId::new(participant.to_owned())) {
+            Ok(()) => Some(party.snapshot()),
+            Err(_) => None,
+        }
+    };
+    if let Some(snapshot) = removed_snapshot {
+        if let Some(encoded) = encode_server_message(&ServerMessage::Snapshot {
+            data: Box::new(snapshot),
+        }) {
+            let _ = state.updates.send(encoded);
+        }
+        state.broadcast_presence();
+    }
+}
+
+fn housekeeping_tick(state: &AppState) {
+    state.reconcile_removed_participants();
+    let now = Instant::now();
+    let due = state.presence.take_due_offline_notifications(now);
+    if !due.is_empty() {
+        publish_offline_events(state, &due);
+    }
+    let expired = state.presence.take_expired_offline(Instant::now());
+    for participant in expired {
+        expire_offline_participant(state, &participant);
+    }
+    state.broadcast_presence();
+}
+
+/// Periodic server-runtime housekeeping: reconcile memberships, publish stable offline events,
+/// expire offline grace periods and coalesce visible presence broadcasts.
+pub(crate) async fn housekeeping_loop(
+    state: AppState,
+    timings: GuestServerTimings,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let period = timings
+        .housekeeping_tick
+        .min(timings.offline_debounce / 2)
+        .min(timings.offline_grace / 2)
+        .max(Duration::from_millis(1));
+    let mut ticker = tokio::time::interval(period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = ticker.tick() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                housekeeping_tick(&state);
             }
         }
     }

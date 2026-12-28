@@ -13,9 +13,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 authors = ["party-player contributors"]
 repository = "https://github.com/oOpen/party-player"
 license = "AGPL-3.0-or-later"
@@ -23,16 +23,18 @@ publish = false
 
 [workspace.dependencies]
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0"
-thiserror = "2.0.24"
+serde_json = "1.0.157"
+thiserror = "2.0.27"
 proptest = "1.12.0"
 sha2 = "0.11.3"
 hex = "0.4.3"
-semver = "1.0"
-tauri-plugin-opener = "2"
-tauri-plugin-updater = "2"
+semver = "1.0.28"
+tauri-plugin-opener = "2.7.3"
+tauri-plugin-updater = "2.14.1"
+tauri-plugin-dialog = "2.9.0"
+lofty = "0.26.0"
 base64 = "0.23.1"
-ureq = "3.6.0"
+ureq = "3.6.1"
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 tar = "0.4.47"
 xz2 = "0.1.7"
@@ -41,8 +43,8 @@ innertube-rs = "=0.15.0"
 rsoundcloud = "=0.2.6"
 url = "=2.5.9"
 opentunnel = "=0.7.0"
-rand = "0.10.3"
-tokio = { version = "1.55.0", features = ["rt-multi-thread"] }
+rand = "0.10.5"
+tokio = { version = "1.55.1", features = ["rt-multi-thread"] }
 rodio = "0.23.0"
 axum = { version = "0.8.9", features = ["ws"] }
 mdns-sd = "0.23.1"
@@ -54,6 +56,8 @@ tokio-tungstenite = "0.30.0"
 symphonia = { version = "=0.6.1", default-features = false, features = ["mkv", "ogg"] }
 opus-decoder = "=0.1.1"
 biquad = "=0.6.0"
+rayon = "1.12.0"
+rustix = { version = "1.1.7", features = ["process", "thread"] }
 
 [patch.crates-io]
 # Local patch: upstream 0.1.1 panics in debug builds on a shift overflow in the CELT collapse mask.
@@ -64,3 +68,117 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Optimize the realtime audio path even in dev/test builds. Unoptimized Opus/Symphonia
+# decoding and rodio/cpal mixing can fall below real-time on ARM SBCs or starve the
+# output callback, producing audible gaps even when the rest of the system is idle.
+[profile.dev.package.party-audio]
+opt-level = 3
+
+[profile.dev.package.party-core]
+opt-level = 3
+
+[profile.dev.package.opus-decoder]
+opt-level = 3
+
+[profile.dev.package.rodio]
+opt-level = 3
+
+[profile.dev.package.cpal]
+opt-level = 3
+
+[profile.dev.package.dasp_sample]
+opt-level = 3
+
+[profile.dev.package.biquad]
+opt-level = 3
+
+[profile.dev.package.symphonia-core]
+opt-level = 3
+
+[profile.dev.package.symphonia-common]
+opt-level = 3
+
+[profile.dev.package.symphonia-bundle-flac]
+opt-level = 3
+
+[profile.dev.package.symphonia-bundle-mp3]
+opt-level = 3
+
+[profile.dev.package.symphonia-codec-aac]
+opt-level = 3
+
+[profile.dev.package.symphonia-codec-adpcm]
+opt-level = 3
+
+[profile.dev.package.symphonia-codec-alac]
+opt-level = 3
+
+[profile.dev.package.symphonia-codec-pcm]
+opt-level = 3
+
+[profile.dev.package.symphonia-codec-vorbis]
+opt-level = 3
+
+[profile.dev.package.symphonia-format-caf]
+opt-level = 3
+
+[profile.dev.package.symphonia-format-isomp4]
+opt-level = 3
+
+[profile.dev.package.symphonia-format-mkv]
+opt-level = 3
+
+[profile.dev.package.symphonia-format-ogg]
+opt-level = 3
+
+[profile.dev.package.symphonia-format-riff]
+opt-level = 3
+
+[profile.dev.package.symphonia-metadata]
+opt-level = 3
+
+[profile.dev.package.symphonia-utils-xiph]
+opt-level = 3
+
+# Local ONNX inference (Beat This!/PANNs via rten) and the analysis DSP path are also CPU
+# intensive in dev builds. Optimizing them cuts both analysis latency and total CPU pressure
+# so background analysis does not starve playback or the UI.
+[profile.dev.package.party-analysis]
+opt-level = 3
+
+[profile.dev.package.beat-this]
+opt-level = 3
+
+[profile.dev.package.rten]
+opt-level = 3
+
+[profile.dev.package.rten-base]
+opt-level = 3
+
+[profile.dev.package.rten-gemm]
+opt-level = 3
+
+[profile.dev.package.rten-model-file]
+opt-level = 3
+
+[profile.dev.package.rten-onnx]
+opt-level = 3
+
+[profile.dev.package.rten-shape-inference]
+opt-level = 3
+
+[profile.dev.package.rten-simd]
+opt-level = 3
+
+[profile.dev.package.rten-tensor]
+opt-level = 3
+
+[profile.dev.package.rten-vecmath]
+opt-level = 3
+
+[profile.dev.package.rayon]
+opt-level = 3
+
+[profile.dev.package.rayon-core]
+opt-level = 3

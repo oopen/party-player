@@ -5,7 +5,7 @@
 //! (approve, reject, host skip, policy or toolchain changes, ...) are deliberately absent from
 //! both HTTP and WebSocket.
 
-use std::sync::MutexGuard;
+use std::sync::{Arc, MutexGuard};
 
 use party_core::{JoinOutcome, SkipVoteChoice, VoteError};
 use party_node::{MAX_PROPOSAL_TITLE_CHARS, PartyService, PartySnapshot, ServiceError};
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::session::SessionId;
 use crate::state::AppState;
-use crate::{GuestInviteView, GuestPlaybackView, GuestPresence};
+use crate::{GuestInviteView, GuestPlaybackView, GuestPresence, GuestSyncView, GuestWaveformView};
 
 /// Maximum accepted external media source identifier length (Unicode scalar values).
 const MAX_SOURCE_ID_CHARS: usize = 256;
@@ -33,17 +33,30 @@ pub(crate) enum ActionOutcome {
     Direct(Box<PartySnapshot>),
     /// Reply with an error message to the requesting client only.
     Error(String),
+    /// End the requesting session and close its WebSocket with an application close frame.
+    Close {
+        snapshot: Option<Box<PartySnapshot>>,
+        code: u16,
+        reason: &'static str,
+    },
 }
 
 /// Messages the server sends to guests.
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum ServerMessage {
+    Sync {
+        protocol: u8,
+        data: Box<GuestSyncView>,
+    },
     Snapshot {
         data: Box<PartySnapshot>,
     },
     Playback {
         data: GuestPlaybackView,
+    },
+    Waveform {
+        data: GuestWaveformView,
     },
     Presence {
         data: Vec<GuestPresence>,
@@ -62,6 +75,11 @@ pub(crate) enum ServerMessage {
         pending: bool,
         role: String,
     },
+}
+
+/// Serializes a server message once so multiple sockets can share the encoded frame.
+pub(crate) fn encode_server_message(message: &ServerMessage) -> Option<Arc<String>> {
+    serde_json::to_string(message).ok().map(Arc::new)
 }
 
 #[derive(Debug, Deserialize)]
@@ -119,11 +137,63 @@ pub(crate) fn handle_guest_message(
         "vote" => handle_vote(state, session_id, text),
         "request_skip" => handle_request_skip(state, session_id),
         "toggle_like" => handle_toggle_like(state, session_id),
+        "leave_party" => handle_leave_party(state, session_id),
         "refresh" => match state.snapshot() {
             Ok(snapshot) => ActionOutcome::Direct(Box::new(snapshot)),
             Err(message) => ActionOutcome::Error(message.to_owned()),
         },
         _ => ActionOutcome::Error("unknown message type".to_owned()),
+    }
+}
+
+fn handle_leave_party(state: &AppState, session_id: &SessionId) -> ActionOutcome {
+    let Some(participant) = state.sessions.participant(&session_id.0) else {
+        return ActionOutcome::Error("not joined".to_owned());
+    };
+    let mut party = match lock_party(state) {
+        Ok(party) => party,
+        Err(outcome) => return outcome,
+    };
+    let snapshot = party.snapshot();
+    let member = snapshot
+        .members
+        .iter()
+        .find(|member| member.participant == participant);
+    if member.is_none() {
+        let pending = snapshot
+            .pending_joins
+            .iter()
+            .any(|request| request.participant == participant);
+        let message = if pending {
+            "join request is still pending approval (not an approved member yet)".to_owned()
+        } else {
+            format!("participant is not an approved member: {participant}")
+        };
+        return ActionOutcome::Error(message);
+    }
+    if participant.as_str() == "host" || member.is_some_and(|member| member.is_host) {
+        return ActionOutcome::Error("the host cannot leave the party".to_owned());
+    }
+    match party.leave_participant(&participant) {
+        Ok(()) => {
+            let snapshot = party.snapshot();
+            drop(party);
+            state.sessions.remove_session(&session_id.0);
+            state.presence.forget_participant(participant.as_str());
+            state.forget_known_member(participant.as_str());
+            state.connections.close_session(
+                &session_id.0,
+                crate::state::CLOSE_SESSION_ENDED,
+                "left",
+            );
+            state.broadcast_presence();
+            ActionOutcome::Close {
+                snapshot: Some(Box::new(snapshot)),
+                code: crate::state::CLOSE_SESSION_ENDED,
+                reason: "left",
+            }
+        }
+        Err(err) => ActionOutcome::Error(err.to_string()),
     }
 }
 
@@ -188,6 +258,7 @@ fn handle_join(state: &AppState, session_id: &SessionId, text: &str) -> ActionOu
             state
                 .sessions
                 .set_participant(&session_id.0, join.participant.clone());
+            state.refresh_known_approved();
             let pending = join.outcome == JoinOutcome::Pending;
             let ack = ServerMessage::Joined {
                 participant: join.participant.as_str().to_owned(),

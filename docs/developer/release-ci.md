@@ -39,9 +39,11 @@ Dependabot.
 
 ## Release matrix
 
-`.github/workflows/release.yml` runs on version tags `v*` and manually via
-`workflow_dispatch`. A manual dispatch validates all build jobs and stages artifacts
-without publishing; only tag refs run the `publish` job.
+`.github/workflows/release.yml` runs on pushes to `main`, on version tags `v*` and
+manually via `workflow_dispatch`. Merging to `main` starts the full build matrix to
+validate every target and stage artifacts without publishing; manual dispatch does the
+same. Only tag refs run the `publish` job. Wait for the CI workflow (and the `main` matrix
+run) to be green before creating and pushing a release tag.
 
 | Target name | Runner | Build outputs |
 | --- | --- | --- |

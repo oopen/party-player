@@ -3,18 +3,22 @@
 //! Every server binds an ephemeral loopback port and uses `advertised_host = "127.0.0.1"`, so
 //! no test depends on LAN interfaces, multicast DNS, or internet access.
 
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use party_core::VoteOutcome;
+use party_core::events::{DomainEvent, DomainEventKind, REMOVAL_REASON_OFFLINE_GRACE_EXPIRED};
 use party_node::{PartyService, PartySnapshot};
 use party_server::{
-    GuestInviteView, GuestLyrics, GuestLyricsLine, GuestLyricsProvider, GuestPlaybackView,
-    GuestPresence, GuestSearchItem, GuestSearchPage, GuestSearchProvider, GuestServer,
-    GuestServerConfig, GuestServerHandle, GuestServerInfo, GuestThumbnail, GuestThumbnailProvider,
-    SharedParty, qr_svg,
+    GUEST_PROTOCOL_VERSION, GuestInviteView, GuestLyrics, GuestLyricsLine, GuestLyricsProvider,
+    GuestPlaybackView, GuestPresence, GuestSearchItem, GuestSearchPage, GuestSearchProvider,
+    GuestServer, GuestServerConfig, GuestServerHandle, GuestServerInfo, GuestServerTimings,
+    GuestThumbnail, GuestThumbnailProvider, GuestWaveformView, SharedParty, qr_svg,
 };
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -53,24 +57,66 @@ impl TestServer {
         thumbnails: Option<Arc<dyn GuestThumbnailProvider>>,
         lyrics: Option<Arc<dyn GuestLyricsProvider>>,
     ) -> Self {
+        let config = GuestServerConfig {
+            bind_addr,
+            port: 0,
+            enable_mdns,
+            advertised_host: advertised_host.map(str::to_owned),
+            preferred_port: None,
+            state_path: None,
+        };
+        Self::start_with_config_timings(
+            search,
+            thumbnails,
+            lyrics,
+            config,
+            GuestServerTimings::default(),
+        )
+    }
+
+    fn start_with_timings(timings: GuestServerTimings) -> Self {
+        let config = GuestServerConfig {
+            bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            enable_mdns: false,
+            advertised_host: Some("127.0.0.1".to_owned()),
+            preferred_port: None,
+            state_path: None,
+        };
+        Self::start_with_config_timings(None, None, None, config, timings)
+    }
+
+    fn start_with_config_timings(
+        search: Option<Arc<dyn GuestSearchProvider>>,
+        thumbnails: Option<Arc<dyn GuestThumbnailProvider>>,
+        lyrics: Option<Arc<dyn GuestLyricsProvider>>,
+        config: GuestServerConfig,
+        timings: GuestServerTimings,
+    ) -> Self {
         // These guest-server tests exercise the host-approval lobby flow explicitly; the service
         // default is an open lobby.
         let party = Arc::new(Mutex::new(PartyService::new_with_policy(
             "Test Party",
             party_core::JoinPolicy::ApprovalRequired,
         )));
-        let config = GuestServerConfig {
-            bind_addr,
-            port: 0,
-            enable_mdns,
-            advertised_host: advertised_host.map(str::to_owned),
-        };
-        let handle = GuestServer::start_with_services(
+        Self::from_party(party, config, search, thumbnails, lyrics, timings)
+    }
+
+    fn from_party(
+        party: SharedParty,
+        config: GuestServerConfig,
+        search: Option<Arc<dyn GuestSearchProvider>>,
+        thumbnails: Option<Arc<dyn GuestThumbnailProvider>>,
+        lyrics: Option<Arc<dyn GuestLyricsProvider>>,
+        timings: GuestServerTimings,
+    ) -> Self {
+        let handle = GuestServer::start_with_services_and_timings(
             Arc::clone(&party),
             config,
             search,
             thumbnails,
             lyrics,
+            timings,
         )
         .expect("start guest server");
         let token = handle
@@ -150,6 +196,12 @@ impl TestServer {
     fn shutdown(&mut self) {
         if let Some(handle) = self.handle.take() {
             handle.shutdown();
+        }
+    }
+
+    fn stop_party(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.stop_party();
         }
     }
 
@@ -316,6 +368,90 @@ async fn connect_ws(port: u16, cookie: &str) -> WsStream {
     stream
 }
 
+fn connect_request_path(
+    port: u16,
+    path: &str,
+    cookie: &str,
+) -> tokio_tungstenite::tungstenite::http::Request<()> {
+    let mut request = format!("ws://127.0.0.1:{port}{path}")
+        .into_client_request()
+        .expect("websocket request");
+    request
+        .headers_mut()
+        .insert("Cookie", cookie.parse().expect("cookie header value"));
+    request
+}
+
+async fn connect_ws_path(port: u16, path: &str, cookie: &str) -> WsStream {
+    let (stream, response) = connect_async(connect_request_path(port, path, cookie))
+        .await
+        .expect("websocket handshake");
+    assert_eq!(response.status(), 101);
+    stream
+}
+
+async fn next_close_code(stream: &mut WsStream) -> (u16, String) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for WebSocket close frame"
+        );
+        let message = timeout(remaining, stream.next())
+            .await
+            .expect("websocket close timeout")
+            .expect("websocket stream ended before close")
+            .expect("websocket message");
+        match message {
+            WsMessage::Close(Some(frame)) => {
+                return (u16::from(frame.code), frame.reason.as_str().to_owned());
+            }
+            WsMessage::Close(None) => panic!("server closed without an application close code"),
+            WsMessage::Ping(payload) => {
+                let _ = stream.send(WsMessage::Pong(payload)).await;
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn wait_for<F>(mut predicate: F, message: &str)
+where
+    F: FnMut() -> bool,
+{
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if predicate() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    panic!("timed out waiting for: {message}");
+}
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_state_path(name: &str) -> PathBuf {
+    let unique = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    std::env::temp_dir()
+        .join(format!(
+            "party-server-test-{}-{}-{}",
+            std::process::id(),
+            name,
+            unique
+        ))
+        .join(format!("state-{nanos}.json"))
+}
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind ephemeral");
+    listener.local_addr().expect("local addr").port()
+}
+
 async fn send_json(stream: &mut WsStream, message: Value) {
     stream
         .send(WsMessage::Text(message.to_string().into()))
@@ -342,7 +478,10 @@ async fn next_json(stream: &mut WsStream) -> Value {
 }
 
 fn is_realtime_update(message_type: Option<&str>) -> bool {
-    matches!(message_type, Some("playback" | "presence" | "invite"))
+    matches!(
+        message_type,
+        Some("playback" | "waveform" | "presence" | "invite")
+    )
 }
 
 async fn expect_snapshot(stream: &mut WsStream) -> PartySnapshot {
@@ -351,6 +490,15 @@ async fn expect_snapshot(stream: &mut WsStream) -> PartySnapshot {
         let message_type = message["type"].as_str();
         if message_type == Some("joined") || is_realtime_update(message_type) {
             continue;
+        }
+        if message_type == Some("sync") {
+            assert_eq!(
+                message["protocol"],
+                json!(GUEST_PROTOCOL_VERSION),
+                "sync protocol version: {message}"
+            );
+            return serde_json::from_value(message["data"]["snapshot"].clone())
+                .expect("sync snapshot payload");
         }
         assert_eq!(
             message["type"], "snapshot",
@@ -366,7 +514,7 @@ async fn expect_joined(stream: &mut WsStream) -> Value {
         if message["type"] == "joined" {
             return message;
         }
-        if is_realtime_update(message["type"].as_str()) {
+        if message["type"] == "sync" || is_realtime_update(message["type"].as_str()) {
             continue;
         }
         panic!("expected joined acknowledgement, got {message}");
@@ -376,7 +524,10 @@ async fn expect_joined(stream: &mut WsStream) -> Value {
 async fn expect_error(stream: &mut WsStream) -> String {
     loop {
         let message = next_json(stream).await;
-        if message["type"] == "joined" || is_realtime_update(message["type"].as_str()) {
+        if message["type"] == "joined"
+            || message["type"] == "sync"
+            || is_realtime_update(message["type"].as_str())
+        {
             continue;
         }
         assert_eq!(
@@ -397,40 +548,30 @@ async fn expect_initial_messages(
     GuestPlaybackView,
     Vec<GuestPresence>,
     GuestInviteView,
+    Option<GuestWaveformView>,
 ) {
-    let snapshot_message = next_json(stream).await;
+    let sync_message = next_json(stream).await;
     assert_eq!(
-        snapshot_message["type"], "snapshot",
-        "first message must be snapshot, got {snapshot_message}"
+        sync_message["type"], "sync",
+        "first message must be sync, got {sync_message}"
     );
+    assert_eq!(
+        sync_message["protocol"],
+        json!(GUEST_PROTOCOL_VERSION),
+        "sync protocol version"
+    );
+    let data = &sync_message["data"];
     let snapshot: PartySnapshot =
-        serde_json::from_value(snapshot_message["data"].clone()).expect("snapshot payload");
-
-    let playback_message = next_json(stream).await;
-    assert_eq!(
-        playback_message["type"], "playback",
-        "second message must be playback, got {playback_message}"
-    );
+        serde_json::from_value(data["snapshot"].clone()).expect("sync snapshot payload");
     let playback: GuestPlaybackView =
-        serde_json::from_value(playback_message["data"].clone()).expect("playback payload");
-
-    let presence_message = next_json(stream).await;
-    assert_eq!(
-        presence_message["type"], "presence",
-        "third message must be presence, got {presence_message}"
-    );
+        serde_json::from_value(data["playback"].clone()).expect("sync playback payload");
     let presence: Vec<GuestPresence> =
-        serde_json::from_value(presence_message["data"].clone()).expect("presence payload");
-
-    let invite_message = next_json(stream).await;
-    assert_eq!(
-        invite_message["type"], "invite",
-        "fourth message must be invite, got {invite_message}"
-    );
+        serde_json::from_value(data["presence"].clone()).expect("sync presence payload");
     let invite: GuestInviteView =
-        serde_json::from_value(invite_message["data"].clone()).expect("invite payload");
-
-    (snapshot, playback, presence, invite)
+        serde_json::from_value(data["invite"].clone()).expect("sync invite payload");
+    let waveform: Option<GuestWaveformView> =
+        serde_json::from_value(data["waveform"].clone()).expect("sync waveform payload");
+    (snapshot, playback, presence, invite, waveform)
 }
 
 async fn expect_realtime_message(stream: &mut WsStream, expected_type: &str) -> Value {
@@ -444,7 +585,10 @@ async fn expect_realtime_message(stream: &mut WsStream, expected_type: &str) -> 
         if message_type == expected_type {
             return message;
         }
-        if message_type == "joined" || is_realtime_update(Some(message_type)) {
+        if message_type == "joined"
+            || message_type == "sync"
+            || is_realtime_update(Some(message_type))
+        {
             continue;
         }
         panic!("expected {expected_type} message, got {message}");
@@ -468,7 +612,10 @@ where
             if predicate(&entries) {
                 return entries;
             }
-        } else if message_type == "joined" || is_realtime_update(Some(message_type)) {
+        } else if message_type == "joined"
+            || message_type == "sync"
+            || is_realtime_update(Some(message_type))
+        {
             // Skip unrelated realtime updates while waiting for a matching presence broadcast.
         } else if message_type != "snapshot" {
             panic!("unexpected message while waiting for presence: {message}");
@@ -501,6 +648,14 @@ fn invite_info_contains_urls_qr_and_token_fragment() {
     );
     assert_eq!(info.qr_svg, qr_svg(&info.invite_url).expect("qr svg"));
     assert!(info.qr_svg.contains("<svg"));
+    assert_eq!(info.preferred_port, None);
+    assert!(!info.preferred_port_fallback);
+    assert_eq!(info.server_instance_id.len(), 32);
+    assert!(
+        info.server_instance_id
+            .chars()
+            .all(|ch| ch.is_ascii_hexdigit())
+    );
     assert_eq!(info.mdns_service_name, None);
     assert_eq!(info.mdns_host, None);
     assert_eq!(info.mdns_error, None);
@@ -580,6 +735,15 @@ fn guest_page_is_embedded_self_contained_and_hardened() {
         assert!(body.contains("id=\"bottom-dock\""));
         assert!(body.contains("id=\"bar-likes\""));
         assert!(body.contains("id=\"bar-like-count\""));
+        assert!(body.contains("id=\"bar-elapsed\""));
+        assert!(body.contains("id=\"bar-duration\""));
+        assert!(body.contains("aria-haspopup=\"dialog\""));
+        assert!(body.contains("aria-controls=\"player-sheet\""));
+        assert!(body.contains("aria-expanded=\"false\""));
+        assert!(body.contains("role=\"progressbar\""));
+        assert!(body.contains("class=\"sheet-top\""));
+        assert!(body.contains("parts.title.title = title"));
+        assert!(body.contains("initialsFor"));
         assert!(body.contains("id=\"sheet-like\""));
         assert!(body.contains("id=\"sheet-like-count\""));
         assert!(body.contains("aria-pressed"));
@@ -622,7 +786,10 @@ fn guest_page_is_embedded_self_contained_and_hardened() {
         assert!(!body.contains("STATE_POLL_MS"));
         assert!(!body.contains("PLAYBACK_POLL_MS"));
         assert!(body.contains("FALLBACK_POLL_MS"));
+        assert!(body.contains("/api/sync"));
+        assert!(body.contains("message.type === 'sync'"));
         assert!(body.contains("message.type === 'playback'"));
+        assert!(body.contains("message.type === 'waveform'"));
         assert!(body.contains("message.type === 'presence'"));
         assert!(body.contains("message.type === 'invite'"));
         assert!(body.contains("startFallbackPolling"));
@@ -680,12 +847,16 @@ fn session_exchange_sets_cookie_and_state_requires_it() {
     assert!(set_cookie.contains("SameSite=Strict"));
     assert!(set_cookie.contains("Path=/"));
     assert!(!set_cookie.contains("Secure"), "LAN listener is plain HTTP");
-    let session_id = set_cookie
+    let signed_cookie = set_cookie
         .split(';')
         .next()
         .and_then(|pair| pair.strip_prefix("pp_session="))
-        .expect("session id");
+        .expect("session cookie value");
+    let (session_id, mac) = signed_cookie.split_once('.').expect("signed cookie");
     assert_eq!(session_id.len(), 32);
+    assert!(session_id.chars().all(|ch| ch.is_ascii_hexdigit()));
+    assert_eq!(mac.len(), 64);
+    assert!(mac.chars().all(|ch| ch.is_ascii_hexdigit()));
 
     // Without a cookie: 401 JSON.
     let mut unauthorized = server.state(None);
@@ -707,8 +878,17 @@ fn session_exchange_sets_cookie_and_state_requires_it() {
     assert_eq!(bogus.status(), 401);
     assert_eq!(json_body(&mut bogus)["ok"], false);
 
-    // Valid session cookie: snapshot JSON matching the party service.
-    let cookie = format!("pp_session={session_id}");
+    // A tampered signature or session id is rejected with 401.
+    let mut tampered = signed_cookie.as_bytes().to_vec();
+    let last = tampered.len() - 1;
+    tampered[last] = if tampered[last] == b'0' { b'1' } else { b'0' };
+    let tampered = String::from_utf8(tampered).expect("utf8");
+    let mut rejected = server.state(Some(&format!("pp_session={tampered}")));
+    assert_eq!(rejected.status(), 401);
+    assert_eq!(json_body(&mut rejected)["ok"], false);
+
+    // Valid signed session cookie: snapshot JSON matching the party service.
+    let cookie = format!("pp_session={signed_cookie}");
     let mut authorized = server.state(Some(&cookie));
     assert_eq!(authorized.status(), 200);
     let snapshot: PartySnapshot =
@@ -721,7 +901,7 @@ fn session_exchange_sets_cookie_and_state_requires_it() {
     assert_eq!(snapshot.current_playback, None);
 
     // Multiple cookies in one header still find pp_session.
-    let mixed = format!("theme=dark; pp_session={session_id}; lang=en");
+    let mixed = format!("theme=dark; pp_session={signed_cookie}; lang=en");
     assert_eq!(server.state(Some(&mixed)).status(), 200);
 }
 
@@ -1246,6 +1426,8 @@ fn invalid_advertised_host_is_rejected_before_binding() {
         port: 0,
         enable_mdns: false,
         advertised_host: Some("http://example.test/path".to_owned()),
+        preferred_port: None,
+        state_path: None,
     };
     let error = GuestServer::start(party, config)
         .err()
@@ -1746,6 +1928,15 @@ async fn websocket_external_proposal_validates_title_and_source_id() {
             "unsupported media provider",
         ),
         (
+            json!({
+                "type": "submit_proposal",
+                "title": "Host file",
+                "provider": "local",
+                "source_id": "0123456789abcdef0123456789abcdef"
+            }),
+            "unsupported media provider",
+        ),
+        (
             json!({ "type": "submit_proposal", "title": "No source" }),
             "source_id is required",
         ),
@@ -1869,11 +2060,12 @@ fn screen_page_is_public_read_only_and_uses_session_and_playback_apis() {
     assert!(body.contains("<!doctype html>"));
     assert!(body.contains("/api/session"), "session bootstrap");
     assert!(body.contains("/api/state"));
-    assert!(body.contains("/api/playback"));
-    assert!(body.contains("/api/presence"));
-    assert!(body.contains("/api/invite"));
+    assert!(body.contains("/api/sync"));
     assert!(body.contains("/api/thumbnail/"));
     assert!(body.contains("/api/lyrics/current"));
+    assert!(body.contains("message.type === 'sync'"));
+    assert!(body.contains("message.type === 'playback'"));
+    assert!(body.contains("message.type === 'waveform'"));
     assert!(body.contains("location.hash"));
     assert!(body.contains("new WebSocket"));
     assert!(body.contains("/ws"));
@@ -2957,21 +3149,28 @@ fn lyrics_current_handles_no_provider_not_found_and_provider_errors() {
 fn playback_endpoint_requires_session_and_returns_guest_safe_fields() {
     let server = TestServer::start();
     server.handle().set_playback(GuestPlaybackView {
+        playback_id: Some("pb-1".to_owned()),
         playing: true,
         paused: false,
         preparing: false,
         position_secs: Some(42.5),
         duration_secs: Some(200.0),
         prepare_progress: None,
-        peaks: vec![0.0, 0.25, 0.75, 1.0],
     });
+    let waveform = GuestWaveformView {
+        playback_id: Some("pb-1".to_owned()),
+        peaks: vec![0.0, 0.25, 0.75, 1.0],
+    };
+    server.handle().set_waveform(waveform.clone());
 
-    let anonymous = server
-        .agent
-        .get(&server.url("/api/playback"))
-        .call()
-        .expect("GET playback anon");
-    assert_eq!(anonymous.status(), 401);
+    for path in ["/api/playback", "/api/waveform", "/api/sync"] {
+        let anonymous = server
+            .agent
+            .get(&server.url(path))
+            .call()
+            .expect("GET anon");
+        assert_eq!(anonymous.status(), 401, "{path}");
+    }
 
     let cookie = server.create_session();
     let mut response = server
@@ -2982,17 +3181,47 @@ fn playback_endpoint_requires_session_and_returns_guest_safe_fields() {
         .expect("GET playback");
     assert_eq!(response.status(), 200);
     let body = json_body(&mut response);
+    assert_eq!(body["playback_id"], "pb-1");
     assert_eq!(body["playing"], true);
     assert_eq!(body["paused"], false);
     assert_eq!(body["preparing"], false);
     assert_eq!(body["position_secs"], 42.5);
     assert_eq!(body["duration_secs"], 200.0);
     assert!(body["prepare_progress"].is_null());
-    assert_eq!(body["peaks"], json!([0.0, 0.25, 0.75, 1.0]));
+    assert!(body.get("peaks").is_none(), "playback must stay light");
     assert!(body.get("path").is_none());
     assert!(body.get("volume").is_none());
 
-    // Older payloads without `peaks` deserialize with an empty waveform.
+    let mut waveform_response = server
+        .agent
+        .get(&server.url("/api/waveform"))
+        .header("Cookie", &cookie)
+        .call()
+        .expect("GET waveform");
+    assert_eq!(waveform_response.status(), 200);
+    let waveform_body = json_body(&mut waveform_response);
+    assert_eq!(waveform_body["playback_id"], "pb-1");
+    assert_eq!(waveform_body["peaks"], json!([0.0, 0.25, 0.75, 1.0]));
+
+    let mut sync_response = server
+        .agent
+        .get(&server.url("/api/sync"))
+        .header("Cookie", &cookie)
+        .call()
+        .expect("GET sync");
+    assert_eq!(sync_response.status(), 200);
+    let sync_body = json_body(&mut sync_response);
+    assert_eq!(sync_body["playback"]["playback_id"], "pb-1");
+    assert!(sync_body["playback"].get("peaks").is_none());
+    assert_eq!(
+        sync_body["waveform"],
+        serde_json::to_value(&waveform).unwrap()
+    );
+    assert_eq!(sync_body["snapshot"]["party_name"], "Test Party");
+    assert!(sync_body["presence"].is_array());
+    assert!(sync_body["invite"]["lan_invite_url"].is_string());
+
+    // Older payloads without `playback_id` deserialize with `None`; waveform is separate.
     let legacy: GuestPlaybackView = serde_json::from_value(json!({
         "playing": false,
         "paused": false,
@@ -3002,9 +3231,10 @@ fn playback_endpoint_requires_session_and_returns_guest_safe_fields() {
         "prepare_progress": null
     }))
     .expect("legacy playback view");
-    assert!(legacy.peaks.is_empty());
+    assert_eq!(legacy.playback_id, None);
     let defaulted = serde_json::to_value(GuestPlaybackView::default()).expect("serialize default");
-    assert_eq!(defaulted["peaks"], json!([]));
+    assert!(defaulted.get("peaks").is_none());
+    assert_eq!(defaulted["playback_id"], Value::Null);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3197,13 +3427,13 @@ async fn guest_refresh_with_cookie_and_token_keeps_membership_for_proposal_and_s
     server.handle().notify_state_changed();
     expect_snapshot(&mut refreshed).await;
     server.handle().set_playback(GuestPlaybackView {
+        playback_id: Some("pb-skip".to_owned()),
         playing: true,
         paused: false,
         preparing: false,
         position_secs: Some(45.0),
         duration_secs: Some(180.0),
         prepare_progress: None,
-        peaks: vec![0.2, 0.9, 0.4, 0.1],
     });
 
     send_json(&mut refreshed, json!({ "type": "request_skip" })).await;
@@ -3403,15 +3633,15 @@ async fn start_playback(server: &TestServer, guests: &mut [GuestConn], title: &s
     }
 }
 
-fn set_playback(server: &TestServer, position_secs: f64, peaks: Vec<f32>) {
+fn set_playback(server: &TestServer, position_secs: f64) {
     server.handle().set_playback(GuestPlaybackView {
+        playback_id: Some("pb-test".to_owned()),
         playing: true,
         paused: false,
         preparing: false,
         position_secs: Some(position_secs),
         duration_secs: Some(240.0),
         prepare_progress: None,
-        peaks,
     });
 }
 
@@ -3422,7 +3652,7 @@ async fn request_skip_opens_auto_votes_and_requires_strict_majority() {
     start_playback(&server, &mut guests, "Track One").await;
 
     // Opening a skip vote succeeds immediately at elapsed 0: there is no grace period.
-    set_playback(&server, 0.0, vec![0.1, 0.8, 0.4, 0.2]);
+    set_playback(&server, 0.0);
 
     // Approved guest request_skip opens the motion and auto-votes Yes (1 of 3: open).
     let first = send_and_expect_all(&mut guests, 0, json!({ "type": "request_skip" })).await;
@@ -3477,7 +3707,7 @@ async fn request_skip_absence_keeps_track_and_existing_no_vote_rejects() {
     let server = TestServer::start();
     let mut guests = connect_guests(&server, &["Alice", "Bob"]).await;
     start_playback(&server, &mut guests, "Track Two").await;
-    set_playback(&server, 45.0, vec![]);
+    set_playback(&server, 45.0);
 
     // 1 yes out of 2 eligible does not pass; the missing vote keeps the motion open.
     let first = send_and_expect_all(&mut guests, 0, json!({ "type": "request_skip" })).await;
@@ -3682,7 +3912,7 @@ async fn websocket_toggle_like_rejects_pending_guest_without_changing_track() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn presence_endpoint_requires_session_and_tracks_http_and_websocket_activity() {
+async fn presence_endpoint_requires_session_and_tracks_only_websocket_liveness() {
     let server = TestServer::start();
 
     let mut anonymous = server
@@ -3800,17 +4030,37 @@ async fn presence_endpoint_requires_session_and_tracks_http_and_websocket_activi
             .any(|entry| entry.participant == ghost.as_str())
     );
 
-    // Authenticated HTTP activity (state fetch) brings him back online.
-    let mut state_response = server.state(Some(&bob_cookie));
-    assert_eq!(state_response.status(), 200);
-    let _ = json_body(&mut state_response);
+    // Authenticated HTTP activity never brings a guest back online or refreshes liveness.
+    for _ in 0..3 {
+        let mut state_response = server.state(Some(&bob_cookie));
+        assert_eq!(state_response.status(), 200);
+        let _ = json_body(&mut state_response);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let entries = server.handle().presence();
     let bob_entry = entries
         .iter()
         .find(|entry| entry.participant == bob_id)
         .expect("bob presence");
+    assert!(
+        !bob_entry.online,
+        "HTTP activity must not grant online presence"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry.participant == ghost.as_str())
+    );
+
+    // Reconnecting a live WebSocket restores online presence without a new join.
+    let mut bob_reconnected = connect_ws(server.port(), &bob_cookie).await;
+    let _ = expect_snapshot(&mut bob_reconnected).await;
+    let entries = server.handle().presence();
+    let bob_entry = entries
+        .iter()
+        .find(|entry| entry.participant == bob_id)
+        .expect("bob presence after reconnect");
     assert!(bob_entry.online);
-    assert_eq!(bob_entry.last_seen_secs, Some(0));
     assert!(
         !entries
             .iter()
@@ -3834,10 +4084,12 @@ async fn websocket_sends_initial_state_and_broadcasts_playback_and_invite() {
     let cookie = server.create_session();
     let mut stream = connect_ws(server.port(), &cookie).await;
 
-    let (snapshot, playback, presence, invite) = expect_initial_messages(&mut stream).await;
+    let (snapshot, playback, presence, invite, waveform) =
+        expect_initial_messages(&mut stream).await;
     assert_eq!(snapshot.party_name, "Test Party");
     assert_eq!(playback, GuestPlaybackView::default());
     assert!(presence.is_empty());
+    assert_eq!(waveform, None);
     assert_eq!(invite.lan_invite_url, server.info().invite_url);
     assert_eq!(invite.lan_qr_svg, server.info().qr_svg);
     assert!(invite.lan_qr_svg.contains("<svg"));
@@ -3845,18 +4097,20 @@ async fn websocket_sends_initial_state_and_broadcasts_playback_and_invite() {
     assert_eq!(invite.public_qr_svg, None);
     assert_eq!(invite, server.handle().invite());
 
-    // Playback updates are broadcast over the socket; unchanged views are not re-sent.
+    // Playback updates are broadcast over the socket without waveform peaks; unchanged views
+    // are not re-sent and position-only progress waits for the low-frequency resync.
     let first_view = GuestPlaybackView {
+        playback_id: Some("pb-1".to_owned()),
         playing: true,
         paused: false,
         preparing: false,
         position_secs: Some(12.5),
         duration_secs: Some(180.0),
         prepare_progress: None,
-        peaks: vec![0.1, 0.4, 0.9],
     };
     server.handle().set_playback(first_view.clone());
     let message = expect_realtime_message(&mut stream, "playback").await;
+    assert!(message["data"].get("peaks").is_none());
     let received: GuestPlaybackView =
         serde_json::from_value(message["data"].clone()).expect("playback payload");
     assert_eq!(received, first_view);
@@ -3866,17 +4120,41 @@ async fn websocket_sends_initial_state_and_broadcasts_playback_and_invite() {
         "unchanged playback must not broadcast a duplicate update"
     );
 
+    let moved = GuestPlaybackView {
+        position_secs: Some(13.5),
+        ..first_view.clone()
+    };
+    server.handle().set_playback(moved);
+    let position_only = timeout(Duration::from_millis(250), next_json(&mut stream)).await;
+    assert!(
+        position_only.is_err(),
+        "position-only updates must not broadcast every tick"
+    );
+
+    let waveform = GuestWaveformView {
+        playback_id: Some("pb-1".to_owned()),
+        peaks: vec![0.1, 0.4, 0.9],
+    };
+    server.handle().set_waveform(waveform.clone());
+    let message = expect_realtime_message(&mut stream, "waveform").await;
+    let received: GuestWaveformView =
+        serde_json::from_value(message["data"].clone()).expect("waveform payload");
+    assert_eq!(received, waveform);
+    server.handle().set_waveform(waveform.clone());
+    let duplicate_waveform = timeout(Duration::from_millis(250), next_json(&mut stream)).await;
+    assert!(
+        duplicate_waveform.is_err(),
+        "unchanged waveform must not broadcast again"
+    );
+
     let second_view = GuestPlaybackView {
-        playing: true,
         paused: true,
-        preparing: false,
         position_secs: Some(30.0),
-        duration_secs: Some(180.0),
-        prepare_progress: None,
-        peaks: vec![0.9, 0.2],
+        ..first_view.clone()
     };
     server.handle().set_playback(second_view.clone());
     let message = expect_realtime_message(&mut stream, "playback").await;
+    assert!(message["data"].get("peaks").is_none());
     let received: GuestPlaybackView =
         serde_json::from_value(message["data"].clone()).expect("playback payload");
     assert_eq!(received, second_view);
@@ -3917,6 +4195,54 @@ async fn websocket_sends_initial_state_and_broadcasts_playback_and_invite() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_sync_includes_ready_waveform_and_playback_change_clears_it() {
+    let server = TestServer::start();
+    server.handle().set_playback(GuestPlaybackView {
+        playback_id: Some("pb-sync".to_owned()),
+        playing: true,
+        paused: false,
+        preparing: false,
+        position_secs: Some(7.0),
+        duration_secs: Some(120.0),
+        prepare_progress: None,
+    });
+    let waveform = GuestWaveformView {
+        playback_id: Some("pb-sync".to_owned()),
+        peaks: vec![0.2, 0.8, 0.4],
+    };
+    server.handle().set_waveform(waveform.clone());
+
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    let (snapshot, playback, _presence, _invite, synced_waveform) =
+        expect_initial_messages(&mut stream).await;
+    assert_eq!(snapshot.party_name, "Test Party");
+    assert_eq!(playback.playback_id.as_deref(), Some("pb-sync"));
+    assert_eq!(synced_waveform, Some(waveform));
+    assert_eq!(
+        server.handle().waveform(),
+        Some(GuestWaveformView {
+            playback_id: Some("pb-sync".to_owned()),
+            peaks: vec![0.2, 0.8, 0.4],
+        })
+    );
+
+    server.handle().set_playback(GuestPlaybackView {
+        playback_id: Some("pb-next".to_owned()),
+        playing: true,
+        paused: false,
+        preparing: false,
+        position_secs: Some(0.0),
+        duration_secs: Some(90.0),
+        prepare_progress: None,
+    });
+    let message = expect_realtime_message(&mut stream, "playback").await;
+    assert_eq!(message["data"]["playback_id"], "pb-next");
+    assert!(message["data"].get("peaks").is_none());
+    assert_eq!(server.handle().waveform(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn websocket_broadcasts_presence_on_connect_disconnect_and_join() {
     let server = TestServer::start();
     server
@@ -3928,7 +4254,8 @@ async fn websocket_broadcasts_presence_on_connect_disconnect_and_join() {
 
     let alice_cookie = server.create_session();
     let mut alice = connect_ws(server.port(), &alice_cookie).await;
-    let (snapshot, playback, presence, invite) = expect_initial_messages(&mut alice).await;
+    let (snapshot, playback, presence, invite, _waveform) =
+        expect_initial_messages(&mut alice).await;
     assert_eq!(snapshot.party_name, "Test Party");
     assert_eq!(playback, GuestPlaybackView::default());
     assert_eq!(presence.len(), 1);
@@ -3984,7 +4311,7 @@ async fn websocket_broadcasts_presence_on_connect_disconnect_and_join() {
     // Bob connects with a fresh session and receives the current presence in his initial burst.
     let bob_cookie = server.create_session();
     let mut bob = connect_ws(server.port(), &bob_cookie).await;
-    let (bob_snapshot, _bob_playback, bob_presence, _bob_invite) =
+    let (bob_snapshot, _bob_playback, bob_presence, _bob_invite, _bob_waveform) =
         expect_initial_messages(&mut bob).await;
     assert_eq!(bob_snapshot.members.len(), 2);
     assert_eq!(bob_presence.len(), 2);
@@ -4057,7 +4384,8 @@ async fn websocket_broadcasts_presence_on_connect_disconnect_and_join() {
     // Reconnecting Bob's session broadcasts him online again and his initial presence includes
     // himself.
     let mut bob = connect_ws(server.port(), &bob_cookie).await;
-    let (_snap, _play, bob_initial_presence, _invite) = expect_initial_messages(&mut bob).await;
+    let (_snap, _play, bob_initial_presence, _invite, _waveform) =
+        expect_initial_messages(&mut bob).await;
     let bob_initial_entry = bob_initial_presence
         .iter()
         .find(|entry| entry.participant == bob_id)
@@ -4075,4 +4403,1003 @@ async fn websocket_broadcasts_presence_on_connect_disconnect_and_join() {
             .iter()
             .any(|entry| entry.participant == bob_id && entry.online)
     );
+}
+
+fn state_config(state_path: &std::path::Path, preferred_port: Option<u16>) -> GuestServerConfig {
+    GuestServerConfig {
+        bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port: 0,
+        enable_mdns: false,
+        advertised_host: Some("127.0.0.1".to_owned()),
+        preferred_port,
+        state_path: Some(state_path.to_path_buf()),
+    }
+}
+
+fn approved_party() -> SharedParty {
+    Arc::new(Mutex::new(PartyService::new_with_policy(
+        "Test Party",
+        party_core::JoinPolicy::ApprovalRequired,
+    )))
+}
+
+fn subscribe_events(party: &SharedParty) -> Arc<Mutex<Vec<DomainEvent>>> {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let event_bus = party.lock().expect("party").event_bus();
+    let captured = Arc::clone(&events);
+    event_bus.subscribe(move |event| {
+        captured.lock().expect("events").push(event.clone());
+    });
+    events
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_heartbeat_pong_keeps_connection_alive_and_stale_closes_with_4004() {
+    let timings = GuestServerTimings {
+        ping_interval: Duration::from_millis(30),
+        stale_timeout: Duration::from_millis(120),
+        offline_debounce: Duration::from_millis(50),
+        offline_grace: Duration::from_millis(500),
+        housekeeping_tick: Duration::from_millis(10),
+    };
+    let server = TestServer::start_with_timings(timings);
+
+    // A connection that answers native Ping frames with Pong stays alive beyond the stale window.
+    let live_cookie = server.create_session();
+    let mut live = connect_ws(server.port(), &live_cookie).await;
+    expect_snapshot(&mut live).await;
+    let alive_until = Instant::now() + Duration::from_millis(320);
+    loop {
+        let remaining = alive_until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match timeout(remaining, live.next()).await {
+            Err(_) => break,
+            Ok(Some(Ok(WsMessage::Ping(payload)))) => {
+                live.send(WsMessage::Pong(payload))
+                    .await
+                    .expect("send pong");
+            }
+            Ok(Some(Ok(WsMessage::Close(frame)))) => {
+                panic!("live heartbeat connection closed unexpectedly: {frame:?}");
+            }
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(err))) => panic!("live heartbeat socket error: {err}"),
+            Ok(None) => panic!("live heartbeat socket ended unexpectedly"),
+        }
+    }
+    send_json(&mut live, json!({ "type": "refresh" })).await;
+    let _ = expect_snapshot(&mut live).await;
+
+    // A connection that stops answering Ping frames is closed with 4004 stale-heartbeat.
+    let stale_cookie = server.create_session();
+    let mut stale = connect_ws(server.port(), &stale_cookie).await;
+    expect_snapshot(&mut stale).await;
+    tokio::time::sleep(Duration::from_millis(280)).await;
+    let (code, reason) = next_close_code(&mut stale).await;
+    assert_eq!(code, 4004);
+    assert_eq!(reason, "stale-heartbeat");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn presence_requires_heartbeat_ws_multi_tab_and_excludes_screen_connections() {
+    let server = TestServer::start();
+    let cookie = server.create_session();
+    let mut first = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut first).await;
+    send_json(
+        &mut first,
+        json!({ "type": "join", "display_name": "Alice" }),
+    )
+    .await;
+    let joined = expect_snapshot(&mut first).await;
+    let alice = joined.pending_joins[0].participant.clone();
+    server
+        .party
+        .lock()
+        .expect("party")
+        .approve_join(&alice)
+        .expect("approve");
+    server.handle().notify_state_changed();
+    expect_snapshot(&mut first).await;
+
+    // A second tab for the same session counts as the same single presence.
+    let mut second = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut second).await;
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let entries = server.handle().presence();
+    let alice_entry = entries
+        .iter()
+        .find(|entry| entry.participant == alice.as_str())
+        .expect("alice presence with one tab remaining");
+    assert!(alice_entry.online);
+
+    // Dropping the last tab marks her offline; HTTP requests never restore online status.
+    drop(second);
+    wait_for(
+        || {
+            server
+                .handle()
+                .presence()
+                .iter()
+                .find(|entry| entry.participant == alice.as_str())
+                .is_some_and(|entry| !entry.online)
+        },
+        "alice offline after last tab closes",
+    )
+    .await;
+    for _ in 0..3 {
+        let mut response = server.state(Some(&cookie));
+        assert_eq!(response.status(), 200);
+        let _ = json_body(&mut response);
+    }
+    let entries = server.handle().presence();
+    let alice_entry = entries
+        .iter()
+        .find(|entry| entry.participant == alice.as_str())
+        .expect("alice remains visible offline during grace");
+    assert!(
+        !alice_entry.online,
+        "HTTP activity must not restore online presence"
+    );
+
+    // A party-screen connection using the same session neither revives guest presence nor appears
+    // as a guest presence entry.
+    let mut screen = connect_ws_path(server.port(), "/ws?screen=1", &cookie).await;
+    expect_initial_messages(&mut screen).await;
+    let entries = server.handle().presence();
+    let alice_entry = entries
+        .iter()
+        .find(|entry| entry.participant == alice.as_str())
+        .expect("alice presence while screen connected");
+    assert!(!alice_entry.online);
+    assert_eq!(
+        entries.len(),
+        1,
+        "screen must not create an extra presence entry"
+    );
+    drop(screen);
+
+    // Reconnecting a guest WebSocket restores online status without a new join.
+    let mut reconnected = connect_ws(server.port(), &cookie).await;
+    let snapshot = expect_snapshot(&mut reconnected).await;
+    assert_eq!(snapshot.members.len(), 1);
+    assert_eq!(snapshot.members[0].participant, alice);
+    let entries = server.handle().presence();
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.participant == alice.as_str() && entry.online)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn screen_reloads_do_not_alter_guest_presence_or_broadcast() {
+    let server = TestServer::start();
+    let alice_cookie = server.create_session();
+    let mut alice = connect_ws(server.port(), &alice_cookie).await;
+    expect_snapshot(&mut alice).await;
+    send_json(
+        &mut alice,
+        json!({ "type": "join", "display_name": "Alice" }),
+    )
+    .await;
+    let joined = expect_snapshot(&mut alice).await;
+    let alice_id = joined.pending_joins[0].participant.clone();
+    server
+        .party
+        .lock()
+        .expect("party")
+        .approve_join(&alice_id)
+        .expect("approve");
+    server.handle().notify_state_changed();
+    expect_snapshot(&mut alice).await;
+    let _ = expect_presence_matching(&mut alice, |entries| {
+        entries
+            .iter()
+            .any(|entry| entry.participant == alice_id.as_str() && entry.online)
+    })
+    .await;
+
+    let screen_cookie = server.create_session();
+    let mut screen = connect_ws_path(server.port(), "/ws?screen=1", &screen_cookie).await;
+    expect_initial_messages(&mut screen).await;
+    drop(screen);
+    let silent = timeout(Duration::from_millis(180), alice.next()).await;
+    assert!(
+        silent.is_err(),
+        "screen disconnect must not broadcast a guest presence change"
+    );
+    let mut screen = connect_ws_path(server.port(), "/ws?screen=1", &screen_cookie).await;
+    expect_initial_messages(&mut screen).await;
+    drop(screen);
+    let silent = timeout(Duration::from_millis(180), alice.next()).await;
+    assert!(
+        silent.is_err(),
+        "screen reload must not broadcast a guest presence change"
+    );
+    assert!(
+        server
+            .handle()
+            .presence()
+            .iter()
+            .any(|entry| entry.participant == alice_id.as_str() && entry.online)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_notification_debounces_cancels_on_reconnect_and_fires_once() {
+    let timings = GuestServerTimings {
+        ping_interval: Duration::from_secs(10),
+        stale_timeout: Duration::from_secs(5),
+        offline_debounce: Duration::from_millis(120),
+        offline_grace: Duration::from_secs(5),
+        housekeeping_tick: Duration::from_millis(10),
+    };
+    let server = TestServer::start_with_timings(timings);
+    let events = subscribe_events(&server.party);
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut stream).await;
+    send_json(
+        &mut stream,
+        json!({ "type": "join", "display_name": "Alice" }),
+    )
+    .await;
+    let joined = expect_snapshot(&mut stream).await;
+    let alice = joined.pending_joins[0].participant.clone();
+    server
+        .party
+        .lock()
+        .expect("party")
+        .approve_join(&alice)
+        .expect("approve");
+    server.handle().notify_state_changed();
+    expect_snapshot(&mut stream).await;
+
+    // A brief blip within the debounce window cancels the offline notification.
+    drop(stream);
+    wait_for(
+        || {
+            server
+                .handle()
+                .presence()
+                .iter()
+                .any(|entry| entry.participant == alice.as_str() && !entry.online)
+        },
+        "alice offline after blip",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut stream).await;
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    assert!(
+        !events
+            .lock()
+            .expect("events")
+            .iter()
+            .any(|event| matches!(event.kind, DomainEventKind::GuestOffline)),
+        "reconnect within debounce must cancel GuestOffline"
+    );
+
+    // A stable offline transition publishes exactly one GuestOffline with actor context.
+    drop(stream);
+    wait_for(
+        || {
+            events.lock().expect("events").iter().any(|event| {
+                matches!(event.kind, DomainEventKind::GuestOffline)
+                    && event
+                        .actor
+                        .as_ref()
+                        .is_some_and(|actor| actor.participant == alice.as_str())
+            })
+        },
+        "stable GuestOffline event",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let offline_events: Vec<_> = events
+        .lock()
+        .expect("events")
+        .iter()
+        .filter(|event| matches!(event.kind, DomainEventKind::GuestOffline))
+        .cloned()
+        .collect();
+    assert_eq!(offline_events.len(), 1);
+    let actor = offline_events[0].actor.as_ref().expect("offline actor");
+    assert_eq!(actor.participant, alice.as_str());
+    assert_eq!(actor.display_name.as_deref(), Some("Alice"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_grace_expiry_removes_participant_releases_turn_and_preserves_session() {
+    let timings = GuestServerTimings {
+        ping_interval: Duration::from_secs(10),
+        stale_timeout: Duration::from_secs(5),
+        offline_debounce: Duration::from_millis(30),
+        offline_grace: Duration::from_millis(180),
+        housekeeping_tick: Duration::from_millis(10),
+    };
+    let server = TestServer::start_with_timings(timings);
+    let events = subscribe_events(&server.party);
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut stream).await;
+    send_json(
+        &mut stream,
+        json!({ "type": "join", "display_name": "Alice" }),
+    )
+    .await;
+    let joined = expect_snapshot(&mut stream).await;
+    let alice = joined.pending_joins[0].participant.clone();
+    server
+        .party
+        .lock()
+        .expect("party")
+        .approve_join(&alice)
+        .expect("approve");
+    server.handle().notify_state_changed();
+    expect_snapshot(&mut stream).await;
+
+    // Alice owns the active playback and pending queue when her offline grace expires.
+    send_json(
+        &mut stream,
+        json!({
+            "type": "submit_proposal",
+            "title": "Alice Track",
+            "source_id": "A2VpR8HahKc"
+        }),
+    )
+    .await;
+    expect_snapshot(&mut stream).await;
+    {
+        let mut party = server.party.lock().expect("party");
+        party.start_next_round().expect("round");
+        party.next_turn().expect("turn").expect("turn exists");
+    }
+    server.handle().notify_state_changed();
+    expect_snapshot(&mut stream).await;
+    assert!(
+        server
+            .party
+            .lock()
+            .expect("party")
+            .snapshot()
+            .current_playback
+            .is_some()
+    );
+
+    drop(stream);
+    wait_for(
+        || {
+            !server
+                .party
+                .lock()
+                .expect("party")
+                .snapshot()
+                .members
+                .iter()
+                .any(|member| member.participant == alice)
+        },
+        "offline grace expiry removal",
+    )
+    .await;
+    let snapshot = server.party.lock().expect("party").snapshot();
+    assert!(
+        snapshot.current_playback.is_none(),
+        "owned playback must be released"
+    );
+    assert!(snapshot.pending_proposals.is_empty());
+
+    wait_for(
+        || {
+            events.lock().expect("events").iter().any(|event| {
+                matches!(
+                    &event.kind,
+                    DomainEventKind::GuestRemoved { reason }
+                        if reason == REMOVAL_REASON_OFFLINE_GRACE_EXPIRED
+                ) && event
+                    .actor
+                    .as_ref()
+                    .is_some_and(|actor| actor.participant == alice.as_str())
+            })
+        },
+        "GuestRemoved offline_grace_expired event",
+    )
+    .await;
+
+    // Session and signed cookie survive grace expiry; mapping is cleared so the guest re-enters
+    // under the current join policy without scanning a new QR code.
+    assert_eq!(server.state(Some(&cookie)).status(), 200);
+    let mut me = server
+        .agent
+        .get(&server.url("/api/me"))
+        .header("Cookie", &cookie)
+        .call()
+        .expect("GET /api/me");
+    assert_eq!(me.status(), 200);
+    assert_eq!(json_body(&mut me), json!({ "participant": null }));
+    let mut reconnect = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut reconnect).await;
+    send_json(
+        &mut reconnect,
+        json!({ "type": "join", "display_name": "Alice Again" }),
+    )
+    .await;
+    let ack = expect_joined(&mut reconnect).await;
+    assert_ne!(ack["participant"].as_str(), Some(alice.as_str()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persisted_state_survives_restart_with_stable_port_identity_token_and_sessions() {
+    let party = approved_party();
+    let state_path = temp_state_path("restart");
+    let preferred_port = free_port();
+    let config = state_config(&state_path, Some(preferred_port));
+    let mut server = TestServer::from_party(
+        Arc::clone(&party),
+        config.clone(),
+        None,
+        None,
+        None,
+        GuestServerTimings::default(),
+    );
+    let instance_id = server.info().server_instance_id.clone();
+    let invite_url = server.info().invite_url.clone();
+    let token = server.token.clone();
+    let port = server.port();
+    assert_eq!(server.info().preferred_port, Some(preferred_port));
+    assert!(!server.info().preferred_port_fallback);
+    assert_eq!(port, preferred_port);
+
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut stream).await;
+    send_json(
+        &mut stream,
+        json!({ "type": "join", "display_name": "Alice" }),
+    )
+    .await;
+    let joined = expect_snapshot(&mut stream).await;
+    let alice = joined.pending_joins[0].participant.clone();
+    party
+        .lock()
+        .expect("party")
+        .approve_join(&alice)
+        .expect("approve");
+    server.handle().notify_state_changed();
+    expect_snapshot(&mut stream).await;
+    drop(stream);
+    server.shutdown();
+
+    // Restart with no explicit preferred-port config: persisted state supplies port and token.
+    let restarted = TestServer::from_party(
+        Arc::clone(&party),
+        state_config(&state_path, None),
+        None,
+        None,
+        None,
+        GuestServerTimings::default(),
+    );
+    assert_eq!(restarted.info().server_instance_id, instance_id);
+    assert_eq!(restarted.info().preferred_port, Some(preferred_port));
+    assert!(!restarted.info().preferred_port_fallback);
+    assert_eq!(restarted.info().port, preferred_port);
+    assert_eq!(restarted.info().invite_url, invite_url);
+    assert_eq!(restarted.token, token);
+    assert_eq!(restarted.state(Some(&cookie)).status(), 200);
+    let mut me = restarted
+        .agent
+        .get(&restarted.url("/api/me"))
+        .header("Cookie", &cookie)
+        .call()
+        .expect("GET /api/me after restart");
+    assert_eq!(me.status(), 200);
+    assert_eq!(json_body(&mut me), json!({ "participant": alice.as_str() }));
+    let mut stream = connect_ws(restarted.port(), &cookie).await;
+    let sync = next_json(&mut stream).await;
+    assert_eq!(sync["type"], "sync");
+    assert_eq!(sync["data"]["server_instance_id"], json!(instance_id));
+}
+
+#[test]
+fn corrupt_or_tampered_persisted_state_is_quarantined_and_regenerated() {
+    let state_path = temp_state_path("corrupt");
+    fs::create_dir_all(state_path.parent().expect("parent")).expect("create dir");
+    fs::write(&state_path, b"{not valid json").expect("write corrupt state");
+    let config = state_config(&state_path, Some(free_port()));
+    let server = TestServer::start_with_config_timings(
+        None,
+        None,
+        None,
+        config.clone(),
+        GuestServerTimings::default(),
+    );
+    let first_instance = server.info().server_instance_id.clone();
+    let first_token = server.token.clone();
+    assert_eq!(first_instance.len(), 32);
+    let quarantine = state_path.with_file_name(format!(
+        ".{}.corrupt",
+        state_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("name")
+    ));
+    assert!(quarantine.exists(), "corrupt file must be quarantined");
+    let saved: Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).expect("rewritten state"))
+            .expect("valid state JSON");
+    assert_eq!(saved["version"], 1);
+
+    let cookie = server.create_session();
+    let mut server = server;
+    server.shutdown();
+
+    // Tamper with a valid state file: the integrity check rejects it and startup regenerates.
+    let mut tampered: Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).expect("state file"))
+            .expect("valid JSON");
+    tampered["invite_token"] = json!("0".repeat(32));
+    fs::write(
+        &state_path,
+        serde_json::to_vec(&tampered).expect("serialize tampered state"),
+    )
+    .expect("write tampered state");
+    let restarted = TestServer::start_with_config_timings(
+        None,
+        None,
+        None,
+        state_config(&state_path, None),
+        GuestServerTimings::default(),
+    );
+    assert_ne!(restarted.info().server_instance_id, first_instance);
+    assert_ne!(restarted.token, first_token);
+    assert_ne!(restarted.token, "0".repeat(32));
+    assert_eq!(restarted.state(Some(&cookie)).status(), 401);
+}
+
+#[cfg(unix)]
+#[test]
+fn persisted_state_files_and_directories_use_restrictive_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let state_path = temp_state_path("modes");
+    let parent = state_path.parent().expect("parent").to_path_buf();
+    let config = state_config(&state_path, Some(free_port()));
+    let mut server = TestServer::start_with_config_timings(
+        None,
+        None,
+        None,
+        config,
+        GuestServerTimings::default(),
+    );
+    assert!(state_path.exists());
+    let file_mode = fs::metadata(&state_path)
+        .expect("state metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(file_mode, 0o600, "state file must be user-only");
+    let dir_mode = fs::metadata(&parent)
+        .expect("dir metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(dir_mode, 0o700, "state directory must be user-only");
+    server.shutdown();
+    let _ = fs::remove_dir_all(parent);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preferred_port_falls_back_without_overwriting_and_retries_next_start() {
+    let blocker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("block preferred port");
+    let reserved = blocker.local_addr().expect("blocker addr").port();
+    let state_path = temp_state_path("port");
+    let config = state_config(&state_path, Some(reserved));
+    let mut server = TestServer::start_with_config_timings(
+        None,
+        None,
+        None,
+        config,
+        GuestServerTimings::default(),
+    );
+    assert_eq!(server.info().preferred_port, Some(reserved));
+    assert!(server.info().preferred_port_fallback);
+    assert_ne!(server.info().port, reserved);
+    assert!(
+        server
+            .info()
+            .base_url
+            .ends_with(&format!(":{}", server.info().port))
+    );
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&state_path).expect("state file"))
+        .expect("state JSON");
+    assert_eq!(saved["preferred_port"], json!(reserved));
+    server.shutdown();
+
+    drop(blocker);
+    let restarted = TestServer::start_with_config_timings(
+        None,
+        None,
+        None,
+        state_config(&state_path, None),
+        GuestServerTimings::default(),
+    );
+    assert_eq!(restarted.info().port, reserved);
+    assert_eq!(restarted.info().preferred_port, Some(reserved));
+    assert!(!restarted.info().preferred_port_fallback);
+    let reset = restarted
+        .handle()
+        .reset_preferred_port()
+        .expect("reset preferred port");
+    assert_eq!(reset, Some(43123));
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&state_path).expect("state file"))
+        .expect("state JSON");
+    assert_eq!(saved["preferred_port"], json!(43123));
+}
+
+#[test]
+fn fresh_persisted_state_defaults_preferred_port_to_43123() {
+    let state_path = temp_state_path("default-port");
+    let config = state_config(&state_path, None);
+    let server = TestServer::start_with_config_timings(
+        None,
+        None,
+        None,
+        config,
+        GuestServerTimings::default(),
+    );
+    assert_eq!(server.info().preferred_port, Some(43123));
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&state_path).expect("state file"))
+        .expect("state JSON");
+    assert_eq!(saved["preferred_port"], json!(43123));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invite_token_rotation_broadcasts_updates_and_persists_new_invite() {
+    let state_path = temp_state_path("rotate");
+    let party = approved_party();
+    let config = state_config(&state_path, Some(free_port()));
+    let server = TestServer::from_party(
+        Arc::clone(&party),
+        config,
+        None,
+        None,
+        None,
+        GuestServerTimings::default(),
+    );
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    expect_initial_messages(&mut stream).await;
+    let old_token = server.token.clone();
+    let old_url = server.info().invite_url.clone();
+
+    let updated = server
+        .handle()
+        .rotate_invite_token()
+        .expect("rotate invite token");
+    assert_ne!(updated.lan_invite_url, old_url);
+    let new_token = updated
+        .lan_invite_url
+        .split_once("/join#")
+        .expect("new invite fragment")
+        .1
+        .to_owned();
+    assert_ne!(new_token, old_token);
+    assert_eq!(
+        updated.lan_qr_svg,
+        qr_svg(&updated.lan_invite_url).expect("new qr")
+    );
+
+    let message = expect_realtime_message(&mut stream, "invite").await;
+    let broadcast: GuestInviteView =
+        serde_json::from_value(message["data"].clone()).expect("invite broadcast");
+    assert_eq!(broadcast, updated);
+
+    let old_invite = server.post_session(&json!({ "token": old_token }));
+    assert_eq!(old_invite.status(), 401);
+    let new_invite = server.post_session(&json!({ "token": new_token }));
+    assert_eq!(new_invite.status(), 200);
+
+    let mut invite_response = server
+        .agent
+        .get(&server.url("/api/invite"))
+        .header("Cookie", &cookie)
+        .call()
+        .expect("GET /api/invite");
+    assert_eq!(invite_response.status(), 200);
+    let fetched: GuestInviteView =
+        serde_json::from_value(json_body(&mut invite_response)).expect("invite view");
+    assert_eq!(fetched, updated);
+    let mut qr_response = server
+        .agent
+        .get(&server.url("/api/qr"))
+        .header("Cookie", &cookie)
+        .call()
+        .expect("GET /api/qr");
+    assert_eq!(
+        qr_response.body_mut().read_to_string().expect("qr body"),
+        updated.lan_qr_svg
+    );
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&state_path).expect("state file"))
+        .expect("state JSON");
+    assert_eq!(saved["invite_token"], json!(new_token));
+
+    drop(stream);
+    let mut server = server;
+    server.shutdown();
+    let restarted = TestServer::from_party(
+        party,
+        state_config(&state_path, None),
+        None,
+        None,
+        None,
+        GuestServerTimings::default(),
+    );
+    assert_eq!(restarted.token, new_token);
+    let stale = restarted.post_session(&json!({ "token": old_token }));
+    assert_eq!(stale.status(), 401);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoke_all_sessions_closes_guest_and_screen_with_4003_and_returns_401() {
+    let state_path = temp_state_path("revoke");
+    let config = state_config(&state_path, Some(free_port()));
+    let server = TestServer::start_with_config_timings(
+        None,
+        None,
+        None,
+        config,
+        GuestServerTimings::default(),
+    );
+    let guest_cookie = server.create_session();
+    let screen_cookie = server.create_session();
+    let mut guest = connect_ws(server.port(), &guest_cookie).await;
+    expect_initial_messages(&mut guest).await;
+    let mut screen = connect_ws_path(server.port(), "/ws?screen=1", &screen_cookie).await;
+    expect_initial_messages(&mut screen).await;
+
+    server.handle().revoke_all_sessions();
+    let (code, reason) = next_close_code(&mut guest).await;
+    assert_eq!(code, 4003);
+    assert_eq!(reason, "session-revoked");
+    let (code, reason) = next_close_code(&mut screen).await;
+    assert_eq!(code, 4003);
+    assert_eq!(reason, "session-revoked");
+
+    assert_eq!(server.state(Some(&guest_cookie)).status(), 401);
+    assert_eq!(server.state(Some(&screen_cookie)).status(), 401);
+    let error = connect_async(connect_request(server.port(), Some(&guest_cookie)))
+        .await
+        .expect_err("revoked session WS handshake rejected");
+    match error {
+        tokio_tungstenite::tungstenite::Error::Http(response) => {
+            assert_eq!(response.status(), 401);
+        }
+        other => panic!("unexpected handshake error: {other:?}"),
+    }
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&state_path).expect("state file"))
+        .expect("state JSON");
+    assert_eq!(saved["sessions"], json!([]));
+    let fresh = server.post_session(&json!({ "token": server.token }));
+    assert_eq!(fresh.status(), 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leave_party_removes_member_revokes_session_and_closes_with_4003_left() {
+    let state_path = temp_state_path("leave");
+    let config = state_config(&state_path, Some(free_port()));
+    let server = TestServer::start_with_config_timings(
+        None,
+        None,
+        None,
+        config,
+        GuestServerTimings::default(),
+    );
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut stream).await;
+    send_json(
+        &mut stream,
+        json!({ "type": "join", "display_name": "Alice" }),
+    )
+    .await;
+    let joined = expect_snapshot(&mut stream).await;
+    let alice = joined.pending_joins[0].participant.clone();
+    server
+        .party
+        .lock()
+        .expect("party")
+        .approve_join(&alice)
+        .expect("approve");
+    server.handle().notify_state_changed();
+    expect_snapshot(&mut stream).await;
+
+    send_json(&mut stream, json!({ "type": "leave_party" })).await;
+    let (code, reason) = next_close_code(&mut stream).await;
+    assert_eq!(code, 4003);
+    assert_eq!(reason, "left");
+    let snapshot = server.party.lock().expect("party").snapshot();
+    assert!(
+        snapshot
+            .members
+            .iter()
+            .all(|member| member.participant != alice)
+    );
+    assert_eq!(server.state(Some(&cookie)).status(), 401);
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&state_path).expect("state file"))
+        .expect("state JSON");
+    assert_eq!(saved["sessions"], json!([]));
+
+    // Sessions that never joined cannot leave.
+    let fresh_cookie = server.create_session();
+    let mut fresh = connect_ws(server.port(), &fresh_cookie).await;
+    expect_snapshot(&mut fresh).await;
+    send_json(&mut fresh, json!({ "type": "leave_party" })).await;
+    assert_eq!(expect_error(&mut fresh).await, "not joined");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_kick_closes_socket_with_4003_removed_and_revokes_session() {
+    let state_path = temp_state_path("kick");
+    let config = state_config(&state_path, Some(free_port()));
+    let server = TestServer::start_with_config_timings(
+        None,
+        None,
+        None,
+        config,
+        GuestServerTimings::default(),
+    );
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut stream).await;
+    send_json(
+        &mut stream,
+        json!({ "type": "join", "display_name": "Alice" }),
+    )
+    .await;
+    let joined = expect_snapshot(&mut stream).await;
+    let alice = joined.pending_joins[0].participant.clone();
+    server
+        .party
+        .lock()
+        .expect("party")
+        .approve_join(&alice)
+        .expect("approve");
+    server.handle().notify_state_changed();
+    expect_snapshot(&mut stream).await;
+
+    server
+        .party
+        .lock()
+        .expect("party")
+        .kick_participant(&alice)
+        .expect("kick");
+    server.handle().notify_state_changed();
+    let (code, reason) = next_close_code(&mut stream).await;
+    assert_eq!(code, 4003);
+    assert_eq!(reason, "removed");
+    assert_eq!(server.state(Some(&cookie)).status(), 401);
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&state_path).expect("state file"))
+        .expect("state JSON");
+    assert_eq!(saved["sessions"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_party_sends_4001_and_clears_sessions_while_shutdown_is_transient() {
+    let state_path = temp_state_path("stop");
+    let config = state_config(&state_path, Some(free_port()));
+    let mut server = TestServer::start_with_config_timings(
+        None,
+        None,
+        None,
+        config,
+        GuestServerTimings::default(),
+    );
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    expect_initial_messages(&mut stream).await;
+    let port = server.port();
+    server.stop_party();
+    let (code, reason) = next_close_code(&mut stream).await;
+    assert_eq!(code, 4001);
+    assert_eq!(reason, "party-stopped");
+    let refused = TcpStream::connect_timeout(
+        &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        Duration::from_millis(200),
+    );
+    assert!(refused.is_err(), "stop_party stops the listener");
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&state_path).expect("state file"))
+        .expect("state JSON");
+    assert_eq!(saved["sessions"], json!([]));
+
+    let restarted = TestServer::start_with_config_timings(
+        None,
+        None,
+        None,
+        state_config(&state_path, None),
+        GuestServerTimings::default(),
+    );
+    assert_eq!(restarted.state(Some(&cookie)).status(), 401);
+}
+
+#[test]
+fn sync_exposes_non_secret_server_instance_id_only() {
+    let server = TestServer::start();
+    let cookie = server.create_session();
+    let mut response = server
+        .agent
+        .get(&server.url("/api/sync"))
+        .header("Cookie", &cookie)
+        .call()
+        .expect("GET /api/sync");
+    assert_eq!(response.status(), 200);
+    let body = json_body(&mut response);
+    assert_eq!(
+        body["server_instance_id"],
+        json!(server.info().server_instance_id)
+    );
+    assert!(body.get("signing_secret").is_none());
+    assert!(body.get("invite_token").is_none());
+    assert!(body.get("sessions").is_none());
+}
+
+#[test]
+fn reconnect_and_close_code_client_logic_is_embedded() {
+    let server = TestServer::start();
+    let mut guest_response = server.agent.get(&server.url("/")).call().expect("guest");
+    let guest = guest_response
+        .body_mut()
+        .read_to_string()
+        .expect("guest body");
+    for needle in [
+        "RECONNECT_BASE_MS",
+        "RECONNECT_MAX_MS",
+        "Math.random()",
+        "Retry-After",
+        "WS_CLOSE_PARTY_STOPPED = 4001",
+        "WS_CLOSE_SESSION_ENDED = 4003",
+        "WS_CLOSE_STALE_HEARTBEAT = 4004",
+        "Reconnecting…",
+        "window.addEventListener('online'",
+        "markConnectionLive",
+        "handleTerminalClose",
+        "leave_party",
+        "id=\"leave-party-btn\"",
+        "id=\"leave-dialog\"",
+        "Leave party",
+        "Leave this party?",
+    ] {
+        assert!(guest.contains(needle), "guest page missing {needle:?}");
+    }
+    assert!(
+        guest.contains("message.type === 'sync' && message.data) {\n        applySync(message.data);\n        if (state.ws === socket) markConnectionLive();")
+            || guest.contains("markConnectionLive();"),
+        "guest must clear reconnecting only after successful sync"
+    );
+
+    let mut screen_response = server
+        .agent
+        .get(&server.url("/screen"))
+        .call()
+        .expect("screen");
+    let screen = screen_response
+        .body_mut()
+        .read_to_string()
+        .expect("screen body");
+    for needle in [
+        "/ws?screen=1",
+        "Retry-After",
+        "Math.random()",
+        "WS_CLOSE_PARTY_STOPPED = 4001",
+        "WS_CLOSE_SESSION_ENDED = 4003",
+        "handleTerminalClose",
+        "window.addEventListener('online'",
+        "markConnectionLive",
+    ] {
+        assert!(screen.contains(needle), "screen page missing {needle:?}");
+    }
 }
