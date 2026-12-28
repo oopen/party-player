@@ -38,6 +38,8 @@ const SCREEN_PAGE: &str = include_str!("guest/screen.html");
 pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024;
 /// Maximum accepted WebSocket message and frame size (8 KiB).
 pub(crate) const MAX_WS_MESSAGE_BYTES: usize = 8 * 1024;
+/// How long a rapid repeated search/suggest request waits for the session's in-flight slot.
+const SEARCH_GATE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Self-only Content Security Policy for the embedded guest page.
 ///
@@ -399,10 +401,14 @@ async fn api_search(
         return error_response(StatusCode::SERVICE_UNAVAILABLE, "search is not configured");
     };
     let duration_filter = provider.duration_filter();
-    let Some(_permit) = state.search_gate.try_acquire(&session_id.0) else {
+    let Some(_permit) = state
+        .search_gate
+        .acquire(&session_id.0, SEARCH_GATE_WAIT_TIMEOUT)
+        .await
+    else {
         return error_response(
             StatusCode::TOO_MANY_REQUESTS,
-            "a search is already in progress",
+            "search is busy right now — try again",
         );
     };
     let provider_query = query.clone();
@@ -450,10 +456,14 @@ async fn api_suggest(
     let Some(provider) = state.search.clone() else {
         return error_response(StatusCode::SERVICE_UNAVAILABLE, "search is not configured");
     };
-    let Some(_permit) = state.search_gate.try_acquire(&session_id.0) else {
+    let Some(_permit) = state
+        .search_gate
+        .acquire(&session_id.0, SEARCH_GATE_WAIT_TIMEOUT)
+        .await
+    else {
         return error_response(
             StatusCode::TOO_MANY_REQUESTS,
-            "a request is already in progress",
+            "suggestions are busy right now — try again",
         );
     };
     let provider_query = query.clone();

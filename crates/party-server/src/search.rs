@@ -8,6 +8,7 @@
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +36,9 @@ pub struct GuestSearchItem {
     /// Same-origin thumbnail proxy URL (or upstream URL) when known.
     #[serde(default)]
     pub thumbnail_url: Option<String>,
+    /// Whether the host already has this track cached locally.
+    #[serde(default)]
+    pub cached: bool,
 }
 
 fn default_provider() -> String {
@@ -199,6 +203,26 @@ impl SearchGate {
             session_id: session_id.to_owned(),
         })
     }
+
+    /// Waits briefly for the session's search slot so rapid repeated submissions serialize
+    /// instead of immediately failing with a busy response.
+    pub(crate) async fn acquire(
+        &self,
+        session_id: &str,
+        timeout: Duration,
+    ) -> Option<SearchPermit> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(permit) = self.try_acquire(session_id) {
+                return Some(permit);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            tokio::time::sleep((deadline - now).min(Duration::from_millis(25))).await;
+        }
+    }
 }
 
 /// Releases the session's search slot when dropped.
@@ -263,5 +287,27 @@ mod tests {
         drop(first);
         assert!(gate.try_acquire("session-a").is_some());
         drop(other);
+    }
+
+    #[tokio::test]
+    async fn search_gate_waits_for_in_flight_search_and_times_out() {
+        let gate = SearchGate::new();
+        let first = gate.try_acquire("session-a").expect("first permit");
+        assert!(
+            gate.acquire("session-a", Duration::from_millis(20))
+                .await
+                .is_none()
+        );
+        let waiter = async {
+            gate.acquire("session-a", Duration::from_secs(1))
+                .await
+                .is_some()
+        };
+        let releaser = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(first);
+        };
+        let (acquired, ()) = tokio::join!(waiter, releaser);
+        assert!(acquired);
     }
 }

@@ -912,6 +912,8 @@ struct MusicSearchItemDto {
     author: Option<String>,
     duration_secs: Option<u64>,
     thumbnail_url: Option<String>,
+    #[serde(default)]
+    cached: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1278,6 +1280,8 @@ struct CompositeGuestSearch {
     soundcloud: SoundCloudSlot,
     provider_health: Arc<Mutex<ProviderHealthState>>,
     settings: Arc<Mutex<AppSettings>>,
+    cache_dir: PathBuf,
+    collection: Arc<CollectionManager>,
 }
 
 impl CompositeGuestSearch {
@@ -1310,13 +1314,23 @@ impl CompositeGuestSearch {
             results: page
                 .results
                 .into_iter()
-                .map(|result| GuestSearchItem {
-                    thumbnail_url: Some(format!("/api/thumbnail/youtube/{}", result.source_id)),
-                    provider: "youtube".to_owned(),
-                    source_id: result.source_id,
-                    title: result.title,
-                    author: result.author,
-                    duration_secs: result.duration_secs,
+                .map(|result| {
+                    let cached = cached_audio_path_in(
+                        &self.cache_dir,
+                        &self.collection,
+                        "youtube",
+                        &result.source_id,
+                    )
+                    .is_some();
+                    GuestSearchItem {
+                        thumbnail_url: Some(format!("/api/thumbnail/youtube/{}", result.source_id)),
+                        provider: "youtube".to_owned(),
+                        source_id: result.source_id,
+                        title: result.title,
+                        author: result.author,
+                        duration_secs: result.duration_secs,
+                        cached,
+                    }
                 })
                 .collect(),
             next_cursor: page.next_cursor,
@@ -1337,13 +1351,26 @@ impl CompositeGuestSearch {
             results: page
                 .results
                 .into_iter()
-                .map(|result| GuestSearchItem {
-                    thumbnail_url: Some(format!("/api/thumbnail/soundcloud/{}", result.source_id)),
-                    provider: "soundcloud".to_owned(),
-                    source_id: result.source_id,
-                    title: result.title,
-                    author: result.author,
-                    duration_secs: result.duration_secs,
+                .map(|result| {
+                    let cached = cached_audio_path_in(
+                        &self.cache_dir,
+                        &self.collection,
+                        "soundcloud",
+                        &result.source_id,
+                    )
+                    .is_some();
+                    GuestSearchItem {
+                        thumbnail_url: Some(format!(
+                            "/api/thumbnail/soundcloud/{}",
+                            result.source_id
+                        )),
+                        provider: "soundcloud".to_owned(),
+                        source_id: result.source_id,
+                        title: result.title,
+                        author: result.author,
+                        duration_secs: result.duration_secs,
+                        cached,
+                    }
                 })
                 .collect(),
             next_cursor: page.next_cursor,
@@ -1800,6 +1827,8 @@ fn ensure_guest_server(state: &AppState) -> Result<u16, String> {
         soundcloud: Arc::clone(&state.soundcloud),
         provider_health: Arc::clone(&state.provider_health),
         settings: Arc::clone(&state.settings),
+        cache_dir: audio_cache_dir(state),
+        collection: Arc::clone(&state.collection),
     });
     let thumbnails: Arc<dyn GuestThumbnailProvider> = Arc::new(HostThumbnails {
         soundcloud: Arc::clone(&state.soundcloud),
@@ -3405,7 +3434,20 @@ fn cached_audio_usable(state: &AppState, provider: &str, source_id: &str) -> boo
 }
 
 fn cached_audio_path(state: &AppState, provider: &str, source_id: &str) -> Option<PathBuf> {
-    let cache_dir = audio_cache_dir(state);
+    cached_audio_path_in(
+        &audio_cache_dir(state),
+        &state.collection,
+        provider,
+        source_id,
+    )
+}
+
+fn cached_audio_path_in(
+    cache_dir: &Path,
+    collection: &CollectionManager,
+    provider: &str,
+    source_id: &str,
+) -> Option<PathBuf> {
     match provider {
         "youtube" => normalize_video_id(source_id).ok().and_then(|video_id| {
             let webm = cache_dir.join(format!("{video_id}.webm"));
@@ -3425,7 +3467,7 @@ fn cached_audio_path(state: &AppState, provider: &str, source_id: &str) -> Optio
                 let mp3 = cache_dir.join(format!("soundcloud-{id}.mp3"));
                 cached_file_usable(&mp3).then_some(mp3)
             }),
-        "local" => state.collection.path_for_source(source_id),
+        "local" => collection.path_for_source(source_id),
         _ => None,
     }
 }
@@ -6718,42 +6760,64 @@ async fn add_collection_folder(
     Ok(snapshot)
 }
 
+#[cfg(not(desktop))]
+const FOLDER_PICKER_DESKTOP_ONLY_ERROR: &str =
+    "Native folder picker is only available on desktop; enter a path manually.";
+
+#[cfg(desktop)]
+fn picked_folder_path_strings(paths: Vec<PathBuf>) -> Result<Vec<String>, String> {
+    let paths: Vec<String> = paths
+        .into_iter()
+        .map(|path| path.to_string_lossy().trim().to_owned())
+        .filter(|path| !path.is_empty())
+        .collect();
+    if paths.is_empty() {
+        return Err("That folder can't be read directly. Enter its path manually.".to_owned());
+    }
+    Ok(paths)
+}
+
 #[tauri::command]
 async fn pick_collection_folders(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<CollectionSnapshotDto, String> {
-    let state = state.inner().clone();
-    let app_handle = app.clone();
-    let picked = tauri::async_runtime::spawn_blocking(move || {
-        use tauri_plugin_dialog::DialogExt;
-        app_handle
-            .dialog()
-            .file()
-            .set_title("Add music folders")
-            .blocking_pick_folders()
-    })
-    .await
-    .map_err(|error| format!("folder picker task failed: {error}"))?;
-    let Some(folders) = picked else {
-        return Ok(build_collection_snapshot(&state));
-    };
-    let paths: Vec<String> = folders
-        .into_iter()
-        .filter_map(|folder| folder.into_path().ok())
-        .map(|path| path.to_string_lossy().to_string())
-        .collect();
-    if paths.is_empty() {
-        return Err("That folder can't be read directly. Enter its path manually.".to_owned());
+    #[cfg(desktop)]
+    {
+        let state = state.inner().clone();
+        let app_handle = app.clone();
+        let picked = tauri::async_runtime::spawn_blocking(move || {
+            use tauri_plugin_dialog::DialogExt;
+            app_handle
+                .dialog()
+                .file()
+                .set_title("Add music folders")
+                .blocking_pick_folders()
+        })
+        .await
+        .map_err(|error| format!("folder picker task failed: {error}"))?;
+        let Some(folders) = picked else {
+            return Ok(build_collection_snapshot(&state));
+        };
+        let picked_paths = folders
+            .into_iter()
+            .filter_map(|folder| folder.into_path().ok())
+            .collect::<Vec<_>>();
+        let paths = picked_folder_path_strings(picked_paths)?;
+        let (snapshot, failures) = add_collection_paths(&state, paths).await?;
+        if !failures.is_empty() {
+            state.emit_notice(
+                "error",
+                format!("Some folders couldn't be added: {}", failures.join("; ")),
+            );
+        }
+        Ok(snapshot)
     }
-    let (snapshot, failures) = add_collection_paths(&state, paths).await?;
-    if !failures.is_empty() {
-        state.emit_notice(
-            "error",
-            format!("Some folders couldn't be added: {}", failures.join("; ")),
-        );
+    #[cfg(not(desktop))]
+    {
+        let _ = (&app, &state);
+        Err(FOLDER_PICKER_DESKTOP_ONLY_ERROR.to_owned())
     }
-    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -7570,6 +7634,8 @@ async fn search_music_page(
             soundcloud: Arc::clone(&state.soundcloud),
             provider_health: Arc::clone(&state.provider_health),
             settings: Arc::clone(&state.settings),
+            cache_dir: audio_cache_dir(&state),
+            collection: Arc::clone(&state.collection),
         };
         search.search_page(&query, cursor.as_deref(), limit)
     })
@@ -7586,6 +7652,7 @@ async fn search_music_page(
                 author: item.author,
                 duration_secs: item.duration_secs,
                 thumbnail_url: item.thumbnail_url,
+                cached: item.cached,
             })
             .collect(),
         next_cursor: page.next_cursor,
@@ -7604,6 +7671,8 @@ async fn search_music_suggestions(
             soundcloud: Arc::clone(&state.soundcloud),
             provider_health: Arc::clone(&state.provider_health),
             settings: Arc::clone(&state.settings),
+            cache_dir: audio_cache_dir(&state),
+            collection: Arc::clone(&state.collection),
         };
         search.suggestions(&query, 8)
     })
@@ -8474,6 +8543,41 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create test dir");
         dir
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn picked_folder_path_strings_filters_blank_paths_and_requires_a_folder() {
+        let empty = picked_folder_path_strings(Vec::new());
+        assert_eq!(
+            empty,
+            Err("That folder can't be read directly. Enter its path manually.".to_owned())
+        );
+        let paths = picked_folder_path_strings(vec![
+            PathBuf::from("/tmp/Music"),
+            PathBuf::from("  "),
+            PathBuf::from("/tmp/More Music"),
+        ])
+        .expect("picked folders");
+        assert_eq!(paths, vec!["/tmp/Music", "/tmp/More Music"]);
+    }
+
+    #[test]
+    fn cached_audio_path_in_matches_cached_audio_files() {
+        let dir = temp_dir("search-cache-metadata");
+        let collection = CollectionManager::new();
+        fs::write(dir.join("dQw4w9WgXcQ.webm"), b"audio").expect("youtube cache");
+        assert_eq!(
+            cached_audio_path_in(&dir, &collection, "youtube", "dQw4w9WgXcQ"),
+            Some(dir.join("dQw4w9WgXcQ.webm"))
+        );
+        assert!(cached_audio_path_in(&dir, &collection, "youtube", "AAAAAAAAAAA").is_none());
+        fs::write(dir.join("soundcloud-123.mp3"), b"audio").expect("soundcloud cache");
+        assert_eq!(
+            cached_audio_path_in(&dir, &collection, "soundcloud", "123"),
+            Some(dir.join("soundcloud-123.mp3"))
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -10812,6 +10916,8 @@ mod tests {
             soundcloud: Arc::new(Mutex::new(None)),
             provider_health: Arc::new(Mutex::new(ProviderHealthState::default())),
             settings: Arc::clone(&state.settings),
+            cache_dir: audio_cache_dir(&state),
+            collection: Arc::clone(&state.collection),
         };
         assert_eq!(
             search.duration_filter(),

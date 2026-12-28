@@ -161,6 +161,8 @@ export interface SkipView {
 	votes_cast: number;
 	open: boolean;
 	host_vote?: SkipVoteChoice | null;
+	requested_by?: string | null;
+	requested_by_name?: string | null;
 }
 
 export interface AuditEntry {
@@ -284,6 +286,8 @@ export interface MusicSearchResult {
 	author: string | null;
 	duration_secs: number | null;
 	thumbnail_url: string | null;
+	/** Whether the result's audio is already cached on this device. */
+	cached?: boolean;
 }
 
 export interface MusicSearchPage {
