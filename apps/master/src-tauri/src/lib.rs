@@ -6,8 +6,10 @@
 //! ends or is skipped the next turn starts automatically without blocking on a failed track.
 
 mod android_media;
+mod android_update;
 #[cfg(desktop)]
 mod media_controls;
+mod update;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -6609,7 +6611,7 @@ fn set_reccobeats_enabled(
     Ok(updated)
 }
 
-fn compile_target() -> &'static str {
+pub(crate) fn compile_target() -> &'static str {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
         ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
@@ -6627,8 +6629,18 @@ fn compile_target() -> &'static str {
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(android_media::plugin())
+        .plugin(android_update::plugin())
+        .plugin(tauri_plugin_opener::init())
+        .manage(update::PendingUpdate::default())
         .manage(AppState::new())
         .setup(|app| {
+            #[cfg(desktop)]
+            if let Err(error) = app
+                .handle()
+                .plugin(tauri_plugin_updater::Builder::new().build())
+            {
+                eprintln!("updater plugin initialization failed: {error}");
+            }
             let state = app.state::<AppState>().inner().clone();
             let _ = state.app.set(app.handle().clone());
             #[cfg(target_os = "android")]
@@ -6803,6 +6815,10 @@ pub fn run() {
             set_auto_dj_profile,
             set_reccobeats_enabled,
             set_search_duration_filter,
+            update::check_for_update,
+            update::install_self_update,
+            update::download_and_install_android_update,
+            update::open_update_url,
         ]);
 
     let app = match builder.build(tauri::generate_context!()) {

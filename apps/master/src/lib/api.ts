@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { invoke, Channel } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 
 // ---------------------------------------------------------------------------
@@ -301,6 +301,34 @@ export interface AppInfo {
 	target: string;
 }
 
+export type UpdateInstallMethod = 'none' | 'desktop-updater' | 'android-apk';
+
+export interface UpdateStatus {
+	current_version: string;
+	target: string;
+	latest_version: string | null;
+	latest_tag: string | null;
+	update_available: boolean;
+	release_url: string | null;
+	published_at: string | null;
+	notes: string | null;
+	download_url: string | null;
+	download_label: string | null;
+	download_asset_name: string | null;
+	download_asset_sha256: string | null;
+	download_asset_size: number | null;
+	install_method: UpdateInstallMethod;
+	updater_error: string | null;
+	checked_at_secs: number;
+}
+
+export type UpdateEvent =
+	| { event: 'started'; content_length: number | null }
+	| { event: 'progress'; chunk_length: number }
+	| { event: 'finished' }
+	| { event: 'installing' }
+	| { event: 'permission_required' };
+
 export interface GuestPresence {
 	participant: string;
 	display_name: string;
@@ -376,6 +404,28 @@ export const rejectJoin = (participant: string) =>
 	invoke<PartySnapshot>('reject_join', { participant });
 export const openKioskWindow = () => invoke<void>('open_kiosk_window');
 export const getAppInfo = () => invoke<AppInfo>('get_app_info');
+export const checkForUpdate = () => invoke<UpdateStatus>('check_for_update');
+export const openUpdateUrl = (url: string) => invoke<void>('open_update_url', { url });
+export const installSelfUpdate = (onEvent: (event: UpdateEvent) => void) => {
+	const channel = new Channel<UpdateEvent>();
+	channel.onmessage = onEvent;
+	return invoke<void>('install_self_update', { onEvent: channel });
+};
+export const downloadAndInstallAndroidUpdate = (
+	url: string,
+	sha256: string,
+	version: string,
+	onEvent: (event: UpdateEvent) => void
+) => {
+	const channel = new Channel<UpdateEvent>();
+	channel.onmessage = onEvent;
+	return invoke<string>('download_and_install_android_update', {
+		url,
+		sha256,
+		version,
+		onEvent: channel
+	});
+};
 export const makeQrSvg = (url: string) => invoke<string>('make_qr_svg', { url });
 export const getPresence = () => invoke<GuestPresence[]>('get_presence');
 export const hostVoteSkip = (choice: 'yes' | 'no') =>

@@ -50,7 +50,8 @@ function classify(name) {
 		if (!tail.startsWith(releaseId)) continue;
 		const extension = tail.slice(releaseId.length);
 		let kind;
-		if (extension === '' || extension === '.exe') kind = 'binary';
+		if (extension === '-setup.exe') kind = 'nsis';
+		else if (extension === '' || extension === '.exe') kind = 'binary';
 		else if (extension === '.AppImage') kind = 'appimage';
 		else if (extension === '.apk') kind = 'apk';
 		else continue;
@@ -91,7 +92,9 @@ const expectedKinds = [
 	['linux', 'arm64', 'binary'],
 	['linux', 'arm64', 'appimage'],
 	['windows', 'x64', 'binary'],
+	['windows', 'x64', 'nsis'],
 	['windows', 'arm64', 'binary'],
+	['windows', 'arm64', 'nsis'],
 	['android', 'arm64-v8a', 'apk'],
 	['android', 'armeabi-v7a', 'apk'],
 	['android', 'x86_64', 'apk'],
