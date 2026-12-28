@@ -17,7 +17,7 @@
 
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -191,6 +191,11 @@ impl SoundCloudDownloadJob {
                 return Err(error);
             }
         };
+        if let Err(error) = validate_downloaded_stream_duration(&self.stream, &self.temp_path) {
+            writer.fail(error.to_string());
+            let _ = fs::remove_file(&self.temp_path);
+            return Err(error);
+        }
         if let Err(error) = fs::rename(&self.temp_path, &self.dest) {
             writer.fail(error.to_string());
             let _ = fs::remove_file(&self.temp_path);
@@ -457,9 +462,7 @@ impl SoundCloudAnonProvider {
         }
         let candidates = ordered_transcodings(&track.track.media.transcodings);
         if candidates.is_empty() {
-            return Err(MediaError::Upstream(
-                "this SoundCloud track has no unencrypted stream".to_owned(),
-            ));
+            return Err(no_full_stream_error(&track.track.media.transcodings));
         }
         let mut last_error = String::from("no supported transcoding");
         for transcoding in candidates {
@@ -606,9 +609,30 @@ pub fn parse_source_id(raw: &str) -> Result<u64, MediaError> {
     Ok(id)
 }
 
-/// Returns the unencrypted kind of a transcoding, or `None` for unsupported/encrypted ones.
+fn preview_only_error() -> MediaError {
+    MediaError::Upstream(
+        "SoundCloud only provides a preview snippet for this track; full track playback is not supported"
+            .to_owned(),
+    )
+}
+
+fn no_full_stream_error(transcodings: &[Transcoding]) -> MediaError {
+    if transcodings.iter().any(|transcoding| transcoding.snipped) {
+        preview_only_error()
+    } else {
+        MediaError::Upstream("this SoundCloud track has no unencrypted stream".to_owned())
+    }
+}
+
+/// Returns the unencrypted kind of a transcoding, or `None` for unsupported/encrypted/preview ones.
+///
+/// SoundCloud marks short preview snippets with `snipped: true`. They must never be selected or
+/// cached as complete tracks, so they are rejected here alongside encrypted formats.
 #[must_use]
 pub fn transcoding_kind(transcoding: &Transcoding) -> Option<TranscodingKind> {
+    if transcoding.snipped {
+        return None;
+    }
     let mime = transcoding.format.mime_type.to_ascii_lowercase();
     let supported_mime = mime.starts_with("audio/mp4")
         || mime.starts_with("audio/mpeg")
@@ -825,10 +849,11 @@ fn cached_file(
     track_id: u64,
     max_bytes: u64,
 ) -> Result<Option<SoundCloudAnonDownload>, MediaError> {
-    let duration_secs = fs::read_to_string(duration_sidecar(cache_dir, track_id))
+    let metadata_duration_secs = fs::read_to_string(duration_sidecar(cache_dir, track_id))
         .ok()
         .and_then(|text| text.trim().parse::<f64>().ok())
         .filter(|seconds| seconds.is_finite() && *seconds > 0.0);
+    let mut removed_invalid = false;
     for (extension, mime_type) in [("m4a", "audio/mp4"), ("mp3", "audio/mpeg")] {
         let path = cache_dir.join(format!("soundcloud-{track_id}.{extension}"));
         let Ok(metadata) = fs::metadata(&path) else {
@@ -837,16 +862,263 @@ fn cached_file(
         if metadata.len() == 0 || metadata.len() > max_bytes {
             continue;
         }
+        let measured_duration_secs = measured_cached_duration(&path, metadata.len(), extension);
+        if duration_is_preview_mismatch(measured_duration_secs, metadata_duration_secs) {
+            remove_cached_file_artifacts(&path);
+            removed_invalid = true;
+            continue;
+        }
         let summary = hash_file(&path)?;
         return Ok(Some(SoundCloudAnonDownload {
             path,
             mime_type: mime_type.to_owned(),
             summary,
             cached: true,
-            duration_secs,
+            duration_secs: measured_duration_secs.or(metadata_duration_secs),
         }));
     }
+    if removed_invalid {
+        let _ = fs::remove_file(duration_sidecar(cache_dir, track_id));
+    }
     Ok(None)
+}
+
+fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn read_sidecar_duration(path: &Path, file_size: u64) -> Option<f64> {
+    let metadata = fs::metadata(path).ok()?;
+    if metadata.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    if value.get("file_size").and_then(serde_json::Value::as_u64) != Some(file_size) {
+        return None;
+    }
+    value
+        .get("duration_secs")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+}
+
+fn measured_cached_duration(path: &Path, file_size: u64, extension: &str) -> Option<f64> {
+    let sidecar = [
+        append_path_suffix(path, ".analysis.v1"),
+        append_path_suffix(path, ".waveform.v3"),
+    ]
+    .iter()
+    .filter_map(|sidecar| read_sidecar_duration(sidecar, file_size))
+    .min_by(f64::total_cmp);
+    let probe = if extension.eq_ignore_ascii_case("mp3") {
+        probe_mp3_duration_secs(path)
+    } else {
+        None
+    };
+    match (sidecar, probe) {
+        (Some(sidecar), Some(probe)) => Some(sidecar.min(probe)),
+        (Some(sidecar), None) => Some(sidecar),
+        (None, Some(probe)) => Some(probe),
+        (None, None) => None,
+    }
+}
+
+fn duration_is_preview_mismatch(measured: Option<f64>, expected: Option<f64>) -> bool {
+    let Some(measured) = measured.filter(|seconds| seconds.is_finite() && *seconds > 0.0) else {
+        return false;
+    };
+    let Some(expected) = expected.filter(|seconds| seconds.is_finite() && *seconds > 0.0) else {
+        return false;
+    };
+    let tolerance = (expected * 0.2).max(10.0);
+    expected - measured > tolerance
+}
+
+fn remove_cached_file_artifacts(path: &Path) {
+    let _ = fs::remove_file(path);
+    for suffix in [".analysis.v1", ".waveform.v3", ".waveform.v2", ".waveform"] {
+        let sidecar = append_path_suffix(path, suffix);
+        if sidecar.exists() {
+            let _ = fs::remove_file(sidecar);
+        }
+    }
+}
+
+fn validate_downloaded_stream_duration(
+    stream: &SoundCloudAnonStream,
+    temp_path: &Path,
+) -> Result<(), MediaError> {
+    if audio_extension_for_stream(stream) != "mp3" {
+        return Ok(());
+    }
+    let Some(expected) = stream.duration_secs.map(|seconds| seconds as f64) else {
+        return Ok(());
+    };
+    let actual = probe_mp3_duration_secs(temp_path);
+    if duration_is_preview_mismatch(actual, Some(expected)) {
+        return Err(preview_only_error());
+    }
+    Ok(())
+}
+
+const MPEG1_LAYER1_BITRATES: [u32; 15] = [
+    0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448,
+];
+const MPEG1_LAYER2_BITRATES: [u32; 15] = [
+    0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384,
+];
+const MPEG1_LAYER3_BITRATES: [u32; 15] = [
+    0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+];
+const MPEG2_LAYER1_BITRATES: [u32; 15] = [
+    0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256,
+];
+const MPEG2_LAYER23_BITRATES: [u32; 15] =
+    [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+const MP3_SAMPLE_RATES: [u32; 3] = [44_100, 48_000, 32_000];
+
+fn parse_mp3_frame_header(header: [u8; 4]) -> Option<(usize, f64)> {
+    if header[0] != 0xFF || (header[1] & 0xE0) != 0xE0 {
+        return None;
+    }
+    let version_bits = (header[1] >> 3) & 0b11;
+    let layer_bits = (header[1] >> 1) & 0b11;
+    let bitrate_index = usize::from((header[2] >> 4) & 0b1111);
+    let sample_rate_index = usize::from((header[2] >> 2) & 0b11);
+    let padding = usize::from((header[2] >> 1) & 0b1);
+    if bitrate_index == 0 || bitrate_index >= 15 || sample_rate_index >= 3 {
+        return None;
+    }
+    let (mpeg1, sample_rate_divisor) = match version_bits {
+        0 => (false, 4_u32),
+        2 => (false, 2_u32),
+        3 => (true, 1_u32),
+        _ => return None,
+    };
+    let layer = match layer_bits {
+        1 => 3_u8,
+        2 => 2_u8,
+        3 => 1_u8,
+        _ => return None,
+    };
+    let bitrate = match (mpeg1, layer) {
+        (true, 1) => MPEG1_LAYER1_BITRATES[bitrate_index],
+        (true, 2) => MPEG1_LAYER2_BITRATES[bitrate_index],
+        (true, 3) => MPEG1_LAYER3_BITRATES[bitrate_index],
+        (false, 1) => MPEG2_LAYER1_BITRATES[bitrate_index],
+        (false, _) => MPEG2_LAYER23_BITRATES[bitrate_index],
+        _ => return None,
+    };
+    if bitrate == 0 {
+        return None;
+    }
+    let sample_rate = MP3_SAMPLE_RATES[sample_rate_index] / sample_rate_divisor;
+    if sample_rate == 0 {
+        return None;
+    }
+    let bitrate_bps = u64::from(bitrate) * 1_000;
+    let frame_len = match layer {
+        1 => ((12 * bitrate_bps / u64::from(sample_rate)) as usize + padding) * 4,
+        2 => (144 * bitrate_bps / u64::from(sample_rate)) as usize + padding,
+        _ => {
+            let coefficient = if mpeg1 { 144 } else { 72 };
+            (coefficient * bitrate_bps / u64::from(sample_rate)) as usize + padding
+        }
+    };
+    if frame_len < 4 {
+        return None;
+    }
+    let samples_per_frame = match layer {
+        1 => 384.0,
+        2 => 1_152.0,
+        _ if mpeg1 => 1_152.0,
+        _ => 576.0,
+    };
+    let frame_duration = samples_per_frame / f64::from(sample_rate);
+    Some((frame_len, frame_duration))
+}
+
+/// Probes the real decoded duration of an MP3 by scanning its MPEG audio frames.
+///
+/// Unlike container/Xing/Info headers (which can still describe the full track after a file was
+/// truncated to a preview), summing audible frame headers yields the duration actually present
+/// in the file.
+fn probe_mp3_duration_secs(path: &Path) -> Option<f64> {
+    let file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let mut reader = BufReader::new(file);
+    let mut offset = 0_u64;
+    let mut frames = 0_u64;
+    let mut duration_secs = 0.0_f64;
+    let mut leading_scan_bytes = 0_u64;
+    let mut header = [0_u8; 4];
+    loop {
+        let remaining = file_len.saturating_sub(offset);
+        if remaining < 4 {
+            break;
+        }
+        if reader.read_exact(&mut header).is_err() {
+            break;
+        }
+        if let Some((frame_len, frame_duration)) = parse_mp3_frame_header(header) {
+            if frame_len as u64 > remaining {
+                if frames > 0 {
+                    break;
+                }
+                return None;
+            }
+            frames += 1;
+            duration_secs += frame_duration;
+            let skip = frame_len as u64 - 4;
+            if skip > 0 && (skip > i64::MAX as u64 || reader.seek_relative(skip as i64).is_err()) {
+                return None;
+            }
+            offset += frame_len as u64;
+            continue;
+        }
+        if header.starts_with(b"ID3") {
+            if remaining < 10 {
+                return None;
+            }
+            let mut rest = [0_u8; 6];
+            reader.read_exact(&mut rest).ok()?;
+            if rest[2..].iter().any(|byte| byte & 0x80 != 0) {
+                return None;
+            }
+            let size = (u64::from(rest[2]) << 21)
+                | (u64::from(rest[3]) << 14)
+                | (u64::from(rest[4]) << 7)
+                | u64::from(rest[5]);
+            let footer = if rest[1] & 0x10 != 0 { 10 } else { 0 };
+            let tag_body = size + footer;
+            if tag_body > remaining.saturating_sub(10)
+                || tag_body > i64::MAX as u64
+                || reader.seek_relative(tag_body as i64).is_err()
+            {
+                return None;
+            }
+            offset += 10 + tag_body;
+            continue;
+        }
+        if frames > 0 {
+            if header.starts_with(b"TAG") || header == *b"APET" {
+                break;
+            }
+            return None;
+        }
+        leading_scan_bytes += 1;
+        if leading_scan_bytes > 64 * 1024 || reader.seek_relative(-3).is_err() {
+            return None;
+        }
+        offset += 1;
+    }
+    if frames < 2 || !duration_secs.is_finite() || duration_secs <= 0.0 {
+        return None;
+    }
+    Some(duration_secs)
 }
 
 fn hash_file(path: &Path) -> Result<DownloadSummary, MediaError> {
@@ -1108,12 +1380,18 @@ mod tests {
 
     use super::*;
 
-    fn transcoding(protocol: &str, mime: &str, quality: &str, url: &str) -> Transcoding {
+    fn transcoding_with_snipped(
+        protocol: &str,
+        mime: &str,
+        quality: &str,
+        url: &str,
+        snipped: bool,
+    ) -> Transcoding {
         Transcoding {
             url: url.to_owned(),
             preset: "test".to_owned(),
             duration: 1_000,
-            snipped: false,
+            snipped,
             format: TranscodingFormat {
                 protocol: protocol.to_owned(),
                 mime_type: mime.to_owned(),
@@ -1121,6 +1399,14 @@ mod tests {
             quality: quality.to_owned(),
             is_legacy_transcoding: false,
         }
+    }
+
+    fn transcoding(protocol: &str, mime: &str, quality: &str, url: &str) -> Transcoding {
+        transcoding_with_snipped(protocol, mime, quality, url, false)
+    }
+
+    fn transcoding_snipped(protocol: &str, mime: &str, quality: &str, url: &str) -> Transcoding {
+        transcoding_with_snipped(protocol, mime, quality, url, true)
     }
 
     fn track(id: u64, title: &str, author: &str, streamable: bool) -> Track {
@@ -1261,6 +1547,14 @@ mod tests {
         let mut encrypted = track(42, "x", "Artist", true);
         encrypted.track.media.transcodings[0].format.protocol = "cbc-encrypted-hls".to_owned();
         assert!(track_to_search_result(&encrypted).is_none());
+        let mut preview = track(42, "x", "Artist", true);
+        preview.track.media.transcodings = vec![transcoding_snipped(
+            "progressive",
+            "audio/mpeg",
+            "sq",
+            "https://api-v2.soundcloud.com/p",
+        )];
+        assert!(track_to_search_result(&preview).is_none());
     }
 
     #[test]
@@ -1290,6 +1584,12 @@ mod tests {
                 "audio/mp4",
                 "hq",
                 "https://api-v2.soundcloud.com/e",
+            ),
+            transcoding_snipped(
+                "progressive",
+                "audio/mpeg",
+                "hq",
+                "https://api-v2.soundcloud.com/preview",
             ),
         ];
         let ordered: Vec<&str> = ordered_transcodings(&candidates)
@@ -1333,6 +1633,41 @@ mod tests {
         );
         assert!(transcoding_kind(&transcoding("hls", "video/mp4", "sq", "https://x/a")).is_none());
         assert!(transcoding_kind(&transcoding("hls", "audio/mp4", "sq", "  ")).is_none());
+        assert!(
+            transcoding_kind(&transcoding_snipped(
+                "progressive",
+                "audio/mpeg",
+                "sq",
+                "https://x/a"
+            ))
+            .is_none()
+        );
+        assert!(
+            ordered_transcodings(&[transcoding_snipped(
+                "progressive",
+                "audio/mpeg",
+                "sq",
+                "https://x/a"
+            )])
+            .is_empty()
+        );
+        let error = no_full_stream_error(&[transcoding_snipped(
+            "progressive",
+            "audio/mpeg",
+            "sq",
+            "https://x/a",
+        )]);
+        match error {
+            MediaError::Upstream(message) => {
+                assert!(message.contains("preview"), "{message}");
+                assert!(message.contains("full track"), "{message}");
+            }
+            other => panic!("expected upstream preview error, got {other:?}"),
+        }
+        assert!(matches!(
+            no_full_stream_error(&[]),
+            MediaError::Upstream(message) if message.contains("no unencrypted stream")
+        ));
     }
 
     #[test]
@@ -1493,6 +1828,133 @@ mod tests {
             .expect("cached lookup")
             .expect("cached download");
         assert_eq!(cached.duration_secs, None);
+    }
+
+    fn synthetic_mp3_frames(frames: usize) -> Vec<u8> {
+        // MPEG1 Layer III, 128 kbps, 44.1 kHz, no padding: 417-byte frames (~26.12 ms each).
+        let mut bytes = Vec::with_capacity(frames * 417);
+        for _ in 0..frames {
+            let mut frame = vec![0_u8; 417];
+            frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+            bytes.extend_from_slice(&frame);
+        }
+        bytes
+    }
+
+    #[test]
+    fn probe_mp3_duration_counts_real_frames_instead_of_xing_header() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("preview.mp3");
+        fs::write(&path, synthetic_mp3_frames(100)).expect("write mp3");
+
+        let duration = probe_mp3_duration_secs(&path).expect("probe duration");
+        let expected = 100.0 * 1_152.0 / 44_100.0;
+        assert!(
+            (duration - expected).abs() < 0.01,
+            "expected ~{expected}s, got {duration}s"
+        );
+
+        let junk = dir.path().join("junk.mp3");
+        fs::write(&junk, b"not an mp3 file at all").expect("write junk");
+        assert!(probe_mp3_duration_secs(&junk).is_none());
+    }
+
+    #[test]
+    fn cached_file_rejects_and_removes_preview_files_shorter_than_metadata() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let audio_path = dir.path().join("soundcloud-42.mp3");
+        // Synthetic frames are ~2.6s; full-track metadata claims 172s like a SoundCloud preview.
+        fs::write(&audio_path, synthetic_mp3_frames(100)).expect("write audio");
+        fs::write(duration_sidecar(dir.path(), 42), "172").expect("write duration sidecar");
+        let file_size = fs::metadata(&audio_path).expect("metadata").len();
+        let analysis_sidecar = append_path_suffix(&audio_path, ".analysis.v1");
+        fs::write(
+            &analysis_sidecar,
+            serde_json::json!({"version": 2, "file_size": file_size, "duration_secs": 29.7})
+                .to_string(),
+        )
+        .expect("write analysis sidecar");
+        let waveform_sidecar = append_path_suffix(&audio_path, ".waveform.v3");
+        fs::write(
+            &waveform_sidecar,
+            serde_json::json!({"version": 4, "file_size": file_size, "duration_secs": 29.7})
+                .to_string(),
+        )
+        .expect("write waveform sidecar");
+
+        assert!(
+            cached_file(dir.path(), 42, 1_000_000)
+                .expect("cached lookup")
+                .is_none(),
+            "preview cache must not be treated as a complete track"
+        );
+        assert!(!audio_path.exists(), "preview audio should be healed away");
+        assert!(!analysis_sidecar.exists());
+        assert!(!waveform_sidecar.exists());
+        assert!(!duration_sidecar(dir.path(), 42).exists());
+    }
+
+    #[test]
+    fn cached_file_rejects_preview_mp3_from_frame_probe_without_sidecars() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let audio_path = dir.path().join("soundcloud-44.mp3");
+        fs::write(&audio_path, synthetic_mp3_frames(100)).expect("write audio");
+        fs::write(duration_sidecar(dir.path(), 44), "172").expect("write duration sidecar");
+
+        assert!(
+            cached_file(dir.path(), 44, 1_000_000)
+                .expect("cached lookup")
+                .is_none()
+        );
+        assert!(!audio_path.exists());
+        assert!(!duration_sidecar(dir.path(), 44).exists());
+    }
+
+    #[test]
+    fn cached_file_keeps_valid_entries_with_matching_measurements() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let audio_path = dir.path().join("soundcloud-43.mp3");
+        fs::write(&audio_path, synthetic_mp3_frames(100)).expect("write audio");
+        let actual = probe_mp3_duration_secs(&audio_path).expect("probe");
+        fs::write(
+            duration_sidecar(dir.path(), 43),
+            format!("{}", actual + 1.0),
+        )
+        .expect("write sidecar");
+
+        let cached = cached_file(dir.path(), 43, 1_000_000)
+            .expect("cached lookup")
+            .expect("cached download");
+        assert!(cached.cached);
+        assert_eq!(cached.duration_secs, Some(actual));
+        assert!(audio_path.exists());
+    }
+
+    #[test]
+    fn downloaded_truncated_mp3_is_rejected_before_caching() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let temp_path = dir.path().join(".soundcloud-42.part");
+        fs::write(&temp_path, synthetic_mp3_frames(100)).expect("write temp audio");
+        let stream = SoundCloudAnonStream {
+            source_id: "42".to_owned(),
+            url: "https://cdn.example/a".to_owned(),
+            protocol: "progressive".to_owned(),
+            mime_type: "audio/mpeg".to_owned(),
+            quality: "sq".to_owned(),
+            duration_secs: Some(172),
+        };
+        let error = validate_downloaded_stream_duration(&stream, &temp_path)
+            .expect_err("preview download must fail validation");
+        match error {
+            MediaError::Upstream(message) => assert!(message.contains("preview"), "{message}"),
+            other => panic!("expected upstream preview error, got {other:?}"),
+        }
+
+        let complete = SoundCloudAnonStream {
+            duration_secs: Some(3),
+            ..stream
+        };
+        validate_downloaded_stream_duration(&complete, &temp_path).expect("complete mp3 passes");
     }
 
     #[test]
