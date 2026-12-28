@@ -363,13 +363,16 @@
 	const updateBannerVisible = $derived(
 		Boolean(
 			updateStatus?.update_available &&
-				updateStatus.latest_tag &&
-				updateStatus.latest_tag !== updateDismissedTag
+			updateStatus.latest_tag &&
+			updateStatus.latest_tag !== updateDismissedTag
 		)
 	);
 	const updateProgressPercent = $derived.by(() => {
 		if (!updateProgress || !updateProgress.total || updateProgress.total <= 0) return null;
-		return Math.max(0, Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100)));
+		return Math.max(
+			0,
+			Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100))
+		);
 	});
 	const updateProgressLabel = $derived.by(() => {
 		if (!updateInstalling) return null;
@@ -379,9 +382,7 @@
 		}
 		return 'Preparing update…';
 	});
-	const updateProgressWidth = $derived(
-		updateProgressPercent ?? (updateInstalling ? 5 : 0)
-	);
+	const updateProgressWidth = $derived(updateProgressPercent ?? (updateInstalling ? 5 : 0));
 	const current = $derived(snapshot?.current_playback ?? null);
 	const currentSkip = $derived.by<SkipView | null>(() => {
 		const skip = snapshot?.skip ?? null;
@@ -407,9 +408,7 @@
 		current ? (trackInsights[`${current.provider}:${current.source_id}`] ?? null) : null
 	);
 	const members = $derived(snapshot?.members ?? []);
-	const hostParticipantId = $derived(
-		members.find((member) => member.is_host)?.participant ?? null
-	);
+	const hostParticipantId = $derived(members.find((member) => member.is_host)?.participant ?? null);
 	const currentLikedByHost = $derived.by(() => {
 		if (!current || !hostParticipantId) return false;
 		return Array.isArray(current.liked_by) && current.liked_by.includes(hostParticipantId);
@@ -498,8 +497,10 @@
 			let octaveNote = '';
 			const raw = insight.bpm_raw;
 			if (raw != null && Number.isFinite(raw) && Math.abs(raw - insight.bpm) > 0.5) {
-				if (Math.abs(insight.bpm - raw * 2) <= 1.5) octaveNote = ` (detected ${Math.round(raw)} ×2)`;
-				else if (Math.abs(insight.bpm - raw / 2) <= 1.5) octaveNote = ` (detected ${Math.round(raw)} ÷2)`;
+				if (Math.abs(insight.bpm - raw * 2) <= 1.5)
+					octaveNote = ` (detected ${Math.round(raw)} ×2)`;
+				else if (Math.abs(insight.bpm - raw / 2) <= 1.5)
+					octaveNote = ` (detected ${Math.round(raw)} ÷2)`;
 				else octaveNote = ` (raw ${Math.round(raw)})`;
 			}
 			items.push({ label: 'BPM', value: `${Math.round(insight.bpm)}${octaveNote}${confLabel}` });
@@ -540,8 +541,8 @@
 	);
 	const displayedQrSvg = $derived(
 		usingPublicInvite
-			? (runtime?.public_qr_svg ||
-					(publicInviteQr?.url === publicUrl ? (publicInviteQr.svg ?? '') : ''))
+			? runtime?.public_qr_svg ||
+					(publicInviteQr?.url === publicUrl ? (publicInviteQr.svg ?? '') : '')
 			: (guestInfo?.qr_svg ?? '')
 	);
 	const localBaseUrl = $derived(guestInfo?.local_url ?? runtime?.info?.local_url ?? '');
@@ -555,9 +556,7 @@
 	const canOpenPartyScreenWindow = $derived(
 		Boolean(appInfo && !/(android|ios)/i.test(appInfo.target))
 	);
-	const youtubeUnavailable = $derived(
-		Boolean(providerHealth && !providerHealth.youtube.available)
-	);
+	const youtubeUnavailable = $derived(Boolean(providerHealth && !providerHealth.youtube.available));
 	const soundcloudUnavailable = $derived(
 		Boolean(providerHealth && !providerHealth.soundcloud.available)
 	);
@@ -568,9 +567,7 @@
 		}
 		return 'YouTube is temporarily unavailable (403) — showing SoundCloud results.';
 	});
-	const providerBannerVisible = $derived(
-		youtubeUnavailable && !providerHealthDismissed
-	);
+	const providerBannerVisible = $derived(youtubeUnavailable && !providerHealthDismissed);
 	const waveformForCurrent = $derived(
 		waveform && waveform.playback_id === current?.playback_id ? waveform : null
 	);
@@ -589,9 +586,7 @@
 		waveformPeaks.length > 0 && waveformPeaks.some((value) => value > 0)
 	);
 	const waveformLoading = $derived(Boolean(current) && waveformStatus === 'loading');
-	const waveformUnavailable = $derived(
-		Boolean(current) && !waveformLoading && !waveformHasPeaks
-	);
+	const waveformUnavailable = $derived(Boolean(current) && !waveformLoading && !waveformHasPeaks);
 	const durationSecs = $derived.by<number | null>(() => {
 		if (
 			typeof playback?.duration_secs === 'number' &&
@@ -777,9 +772,7 @@
 		return 'One title per person per round';
 	});
 
-	const searchDurationFilterEnabled = $derived(
-		appSettings?.search_duration_filter_enabled ?? true
-	);
+	const searchDurationFilterEnabled = $derived(appSettings?.search_duration_filter_enabled ?? true);
 	const normalizedSearchDurationMinutes = $derived(
 		normalizeSearchDurationMinutes(appSettings?.search_duration_filter_minutes ?? 8)
 	);
@@ -836,9 +829,7 @@
 	});
 
 	const hasMoreResults = $derived(Boolean(nextCursor) && results.length < MAX_SEARCH_RESULTS);
-	const searchResultsCapped = $derived(
-		Boolean(nextCursor) && results.length >= MAX_SEARCH_RESULTS
-	);
+	const searchResultsCapped = $derived(Boolean(nextCursor) && results.length >= MAX_SEARCH_RESULTS);
 
 	const selectedProviderLabel = $derived(
 		PROVIDERS.find((provider) => provider.value === providerFilter)?.label ?? 'All'
@@ -982,10 +973,11 @@
 	}
 
 	function friendlySourceError(raw: string, fallback: string): string {
-		const firstLine = raw
-			.split(/\r?\n/)
-			.map((line) => line.trim())
-			.find(Boolean) ?? '';
+		const firstLine =
+			raw
+				.split(/\r?\n/)
+				.map((line) => line.trim())
+				.find(Boolean) ?? '';
 		const clean = firstLine.replace(/\s+/g, ' ').trim();
 		if (!clean) return fallback;
 		if (/panic|poison|__TAURI|invoke|stack|backtrace|TypeError/i.test(clean)) return fallback;
@@ -1521,9 +1513,7 @@
 	});
 
 	$effect(() => {
-		const key = current
-			? `${current.playback_id}:${current.provider}:${current.source_id}`
-			: null;
+		const key = current ? `${current.playback_id}:${current.provider}:${current.source_id}` : null;
 		if (key === lyricsTrackKey) return;
 		lyricsSeq += 1;
 		lyricsTrackKey = key;
@@ -1550,10 +1540,7 @@
 		const line = container.querySelector<HTMLElement>(`[data-lyric-index="${activeIndex}"]`);
 		if (!line) return;
 		const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
-		const targetTop = Math.max(
-			0,
-			Math.min(maxScroll, line.offsetTop - container.clientHeight / 3)
-		);
+		const targetTop = Math.max(0, Math.min(maxScroll, line.offsetTop - container.clientHeight / 3));
 		const lineTop = line.offsetTop;
 		const lineBottom = lineTop + line.offsetHeight;
 		const viewTop = container.scrollTop;
@@ -1668,8 +1655,8 @@
 	function waveformTerminalFor(playbackId: string): boolean {
 		return Boolean(
 			waveform &&
-				waveform.playback_id === playbackId &&
-				(waveform.ready || waveform.status === 'unavailable')
+			waveform.playback_id === playbackId &&
+			(waveform.ready || waveform.status === 'unavailable')
 		);
 	}
 
@@ -1784,7 +1771,8 @@
 					updateStatus = {
 						current_version: parsed.current_version,
 						target: parsed.target,
-						latest_version: typeof parsed.latest_version === 'string' ? parsed.latest_version : null,
+						latest_version:
+							typeof parsed.latest_version === 'string' ? parsed.latest_version : null,
 						latest_tag: typeof parsed.latest_tag === 'string' ? parsed.latest_tag : null,
 						update_available: parsed.update_available,
 						release_url: typeof parsed.release_url === 'string' ? parsed.release_url : null,
@@ -1794,26 +1782,19 @@
 						download_label:
 							typeof parsed.download_label === 'string' ? parsed.download_label : null,
 						download_asset_name:
-							typeof parsed.download_asset_name === 'string'
-								? parsed.download_asset_name
-								: null,
+							typeof parsed.download_asset_name === 'string' ? parsed.download_asset_name : null,
 						download_asset_sha256:
 							typeof parsed.download_asset_sha256 === 'string'
 								? parsed.download_asset_sha256
 								: null,
 						download_asset_size:
-							typeof parsed.download_asset_size === 'number'
-								? parsed.download_asset_size
-								: null,
+							typeof parsed.download_asset_size === 'number' ? parsed.download_asset_size : null,
 						install_method:
-							parsed.install_method === 'desktop-updater' ||
-							parsed.install_method === 'android-apk'
+							parsed.install_method === 'desktop-updater' || parsed.install_method === 'android-apk'
 								? parsed.install_method
 								: 'none',
-						updater_error:
-							typeof parsed.updater_error === 'string' ? parsed.updater_error : null,
-						checked_at_secs:
-							typeof parsed.checked_at_secs === 'number' ? parsed.checked_at_secs : 0
+						updater_error: typeof parsed.updater_error === 'string' ? parsed.updater_error : null,
+						checked_at_secs: typeof parsed.checked_at_secs === 'number' ? parsed.checked_at_secs : 0
 					};
 				}
 			}
@@ -2028,15 +2009,7 @@
 	}
 
 	async function pollPlayback() {
-		if (
-			!booted ||
-			bootError ||
-			polling ||
-			audioBusy ||
-			skipBusy ||
-			moderateBusy ||
-			document.hidden
-		)
+		if (!booted || bootError || polling || audioBusy || skipBusy || moderateBusy || document.hidden)
 			return;
 		polling = true;
 		const seekSeqAtStart = seekSeq;
@@ -2125,9 +2098,7 @@
 						: 0;
 			if (latest?.playback_id === playbackId) {
 				history = history.map((entry) =>
-					entry.playback_id === playbackId
-						? { ...entry, liked, like_count: likeCount }
-						: entry
+					entry.playback_id === playbackId ? { ...entry, liked, like_count: likeCount } : entry
 				);
 			}
 		} catch (err) {
@@ -2160,10 +2131,7 @@
 			return;
 		}
 		if (currentSkip?.host_vote) {
-			toasts.info(
-				'You already voted',
-				'Your ballot on this skip vote has already been recorded.'
-			);
+			toasts.info('You already voted', 'Your ballot on this skip vote has already been recorded.');
 			return;
 		}
 		skipBusy = true;
@@ -2225,10 +2193,7 @@
 		try {
 			snapshot = await moderateSkipCurrent();
 			confirmModerateSkip = false;
-			toasts.info(
-				'Current track removed',
-				'Host override applied and recorded in the audit log.'
-			);
+			toasts.info('Current track removed', 'Host override applied and recorded in the audit log.');
 			void pollPlayback();
 		} catch (err) {
 			toasts.error("Couldn't remove the current track", err);
@@ -2303,10 +2268,7 @@
 				} else {
 					toasts.error(
 						"Couldn't move in the track",
-						friendlySourceError(
-							raw.replace(/^seek failed:\s*/i, ''),
-							'Try again in a moment.'
-						)
+						friendlySourceError(raw.replace(/^seek failed:\s*/i, ''), 'Try again in a moment.')
 					);
 				}
 			}
@@ -2378,10 +2340,7 @@
 		await copyText(url, usingPublicInvite ? 'Tunnel invite link' : 'LAN invite link');
 	}
 
-	async function changeAutoDjProfile(
-		profile: AutoDjProfile,
-		options: { quick?: boolean } = {}
-	) {
+	async function changeAutoDjProfile(profile: AutoDjProfile, options: { quick?: boolean } = {}) {
 		if (settingsBusy || appSettings?.auto_dj_profile === profile) return;
 		settingsBusy = true;
 		try {
@@ -2461,10 +2420,7 @@
 			input.value = String(appSettings?.search_duration_filter_minutes ?? 8);
 			return;
 		}
-		void updateSearchDurationFilter(
-			appSettings?.search_duration_filter_enabled ?? true,
-			parsed
-		);
+		void updateSearchDurationFilter(appSettings?.search_duration_filter_enabled ?? true, parsed);
 	}
 
 	async function toggleReccoBeats() {
@@ -3044,9 +3000,7 @@
 			const parsed = raw ? JSON.parse(raw) : [];
 			searchHistory = Array.isArray(parsed)
 				? parsed
-						.filter(
-							(item): item is string => typeof item === 'string' && item.trim().length > 0
-						)
+						.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
 						.slice(0, 6)
 				: [];
 		} catch {
@@ -3080,10 +3034,7 @@
 		if (changed) knownDurations = next;
 	}
 
-	function queueState(
-		provider: string,
-		sourceId: string
-	): 'playing' | 'queued' | 'added' | 'idle' {
+	function queueState(provider: string, sourceId: string): 'playing' | 'queued' | 'added' | 'idle' {
 		const key = `${provider}:${sourceId}`;
 		if (current && current.provider === provider && current.source_id === sourceId) {
 			return 'playing';
@@ -3298,12 +3249,7 @@
 		addingKey = key;
 		try {
 			const proposalTitle = truncateProposalTitle(title);
-			const next = await hostAddTrack(
-				provider,
-				sourceId,
-				proposalTitle,
-				options.artist ?? null
-			);
+			const next = await hostAddTrack(provider, sourceId, proposalTitle, options.artist ?? null);
 			snapshot = next;
 			addedKeys = new Set([...addedKeys, key]);
 			if (options.durationSecs != null && options.durationSecs > 0) {
@@ -3335,10 +3281,7 @@
 	function replayHistoryEntry(entry: TrackHistoryEntry) {
 		dismissKeyboard();
 		if (!entry.cached && !browserOnline) {
-			toasts.warning(
-				"This track isn't cached",
-				'Connect to the internet to replay it.'
-			);
+			toasts.warning("This track isn't cached", 'Connect to the internet to replay it.');
 			return;
 		}
 		void queueTrack(entry.provider, entry.source_id, entry.title, {
@@ -3435,7 +3378,7 @@
 		loading={waveformLoading}
 		{size}
 		mixMarkers={nowMixMarkers}
-		durationSecs={durationSecs}
+		{durationSecs}
 		label={seekDisabledReason}
 		title={seekDisabledReason}
 		onseek={(ratio) => {
@@ -3622,7 +3565,9 @@
 				class="absolute inset-x-0 top-full z-50 mt-2 overflow-hidden rounded-2xl border border-white/10 bg-[#15111f] p-1.5 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.9)]"
 				aria-label="Recent searches"
 			>
-				<li class="px-3 pt-1.5 pb-1 text-[10px] font-bold tracking-[0.16em] text-white/35 uppercase">
+				<li
+					class="px-3 pt-1.5 pb-1 text-[10px] font-bold tracking-[0.16em] text-white/35 uppercase"
+				>
 					Recent searches
 				</li>
 				{#each searchHistory as term (term)}
@@ -3687,17 +3632,14 @@
 			inert={expandedOpen || mobileQueueOpen}
 			class="relative z-30 flex h-[52px] shrink-0 items-center gap-2 border-b border-white/[0.07] bg-[#0a0812] px-3 lg:h-16 lg:gap-3 lg:px-4"
 		>
-			<div class="flex min-w-0 flex-1 items-center gap-2 lg:w-[212px] lg:flex-none lg:shrink-0 lg:gap-3">
+			<div
+				class="flex min-w-0 flex-1 items-center gap-2 lg:w-[212px] lg:flex-none lg:shrink-0 lg:gap-3"
+			>
 				<div
 					class="brand-mark h-9 w-9 overflow-hidden rounded-xl lg:h-11 lg:w-11 lg:rounded-2xl"
 					style="background-image: none; box-shadow: none;"
 				>
-					<img
-						src={appLogoUrl}
-						alt=""
-						class="h-full w-full object-cover"
-						aria-hidden="true"
-					/>
+					<img src={appLogoUrl} alt="" class="h-full w-full object-cover" aria-hidden="true" />
 				</div>
 				<span
 					class="inline-flex h-6 w-4 shrink-0 items-center justify-center lg:hidden"
@@ -3948,1901 +3890,2028 @@
 				{:else}
 					<div class="flex min-h-full flex-col">
 						<div class="min-w-0 flex-1">
-					{#if workspace === 'search'}
-						<!-- ========================== SEARCH ========================== -->
-						<div class="mx-auto w-full max-w-[940px] lg:p-7">
-							{#if !isDesktop}
-								<div
-									class="sticky top-0 z-30 border-b border-white/[0.07] bg-[#0b0912]/95 px-3 py-2 backdrop-blur-xl"
-								>
-									{@render searchField(true)}
-								</div>
-							{/if}
-							<div class="px-3 pt-3 pb-4 sm:p-5 lg:p-0">
-								<header class="flex flex-wrap items-center justify-between gap-2 sm:items-end sm:gap-3">
-									<div class="min-w-0">
-										<p class={EYEBROW}>Search</p>
-										<h2 class="mt-0.5 text-xl font-extrabold tracking-tight text-white sm:mt-1 sm:text-2xl">
-											Search music
-										</h2>
-										{#if submittedQuery}
-											<p class="mt-1 truncate text-xs text-white/50 sm:text-sm">
-												Results for
-												<span class="font-semibold text-white/85">“{submittedQuery}”</span>
-											</p>
-										{/if}
-									</div>
-									{#if submittedQuery}
+							{#if workspace === 'search'}
+								<!-- ========================== SEARCH ========================== -->
+								<div class="mx-auto w-full max-w-[940px] lg:p-7">
+									{#if !isDesktop}
 										<div
-											class="flex w-full max-w-full items-center gap-1 overflow-x-auto rounded-full border border-white/[0.07] bg-black/25 p-1 sm:w-auto"
-											role="group"
-											aria-label="Filter results by provider"
+											class="sticky top-0 z-30 border-b border-white/[0.07] bg-[#0b0912]/95 px-3 py-2 backdrop-blur-xl"
 										>
-											{#each PROVIDERS as provider (provider.value)}
-												{const count = $derived(
-													provider.value === 'all'
-														? durationFilteredResults.length
-														: durationFilteredResults.filter((item) => item.provider === provider.value).length
-												)}
-												{const providerUnavailable = $derived(
-													(provider.value === 'youtube' && youtubeUnavailable) ||
-														(provider.value === 'soundcloud' && soundcloudUnavailable)
-												)}
-												<button
-													type="button"
-													class="inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[11px] font-semibold transition duration-150 focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none sm:h-8 sm:px-3 sm:text-xs {providerUnavailable
-														? 'cursor-not-allowed text-white/30'
-														: providerFilter === provider.value
-															? 'bg-accent-gradient text-white shadow-[0_8px_20px_-10px_rgba(217,70,239,0.8)]'
-															: 'text-white/55 hover:bg-white/[0.06] hover:text-white'}"
-													aria-pressed={providerFilter === provider.value && !providerUnavailable}
-													aria-label={providerUnavailable
-														? `${provider.label} unavailable`
-														: undefined}
-													disabled={providerUnavailable}
-													title={providerUnavailable
-														? `${provider.label} is temporarily unavailable`
-														: `Show ${provider.label} results`}
-													onclick={() => selectProviderFilter(provider.value)}
-												>
-													{provider.label}
-													{#if providerUnavailable}
-														<span class="text-[9px] font-bold tracking-wide uppercase opacity-75">
-															Unavailable
-														</span>
-													{:else}
-														<span class="font-mono text-[10px] tabular-nums opacity-70">{count}</span>
-													{/if}
-												</button>
-											{/each}
+											{@render searchField(true)}
 										</div>
 									{/if}
-								</header>
-
-								{#if providerBannerVisible}
-									<div
-										role="status"
-										aria-live="polite"
-										class="mt-3 flex flex-wrap items-center gap-2 rounded-2xl border border-amber-300/25 bg-amber-400/[0.08] px-3 py-2.5 text-xs leading-relaxed text-amber-50 sm:mt-4 sm:px-4"
-									>
-										<TriangleExclamationPoint class="h-4 w-4 shrink-0 text-amber-200" />
-										<p
-											class="min-w-[12rem] flex-1"
-											title={providerHealth?.youtube.reason ?? undefined}
+									<div class="px-3 pt-3 pb-4 sm:p-5 lg:p-0">
+										<header
+											class="flex flex-wrap items-center justify-between gap-2 sm:items-end sm:gap-3"
 										>
-											{providerBannerMessage}
-										</p>
-										<button
-											type="button"
-											class={buttonClass('secondary', 'xs')}
-											onclick={() => void checkProviderHealthNow()}
-											disabled={providerHealthCheckBusy}
-											title="Check provider availability now"
-										>
-											{#if providerHealthCheckBusy}
-												<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-											{:else}
-												<RefreshCw class="h-3.5 w-3.5" />
-											{/if}
-											{providerHealthCheckBusy ? 'Checking…' : 'Check now'}
-										</button>
-										<button
-											type="button"
-											class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-amber-100/70 transition hover:bg-amber-400/15 hover:text-white focus-visible:ring-2 focus-visible:ring-amber-300 focus-visible:outline-none"
-											onclick={() => (providerHealthDismissed = true)}
-											aria-label="Dismiss provider availability notice"
-											title="Dismiss"
-										>
-											<X class="h-3.5 w-3.5" />
-										</button>
-									</div>
-								{/if}
-
-								<div class="mt-3 sm:mt-5">
-									{#if searchError && results.length === 0}
-										<div
-											class="rounded-2xl border border-rose-400/20 bg-rose-500/[0.08] px-3 py-3 text-sm leading-relaxed text-rose-100/85 sm:px-4 sm:py-3.5"
-										>
-											<p class="font-semibold">Search failed</p>
-											<p class="mt-1 text-xs leading-relaxed text-rose-100/75">{searchError}</p>
-											<button
-												type="button"
-												class={buttonClass('secondary', 'sm', 'mt-3')}
-												disabled={searching}
-												onclick={() => void runSearch(submittedQuery)}
-											>
-												{#if searching}
-													<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-												{:else}
-													<RefreshCw class="h-3.5 w-3.5" />
-												{/if}
-												Try again
-											</button>
-										</div>
-									{:else if searching && results.length === 0}
-										<div class="space-y-2 sm:space-y-2.5" aria-label="Searching">
-											{#each [0, 1, 2, 3, 4] as index (index)}
-												<div
-													class="flex items-center gap-2.5 rounded-2xl border border-white/[0.05] bg-white/[0.025] p-2 sm:gap-3.5 sm:p-2.5"
+											<div class="min-w-0">
+												<p class={EYEBROW}>Search</p>
+												<h2
+													class="mt-0.5 text-xl font-extrabold tracking-tight text-white sm:mt-1 sm:text-2xl"
 												>
-													<div class="skeleton h-12 w-12 shrink-0 rounded-xl sm:h-[68px] sm:w-[68px] sm:rounded-2xl"></div>
-													<div class="min-w-0 flex-1 space-y-2">
-														<div class="skeleton h-4 w-3/4 rounded-full"></div>
-														<div class="skeleton h-3 w-1/2 rounded-full"></div>
-													</div>
-													<div class="skeleton h-8 w-14 shrink-0 rounded-full sm:h-9 sm:w-16"></div>
+													Search music
+												</h2>
+												{#if submittedQuery}
+													<p class="mt-1 truncate text-xs text-white/50 sm:text-sm">
+														Results for
+														<span class="font-semibold text-white/85">“{submittedQuery}”</span>
+													</p>
+												{/if}
+											</div>
+											{#if submittedQuery}
+												<div
+													class="flex w-full max-w-full items-center gap-1 overflow-x-auto rounded-full border border-white/[0.07] bg-black/25 p-1 sm:w-auto"
+													role="group"
+													aria-label="Filter results by provider"
+												>
+													{#each PROVIDERS as provider (provider.value)}
+														{const count = $derived(
+															provider.value === 'all'
+																? durationFilteredResults.length
+																: durationFilteredResults.filter(
+																		(item) => item.provider === provider.value
+																	).length
+														)}
+														{const providerUnavailable = $derived(
+															(provider.value === 'youtube' && youtubeUnavailable) ||
+																(provider.value === 'soundcloud' && soundcloudUnavailable)
+														)}
+														<button
+															type="button"
+															class="inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[11px] font-semibold transition duration-150 focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none sm:h-8 sm:px-3 sm:text-xs {providerUnavailable
+																? 'cursor-not-allowed text-white/30'
+																: providerFilter === provider.value
+																	? 'bg-accent-gradient text-white shadow-[0_8px_20px_-10px_rgba(217,70,239,0.8)]'
+																	: 'text-white/55 hover:bg-white/[0.06] hover:text-white'}"
+															aria-pressed={providerFilter === provider.value &&
+																!providerUnavailable}
+															aria-label={providerUnavailable
+																? `${provider.label} unavailable`
+																: undefined}
+															disabled={providerUnavailable}
+															title={providerUnavailable
+																? `${provider.label} is temporarily unavailable`
+																: `Show ${provider.label} results`}
+															onclick={() => selectProviderFilter(provider.value)}
+														>
+															{provider.label}
+															{#if providerUnavailable}
+																<span
+																	class="text-[9px] font-bold tracking-wide uppercase opacity-75"
+																>
+																	Unavailable
+																</span>
+															{:else}
+																<span class="font-mono text-[10px] tabular-nums opacity-70">
+																	{count}
+																</span>
+															{/if}
+														</button>
+													{/each}
 												</div>
-											{/each}
-										</div>
-									{:else if !submittedQuery && !searched}
-										<div
-											class="flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/10 px-3 py-8 text-center sm:px-4 sm:py-12"
-										>
-											<span
-												class="flex h-11 w-11 items-center justify-center rounded-2xl bg-white/[0.05] text-fuchsia-200 sm:h-12 sm:w-12"
-											>
-												<Search class="h-5 w-5" />
-											</span>
-											<h3 class="mt-2.5 text-[15px] font-bold tracking-tight text-white sm:mt-3 sm:text-base">
-												Find a song for the queue
-											</h3>
-											<p class="mt-1 max-w-sm text-xs leading-relaxed text-white/45">
-												Type a song or artist in the search bar above. Suggestions appear as you
-												type, and results load here from YouTube and SoundCloud.
-											</p>
-											<button
-												type="button"
-												class={buttonClass('primary', 'md', 'mt-3 sm:mt-4')}
-												onclick={focusSearch}
-											>
-												<Search class="h-4 w-4" />
-												Search a track
-											</button>
-										</div>
-									{:else if results.length === 0}
-										{#if searched}
+											{/if}
+										</header>
+
+										{#if providerBannerVisible}
 											<div
-												class="rounded-2xl border border-dashed border-white/10 px-3 py-7 text-center sm:px-4 sm:py-10"
+												role="status"
+												aria-live="polite"
+												class="mt-3 flex flex-wrap items-center gap-2 rounded-2xl border border-amber-300/25 bg-amber-400/[0.08] px-3 py-2.5 text-xs leading-relaxed text-amber-50 sm:mt-4 sm:px-4"
 											>
-												<p class="text-sm font-semibold text-white/75">No results</p>
-												<p class="mt-1 text-xs text-white/40">
-													Nothing matched “{submittedQuery}”. Try an artist name, a song title or a
-													different vibe.
+												<TriangleExclamationPoint class="h-4 w-4 shrink-0 text-amber-200" />
+												<p
+													class="min-w-[12rem] flex-1"
+													title={providerHealth?.youtube.reason ?? undefined}
+												>
+													{providerBannerMessage}
 												</p>
 												<button
 													type="button"
-													class={buttonClass('secondary', 'sm', 'mt-3 sm:mt-4')}
-													onclick={focusSearch}
+													class={buttonClass('secondary', 'xs')}
+													onclick={() => void checkProviderHealthNow()}
+													disabled={providerHealthCheckBusy}
+													title="Check provider availability now"
 												>
-													<Search class="h-3.5 w-3.5" />
-													Edit search
+													{#if providerHealthCheckBusy}
+														<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+													{:else}
+														<RefreshCw class="h-3.5 w-3.5" />
+													{/if}
+													{providerHealthCheckBusy ? 'Checking…' : 'Check now'}
+												</button>
+												<button
+													type="button"
+													class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-amber-100/70 transition hover:bg-amber-400/15 hover:text-white focus-visible:ring-2 focus-visible:ring-amber-300 focus-visible:outline-none"
+													onclick={() => (providerHealthDismissed = true)}
+													aria-label="Dismiss provider availability notice"
+													title="Dismiss"
+												>
+													<X class="h-3.5 w-3.5" />
 												</button>
 											</div>
 										{/if}
-									{:else}
-										{#if filteredResults.length === 0}
-											<div
-												class="rounded-2xl border border-dashed border-white/10 px-3 py-6 text-center sm:px-4 sm:py-8"
-											>
-												{#if searchDurationFilterEnabled &&
-												durationFilteredResults.length === 0 &&
-												results.length > 0}
-													<p class="text-sm font-semibold text-white/75">
-														No results under {normalizedSearchDurationMinutes} min
-													</p>
-													<p class="mt-1 text-xs text-white/40">
-														{durationHiddenResultCount} loaded result{durationHiddenResultCount === 1
-															? ''
-															: 's'} hidden (longer than {normalizedSearchDurationMinutes} min or unknown
-														duration). {hasMoreResults
-															? 'Load more results or raise the limit.'
-															: 'Raise the limit or disable the duration filter.'}
-													</p>
-												{:else}
-													<p class="text-sm font-semibold text-white/75">
-														No {selectedProviderLabel} results loaded
-													</p>
-													<p class="mt-1 text-xs text-white/40">
-														{hasMoreResults
-															? 'Try another filter or load more results.'
-															: 'Try another filter.'}
-													</p>
-												{/if}
-											</div>
-										{:else}
-											<ul class="space-y-2">
-												{#each filteredResults as item (item.provider + ':' + item.source_id)}
-													{const key = $derived(item.provider + ':' + item.source_id)}
-													{const itemState = $derived(trackState(item))}
-													{const busy = $derived(addingKey === key)}
-													<li
-														class="flex items-center gap-2.5 rounded-2xl border border-white/[0.05] bg-white/[0.03] p-2 transition hover:border-white/[0.09] hover:bg-white/[0.05] sm:gap-3.5 sm:p-2.5"
+
+										<div class="mt-3 sm:mt-5">
+											{#if searchError && results.length === 0}
+												<div
+													class="rounded-2xl border border-rose-400/20 bg-rose-500/[0.08] px-3 py-3 text-sm leading-relaxed text-rose-100/85 sm:px-4 sm:py-3.5"
+												>
+													<p class="font-semibold">Search failed</p>
+													<p class="mt-1 text-xs leading-relaxed text-rose-100/75">{searchError}</p>
+													<button
+														type="button"
+														class={buttonClass('secondary', 'sm', 'mt-3')}
+														disabled={searching}
+														onclick={() => void runSearch(submittedQuery)}
 													>
-														<TrackThumb
-															baseUrl={localBaseUrl}
-															provider={item.provider}
-															sourceId={item.source_id}
-															label={item.title}
-															class="h-12 w-12 rounded-xl text-sm sm:h-[68px] sm:w-[68px] sm:rounded-2xl sm:text-lg"
-														/>
-														<div class="min-w-0 flex-1">
-															<p
-																class="line-clamp-2 text-[13px] leading-snug font-semibold text-white/95 sm:text-sm"
-																title={item.title}
-															>
-																{item.title}
-															</p>
-															<p class="mt-0.5 truncate text-[11px] text-white/45 sm:mt-1 sm:text-xs">
-																{#if item.author}{item.author} ·
-																{/if}
-																{item.duration_secs != null ? formatDuration(item.duration_secs) : '—'}
-																·
-																<span class="font-semibold text-white/60">
-																	{providerLabel(item.provider)}
-																</span>
-															</p>
+														{#if searching}
+															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+														{:else}
+															<RefreshCw class="h-3.5 w-3.5" />
+														{/if}
+														Try again
+													</button>
+												</div>
+											{:else if searching && results.length === 0}
+												<div class="space-y-2 sm:space-y-2.5" aria-label="Searching">
+													{#each [0, 1, 2, 3, 4] as index (index)}
+														<div
+															class="flex items-center gap-2.5 rounded-2xl border border-white/[0.05] bg-white/[0.025] p-2 sm:gap-3.5 sm:p-2.5"
+														>
+															<div
+																class="skeleton h-12 w-12 shrink-0 rounded-xl sm:h-[68px] sm:w-[68px] sm:rounded-2xl"
+															></div>
+															<div class="min-w-0 flex-1 space-y-2">
+																<div class="skeleton h-4 w-3/4 rounded-full"></div>
+																<div class="skeleton h-3 w-1/2 rounded-full"></div>
+															</div>
+															<div
+																class="skeleton h-8 w-14 shrink-0 rounded-full sm:h-9 sm:w-16"
+															></div>
 														</div>
+													{/each}
+												</div>
+											{:else if !submittedQuery && !searched}
+												<div
+													class="flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/10 px-3 py-8 text-center sm:px-4 sm:py-12"
+												>
+													<span
+														class="flex h-11 w-11 items-center justify-center rounded-2xl bg-white/[0.05] text-fuchsia-200 sm:h-12 sm:w-12"
+													>
+														<Search class="h-5 w-5" />
+													</span>
+													<h3
+														class="mt-2.5 text-[15px] font-bold tracking-tight text-white sm:mt-3 sm:text-base"
+													>
+														Find a song for the queue
+													</h3>
+													<p class="mt-1 max-w-sm text-xs leading-relaxed text-white/45">
+														Type a song or artist in the search bar above. Suggestions appear as you
+														type, and results load here from YouTube and SoundCloud.
+													</p>
+													<button
+														type="button"
+														class={buttonClass('primary', 'md', 'mt-3 sm:mt-4')}
+														onclick={focusSearch}
+													>
+														<Search class="h-4 w-4" />
+														Search a track
+													</button>
+												</div>
+											{:else if results.length === 0}
+												{#if searched}
+													<div
+														class="rounded-2xl border border-dashed border-white/10 px-3 py-7 text-center sm:px-4 sm:py-10"
+													>
+														<p class="text-sm font-semibold text-white/75">No results</p>
+														<p class="mt-1 text-xs text-white/40">
+															Nothing matched “{submittedQuery}”. Try an artist name, a song title
+															or a different vibe.
+														</p>
 														<button
 															type="button"
-															class={buttonClass(
-																itemState === 'idle' ? 'primary' : 'success',
-																'sm',
-																'min-w-[72px]'
-															)}
-															disabled={addingKey != null ||
-																itemState === 'playing' ||
-																itemState === 'queued'}
-															onclick={() => void addTrack(item)}
-															aria-label={itemState === 'playing'
-																? `${item.title} is playing`
-																: itemState === 'queued' || itemState === 'added'
-																	? `${item.title} is already queued`
-																	: `Add ${item.title} to queue`}
-															title={itemState === 'playing'
-																? 'Currently playing'
-																: itemState === 'queued' || itemState === 'added'
-																	? 'Already in the queue'
-																	: 'Add to the queue'}
+															class={buttonClass('secondary', 'sm', 'mt-3 sm:mt-4')}
+															onclick={focusSearch}
 														>
-															{#if busy}
-																<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-															{:else if itemState !== 'idle'}
-																<Check class="h-3.5 w-3.5" />
-															{:else}
-																<Plus class="h-3.5 w-3.5" />
-															{/if}
-															{itemState === 'playing'
-																? 'Playing'
-																: itemState === 'queued'
-																	? 'Queued'
-																	: itemState === 'added'
-																		? 'Added'
-																		: 'Add'}
+															<Search class="h-3.5 w-3.5" />
+															Edit search
 														</button>
+													</div>
+												{/if}
+											{:else}
+												{#if filteredResults.length === 0}
+													<div
+														class="rounded-2xl border border-dashed border-white/10 px-3 py-6 text-center sm:px-4 sm:py-8"
+													>
+														{#if searchDurationFilterEnabled && durationFilteredResults.length === 0 && results.length > 0}
+															<p class="text-sm font-semibold text-white/75">
+																No results under {normalizedSearchDurationMinutes} min
+															</p>
+															<p class="mt-1 text-xs text-white/40">
+																{durationHiddenResultCount} loaded result{durationHiddenResultCount ===
+																1
+																	? ''
+																	: 's'} hidden (longer than {normalizedSearchDurationMinutes} min or
+																unknown duration). {hasMoreResults
+																	? 'Load more results or raise the limit.'
+																	: 'Raise the limit or disable the duration filter.'}
+															</p>
+														{:else}
+															<p class="text-sm font-semibold text-white/75">
+																No {selectedProviderLabel} results loaded
+															</p>
+															<p class="mt-1 text-xs text-white/40">
+																{hasMoreResults
+																	? 'Try another filter or load more results.'
+																	: 'Try another filter.'}
+															</p>
+														{/if}
+													</div>
+												{:else}
+													<ul class="space-y-2">
+														{#each filteredResults as item (item.provider + ':' + item.source_id)}
+															{const key = $derived(item.provider + ':' + item.source_id)}
+															{const itemState = $derived(trackState(item))}
+															{const busy = $derived(addingKey === key)}
+															<li
+																class="flex items-center gap-2.5 rounded-2xl border border-white/[0.05] bg-white/[0.03] p-2 transition hover:border-white/[0.09] hover:bg-white/[0.05] sm:gap-3.5 sm:p-2.5"
+															>
+																<TrackThumb
+																	baseUrl={localBaseUrl}
+																	provider={item.provider}
+																	sourceId={item.source_id}
+																	label={item.title}
+																	class="h-12 w-12 rounded-xl text-sm sm:h-[68px] sm:w-[68px] sm:rounded-2xl sm:text-lg"
+																/>
+																<div class="min-w-0 flex-1">
+																	<p
+																		class="line-clamp-2 text-[13px] leading-snug font-semibold text-white/95 sm:text-sm"
+																		title={item.title}
+																	>
+																		{item.title}
+																	</p>
+																	<p
+																		class="mt-0.5 truncate text-[11px] text-white/45 sm:mt-1 sm:text-xs"
+																	>
+																		{#if item.author}{item.author} ·
+																		{/if}
+																		{item.duration_secs != null
+																			? formatDuration(item.duration_secs)
+																			: '—'}
+																		·
+																		<span class="font-semibold text-white/60">
+																			{providerLabel(item.provider)}
+																		</span>
+																	</p>
+																</div>
+																<button
+																	type="button"
+																	class={buttonClass(
+																		itemState === 'idle' ? 'primary' : 'success',
+																		'sm',
+																		'min-w-[72px]'
+																	)}
+																	disabled={addingKey != null ||
+																		itemState === 'playing' ||
+																		itemState === 'queued'}
+																	onclick={() => void addTrack(item)}
+																	aria-label={itemState === 'playing'
+																		? `${item.title} is playing`
+																		: itemState === 'queued' || itemState === 'added'
+																			? `${item.title} is already queued`
+																			: `Add ${item.title} to queue`}
+																	title={itemState === 'playing'
+																		? 'Currently playing'
+																		: itemState === 'queued' || itemState === 'added'
+																			? 'Already in the queue'
+																			: 'Add to the queue'}
+																>
+																	{#if busy}
+																		<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+																	{:else if itemState !== 'idle'}
+																		<Check class="h-3.5 w-3.5" />
+																	{:else}
+																		<Plus class="h-3.5 w-3.5" />
+																	{/if}
+																	{itemState === 'playing'
+																		? 'Playing'
+																		: itemState === 'queued'
+																			? 'Queued'
+																			: itemState === 'added'
+																				? 'Added'
+																				: 'Add'}
+																</button>
+															</li>
+														{/each}
+													</ul>
+												{/if}
+
+												{#if hasMoreResults}
+													<div class="mt-3 flex flex-col items-center gap-2 sm:mt-4">
+														{#if loadMoreError}
+															<p
+																class="text-center text-xs leading-relaxed text-rose-100/80"
+																role="alert"
+															>
+																Couldn't load more results: {loadMoreError}
+															</p>
+														{/if}
+														<button
+															type="button"
+															class={buttonClass('secondary', 'sm')}
+															disabled={loadingMore}
+															onclick={() => void loadMore()}
+														>
+															{#if loadingMore}
+																<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+															{/if}
+															{loadingMore ? 'Loading…' : 'Load more'}
+														</button>
+													</div>
+												{:else if searchResultsCapped}
+													<p class="mt-3 text-center text-[11px] text-white/35 sm:mt-4">
+														Showing the first {MAX_SEARCH_RESULTS} results. Refine your search to see
+														more.
+													</p>
+												{/if}
+											{/if}
+										</div>
+									</div>
+								</div>
+							{:else if workspace === 'share'}
+								<!-- =========================== SHARE =========================== -->
+								<div class="mx-auto w-full max-w-[980px] space-y-3 p-3 sm:space-y-5 sm:p-5 lg:p-7">
+									<header>
+										<p class={EYEBROW}>Share</p>
+										<h2
+											class="mt-0.5 text-xl font-extrabold tracking-tight text-white sm:mt-1 sm:text-2xl"
+										>
+											Party access &amp; TV screen
+										</h2>
+										<p class="mt-1 text-xs text-white/50 sm:hidden">
+											Invite guests, control the runtime and share the TV screen.
+										</p>
+										<p class="mt-1 hidden text-sm text-white/50 sm:block">
+											Runtime controls, network status and read-only TV screen links. The guest
+											invite QR and copy button live in the left sidebar on desktop and appear below
+											on mobile.
+										</p>
+									</header>
+
+									<div
+										class="grid grid-cols-3 gap-1 rounded-2xl border border-white/[0.07] bg-black/25 p-1 sm:hidden"
+										role="group"
+										aria-label="Share sections"
+									>
+										{#each SHARE_TABS as tab (tab.id)}
+											<button
+												type="button"
+												class="h-9 rounded-xl px-2 text-xs font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none {shareMobileTab ===
+												tab.id
+													? 'bg-accent-gradient text-white shadow-[0_8px_24px_-10px_rgba(217,70,239,0.8)]'
+													: 'text-white/55 hover:bg-white/[0.06] hover:text-white'}"
+												aria-pressed={shareMobileTab === tab.id}
+												onclick={() => (shareMobileTab = tab.id)}
+											>
+												{tab.label}
+											</button>
+										{/each}
+									</div>
+
+									<div class="space-y-3 sm:space-y-5">
+										{#if booted}
+											<div class="sm:block lg:hidden {shareMobileTab === 'invite' ? '' : 'hidden'}">
+												<InviteCard
+													active={Boolean(guestInfo)}
+													opening={Boolean(partyActive && !guestInfo)}
+													qrSvg={displayedQrSvg}
+													usingPublic={usingPublicInvite}
+													publicAvailable={Boolean(publicUrl)}
+													embedded
+													onshare={() => void shareInviteAction()}
+													ontoggle={() => (showLanInvite = !showLanInvite)}
+												/>
+											</div>
+										{/if}
+
+										<!-- Runtime actions + network status -->
+										<section
+											aria-labelledby="share-runtime-title"
+											class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6 {shareMobileTab ===
+											'runtime'
+												? ''
+												: 'hidden sm:block'}"
+										>
+											<div class="flex flex-wrap items-start justify-between gap-2.5 sm:gap-3">
+												<div class="min-w-0">
+													<p class={EYEBROW}>Runtime</p>
+													<h2
+														id="share-runtime-title"
+														class="mt-0.5 text-lg font-extrabold tracking-tight text-white sm:mt-1 sm:text-xl"
+													>
+														Party runtime
+													</h2>
+													<p
+														class="mt-1 max-w-lg text-[11px] leading-relaxed text-white/50 sm:mt-1.5 sm:text-xs"
+													>
+														Starting the party opens the local guest server, mDNS address and the
+														OpenTunnel internet route together. Stopping closes guest access.
+													</p>
+												</div>
+												<span
+													class="inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-semibold sm:h-8 sm:gap-2 sm:px-3 sm:text-xs {liveState ===
+													'live'
+														? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-100'
+														: liveState === 'starting'
+															? 'border-amber-300/25 bg-amber-400/10 text-amber-100'
+															: 'border-white/[0.08] bg-white/[0.04] text-white/55'}"
+												>
+													{#if liveState === 'live'}
+														<span class="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+														Live
+													{:else if liveState === 'starting'}
+														<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+														Starting…
+													{:else}
+														<span class="h-1.5 w-1.5 rounded-full bg-white/30"></span>
+														Offline
+													{/if}
+												</span>
+											</div>
+											<div class="mt-3 flex flex-wrap items-center gap-2 sm:mt-4">
+												{#if partyActive}
+													<button
+														type="button"
+														class={buttonClass('secondary', 'md')}
+														onclick={() => (confirmRuntimeAction = 'restart')}
+														disabled={runtimeBusy !== null}
+														title="Restart the guest server and internet tunnel"
+													>
+														{#if runtimeBusy === 'restart'}
+															<LoaderCircle class="h-4 w-4 animate-spin" />
+														{:else}
+															<RotateCw class="h-4 w-4" />
+														{/if}
+														Restart party
+													</button>
+													<button
+														type="button"
+														class={buttonClass('danger', 'md')}
+														onclick={() => (confirmRuntimeAction = 'stop')}
+														disabled={runtimeBusy !== null}
+														title="Stop the party and close guest access"
+													>
+														{#if runtimeBusy === 'stop'}
+															<LoaderCircle class="h-4 w-4 animate-spin" />
+														{:else}
+															<Square class="h-3.5 w-3.5 fill-current" />
+														{/if}
+														Stop party
+													</button>
+												{:else}
+													<button
+														type="button"
+														class={buttonClass('primary', 'md')}
+														onclick={() => void startPartyAction()}
+														disabled={runtimeBusy !== null || !booted}
+														title="Start the party and open guest access"
+													>
+														{#if runtimeBusy === 'start'}
+															<LoaderCircle class="h-4 w-4 animate-spin" />
+														{:else}
+															<Power class="h-4 w-4" />
+														{/if}
+														Start party
+													</button>
+												{/if}
+											</div>
+
+											<div class="mt-3 grid gap-2 sm:mt-4 sm:grid-cols-2 sm:gap-2.5">
+												<div
+													class="flex items-start gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-3 py-2.5 sm:px-3.5"
+												>
+													<span
+														class="mt-1.5 h-2 w-2 shrink-0 rounded-full {guestInfo
+															? 'bg-emerald-400'
+															: runtime?.active
+																? 'live-dot bg-amber-400'
+																: 'bg-white/20'}"
+													></span>
+													<div class="min-w-0 flex-1">
+														<div class="flex items-center justify-between gap-2">
+															<p class="text-xs font-semibold text-white/80">Local network</p>
+															<span
+																class="text-[11px] font-semibold {guestInfo
+																	? 'text-emerald-200'
+																	: runtime?.active
+																		? 'text-amber-200'
+																		: 'text-white/35'}"
+															>
+																{guestInfo ? 'On' : runtime?.active ? 'Starting…' : 'Off'}
+															</span>
+														</div>
+														<p class="mt-0.5 truncate font-mono text-[11px] text-white/45">
+															{guestInfo
+																? guestInfo.base_url || localBaseUrl
+																: runtime?.active
+																	? 'Opening the guest server…'
+																	: 'Starts with the party.'}
+														</p>
+														{#if guestInfo?.mdns_host}
+															<p class="mt-1 truncate font-mono text-[10.5px] text-white/35">
+																mDNS · {guestInfo.mdns_host}
+															</p>
+														{/if}
+														{#if guestInfo?.mdns_error}
+															<p class="mt-1 text-[10.5px] leading-relaxed text-amber-200/70">
+																{guestInfo.mdns_error}
+															</p>
+														{/if}
+													</div>
+												</div>
+
+												<div
+													class="flex items-start gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-3 py-2.5 sm:px-3.5"
+												>
+													<span
+														class="mt-1.5 h-2 w-2 shrink-0 rounded-full {runtime?.tunnel?.active
+															? 'bg-sky-400'
+															: runtime?.tunnel?.error
+																? 'bg-amber-400'
+																: 'bg-white/20'}"
+													></span>
+													<div class="min-w-0 flex-1">
+														<div class="flex items-center justify-between gap-2">
+															<p class="text-xs font-semibold text-white/80">
+																Internet · OpenTunnel
+															</p>
+															<span
+																class="text-[11px] font-semibold {runtime?.tunnel?.active
+																	? 'text-sky-200'
+																	: runtime?.tunnel?.error
+																		? 'text-amber-200'
+																		: 'text-white/35'}"
+															>
+																{runtime?.tunnel?.active
+																	? 'Reachable'
+																	: runtime?.tunnel?.error
+																		? 'Unavailable'
+																		: 'Local only'}
+															</span>
+														</div>
+														{#if runtime?.tunnel?.active}
+															{#if publicUrl}
+																<p
+																	class="mt-0.5 font-mono text-[10.5px] leading-relaxed break-all text-sky-50/70"
+																>
+																	{publicUrl}
+																</p>
+															{:else}
+																<p class="mt-0.5 text-[11px] text-white/45">
+																	Assigning tunnel URL…
+																</p>
+															{/if}
+														{:else if runtime?.tunnel?.error}
+															<p class="mt-0.5 text-[10.5px] leading-relaxed text-amber-100/70">
+																{runtime.tunnel.error}
+															</p>
+														{:else}
+															<p class="mt-0.5 text-[10.5px] leading-relaxed text-white/40">
+																{runtime?.active
+																	? 'No tunnel route yet — guests on this Wi-Fi can still join.'
+																	: 'Starts with the party.'}
+															</p>
+														{/if}
+													</div>
+												</div>
+											</div>
+											{#if runtime?.error}
+												<p
+													class="mt-2.5 rounded-2xl border border-rose-400/20 bg-rose-500/[0.08] px-3 py-2.5 text-xs leading-relaxed text-rose-100/85 sm:mt-3 sm:px-3.5"
+												>
+													{runtime.error}
+												</p>
+											{/if}
+										</section>
+
+										<!-- TV screen -->
+										<section
+											aria-labelledby="share-tv-title"
+											class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6 {shareMobileTab ===
+											'tv'
+												? ''
+												: 'hidden sm:block'}"
+										>
+											<div class="flex flex-wrap items-start justify-between gap-2.5 sm:gap-3">
+												<div>
+													<p class={EYEBROW}>TV screen</p>
+													<h2
+														id="share-tv-title"
+														class="mt-0.5 text-lg font-extrabold tracking-tight text-white sm:mt-1 sm:text-xl"
+													>
+														Party screen
+													</h2>
+												</div>
+												{#if canOpenPartyScreenWindow}
+													<button
+														type="button"
+														class={buttonClass('secondary', 'sm')}
+														onclick={() => void openKiosk()}
+														disabled={!guestInfo}
+														title="Open the read-only party screen in a second window"
+													>
+														<Monitor class="h-4 w-4" />
+														Open party screen window
+													</button>
+												{/if}
+											</div>
+											<p class="mt-1.5 text-xs leading-relaxed text-white/50 sm:hidden">
+												Show the read-only TV screen on a second display or any TV browser.
+											</p>
+											<p
+												class="mt-2 hidden max-w-2xl text-xs leading-relaxed text-white/50 sm:block"
+											>
+												Show the read-only TV screen on a second display or any TV browser. The
+												read-only
+												<code
+													class="rounded bg-white/[0.06] px-1 py-0.5 font-mono text-[11px] text-white/70"
+												>
+													/screen
+												</code>
+												page can also be opened from the guest join screen (“Show TV screen”) or in any
+												browser. The LAN link works for devices on this Wi-Fi; the OpenTunnel link works
+												from anywhere while the party is live.
+											</p>
+
+											{#if tvLinks.length === 0}
+												<div
+													class="mt-3 rounded-2xl border border-dashed border-white/10 px-3 py-4 text-center text-xs text-white/45 sm:mt-4 sm:px-4 sm:py-6"
+												>
+													Start the party to generate the LAN and OpenTunnel TV screen links and QR
+													codes.
+												</div>
+											{:else}
+												<div class="mt-3 space-y-2.5 sm:mt-4 sm:space-y-3">
+													{#each tvLinks as link (link.key)}
+														<div
+															class="flex flex-row items-center gap-3 rounded-2xl border border-white/[0.07] bg-white/[0.03] p-2.5 sm:gap-4 sm:p-3.5"
+														>
+															<div
+																class="qr-frame w-20 shrink-0 rounded-xl bg-white p-1.5 sm:w-24 sm:rounded-2xl sm:p-2 xl:w-28"
+															>
+																{#if link.qr}
+																	{@html link.qr}
+																{:else if link.qrError}
+																	<div
+																		class="flex aspect-square items-center justify-center rounded-xl bg-rose-50 p-2 text-center text-[10px] leading-snug font-semibold text-rose-700"
+																	>
+																		QR unavailable
+																	</div>
+																{:else}
+																	<div class="skeleton aspect-square rounded-xl"></div>
+																{/if}
+															</div>
+															<div class="min-w-0 flex-1">
+																<div class="flex flex-wrap items-center justify-between gap-2">
+																	<p
+																		class="flex items-center gap-1.5 text-xs font-semibold text-white/80"
+																	>
+																		{#if link.key === 'public'}
+																			<Globe class="h-3.5 w-3.5 text-sky-200" />
+																		{:else}
+																			<Wifi class="h-3.5 w-3.5 text-white/45" />
+																		{/if}
+																		{link.label}
+																	</p>
+																	<button
+																		type="button"
+																		class={buttonClass(
+																			link.key === 'public' ? 'sky' : 'secondary',
+																			'xs'
+																		)}
+																		onclick={() =>
+																			void copyText(
+																				link.url,
+																				link.key === 'public' ? 'Tunnel TV link' : 'LAN TV link'
+																			)}
+																		aria-label="Copy {link.label}"
+																		title="Copy TV screen link"
+																	>
+																		<Copy class="h-3 w-3" />
+																		Copy
+																	</button>
+																</div>
+																<p
+																	class="mt-1.5 font-mono text-[11.5px] leading-relaxed break-all text-white/65 select-all"
+																>
+																	{link.url}
+																</p>
+																{#if link.qrError}
+																	<p class="mt-1 text-[11px] leading-relaxed text-amber-200/75">
+																		QR generation failed: {link.qrError}
+																	</p>
+																{:else}
+																	<p class="mt-1 text-[11px] leading-relaxed text-white/40">
+																		{link.key === 'public'
+																			? 'Works from any TV browser with internet access.'
+																			: 'Works for TVs and browsers on this Wi-Fi.'}
+																	</p>
+																{/if}
+															</div>
+														</div>
+													{/each}
+												</div>
+											{/if}
+										</section>
+									</div>
+								</div>
+							{:else if workspace === 'salon'}
+								<!-- ============================ ROOM ============================ -->
+								<div class="mx-auto w-full max-w-[940px] space-y-3 p-3 sm:space-y-5 sm:p-5 lg:p-7">
+									<header
+										class="flex flex-wrap items-center justify-between gap-2 sm:items-end sm:gap-3"
+									>
+										<div>
+											<p class={EYEBROW}>Room</p>
+											<h2
+												class="mt-0.5 text-xl font-extrabold tracking-tight text-white sm:mt-1 sm:text-2xl"
+											>
+												Who's here
+											</h2>
+											<p class="mt-1 text-xs text-white/50 sm:text-sm">
+												{members.length}
+												{members.length === 1 ? 'member' : 'members'} ·
+												{onlineCount} online
+											</p>
+										</div>
+										<span
+											class="inline-flex items-center gap-2 rounded-full border border-white/[0.07] bg-white/[0.04] px-2.5 py-1 text-[11px] font-semibold text-white/60 sm:px-3 sm:py-1.5 sm:text-xs"
+										>
+											Joining: {policyLabel}
+										</span>
+									</header>
+
+									{#if pendingJoins.length > 0}
+										<section
+											aria-label="Pending joins"
+											class="rounded-2xl border border-amber-300/20 bg-amber-400/[0.07] p-2.5 sm:p-3.5"
+										>
+											<div class="flex items-center justify-between gap-2 px-1">
+												<p
+													class="text-[11px] font-bold tracking-[0.14em] text-amber-100/85 uppercase"
+												>
+													Pending joins · {pendingJoins.length}
+												</p>
+												{#if joinPolicy !== 'approval_required'}
+													<span class="text-[11px] text-amber-100/55">Waiting for approval</span>
+												{/if}
+											</div>
+											<ul class="mt-2 space-y-1.5">
+												{#each pendingJoins as request (request.participant)}
+													<li
+														class="rise-in flex items-center gap-2.5 rounded-xl bg-black/20 px-2.5 py-2"
+													>
+														<Avatar name={request.display_name} size="sm" />
+														<span
+															class="min-w-0 flex-1 truncate text-sm font-semibold text-amber-50"
+														>
+															{request.display_name}
+														</span>
+														<div class="flex shrink-0 items-center gap-1.5">
+															<button
+																type="button"
+																class={buttonClass('success', 'xs')}
+																onclick={() => approveGuest(request.participant)}
+																disabled={actionBusy}
+																aria-label="Approve {request.display_name}"
+															>
+																<Check class="h-3.5 w-3.5" />
+																Approve
+															</button>
+															<button
+																type="button"
+																class={buttonClass('danger', 'xs')}
+																onclick={() => rejectGuest(request.participant)}
+																disabled={actionBusy}
+																aria-label="Reject {request.display_name}"
+															>
+																<X class="h-3.5 w-3.5" />
+																Reject
+															</button>
+														</div>
+													</li>
+												{/each}
+											</ul>
+										</section>
+									{/if}
+
+									<!-- Join policy -->
+									<section
+										aria-labelledby="salon-policy-title"
+										class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6"
+									>
+										<div class="flex items-center gap-2.5 sm:gap-3">
+											<span class="{ICON_TILE} text-fuchsia-200">
+												<ShieldCheck class="h-5 w-5" />
+											</span>
+											<div class="min-w-0">
+												<h3
+													id="salon-policy-title"
+													class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
+												>
+													Join policy
+												</h3>
+												<p class="mt-0.5 text-[11px] text-white/45 sm:text-xs">
+													Who is allowed to join the party.
+												</p>
+											</div>
+										</div>
+										<div
+											class="mt-3 grid grid-cols-3 gap-1 rounded-2xl border border-white/[0.07] bg-black/25 p-1 sm:mt-4"
+											role="radiogroup"
+											aria-label="Who can join"
+										>
+											{#each POLICIES as option (option.value)}
+												<button
+													type="button"
+													role="radio"
+													aria-checked={joinPolicy === option.value}
+													class="min-h-10 rounded-xl px-1.5 py-1.5 text-[11px] leading-tight font-semibold transition duration-150 focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 sm:px-2 sm:py-2 sm:text-xs {joinPolicy ===
+													option.value
+														? 'bg-accent-gradient text-white shadow-[0_8px_24px_-10px_rgba(217,70,239,0.8)]'
+														: 'text-white/55 hover:bg-white/[0.06] hover:text-white'}"
+													disabled={actionBusy}
+													onclick={() => {
+														if (joinPolicy !== option.value) changePolicy(option.value);
+													}}
+												>
+													{option.label}
+												</button>
+											{/each}
+										</div>
+										<p class="mt-2 text-[11px] leading-relaxed text-white/50 sm:mt-2.5 sm:text-xs">
+											{policyHint}
+										</p>
+									</section>
+
+									<!-- Presence & moderation -->
+									<section
+										aria-labelledby="salon-members-title"
+										class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6"
+									>
+										<div class="flex items-center gap-2.5 sm:gap-3">
+											<span class="{ICON_TILE} text-violet-200">
+												<Users class="h-5 w-5" />
+											</span>
+											<div class="min-w-0">
+												<h3
+													id="salon-members-title"
+													class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
+												>
+													In the room
+												</h3>
+												<p class="mt-0.5 text-[11px] text-white/45 sm:text-xs">
+													Live presence · disconnected guests disappear after 60s.
+												</p>
+											</div>
+										</div>
+
+										{#if presenceRows.length === 0}
+											<div
+												class="mt-3 rounded-2xl border border-dashed border-white/10 px-3 py-4 text-center sm:mt-4 sm:px-4 sm:py-6"
+											>
+												<p class="text-sm font-semibold text-white/80">No one in the room yet</p>
+												<p class="mt-1 text-xs leading-relaxed text-white/45">
+													Share the invite QR from the left sidebar and guests will appear here the
+													moment they join.
+												</p>
+											</div>
+										{:else}
+											<ul class="mt-3 space-y-1.5 sm:mt-4 sm:space-y-2">
+												{#each presenceRows as row (row.member.participant)}
+													<li
+														class="rise-in flex flex-wrap items-center gap-2.5 rounded-2xl border border-white/[0.05] bg-white/[0.03] px-2.5 py-2 sm:gap-3 sm:px-3.5 sm:py-3"
+													>
+														<div class="relative shrink-0">
+															<Avatar name={row.member.display_name} size="md" />
+															<span
+																class="absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full border-2 border-[#100c18] {row.online
+																	? 'bg-emerald-400'
+																	: 'bg-white/25'}"
+																aria-hidden="true"
+															></span>
+														</div>
+														<div class="min-w-[120px] flex-1 sm:min-w-[140px]">
+															<div class="flex flex-wrap items-center gap-1.5">
+																<p class="truncate text-sm font-semibold text-white/90">
+																	{row.member.display_name}
+																</p>
+																{#if row.isHost}
+																	<span
+																		class="rounded-full border border-fuchsia-300/25 bg-fuchsia-500/10 px-1.5 py-0.5 text-[10px] font-bold tracking-wider text-fuchsia-100 uppercase"
+																	>
+																		Host
+																	</span>
+																{/if}
+															</div>
+															<div
+																class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px]"
+															>
+																<span
+																	class="inline-flex items-center gap-1.5 font-medium {row.online
+																		? 'text-emerald-200'
+																		: 'text-white/40'}"
+																>
+																	<span
+																		class="h-1.5 w-1.5 rounded-full {row.online
+																			? 'bg-emerald-400'
+																			: 'bg-white/25'}"
+																	></span>
+																	{row.statusLabel}
+																</span>
+																<span class="text-white/20">·</span>
+																<span class="text-white/40 tabular-nums">
+																	{row.member.played_count ?? 0} played
+																</span>
+																<span class="text-white/20">·</span>
+																<span class="text-white/40 tabular-nums">
+																	{row.member.pending_count} queued
+																</span>
+															</div>
+														</div>
+														{#if !row.isHost}
+															<div class="flex shrink-0 items-center gap-1.5">
+																<button
+																	type="button"
+																	class={buttonClass('danger', 'sm', 'px-3')}
+																	onclick={() => (confirmKick = row.member)}
+																	aria-label="Remove {row.member.display_name}"
+																	title="Remove from the party"
+																>
+																	<UserMinus class="h-3.5 w-3.5" />
+																	Remove
+																</button>
+															</div>
+														{/if}
 													</li>
 												{/each}
 											</ul>
 										{/if}
 
-										{#if hasMoreResults}
-											<div class="mt-3 flex flex-col items-center gap-2 sm:mt-4">
-												{#if loadMoreError}
+										<p
+											class="mt-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] px-3 py-2.5 text-[11px] leading-relaxed text-white/45 sm:mt-4 sm:px-3.5 sm:py-3 sm:text-xs"
+										>
+											<span class="font-semibold text-white/70">Sliding rounds:</span> one title per participant
+											per round, ordered by BPM/style compatibility and anchored on the previous round.
+											Newcomers join the current round ahead of future rounds.
+										</p>
+									</section>
+								</div>
+							{:else}
+								<!-- =========================== SETTINGS =========================== -->
+								<div class="mx-auto w-full max-w-[900px] space-y-3 p-3 sm:space-y-5 sm:p-5 lg:p-7">
+									<header>
+										<p class={EYEBROW}>Settings</p>
+										<h2
+											class="mt-0.5 text-xl font-extrabold tracking-tight text-white sm:mt-1 sm:text-2xl"
+										>
+											Settings
+										</h2>
+										<p class="mt-1 text-xs text-white/50 sm:text-sm">
+											Playback, audio health and recent activity.
+										</p>
+									</header>
+
+									<!-- Playback volume + Auto-DJ -->
+									<section
+										aria-labelledby="settings-playback-title"
+										class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6"
+									>
+										<div class="flex items-center gap-2.5 sm:gap-3">
+											<span class="{ICON_TILE} text-fuchsia-200">
+												<Volume2 class="h-5 w-5" />
+											</span>
+											<div class="min-w-0">
+												<h3
+													id="settings-playback-title"
+													class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
+												>
+													Master volume
+												</h3>
+												<p class="mt-0.5 text-[11px] text-white/45 sm:text-xs">
+													Output level for playback — also available in the Now Playing controls.
+												</p>
+											</div>
+										</div>
+										<div
+											class="mt-3 rounded-2xl border border-white/[0.06] bg-white/[0.03] p-3 sm:mt-4 sm:p-3.5"
+										>
+											{@render volumeControl('Master volume', true)}
+										</div>
+
+										<div
+											class="mt-2.5 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:mt-3 sm:p-4"
+										>
+											<div class="flex items-start gap-3">
+												<span
+													class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-fuchsia-400/20 bg-fuchsia-500/10 text-fuchsia-200"
+												>
+													<Sparkles class="h-4 w-4" />
+												</span>
+												<div class="min-w-0">
+													<p class="text-sm font-semibold text-white/90">Auto-DJ</p>
 													<p
-														class="text-center text-xs leading-relaxed text-rose-100/80"
-														role="alert"
+														class="mt-0.5 text-[11px] leading-relaxed text-white/50 sm:mt-1 sm:text-xs"
 													>
-														Couldn't load more results: {loadMoreError}
+														Mixes tracks using analyzed BPM, key, energy and vocal cues. Choose a
+														profile here, or override the transition manually from Now Playing or Up
+														Next.
 													</p>
+												</div>
+											</div>
+											<div
+												class="mt-2.5 grid grid-cols-3 gap-1 rounded-xl border border-white/[0.07] bg-black/25 p-1 sm:mt-3"
+												role="group"
+												aria-label="Auto-DJ mode"
+											>
+												{#each [{ value: 'off', label: 'Off' }, { value: 'smooth', label: 'Smooth' }, { value: 'smart', label: 'Smart' }] as option (option.value)}
+													<button
+														type="button"
+														class="rounded-lg px-2 py-1.5 text-xs font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 sm:py-2 {(appSettings?.auto_dj_profile ??
+															'smart') === option.value
+															? 'bg-accent-gradient text-white shadow-[0_8px_24px_-10px_rgba(217,70,239,0.8)]'
+															: 'text-white/55 hover:bg-white/[0.06] hover:text-white'}"
+														aria-pressed={(appSettings?.auto_dj_profile ?? 'smart') ===
+															option.value}
+														disabled={settingsBusy}
+														onclick={() => void changeAutoDjProfile(option.value as AutoDjProfile)}
+													>
+														{option.label}
+													</button>
+												{/each}
+											</div>
+											<p class="mt-2 text-[11px] leading-relaxed text-white/45">
+												{#if appSettings?.auto_dj_profile === 'off'}
+													Off: Auto-DJ disabled — tracks play in full with standard fades.
+												{:else if appSettings?.auto_dj_profile === 'smooth'}
+													Smooth: beat-aligned fades and crossfades only, without filter, bass-swap
+													or outro effects.
+												{:else}
+													Smart: full transition panel — long blend near-identical BPM, bass swap,
+													filter fade, echo out and downbeat cut — chosen only when analysis, vocal,
+													key and BPM compatibility allow. No time-stretch; the mix can be changed
+													manually from Now Playing or Up Next.
 												{/if}
+											</p>
+											<div
+												class="mt-3 flex items-center justify-between gap-3 border-t border-white/[0.06] pt-2.5 sm:pt-3"
+											>
+												<div class="min-w-0">
+													<p class="text-xs font-semibold text-white/85">ReccoBeats enrichment</p>
+													<p class="mt-0.5 text-[11px] leading-relaxed text-white/45">
+														Keyless catalogue lookup for BPM, energy and style metadata. Cached and
+														failure-tolerant; local analysis remains authoritative.
+													</p>
+												</div>
 												<button
 													type="button"
-													class={buttonClass('secondary', 'sm')}
-													disabled={loadingMore}
-													onclick={() => void loadMore()}
+													role="switch"
+													aria-checked={appSettings?.reccobeats_enabled ?? true}
+													aria-label="ReccoBeats enrichment"
+													class="relative h-7 w-12 shrink-0 rounded-full border transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 {(appSettings?.reccobeats_enabled ??
+													true)
+														? 'border-emerald-300/30 bg-emerald-400/30'
+														: 'border-white/10 bg-white/[0.06]'}"
+													disabled={settingsBusy || !appSettings}
+													onclick={() => void toggleReccoBeats()}
+													title="Enable or disable ReccoBeats catalogue enrichment"
 												>
-													{#if loadingMore}
-														<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-													{/if}
-													{loadingMore ? 'Loading…' : 'Load more'}
+													<span
+														class="absolute top-1/2 h-5 w-5 -translate-y-1/2 rounded-full bg-white shadow transition-all {(appSettings?.reccobeats_enabled ??
+														true)
+															? 'left-6'
+															: 'left-1'}"
+													></span>
 												</button>
 											</div>
-										{:else if searchResultsCapped}
-											<p class="mt-3 text-center text-[11px] text-white/35 sm:mt-4">
-												Showing the first {MAX_SEARCH_RESULTS} results. Refine your search to see
-												more.
-											</p>
-										{/if}
-									{/if}
-								</div>
-							</div>
-						</div>
-					{:else if workspace === 'share'}
-						<!-- =========================== SHARE =========================== -->
-						<div class="mx-auto w-full max-w-[980px] space-y-3 p-3 sm:space-y-5 sm:p-5 lg:p-7">
-							<header>
-								<p class={EYEBROW}>Share</p>
-								<h2 class="mt-0.5 text-xl font-extrabold tracking-tight text-white sm:mt-1 sm:text-2xl">
-									Party access &amp; TV screen
-								</h2>
-								<p class="mt-1 text-xs text-white/50 sm:hidden">
-									Invite guests, control the runtime and share the TV screen.
-								</p>
-								<p class="mt-1 hidden text-sm text-white/50 sm:block">
-									Runtime controls, network status and read-only TV screen links. The guest invite
-									QR and copy button live in the left sidebar on desktop and appear below on mobile.
-								</p>
-							</header>
-
-							<div
-								class="grid grid-cols-3 gap-1 rounded-2xl border border-white/[0.07] bg-black/25 p-1 sm:hidden"
-								role="group"
-								aria-label="Share sections"
-							>
-								{#each SHARE_TABS as tab (tab.id)}
-									<button
-										type="button"
-										class="h-9 rounded-xl px-2 text-xs font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none {shareMobileTab ===
-										tab.id
-											? 'bg-accent-gradient text-white shadow-[0_8px_24px_-10px_rgba(217,70,239,0.8)]'
-											: 'text-white/55 hover:bg-white/[0.06] hover:text-white'}"
-										aria-pressed={shareMobileTab === tab.id}
-										onclick={() => (shareMobileTab = tab.id)}
-									>
-										{tab.label}
-									</button>
-								{/each}
-							</div>
-
-							<div class="space-y-3 sm:space-y-5">
-								{#if booted}
-									<div
-										class="sm:block lg:hidden {shareMobileTab === 'invite' ? '' : 'hidden'}"
-									>
-										<InviteCard
-											active={Boolean(guestInfo)}
-											opening={Boolean(partyActive && !guestInfo)}
-											qrSvg={displayedQrSvg}
-											usingPublic={usingPublicInvite}
-											publicAvailable={Boolean(publicUrl)}
-											embedded
-											onshare={() => void shareInviteAction()}
-											ontoggle={() => (showLanInvite = !showLanInvite)}
-										/>
-									</div>
-								{/if}
-
-								<!-- Runtime actions + network status -->
-								<section
-									aria-labelledby="share-runtime-title"
-									class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6 {shareMobileTab ===
-									'runtime'
-										? ''
-										: 'hidden sm:block'}"
-								>
-									<div class="flex flex-wrap items-start justify-between gap-2.5 sm:gap-3">
-										<div class="min-w-0">
-											<p class={EYEBROW}>Runtime</p>
-											<h2
-												id="share-runtime-title"
-												class="mt-0.5 text-lg font-extrabold tracking-tight text-white sm:mt-1 sm:text-xl"
-											>
-												Party runtime
-											</h2>
-											<p class="mt-1 max-w-lg text-[11px] leading-relaxed text-white/50 sm:mt-1.5 sm:text-xs">
-												Starting the party opens the local guest server, mDNS address and the
-												OpenTunnel internet route together. Stopping closes guest access.
-											</p>
 										</div>
-										<span
-											class="inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-semibold sm:h-8 sm:gap-2 sm:px-3 sm:text-xs {liveState ===
-											'live'
-												? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-100'
-												: liveState === 'starting'
-													? 'border-amber-300/25 bg-amber-400/10 text-amber-100'
-													: 'border-white/[0.08] bg-white/[0.04] text-white/55'}"
-										>
-										{#if liveState === 'live'}
-											<span class="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
-											Live
-										{:else if liveState === 'starting'}
-											<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-											Starting…
-										{:else}
-											<span class="h-1.5 w-1.5 rounded-full bg-white/30"></span>
-											Offline
-										{/if}
-									</span>
-								</div>
-									<div class="mt-3 flex flex-wrap items-center gap-2 sm:mt-4">
-										{#if partyActive}
-											<button
-												type="button"
-												class={buttonClass('secondary', 'md')}
-											onclick={() => (confirmRuntimeAction = 'restart')}
-											disabled={runtimeBusy !== null}
-											title="Restart the guest server and internet tunnel"
-										>
-											{#if runtimeBusy === 'restart'}
-												<LoaderCircle class="h-4 w-4 animate-spin" />
-											{:else}
-												<RotateCw class="h-4 w-4" />
-											{/if}
-											Restart party
-										</button>
-										<button
-											type="button"
-											class={buttonClass('danger', 'md')}
-											onclick={() => (confirmRuntimeAction = 'stop')}
-											disabled={runtimeBusy !== null}
-											title="Stop the party and close guest access"
-										>
-											{#if runtimeBusy === 'stop'}
-												<LoaderCircle class="h-4 w-4 animate-spin" />
-											{:else}
-												<Square class="h-3.5 w-3.5 fill-current" />
-											{/if}
-											Stop party
-										</button>
-									{:else}
-										<button
-											type="button"
-											class={buttonClass('primary', 'md')}
-											onclick={() => void startPartyAction()}
-											disabled={runtimeBusy !== null || !booted}
-											title="Start the party and open guest access"
-										>
-											{#if runtimeBusy === 'start'}
-												<LoaderCircle class="h-4 w-4 animate-spin" />
-											{:else}
-												<Power class="h-4 w-4" />
-											{/if}
-											Start party
-										</button>
-									{/if}
-								</div>
-
-								<div class="mt-3 grid gap-2 sm:mt-4 sm:gap-2.5 sm:grid-cols-2">
-									<div
-										class="flex items-start gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-3 py-2.5 sm:px-3.5"
-									>
-										<span
-											class="mt-1.5 h-2 w-2 shrink-0 rounded-full {guestInfo
-												? 'bg-emerald-400'
-												: runtime?.active
-													? 'live-dot bg-amber-400'
-													: 'bg-white/20'}"
-										></span>
-										<div class="min-w-0 flex-1">
-											<div class="flex items-center justify-between gap-2">
-												<p class="text-xs font-semibold text-white/80">Local network</p>
-												<span
-													class="text-[11px] font-semibold {guestInfo
-														? 'text-emerald-200'
-														: runtime?.active
-															? 'text-amber-200'
-															: 'text-white/35'}"
-												>
-													{guestInfo ? 'On' : runtime?.active ? 'Starting…' : 'Off'}
-												</span>
-											</div>
-											<p class="mt-0.5 truncate font-mono text-[11px] text-white/45">
-												{guestInfo
-													? guestInfo.base_url || localBaseUrl
-													: runtime?.active
-														? 'Opening the guest server…'
-														: 'Starts with the party.'}
-											</p>
-											{#if guestInfo?.mdns_host}
-												<p class="mt-1 truncate font-mono text-[10.5px] text-white/35">
-													mDNS · {guestInfo.mdns_host}
-												</p>
-											{/if}
-											{#if guestInfo?.mdns_error}
-												<p class="mt-1 text-[10.5px] leading-relaxed text-amber-200/70">
-													{guestInfo.mdns_error}
-												</p>
-											{/if}
-										</div>
-									</div>
-
-									<div
-										class="flex items-start gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-3 py-2.5 sm:px-3.5"
-									>
-										<span
-											class="mt-1.5 h-2 w-2 shrink-0 rounded-full {runtime?.tunnel?.active
-												? 'bg-sky-400'
-												: runtime?.tunnel?.error
-													? 'bg-amber-400'
-													: 'bg-white/20'}"
-										></span>
-										<div class="min-w-0 flex-1">
-											<div class="flex items-center justify-between gap-2">
-												<p class="text-xs font-semibold text-white/80">Internet · OpenTunnel</p>
-												<span
-													class="text-[11px] font-semibold {runtime?.tunnel?.active
-														? 'text-sky-200'
-														: runtime?.tunnel?.error
-															? 'text-amber-200'
-															: 'text-white/35'}"
-												>
-													{runtime?.tunnel?.active
-														? 'Reachable'
-														: runtime?.tunnel?.error
-															? 'Unavailable'
-															: 'Local only'}
-												</span>
-											</div>
-											{#if runtime?.tunnel?.active}
-												{#if publicUrl}
-													<p class="mt-0.5 font-mono text-[10.5px] leading-relaxed break-all text-sky-50/70">
-														{publicUrl}
-													</p>
-												{:else}
-													<p class="mt-0.5 text-[11px] text-white/45">Assigning tunnel URL…</p>
-												{/if}
-											{:else if runtime?.tunnel?.error}
-												<p class="mt-0.5 text-[10.5px] leading-relaxed text-amber-100/70">
-													{runtime.tunnel.error}
-												</p>
-											{:else}
-												<p class="mt-0.5 text-[10.5px] leading-relaxed text-white/40">
-													{runtime?.active
-														? 'No tunnel route yet — guests on this Wi-Fi can still join.'
-														: 'Starts with the party.'}
-												</p>
-											{/if}
-										</div>
-									</div>
-								</div>
-								{#if runtime?.error}
-									<p
-										class="mt-2.5 rounded-2xl border border-rose-400/20 bg-rose-500/[0.08] px-3 py-2.5 text-xs leading-relaxed text-rose-100/85 sm:mt-3 sm:px-3.5"
-									>
-										{runtime.error}
-									</p>
-								{/if}
-								</section>
-
-								<!-- TV screen -->
-								<section
-									aria-labelledby="share-tv-title"
-									class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6 {shareMobileTab ===
-									'tv'
-										? ''
-										: 'hidden sm:block'}"
-								>
-									<div class="flex flex-wrap items-start justify-between gap-2.5 sm:gap-3">
-										<div>
-											<p class={EYEBROW}>TV screen</p>
-											<h2
-												id="share-tv-title"
-												class="mt-0.5 text-lg font-extrabold tracking-tight text-white sm:mt-1 sm:text-xl"
-											>
-												Party screen
-											</h2>
-										</div>
-										{#if canOpenPartyScreenWindow}
-											<button
-												type="button"
-												class={buttonClass('secondary', 'sm')}
-												onclick={() => void openKiosk()}
-												disabled={!guestInfo}
-												title="Open the read-only party screen in a second window"
-											>
-												<Monitor class="h-4 w-4" />
-												Open party screen window
-											</button>
-										{/if}
-									</div>
-									<p class="mt-1.5 text-xs leading-relaxed text-white/50 sm:hidden">
-										Show the read-only TV screen on a second display or any TV browser.
-									</p>
-									<p class="mt-2 hidden max-w-2xl text-xs leading-relaxed text-white/50 sm:block">
-										Show the read-only TV screen on a second display or any TV browser. The read-only
-										<code
-											class="rounded bg-white/[0.06] px-1 py-0.5 font-mono text-[11px] text-white/70"
-										>
-											/screen
-										</code>
-										page can also be opened from the guest join screen (“Show TV screen”) or in any
-										browser. The LAN link works for devices on this Wi-Fi; the OpenTunnel link works
-										from anywhere while the party is live.
-									</p>
-
-									{#if tvLinks.length === 0}
 										<div
-											class="mt-3 rounded-2xl border border-dashed border-white/10 px-3 py-4 text-center text-xs text-white/45 sm:mt-4 sm:px-4 sm:py-6"
+											class="mt-2.5 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:mt-3 sm:p-4"
 										>
-											Start the party to generate the LAN and OpenTunnel TV screen links and QR codes.
-										</div>
-									{:else}
-										<div class="mt-3 space-y-2.5 sm:mt-4 sm:space-y-3">
-											{#each tvLinks as link (link.key)}
-												<div
-													class="flex flex-row items-center gap-3 rounded-2xl border border-white/[0.07] bg-white/[0.03] p-2.5 sm:gap-4 sm:p-3.5"
-												>
-													<div class="qr-frame w-20 shrink-0 rounded-xl bg-white p-1.5 sm:w-24 sm:rounded-2xl sm:p-2 xl:w-28">
-													{#if link.qr}
-														{@html link.qr}
-													{:else if link.qrError}
-														<div
-															class="flex aspect-square items-center justify-center rounded-xl bg-rose-50 p-2 text-center text-[10px] leading-snug font-semibold text-rose-700"
-														>
-															QR unavailable
-														</div>
-													{:else}
-														<div class="skeleton aspect-square rounded-xl"></div>
-													{/if}
-												</div>
-												<div class="min-w-0 flex-1">
-													<div class="flex flex-wrap items-center justify-between gap-2">
-														<p class="flex items-center gap-1.5 text-xs font-semibold text-white/80">
-															{#if link.key === 'public'}
-																<Globe class="h-3.5 w-3.5 text-sky-200" />
-															{:else}
-																<Wifi class="h-3.5 w-3.5 text-white/45" />
-															{/if}
-															{link.label}
-														</p>
-														<button
-															type="button"
-															class={buttonClass(link.key === 'public' ? 'sky' : 'secondary', 'xs')}
-															onclick={() =>
-																void copyText(
-																	link.url,
-																	link.key === 'public' ? 'Tunnel TV link' : 'LAN TV link'
-																)}
-															aria-label="Copy {link.label}"
-															title="Copy TV screen link"
-														>
-															<Copy class="h-3 w-3" />
-															Copy
-														</button>
-													</div>
+											<div class="flex flex-wrap items-center justify-between gap-3">
+												<div class="min-w-0">
+													<p class="text-sm font-semibold text-white/90">Search duration filter</p>
 													<p
-														class="mt-1.5 font-mono text-[11.5px] leading-relaxed break-all text-white/65 select-all"
+														class="mt-0.5 text-[11px] leading-relaxed text-white/50 sm:mt-1 sm:text-xs"
 													>
-														{link.url}
+														Hide search results that are {normalizedSearchDurationMinutes} min or longer,
+														plus results with unknown duration (lives). Applies to Master and guest searches.
+														Default: on, 8 min.
 													</p>
-													{#if link.qrError}
-														<p class="mt-1 text-[11px] leading-relaxed text-amber-200/75">
-															QR generation failed: {link.qrError}
-														</p>
-													{:else}
-														<p class="mt-1 text-[11px] leading-relaxed text-white/40">
-															{link.key === 'public'
-																? 'Works from any TV browser with internet access.'
-																: 'Works for TVs and browsers on this Wi-Fi.'}
-														</p>
-													{/if}
 												</div>
-											</div>
-										{/each}
-									</div>
-								{/if}
-								</section>
-							</div>
-						</div>
-					{:else if workspace === 'salon'}
-						<!-- ============================ ROOM ============================ -->
-						<div class="mx-auto w-full max-w-[940px] space-y-3 p-3 sm:space-y-5 sm:p-5 lg:p-7">
-							<header class="flex flex-wrap items-center justify-between gap-2 sm:items-end sm:gap-3">
-								<div>
-									<p class={EYEBROW}>Room</p>
-									<h2 class="mt-0.5 text-xl font-extrabold tracking-tight text-white sm:mt-1 sm:text-2xl">
-										Who's here
-									</h2>
-									<p class="mt-1 text-xs text-white/50 sm:text-sm">
-										{members.length}
-										{members.length === 1 ? 'member' : 'members'} ·
-										{onlineCount} online
-									</p>
-								</div>
-								<span
-									class="inline-flex items-center gap-2 rounded-full border border-white/[0.07] bg-white/[0.04] px-2.5 py-1 text-[11px] font-semibold text-white/60 sm:px-3 sm:py-1.5 sm:text-xs"
-								>
-									Joining: {policyLabel}
-								</span>
-							</header>
-
-							{#if pendingJoins.length > 0}
-								<section
-									aria-label="Pending joins"
-									class="rounded-2xl border border-amber-300/20 bg-amber-400/[0.07] p-2.5 sm:p-3.5"
-								>
-									<div class="flex items-center justify-between gap-2 px-1">
-										<p class="text-[11px] font-bold tracking-[0.14em] text-amber-100/85 uppercase">
-											Pending joins · {pendingJoins.length}
-										</p>
-										{#if joinPolicy !== 'approval_required'}
-											<span class="text-[11px] text-amber-100/55">Waiting for approval</span>
-										{/if}
-									</div>
-									<ul class="mt-2 space-y-1.5">
-										{#each pendingJoins as request (request.participant)}
-											<li
-												class="rise-in flex items-center gap-2.5 rounded-xl bg-black/20 px-2.5 py-2"
-											>
-												<Avatar name={request.display_name} size="sm" />
-												<span class="min-w-0 flex-1 truncate text-sm font-semibold text-amber-50">
-													{request.display_name}
-												</span>
-												<div class="flex shrink-0 items-center gap-1.5">
+												<div class="flex shrink-0 items-center gap-2.5">
+													<label class="inline-flex items-center gap-1.5 text-xs text-white/60">
+														<input
+															type="number"
+															min="1"
+															max={MAX_SEARCH_DURATION_MINUTES}
+															step="1"
+															class="w-16 rounded-lg border border-white/10 bg-black/30 px-2 py-1.5 text-center font-mono text-xs text-white outline-none focus:border-fuchsia-300/60 disabled:opacity-40"
+															value={normalizedSearchDurationMinutes}
+															disabled={settingsBusy ||
+																!appSettings ||
+																!searchDurationFilterEnabled}
+															onchange={changeSearchDurationFilterMinutes}
+															aria-label="Maximum search result duration in minutes"
+														/>
+														<span>min</span>
+													</label>
 													<button
 														type="button"
-														class={buttonClass('success', 'xs')}
-														onclick={() => approveGuest(request.participant)}
-														disabled={actionBusy}
-														aria-label="Approve {request.display_name}"
+														role="switch"
+														aria-checked={searchDurationFilterEnabled}
+														aria-label="Search duration filter"
+														class="relative h-7 w-12 shrink-0 rounded-full border transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 {searchDurationFilterEnabled
+															? 'border-emerald-300/30 bg-emerald-400/30'
+															: 'border-white/10 bg-white/[0.06]'}"
+														disabled={settingsBusy || !appSettings}
+														onclick={toggleSearchDurationFilter}
+														title="Enable or disable the search duration filter"
 													>
-														<Check class="h-3.5 w-3.5" />
-														Approve
-													</button>
-													<button
-														type="button"
-														class={buttonClass('danger', 'xs')}
-														onclick={() => rejectGuest(request.participant)}
-														disabled={actionBusy}
-														aria-label="Reject {request.display_name}"
-													>
-														<X class="h-3.5 w-3.5" />
-														Reject
-													</button>
-												</div>
-											</li>
-										{/each}
-									</ul>
-								</section>
-							{/if}
-
-							<!-- Join policy -->
-							<section aria-labelledby="salon-policy-title" class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6">
-								<div class="flex items-center gap-2.5 sm:gap-3">
-									<span class="{ICON_TILE} text-fuchsia-200">
-										<ShieldCheck class="h-5 w-5" />
-									</span>
-									<div class="min-w-0">
-										<h3
-											id="salon-policy-title"
-											class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
-										>
-											Join policy
-										</h3>
-										<p class="mt-0.5 text-[11px] text-white/45 sm:text-xs">Who is allowed to join the party.</p>
-									</div>
-								</div>
-								<div
-									class="mt-3 grid grid-cols-3 gap-1 rounded-2xl border border-white/[0.07] bg-black/25 p-1 sm:mt-4"
-									role="radiogroup"
-									aria-label="Who can join"
-								>
-									{#each POLICIES as option (option.value)}
-										<button
-											type="button"
-											role="radio"
-											aria-checked={joinPolicy === option.value}
-											class="min-h-10 rounded-xl px-1.5 py-1.5 text-[11px] leading-tight font-semibold transition duration-150 focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 sm:px-2 sm:py-2 sm:text-xs {joinPolicy ===
-											option.value
-												? 'bg-accent-gradient text-white shadow-[0_8px_24px_-10px_rgba(217,70,239,0.8)]'
-												: 'text-white/55 hover:bg-white/[0.06] hover:text-white'}"
-											disabled={actionBusy}
-											onclick={() => {
-												if (joinPolicy !== option.value) changePolicy(option.value);
-											}}
-										>
-											{option.label}
-										</button>
-									{/each}
-								</div>
-								<p class="mt-2 text-[11px] leading-relaxed text-white/50 sm:mt-2.5 sm:text-xs">{policyHint}</p>
-							</section>
-
-							<!-- Presence & moderation -->
-							<section aria-labelledby="salon-members-title" class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6">
-								<div class="flex items-center gap-2.5 sm:gap-3">
-									<span class="{ICON_TILE} text-violet-200">
-										<Users class="h-5 w-5" />
-									</span>
-									<div class="min-w-0">
-										<h3
-											id="salon-members-title"
-											class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
-										>
-											In the room
-										</h3>
-										<p class="mt-0.5 text-[11px] text-white/45 sm:text-xs">
-											Live presence · disconnected guests disappear after 60s.
-										</p>
-									</div>
-								</div>
-
-								{#if presenceRows.length === 0}
-									<div
-										class="mt-3 rounded-2xl border border-dashed border-white/10 px-3 py-4 text-center sm:mt-4 sm:px-4 sm:py-6"
-									>
-										<p class="text-sm font-semibold text-white/80">No one in the room yet</p>
-										<p class="mt-1 text-xs leading-relaxed text-white/45">
-											Share the invite QR from the left sidebar and guests will appear here the
-											moment they join.
-										</p>
-									</div>
-								{:else}
-									<ul class="mt-3 space-y-1.5 sm:mt-4 sm:space-y-2">
-										{#each presenceRows as row (row.member.participant)}
-											<li
-												class="rise-in flex flex-wrap items-center gap-2.5 rounded-2xl border border-white/[0.05] bg-white/[0.03] px-2.5 py-2 sm:gap-3 sm:px-3.5 sm:py-3"
-											>
-												<div class="relative shrink-0">
-													<Avatar name={row.member.display_name} size="md" />
-													<span
-														class="absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full border-2 border-[#100c18] {row.online
-															? 'bg-emerald-400'
-															: 'bg-white/25'}"
-														aria-hidden="true"
-													></span>
-												</div>
-												<div class="min-w-[120px] flex-1 sm:min-w-[140px]">
-													<div class="flex flex-wrap items-center gap-1.5">
-														<p class="truncate text-sm font-semibold text-white/90">
-															{row.member.display_name}
-														</p>
-														{#if row.isHost}
-															<span
-																class="rounded-full border border-fuchsia-300/25 bg-fuchsia-500/10 px-1.5 py-0.5 text-[10px] font-bold tracking-wider text-fuchsia-100 uppercase"
-															>
-																Host
-															</span>
-														{/if}
-													</div>
-													<div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px]">
 														<span
-															class="inline-flex items-center gap-1.5 font-medium {row.online
-																? 'text-emerald-200'
-																: 'text-white/40'}"
-														>
-															<span
-																class="h-1.5 w-1.5 rounded-full {row.online
-																	? 'bg-emerald-400'
-																	: 'bg-white/25'}"
-															></span>
-															{row.statusLabel}
-														</span>
-														<span class="text-white/20">·</span>
-														<span class="text-white/40 tabular-nums">
-															{row.member.played_count ?? 0} played
-														</span>
-														<span class="text-white/20">·</span>
-														<span class="text-white/40 tabular-nums">
-															{row.member.pending_count} queued
-														</span>
-													</div>
+															class="absolute top-1/2 h-5 w-5 -translate-y-1/2 rounded-full bg-white shadow transition-all {searchDurationFilterEnabled
+																? 'left-6'
+																: 'left-1'}"
+														></span>
+													</button>
 												</div>
-												{#if !row.isHost}
-													<div class="flex shrink-0 items-center gap-1.5">
-														<button
-															type="button"
-															class={buttonClass('danger', 'sm', 'px-3')}
-															onclick={() => (confirmKick = row.member)}
-															aria-label="Remove {row.member.display_name}"
-															title="Remove from the party"
-														>
-															<UserMinus class="h-3.5 w-3.5" />
-															Remove
-														</button>
-													</div>
-												{/if}
-											</li>
-										{/each}
-									</ul>
-								{/if}
-
-								<p
-									class="mt-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] px-3 py-2.5 text-[11px] leading-relaxed text-white/45 sm:mt-4 sm:px-3.5 sm:py-3 sm:text-xs"
-								>
-									<span class="font-semibold text-white/70">Sliding rounds:</span> one title per
-									participant per round, ordered by BPM/style compatibility and anchored on the previous
-									round. Newcomers join the current round ahead of future rounds.
-								</p>
-							</section>
-						</div>
-					{:else}
-						<!-- =========================== SETTINGS =========================== -->
-						<div class="mx-auto w-full max-w-[900px] space-y-3 p-3 sm:space-y-5 sm:p-5 lg:p-7">
-							<header>
-								<p class={EYEBROW}>Settings</p>
-								<h2 class="mt-0.5 text-xl font-extrabold tracking-tight text-white sm:mt-1 sm:text-2xl">
-									Settings
-								</h2>
-								<p class="mt-1 text-xs text-white/50 sm:text-sm">
-									Playback, audio health and recent activity.
-								</p>
-							</header>
-
-							<!-- Playback volume + Auto-DJ -->
-							<section
-								aria-labelledby="settings-playback-title"
-								class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6"
-							>
-								<div class="flex items-center gap-2.5 sm:gap-3">
-									<span class="{ICON_TILE} text-fuchsia-200">
-										<Volume2 class="h-5 w-5" />
-									</span>
-									<div class="min-w-0">
-										<h3
-											id="settings-playback-title"
-											class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
-										>
-											Master volume
-										</h3>
-										<p class="mt-0.5 text-[11px] text-white/45 sm:text-xs">
-											Output level for playback — also available in the Now Playing controls.
-										</p>
-									</div>
-								</div>
-								<div class="mt-3 rounded-2xl border border-white/[0.06] bg-white/[0.03] p-3 sm:mt-4 sm:p-3.5">
-									{@render volumeControl('Master volume', true)}
-								</div>
-
-								<div
-									class="mt-2.5 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:mt-3 sm:p-4"
-								>
-									<div class="flex items-start gap-3">
-										<span
-											class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-fuchsia-400/20 bg-fuchsia-500/10 text-fuchsia-200"
-										>
-											<Sparkles class="h-4 w-4" />
-										</span>
-										<div class="min-w-0">
-											<p class="text-sm font-semibold text-white/90">Auto-DJ</p>
-											<p class="mt-0.5 text-[11px] leading-relaxed text-white/50 sm:mt-1 sm:text-xs">
-												Mixes tracks using analyzed BPM, key, energy and vocal cues. Choose a
-												profile here, or override the transition manually from Now Playing or Up
-												Next.
-											</p>
+											</div>
 										</div>
-									</div>
-									<div
-										class="mt-2.5 grid grid-cols-3 gap-1 rounded-xl border border-white/[0.07] bg-black/25 p-1 sm:mt-3"
-										role="group"
-										aria-label="Auto-DJ mode"
+									</section>
+
+									<!-- Audio diagnostics: collapsible on mobile, open by default on desktop -->
+									<details
+										class="panel group rounded-3xl sm:rounded-[28px]"
+										aria-labelledby="settings-audio-title"
+										open={isDesktop}
 									>
-										{#each [{ value: 'off', label: 'Off' }, { value: 'smooth', label: 'Smooth' }, { value: 'smart', label: 'Smart' }] as option (option.value)}
-											<button
-												type="button"
-												class="rounded-lg px-2 py-1.5 text-xs font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 sm:py-2 {(appSettings?.auto_dj_profile ??
-													'smart') === option.value
-													? 'bg-accent-gradient text-white shadow-[0_8px_24px_-10px_rgba(217,70,239,0.8)]'
-													: 'text-white/55 hover:bg-white/[0.06] hover:text-white'}"
-												aria-pressed={(appSettings?.auto_dj_profile ?? 'smart') === option.value}
-												disabled={settingsBusy}
-												onclick={() => void changeAutoDjProfile(option.value as AutoDjProfile)}
-											>
-												{option.label}
-											</button>
-										{/each}
-									</div>
-									<p class="mt-2 text-[11px] leading-relaxed text-white/45">
-										{#if appSettings?.auto_dj_profile === 'off'}
-											Off: Auto-DJ disabled — tracks play in full with standard fades.
-										{:else if appSettings?.auto_dj_profile === 'smooth'}
-											Smooth: beat-aligned fades and crossfades only, without filter, bass-swap or
-											outro effects.
-										{:else}
-											Smart: full transition panel — long blend near-identical BPM, bass swap, filter
-											fade, echo out and downbeat cut — chosen only when analysis, vocal, key and BPM
-											compatibility allow. No time-stretch; the mix can be changed manually from Now
-											Playing or Up Next.
-										{/if}
-									</p>
-									<div
-										class="mt-3 flex items-center justify-between gap-3 border-t border-white/[0.06] pt-2.5 sm:pt-3"
-									>
-										<div class="min-w-0">
-											<p class="text-xs font-semibold text-white/85">ReccoBeats enrichment</p>
-											<p class="mt-0.5 text-[11px] leading-relaxed text-white/45">
-												Keyless catalogue lookup for BPM, energy and style metadata. Cached and
-												failure-tolerant; local analysis remains authoritative.
-											</p>
-										</div>
-										<button
-											type="button"
-											role="switch"
-											aria-checked={appSettings?.reccobeats_enabled ?? true}
-											aria-label="ReccoBeats enrichment"
-											class="relative h-7 w-12 shrink-0 rounded-full border transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 {appSettings?.reccobeats_enabled ??
-											true
-												? 'border-emerald-300/30 bg-emerald-400/30'
-												: 'border-white/10 bg-white/[0.06]'}"
-											disabled={settingsBusy || !appSettings}
-											onclick={() => void toggleReccoBeats()}
-											title="Enable or disable ReccoBeats catalogue enrichment"
+										<summary
+											class="flex cursor-pointer list-none items-center gap-2.5 rounded-3xl p-3.5 pb-2.5 select-none sm:gap-3 sm:rounded-[28px] sm:p-5 sm:pb-3 lg:px-6 lg:pt-6 lg:pb-4 [&::-webkit-details-marker]:hidden"
 										>
-											<span
-												class="absolute top-1/2 h-5 w-5 -translate-y-1/2 rounded-full bg-white shadow transition-all {appSettings?.reccobeats_enabled ??
-												true
-													? 'left-6'
-													: 'left-1'}"
-											></span>
-										</button>
-									</div>
-								</div>
-								<div
-									class="mt-2.5 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:mt-3 sm:p-4"
-								>
-									<div class="flex flex-wrap items-center justify-between gap-3">
-										<div class="min-w-0">
-											<p class="text-sm font-semibold text-white/90">Search duration filter</p>
-											<p class="mt-0.5 text-[11px] leading-relaxed text-white/50 sm:mt-1 sm:text-xs">
-												Hide search results that are {normalizedSearchDurationMinutes} min or longer,
-												plus results with unknown duration (lives). Applies to Master and guest
-												searches. Default: on, 8 min.
-											</p>
-										</div>
-										<div class="flex shrink-0 items-center gap-2.5">
-											<label class="inline-flex items-center gap-1.5 text-xs text-white/60">
-												<input
-													type="number"
-													min="1"
-													max={MAX_SEARCH_DURATION_MINUTES}
-													step="1"
-													class="w-16 rounded-lg border border-white/10 bg-black/30 px-2 py-1.5 text-center font-mono text-xs text-white outline-none focus:border-fuchsia-300/60 disabled:opacity-40"
-													value={normalizedSearchDurationMinutes}
-													disabled={settingsBusy ||
-														!appSettings ||
-														!searchDurationFilterEnabled}
-													onchange={changeSearchDurationFilterMinutes}
-													aria-label="Maximum search result duration in minutes"
-												/>
-												<span>min</span>
-											</label>
-											<button
-												type="button"
-												role="switch"
-												aria-checked={searchDurationFilterEnabled}
-												aria-label="Search duration filter"
-												class="relative h-7 w-12 shrink-0 rounded-full border transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 {searchDurationFilterEnabled
-													? 'border-emerald-300/30 bg-emerald-400/30'
-													: 'border-white/10 bg-white/[0.06]'}"
-												disabled={settingsBusy || !appSettings}
-												onclick={toggleSearchDurationFilter}
-												title="Enable or disable the search duration filter"
-											>
-												<span
-													class="absolute top-1/2 h-5 w-5 -translate-y-1/2 rounded-full bg-white shadow transition-all {searchDurationFilterEnabled
-														? 'left-6'
-														: 'left-1'}"
-												></span>
-											</button>
-										</div>
-									</div>
-								</div>
-							</section>
-
-							<!-- Audio diagnostics: collapsible on mobile, open by default on desktop -->
-							<details
-								class="panel group rounded-3xl sm:rounded-[28px]"
-								aria-labelledby="settings-audio-title"
-								open={isDesktop}
-							>
-								<summary
-									class="flex cursor-pointer list-none items-center gap-2.5 rounded-3xl p-3.5 pb-2.5 select-none [&::-webkit-details-marker]:hidden sm:gap-3 sm:rounded-[28px] sm:p-5 sm:pb-3 lg:px-6 lg:pt-6 lg:pb-4"
-								>
-									<span class="{ICON_TILE} text-sky-200">
-										<Activity class="h-5 w-5" />
-									</span>
-									<div class="min-w-0 flex-1">
-										<h3
-											id="settings-audio-title"
-											class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
-										>
-											Audio diagnostics
-										</h3>
-										<p class="mt-0.5 text-[11px] text-white/45 sm:text-xs">
-											Live state of the playback engine.
-										</p>
-									</div>
-									<ChevronDown
-										class="h-4 w-4 shrink-0 text-white/40 transition group-open:rotate-180"
-									/>
-								</summary>
-								<div class="px-3.5 pb-3.5 sm:px-5 sm:pb-5 lg:px-6 lg:pb-6">
-									<dl class="grid grid-cols-2 gap-2 sm:gap-2.5 xl:grid-cols-4">
-										<div class="rounded-2xl border border-white/[0.06] bg-white/[0.03] px-3 py-2.5 sm:px-3.5 sm:py-3">
-											<dt class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase">
-												Audio state
-											</dt>
-											<dd class="mt-0.5 text-sm font-semibold text-white/85 sm:mt-1">
-												{#if audioState === 'playing'}
-													Playing
-												{:else if audioState === 'paused'}
-													Paused
-												{:else if audioState === 'loading'}
-													Preparing
-												{:else}
-													Idle
-												{/if}
-											</dd>
-										</div>
-										<div class="rounded-2xl border border-white/[0.06] bg-white/[0.03] px-3 py-2.5 sm:px-3.5 sm:py-3">
-											<dt class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase">
-												Position
-											</dt>
-											<dd class="mt-0.5 font-mono text-sm text-white/85 tabular-nums sm:mt-1">
-												{formatDuration(elapsed ?? playback?.position_secs ?? null)}
-											</dd>
-										</div>
-										<div class="rounded-2xl border border-white/[0.06] bg-white/[0.03] px-3 py-2.5 sm:px-3.5 sm:py-3">
-											<dt class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase">
-												Duration
-											</dt>
-											<dd class="mt-0.5 font-mono text-sm text-white/85 tabular-nums sm:mt-1">
-												{formatDuration(durationSecs)}
-											</dd>
-										</div>
-										<div class="rounded-2xl border border-white/[0.06] bg-white/[0.03] px-3 py-2.5 sm:px-3.5 sm:py-3">
-											<dt class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase">
-												XRUNs
-											</dt>
-											<dd class="mt-0.5 font-mono text-sm text-white/85 tabular-nums sm:mt-1">
-												{playback ? (playback.xruns ?? 0) : '—'}
-											</dd>
-										</div>
-									</dl>
-									{#if playback?.preparing}
-										<p class="mt-2.5 text-xs leading-relaxed text-white/50 sm:mt-3">
-											{preparingLabel}
-											{#if playback.prepare_bytes}
-												<span class="text-white/30"> · </span>
-												{(playback.prepare_bytes / 1_048_576).toFixed(1)} MB downloaded
-											{/if}
-										</p>
-									{/if}
-									<p class="mt-2.5 text-xs leading-relaxed text-white/40 sm:mt-3">
-										XRUNs count audio underruns and overruns since startup. Current output volume:
-										<span class="font-mono text-white/70 tabular-nums">
-											{Math.round(clamp01(volume) * 100)}%
-										</span>
-										.
-									</p>
-								</div>
-							</details>
-
-							<!-- System integration -->
-							<section aria-label="System integration" class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6">
-								<div class="flex items-start gap-2.5 sm:gap-3">
-									<span class="{ICON_TILE} text-emerald-200">
-										<Radio class="h-5 w-5" />
-									</span>
-									<div class="min-w-0">
-										<p class="text-sm font-semibold text-white/90">
-											Media keys / MPRIS enabled when available
-										</p>
-										<p class="mt-0.5 text-[11px] leading-relaxed text-white/50 sm:mt-1 sm:text-xs">
-											Hardware media keys and desktop media controls work automatically when the
-											operating system supports them.
-										</p>
-									</div>
-								</div>
-							</section>
-
-							<!-- Audit activity log: collapsible on mobile, open by default on desktop -->
-							<details
-								class="panel group rounded-3xl sm:rounded-[28px]"
-								aria-labelledby="settings-audit-title"
-								open={isDesktop}
-							>
-								<summary
-									class="flex cursor-pointer list-none items-center gap-2.5 rounded-3xl p-3.5 pb-2.5 select-none [&::-webkit-details-marker]:hidden sm:gap-3 sm:rounded-[28px] sm:p-5 sm:pb-3 lg:px-6 lg:pt-6 lg:pb-4"
-								>
-									<span class="{ICON_TILE} text-violet-200">
-										<ScrollText class="h-5 w-5" />
-									</span>
-									<div class="min-w-0 flex-1">
-										<h3
-											id="settings-audit-title"
-											class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
-										>
-											Activity log
-										</h3>
-										<p class="mt-0.5 text-[11px] text-white/45 sm:text-xs">
-											Recent party events, newest first.
-										</p>
-									</div>
-									<span
-										class="inline-flex h-6 shrink-0 items-center rounded-full border border-white/[0.08] bg-white/[0.04] px-2 text-[10px] font-semibold text-white/55 tabular-nums sm:h-7 sm:px-2.5 sm:text-[11px]"
-									>
-										{auditEntries.length}
-									</span>
-									<ChevronDown
-										class="h-4 w-4 shrink-0 text-white/40 transition group-open:rotate-180"
-									/>
-								</summary>
-								<div class="px-3.5 pb-3.5 sm:px-5 sm:pb-5 lg:px-6 lg:pb-6">
-									{#if auditEntries.length === 0}
-										<div
-											class="rounded-2xl border border-dashed border-white/10 px-3 py-4 text-center text-xs text-white/40 sm:px-4 sm:py-5"
-										>
-											Nothing has happened yet.
-										</div>
-									{:else}
-										<ol
-											class="max-h-72 space-y-0.5 overflow-y-auto rounded-2xl border border-white/[0.06] bg-black/20 p-2"
-										>
-											{#each auditEntries as entry (entry.sequence)}
-												<li class="flex items-start gap-2.5 rounded-xl px-2 py-1.5 sm:py-2">
-													<span
-														class="mt-0.5 w-8 shrink-0 text-right font-mono text-[10px] text-white/25"
+											<span class="{ICON_TILE} text-sky-200">
+												<Activity class="h-5 w-5" />
+											</span>
+											<div class="min-w-0 flex-1">
+												<h3
+													id="settings-audio-title"
+													class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
+												>
+													Audio diagnostics
+												</h3>
+												<p class="mt-0.5 text-[11px] text-white/45 sm:text-xs">
+													Live state of the playback engine.
+												</p>
+											</div>
+											<ChevronDown
+												class="h-4 w-4 shrink-0 text-white/40 transition group-open:rotate-180"
+											/>
+										</summary>
+										<div class="px-3.5 pb-3.5 sm:px-5 sm:pb-5 lg:px-6 lg:pb-6">
+											<dl class="grid grid-cols-2 gap-2 sm:gap-2.5 xl:grid-cols-4">
+												<div
+													class="rounded-2xl border border-white/[0.06] bg-white/[0.03] px-3 py-2.5 sm:px-3.5 sm:py-3"
+												>
+													<dt
+														class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
 													>
-														#{entry.sequence}
-													</span>
-													<span
-														class="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-fuchsia-400/70"
-													></span>
-													<p class="min-w-0 flex-1 text-xs leading-relaxed text-white/70">
-														{auditSummary(entry.event)}
-													</p>
-												</li>
-											{/each}
-										</ol>
-									{/if}
-								</div>
-							</details>
-
-							<!-- App updates -->
-							<section
-								aria-labelledby="settings-updates-title"
-								class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6"
-							>
-								<div class="flex flex-wrap items-start justify-between gap-3">
-									<div class="flex min-w-0 items-start gap-2.5 sm:gap-3">
-										<span class="{ICON_TILE} text-fuchsia-200">
-											<Download class="h-5 w-5" />
-										</span>
-										<div class="min-w-0">
-											<h3
-												id="settings-updates-title"
-												class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
-											>
-												App updates
-											</h3>
-											<p class="mt-0.5 text-[11px] leading-relaxed text-white/50 sm:mt-1 sm:text-xs">
-												Check GitHub Releases for a newer Party Player build.
+														Audio state
+													</dt>
+													<dd class="mt-0.5 text-sm font-semibold text-white/85 sm:mt-1">
+														{#if audioState === 'playing'}
+															Playing
+														{:else if audioState === 'paused'}
+															Paused
+														{:else if audioState === 'loading'}
+															Preparing
+														{:else}
+															Idle
+														{/if}
+													</dd>
+												</div>
+												<div
+													class="rounded-2xl border border-white/[0.06] bg-white/[0.03] px-3 py-2.5 sm:px-3.5 sm:py-3"
+												>
+													<dt
+														class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+													>
+														Position
+													</dt>
+													<dd class="mt-0.5 font-mono text-sm text-white/85 tabular-nums sm:mt-1">
+														{formatDuration(elapsed ?? playback?.position_secs ?? null)}
+													</dd>
+												</div>
+												<div
+													class="rounded-2xl border border-white/[0.06] bg-white/[0.03] px-3 py-2.5 sm:px-3.5 sm:py-3"
+												>
+													<dt
+														class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+													>
+														Duration
+													</dt>
+													<dd class="mt-0.5 font-mono text-sm text-white/85 tabular-nums sm:mt-1">
+														{formatDuration(durationSecs)}
+													</dd>
+												</div>
+												<div
+													class="rounded-2xl border border-white/[0.06] bg-white/[0.03] px-3 py-2.5 sm:px-3.5 sm:py-3"
+												>
+													<dt
+														class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+													>
+														XRUNs
+													</dt>
+													<dd class="mt-0.5 font-mono text-sm text-white/85 tabular-nums sm:mt-1">
+														{playback ? (playback.xruns ?? 0) : '—'}
+													</dd>
+												</div>
+											</dl>
+											{#if playback?.preparing}
+												<p class="mt-2.5 text-xs leading-relaxed text-white/50 sm:mt-3">
+													{preparingLabel}
+													{#if playback.prepare_bytes}
+														<span class="text-white/30"> · </span>
+														{(playback.prepare_bytes / 1_048_576).toFixed(1)} MB downloaded
+													{/if}
+												</p>
+											{/if}
+											<p class="mt-2.5 text-xs leading-relaxed text-white/40 sm:mt-3">
+												XRUNs count audio underruns and overruns since startup. Current output
+												volume:
+												<span class="font-mono text-white/70 tabular-nums">
+													{Math.round(clamp01(volume) * 100)}%
+												</span>
+												.
 											</p>
 										</div>
-									</div>
-									<button
-										type="button"
-										class={buttonClass('secondary', 'sm')}
-										onclick={() => void checkForUpdates(true)}
-										disabled={updateChecking || updateInstalling}
-										data-update-check
+									</details>
+
+									<!-- System integration -->
+									<section
+										aria-label="System integration"
+										class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6"
 									>
-										{#if updateChecking}
-											<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-										{:else}
-											<RefreshCw class="h-3.5 w-3.5" />
-										{/if}
-										{updateChecking ? 'Checking…' : 'Check for updates'}
-									</button>
-								</div>
-								<div class="mt-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:mt-4 sm:p-4">
-									{#if updateStatus?.update_available}
-										<p class="text-sm font-semibold text-white">
-											Party Player {updateStatus.latest_tag ?? updateStatus.latest_version} is available
-										</p>
-										<p class="mt-0.5 text-xs leading-relaxed text-white/50">
-											You're on v{updateStatus.current_version}.
-											{#if updateStatus.published_at}
-												Published {updateStatus.published_at.slice(0, 10)}.
-											{/if}
-										</p>
-										<div class="mt-2.5 flex flex-wrap items-center gap-1.5">
-											{#if updateStatus.install_method !== 'none'}
-												<button
-													type="button"
-													class={buttonClass('primary', 'sm')}
-													onclick={() => void installUpdate()}
-													disabled={updateInstalling || updateChecking}
-													data-update-install
+										<div class="flex items-start gap-2.5 sm:gap-3">
+											<span class="{ICON_TILE} text-emerald-200">
+												<Radio class="h-5 w-5" />
+											</span>
+											<div class="min-w-0">
+												<p class="text-sm font-semibold text-white/90">
+													Media keys / MPRIS enabled when available
+												</p>
+												<p
+													class="mt-0.5 text-[11px] leading-relaxed text-white/50 sm:mt-1 sm:text-xs"
 												>
-													{#if updateInstalling}
-														<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-														{updateProgressLabel ?? 'Installing…'}
-													{:else}
-														<Download class="h-3.5 w-3.5" />
-														Install update
-													{/if}
-												</button>
-											{/if}
-											{#if updateStatus.download_url}
-												<button
-													type="button"
-													class={buttonClass(
-														updateStatus.install_method !== 'none' ? 'secondary' : 'primary',
-														'sm'
-													)}
-													onclick={() => void openStoredUpdateUrl(updateStatus?.download_url)}
-													disabled={updateInstalling}
-													data-update-download
+													Hardware media keys and desktop media controls work automatically when the
+													operating system supports them.
+												</p>
+											</div>
+										</div>
+									</section>
+
+									<!-- Audit activity log: collapsible on mobile, open by default on desktop -->
+									<details
+										class="panel group rounded-3xl sm:rounded-[28px]"
+										aria-labelledby="settings-audit-title"
+										open={isDesktop}
+									>
+										<summary
+											class="flex cursor-pointer list-none items-center gap-2.5 rounded-3xl p-3.5 pb-2.5 select-none sm:gap-3 sm:rounded-[28px] sm:p-5 sm:pb-3 lg:px-6 lg:pt-6 lg:pb-4 [&::-webkit-details-marker]:hidden"
+										>
+											<span class="{ICON_TILE} text-violet-200">
+												<ScrollText class="h-5 w-5" />
+											</span>
+											<div class="min-w-0 flex-1">
+												<h3
+													id="settings-audit-title"
+													class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
 												>
-													<Download class="h-3.5 w-3.5" />
-													{updateStatus.download_label ?? 'Download'}
-												</button>
+													Activity log
+												</h3>
+												<p class="mt-0.5 text-[11px] text-white/45 sm:text-xs">
+													Recent party events, newest first.
+												</p>
+											</div>
+											<span
+												class="inline-flex h-6 shrink-0 items-center rounded-full border border-white/[0.08] bg-white/[0.04] px-2 text-[10px] font-semibold text-white/55 tabular-nums sm:h-7 sm:px-2.5 sm:text-[11px]"
+											>
+												{auditEntries.length}
+											</span>
+											<ChevronDown
+												class="h-4 w-4 shrink-0 text-white/40 transition group-open:rotate-180"
+											/>
+										</summary>
+										<div class="px-3.5 pb-3.5 sm:px-5 sm:pb-5 lg:px-6 lg:pb-6">
+											{#if auditEntries.length === 0}
+												<div
+													class="rounded-2xl border border-dashed border-white/10 px-3 py-4 text-center text-xs text-white/40 sm:px-4 sm:py-5"
+												>
+													Nothing has happened yet.
+												</div>
+											{:else}
+												<ol
+													class="max-h-72 space-y-0.5 overflow-y-auto rounded-2xl border border-white/[0.06] bg-black/20 p-2"
+												>
+													{#each auditEntries as entry (entry.sequence)}
+														<li class="flex items-start gap-2.5 rounded-xl px-2 py-1.5 sm:py-2">
+															<span
+																class="mt-0.5 w-8 shrink-0 text-right font-mono text-[10px] text-white/25"
+															>
+																#{entry.sequence}
+															</span>
+															<span
+																class="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-fuchsia-400/70"
+															></span>
+															<p class="min-w-0 flex-1 text-xs leading-relaxed text-white/70">
+																{auditSummary(entry.event)}
+															</p>
+														</li>
+													{/each}
+												</ol>
 											{/if}
+										</div>
+									</details>
+
+									<!-- App updates -->
+									<section
+										aria-labelledby="settings-updates-title"
+										class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6"
+									>
+										<div class="flex flex-wrap items-start justify-between gap-3">
+											<div class="flex min-w-0 items-start gap-2.5 sm:gap-3">
+												<span class="{ICON_TILE} text-fuchsia-200">
+													<Download class="h-5 w-5" />
+												</span>
+												<div class="min-w-0">
+													<h3
+														id="settings-updates-title"
+														class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
+													>
+														App updates
+													</h3>
+													<p
+														class="mt-0.5 text-[11px] leading-relaxed text-white/50 sm:mt-1 sm:text-xs"
+													>
+														Check GitHub Releases for a newer Party Player build.
+													</p>
+												</div>
+											</div>
 											<button
 												type="button"
 												class={buttonClass('secondary', 'sm')}
-												onclick={() => void openStoredUpdateUrl(updateStatus?.release_url)}
-												disabled={updateInstalling}
-												data-update-release
+												onclick={() => void checkForUpdates(true)}
+												disabled={updateChecking || updateInstalling}
+												data-update-check
 											>
-												Release page
+												{#if updateChecking}
+													<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+												{:else}
+													<RefreshCw class="h-3.5 w-3.5" />
+												{/if}
+												{updateChecking ? 'Checking…' : 'Check for updates'}
 											</button>
 										</div>
-										{#if updateInstalling}
-											<div class="mt-2.5">
-												<p class="text-[11px] text-white/55">
-													{updateProgressLabel ?? 'Preparing update…'}
+										<div
+											class="mt-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:mt-4 sm:p-4"
+										>
+											{#if updateStatus?.update_available}
+												<p class="text-sm font-semibold text-white">
+													Party Player {updateStatus.latest_tag ?? updateStatus.latest_version} is available
 												</p>
-												<div class="mt-1.5 h-1.5 overflow-hidden rounded-full bg-white/10" aria-hidden="true">
-													<div
-														class="h-full rounded-full bg-accent-gradient transition-[width] duration-200"
-														style="width: {updateProgressWidth}%"
-													></div>
+												<p class="mt-0.5 text-xs leading-relaxed text-white/50">
+													You're on v{updateStatus.current_version}.
+													{#if updateStatus.published_at}
+														Published {updateStatus.published_at.slice(0, 10)}.
+													{/if}
+												</p>
+												<div class="mt-2.5 flex flex-wrap items-center gap-1.5">
+													{#if updateStatus.install_method !== 'none'}
+														<button
+															type="button"
+															class={buttonClass('primary', 'sm')}
+															onclick={() => void installUpdate()}
+															disabled={updateInstalling || updateChecking}
+															data-update-install
+														>
+															{#if updateInstalling}
+																<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+																{updateProgressLabel ?? 'Installing…'}
+															{:else}
+																<Download class="h-3.5 w-3.5" />
+																Install update
+															{/if}
+														</button>
+													{/if}
+													{#if updateStatus.download_url}
+														<button
+															type="button"
+															class={buttonClass(
+																updateStatus.install_method !== 'none' ? 'secondary' : 'primary',
+																'sm'
+															)}
+															onclick={() => void openStoredUpdateUrl(updateStatus?.download_url)}
+															disabled={updateInstalling}
+															data-update-download
+														>
+															<Download class="h-3.5 w-3.5" />
+															{updateStatus.download_label ?? 'Download'}
+														</button>
+													{/if}
+													<button
+														type="button"
+														class={buttonClass('secondary', 'sm')}
+														onclick={() => void openStoredUpdateUrl(updateStatus?.release_url)}
+														disabled={updateInstalling}
+														data-update-release
+													>
+														Release page
+													</button>
 												</div>
-											</div>
-										{/if}
-									{:else if updateError}
-										<p class="text-xs leading-relaxed text-rose-100/80">
-											Couldn't check for updates: {updateError}
-										</p>
-									{:else if updateStatus}
-										<p class="text-sm font-semibold text-emerald-100">You're up to date</p>
-										<p class="mt-0.5 text-xs leading-relaxed text-white/50">
-											Party Player v{updateStatus.latest_version ?? updateStatus.current_version} is the latest release.
-											{#if updateLastCheckedAt}
-												Last checked {formatUpdateCheckTime(updateLastCheckedAt)}.
+												{#if updateInstalling}
+													<div class="mt-2.5">
+														<p class="text-[11px] text-white/55">
+															{updateProgressLabel ?? 'Preparing update…'}
+														</p>
+														<div
+															class="mt-1.5 h-1.5 overflow-hidden rounded-full bg-white/10"
+															aria-hidden="true"
+														>
+															<div
+																class="bg-accent-gradient h-full rounded-full transition-[width] duration-200"
+																style="width: {updateProgressWidth}%"
+															></div>
+														</div>
+													</div>
+												{/if}
+											{:else if updateError}
+												<p class="text-xs leading-relaxed text-rose-100/80">
+													Couldn't check for updates: {updateError}
+												</p>
+											{:else if updateStatus}
+												<p class="text-sm font-semibold text-emerald-100">You're up to date</p>
+												<p class="mt-0.5 text-xs leading-relaxed text-white/50">
+													Party Player v{updateStatus.latest_version ??
+														updateStatus.current_version} is the latest release.
+													{#if updateLastCheckedAt}
+														Last checked {formatUpdateCheckTime(updateLastCheckedAt)}.
+													{/if}
+												</p>
+											{:else if updateChecking}
+												<p class="text-xs text-white/50">Checking GitHub for the latest release…</p>
+											{:else}
+												<p class="text-xs text-white/50">
+													Not checked yet. Automatic checks run at most once a day.
+												</p>
 											{/if}
-										</p>
-									{:else if updateChecking}
-										<p class="text-xs text-white/50">Checking GitHub for the latest release…</p>
-									{:else}
-										<p class="text-xs text-white/50">
-											Not checked yet. Automatic checks run at most once a day.
-										</p>
-									{/if}
-								</div>
-							</section>
+										</div>
+									</section>
 
-							<!-- App info -->
-							<section
-								aria-label="App information"
-								class="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-3 py-3 sm:gap-3 sm:px-4 sm:py-3.5"
-							>
-								<div class="flex min-w-0 items-center gap-2.5">
-									<img
-										src={appLogoUrl}
-										alt=""
-										class="h-5 w-5 shrink-0 rounded-md ring-1 ring-white/10"
-										aria-hidden="true"
-									/>
-									<span class="truncate text-sm font-medium text-white/75">
-										{appInfo?.name || 'Party Player'}
-									</span>
-								</div>
-								<div class="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-white/45">
-									<a
-										href="https://github.com/oOpen/party-player"
-										target="_blank"
-										rel="noopener noreferrer"
-										class="font-semibold text-fuchsia-200 underline decoration-fuchsia-300/30 underline-offset-2 transition hover:text-fuchsia-100"
+									<!-- App info -->
+									<section
+										aria-label="App information"
+										class="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-3 py-3 sm:gap-3 sm:px-4 sm:py-3.5"
 									>
-										Source code
-									</a>
-									<span aria-hidden="true">·</span>
-									<span>AGPL-3.0-or-later</span>
-									{#if appInfo}
-										<span aria-hidden="true">·</span>
-										<span class="font-mono text-white/40">
-											v{appInfo.version} · {appInfo.target}
-										</span>
-									{:else}
-										<span class="skeleton h-4 w-24 rounded-full"></span>
-									{/if}
+										<div class="flex min-w-0 items-center gap-2.5">
+											<img
+												src={appLogoUrl}
+												alt=""
+												class="h-5 w-5 shrink-0 rounded-md ring-1 ring-white/10"
+												aria-hidden="true"
+											/>
+											<span class="truncate text-sm font-medium text-white/75">
+												{appInfo?.name || 'Party Player'}
+											</span>
+										</div>
+										<div
+											class="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-white/45"
+										>
+											<a
+												href="https://github.com/oOpen/party-player"
+												target="_blank"
+												rel="noopener noreferrer"
+												class="font-semibold text-fuchsia-200 underline decoration-fuchsia-300/30 underline-offset-2 transition hover:text-fuchsia-100"
+											>
+												Source code
+											</a>
+											<span aria-hidden="true">·</span>
+											<span>AGPL-3.0-or-later</span>
+											{#if appInfo}
+												<span aria-hidden="true">·</span>
+												<span class="font-mono text-white/40">
+													v{appInfo.version} · {appInfo.target}
+												</span>
+											{:else}
+												<span class="skeleton h-4 w-24 rounded-full"></span>
+											{/if}
+										</div>
+									</section>
 								</div>
-							</section>
-						</div>
-					{/if}
+							{/if}
 						</div>
 						{#if isDesktop}
 							<!-- Desktop Now Playing dock: rich controls, full-height artwork, expanded-size waveform -->
-							<div class="sticky bottom-0 z-20 border-t border-white/[0.07] bg-[#090711] px-5 py-2.5">
-							{@render playbackErrorBanner('mb-2')}
-							{#if current}
-								<section
-									aria-label="Now playing"
-									class="relative overflow-hidden rounded-2xl border border-white/[0.1] bg-[#0d0a17] shadow-[0_18px_45px_-28px_rgba(0,0,0,0.95)]"
-								>
-									<NowPlayingBackdrop
-										baseUrl={localBaseUrl}
-										provider={current.provider}
-										sourceId={current.source_id}
-										label={current.title}
-									/>
-									<div class="relative z-10 flex items-stretch gap-2.5 p-2.5 sm:gap-3 sm:p-3">
-										<button
-											type="button"
-											class="flex shrink-0 self-stretch rounded-2xl transition hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none"
-											onclick={openExpandedNowPlaying}
-											aria-label="Expand now playing"
-											title="Expand now playing"
-										>
-											<TrackThumb
-												baseUrl={localBaseUrl}
-												provider={current.provider}
-												sourceId={current.source_id}
-												label={current.title}
-												eager
-												class="h-full min-h-[72px] w-24 rounded-2xl text-xl ring-1 ring-white/15 sm:min-h-[88px] sm:w-24 sm:text-2xl lg:min-h-[104px] lg:w-28"
-											/>
-										</button>
+							<div
+								class="sticky bottom-0 z-20 border-t border-white/[0.07] bg-[#090711] px-5 py-2.5"
+							>
+								{@render playbackErrorBanner('mb-2')}
+								{#if current}
+									<section
+										aria-label="Now playing"
+										class="relative overflow-hidden rounded-2xl border border-white/[0.1] bg-[#0d0a17] shadow-[0_18px_45px_-28px_rgba(0,0,0,0.95)]"
+									>
+										<NowPlayingBackdrop
+											baseUrl={localBaseUrl}
+											provider={current.provider}
+											sourceId={current.source_id}
+											label={current.title}
+										/>
+										<div class="relative z-10 flex items-stretch gap-2.5 p-2.5 sm:gap-3 sm:p-3">
+											<button
+												type="button"
+												class="flex shrink-0 self-stretch rounded-2xl transition hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none"
+												onclick={openExpandedNowPlaying}
+												aria-label="Expand now playing"
+												title="Expand now playing"
+											>
+												<TrackThumb
+													baseUrl={localBaseUrl}
+													provider={current.provider}
+													sourceId={current.source_id}
+													label={current.title}
+													eager
+													class="h-full min-h-[72px] w-24 rounded-2xl text-xl ring-1 ring-white/15 sm:min-h-[88px] sm:w-24 sm:text-2xl lg:min-h-[104px] lg:w-28"
+												/>
+											</button>
 
-										<div class="flex min-w-0 flex-1 flex-col justify-center gap-2">
-											<div class="flex flex-wrap items-center gap-x-3 gap-y-2">
-												<div class="min-w-[7.5rem] flex-1">
-													<div class="flex min-w-0 items-center gap-2">
-														<p
-															class="truncate text-[15px] leading-tight font-extrabold tracking-tight text-white"
-															title={current.title}
-														>
-															{current.title}
+											<div class="flex min-w-0 flex-1 flex-col justify-center gap-2">
+												<div class="flex flex-wrap items-center gap-x-3 gap-y-2">
+													<div class="min-w-[7.5rem] flex-1">
+														<div class="flex min-w-0 items-center gap-2">
+															<p
+																class="truncate text-[15px] leading-tight font-extrabold tracking-tight text-white"
+																title={current.title}
+															>
+																{current.title}
+															</p>
+															<span
+																class="hidden shrink-0 items-center rounded-full border border-white/[0.08] bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-white/60 sm:inline-flex"
+															>
+																{providerLabel(current.provider)}
+															</span>
+															<span
+																class="hidden shrink-0 items-center rounded-full border border-white/[0.08] bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-white/60 xl:inline-flex"
+															>
+																Round {current.round}
+															</span>
+														</div>
+														<p class="mt-0.5 truncate text-[11.5px] text-white/55">
+															Proposed by
+															<span class="font-semibold text-white/85">
+																{current.display_name ?? 'a guest'}
+															</span>
+															<span class="text-white/25"> · </span>
+															<span
+																class={audioState === 'playing'
+																	? 'text-emerald-200'
+																	: audioState === 'paused'
+																		? 'text-amber-200'
+																		: audioState === 'loading'
+																			? 'text-fuchsia-200'
+																			: 'text-white/45'}
+															>
+																{#if audioState === 'playing'}Playing{:else if audioState === 'paused'}Paused{:else if audioState === 'loading'}{preparingLabel}{:else}Audio
+																	idle{/if}
+															</span>
 														</p>
-														<span
-															class="hidden shrink-0 items-center rounded-full border border-white/[0.08] bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-white/60 sm:inline-flex"
-														>
-															{providerLabel(current.provider)}
-														</span>
-														<span
-															class="hidden shrink-0 items-center rounded-full border border-white/[0.08] bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-white/60 xl:inline-flex"
-														>
-															Round {current.round}
-														</span>
-													</div>
-													<p class="mt-0.5 truncate text-[11.5px] text-white/55">
-														Proposed by
-														<span class="font-semibold text-white/85">
-															{current.display_name ?? 'a guest'}
-														</span>
-														<span class="text-white/25"> · </span>
-														<span
-															class={audioState === 'playing'
-																? 'text-emerald-200'
-																: audioState === 'paused'
-																	? 'text-amber-200'
-																	: audioState === 'loading'
-																		? 'text-fuchsia-200'
-																		: 'text-white/45'}
-														>
-															{#if audioState === 'playing'}Playing{:else if audioState === 'paused'}Paused{:else if audioState === 'loading'}{preparingLabel}{:else}Audio idle{/if}
-														</span>
-													</p>
-													<TrackStatusBadges
-														insight={currentInsight}
-														showMetrics
-														showTransition
-														compact
-														class="mt-1.5"
-														onRetryAnalysis={() =>
-															void retryAnalysis(current.provider, current.source_id)}
-														retrying={isRetryingAnalysis(current.provider, current.source_id)}
-													/>
-													<div class="mt-1.5 flex flex-wrap items-center gap-1.5">
-														{#if transitionChipView}
-															{@render transitionChip(true)}
-														{/if}
-														{@render autoDjToggleChip(true)}
-													</div>
-												</div>
-
-												<div class="flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1 sm:gap-1.5">
-													<button
-														type="button"
-														class="bg-accent-gradient flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-white shadow-[0_10px_24px_-12px_rgba(217,70,239,0.8)] transition duration-150 hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none active:scale-95 disabled:pointer-events-none disabled:opacity-40 sm:h-10 sm:w-10"
-														onclick={() => void togglePlayback()}
-														disabled={audioBusy || (audioState !== 'playing' && audioState !== 'paused')}
-														aria-label={audioState === 'paused'
-															? 'Resume playback'
-															: audioState === 'playing'
-																? 'Pause playback'
-																: 'Playback unavailable'}
-														title={audioState === 'paused'
-															? 'Resume (Space)'
-															: audioState === 'playing'
-																? 'Pause (Space)'
-																: audioState === 'loading'
-																	? 'Starting audio…'
-																	: 'Audio idle'}
-													>
-														{#if audioBusy || audioState === 'loading'}
-															<LoaderCircle class="h-4 w-4 animate-spin" />
-														{:else if audioState === 'paused'}
-															<Play class="h-4 w-4 translate-x-[1px] fill-current" />
-														{:else}
-															<Pause class="h-4 w-4 fill-current" />
-														{/if}
-													</button>
-
-													<button
-														type="button"
-														class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-xs font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40 {currentLikedByHost
-															? 'border-rose-400/40 bg-rose-500/15 text-rose-100 hover:bg-rose-500/25'
-															: 'border-white/10 bg-white/[0.04] text-white/70 hover:bg-white/[0.09] hover:text-white'}"
-														onclick={() => void toggleLikeCurrent()}
-														disabled={likeBusy || !current}
-														aria-pressed={currentLikedByHost}
-														aria-label={currentLikedByHost ? 'Unlike this track' : 'Like this track'}
-														title={currentLikedByHost ? 'Unlike this track' : 'Like this track'}
-													>
-														<Heart
-															class="h-3.5 w-3.5 shrink-0 {currentLikedByHost
-																? 'fill-current'
-																: ''} {likeBusy ? 'animate-pulse' : ''}"
+														<TrackStatusBadges
+															insight={currentInsight}
+															showMetrics
+															showTransition
+															compact
+															class="mt-1.5"
+															onRetryAnalysis={() =>
+																void retryAnalysis(current.provider, current.source_id)}
+															retrying={isRetryingAnalysis(current.provider, current.source_id)}
 														/>
-														<span class="font-mono text-[10.5px] tabular-nums">
-															{currentLikeCount}
-														</span>
-													</button>
+														<div class="mt-1.5 flex flex-wrap items-center gap-1.5">
+															{#if transitionChipView}
+																{@render transitionChip(true)}
+															{/if}
+															{@render autoDjToggleChip(true)}
+														</div>
+													</div>
 
-													<button
-														type="button"
-														class={buttonClass('secondary', 'sm', 'px-2 sm:px-3')}
-														onclick={() => void skipAction()}
-														disabled={skipVoteDisabled}
-														title={skipVoteActionTitle}
-														aria-label="Skip vote (vote Yes on the current track)"
+													<div
+														class="flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1 sm:gap-1.5"
 													>
-														{#if skipBusy}
-															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-														{:else}
-															<SkipForward class="h-3.5 w-3.5" />
-														{/if}
-														<span class="hidden xl:inline">Skip vote</span>
-													</button>
+														<button
+															type="button"
+															class="bg-accent-gradient flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-white shadow-[0_10px_24px_-12px_rgba(217,70,239,0.8)] transition duration-150 hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none active:scale-95 disabled:pointer-events-none disabled:opacity-40 sm:h-10 sm:w-10"
+															onclick={() => void togglePlayback()}
+															disabled={audioBusy ||
+																(audioState !== 'playing' && audioState !== 'paused')}
+															aria-label={audioState === 'paused'
+																? 'Resume playback'
+																: audioState === 'playing'
+																	? 'Pause playback'
+																	: 'Playback unavailable'}
+															title={audioState === 'paused'
+																? 'Resume (Space)'
+																: audioState === 'playing'
+																	? 'Pause (Space)'
+																	: audioState === 'loading'
+																		? 'Starting audio…'
+																		: 'Audio idle'}
+														>
+															{#if audioBusy || audioState === 'loading'}
+																<LoaderCircle class="h-4 w-4 animate-spin" />
+															{:else if audioState === 'paused'}
+																<Play class="h-4 w-4 translate-x-[1px] fill-current" />
+															{:else}
+																<Pause class="h-4 w-4 fill-current" />
+															{/if}
+														</button>
 
-													{#if currentSkipOpen && !hostHasVoted}
+														<button
+															type="button"
+															class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-xs font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40 {currentLikedByHost
+																? 'border-rose-400/40 bg-rose-500/15 text-rose-100 hover:bg-rose-500/25'
+																: 'border-white/10 bg-white/[0.04] text-white/70 hover:bg-white/[0.09] hover:text-white'}"
+															onclick={() => void toggleLikeCurrent()}
+															disabled={likeBusy || !current}
+															aria-pressed={currentLikedByHost}
+															aria-label={currentLikedByHost
+																? 'Unlike this track'
+																: 'Like this track'}
+															title={currentLikedByHost ? 'Unlike this track' : 'Like this track'}
+														>
+															<Heart
+																class="h-3.5 w-3.5 shrink-0 {currentLikedByHost
+																	? 'fill-current'
+																	: ''} {likeBusy ? 'animate-pulse' : ''}"
+															/>
+															<span class="font-mono text-[10.5px] tabular-nums">
+																{currentLikeCount}
+															</span>
+														</button>
+
 														<button
 															type="button"
 															class={buttonClass('secondary', 'sm', 'px-2 sm:px-3')}
-															onclick={() => void skipAction('no')}
-															disabled={skipBusy}
-															title="Vote Keep on the open skip vote"
-															aria-label="Keep this track (vote No on the skip vote)"
+															onclick={() => void skipAction()}
+															disabled={skipVoteDisabled}
+															title={skipVoteActionTitle}
+															aria-label="Skip vote (vote Yes on the current track)"
 														>
-															<ShieldCheck class="h-3.5 w-3.5" />
-															<span class="hidden xl:inline">Keep</span>
+															{#if skipBusy}
+																<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+															{:else}
+																<SkipForward class="h-3.5 w-3.5" />
+															{/if}
+															<span class="hidden xl:inline">Skip vote</span>
 														</button>
-													{/if}
 
-													<button
-														type="button"
-														class={buttonClass('danger', 'sm', 'px-2 sm:px-3')}
-														onclick={requestModerateSkip}
-														disabled={moderateBusy}
-														title="Host override — remove the current track immediately without a vote (Recorded in audit log)"
-														aria-label="Remove current track (host override)"
-													>
-														{#if moderateBusy}
-															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-														{:else}
-															<Trash2 class="h-3.5 w-3.5" />
+														{#if currentSkipOpen && !hostHasVoted}
+															<button
+																type="button"
+																class={buttonClass('secondary', 'sm', 'px-2 sm:px-3')}
+																onclick={() => void skipAction('no')}
+																disabled={skipBusy}
+																title="Vote Keep on the open skip vote"
+																aria-label="Keep this track (vote No on the skip vote)"
+															>
+																<ShieldCheck class="h-3.5 w-3.5" />
+																<span class="hidden xl:inline">Keep</span>
+															</button>
 														{/if}
-														<span class="hidden xl:inline">Remove</span>
-													</button>
 
-													<div class="relative">
+														<button
+															type="button"
+															class={buttonClass('danger', 'sm', 'px-2 sm:px-3')}
+															onclick={requestModerateSkip}
+															disabled={moderateBusy}
+															title="Host override — remove the current track immediately without a vote (Recorded in audit log)"
+															aria-label="Remove current track (host override)"
+														>
+															{#if moderateBusy}
+																<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+															{:else}
+																<Trash2 class="h-3.5 w-3.5" />
+															{/if}
+															<span class="hidden xl:inline">Remove</span>
+														</button>
+
+														<div class="relative">
+															<button
+																type="button"
+																class="flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/70 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none sm:h-9 sm:w-9"
+																onclick={() => (volumeMenuOpen = !volumeMenuOpen)}
+																aria-label={volume <= 0.005 ? 'Unmute' : 'Volume'}
+																aria-expanded={volumeMenuOpen}
+																title="Volume (M to mute)"
+															>
+																{#if volume <= 0.005}
+																	<VolumeX class="h-4 w-4" />
+																{:else}
+																	<Volume2 class="h-4 w-4" />
+																{/if}
+															</button>
+															{#if volumeMenuOpen}
+																<div
+																	class="absolute top-full right-0 z-50 mt-2 w-56 rounded-2xl border border-white/10 bg-[#15111f] p-3 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.95)]"
+																>
+																	{@render volumeControl('Playback volume', true)}
+																</div>
+															{/if}
+														</div>
+
 														<button
 															type="button"
 															class="flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/70 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none sm:h-9 sm:w-9"
-															onclick={() => (volumeMenuOpen = !volumeMenuOpen)}
-															aria-label={volume <= 0.005 ? 'Unmute' : 'Volume'}
-															aria-expanded={volumeMenuOpen}
-															title="Volume (M to mute)"
+															onclick={openExpandedLyrics}
+															aria-label="Show lyrics"
+															title="Lyrics (L)"
 														>
-															{#if volume <= 0.005}
-																<VolumeX class="h-4 w-4" />
-															{:else}
-																<Volume2 class="h-4 w-4" />
-															{/if}
+															<Captions class="h-4 w-4" />
 														</button>
-														{#if volumeMenuOpen}
-															<div
-																class="absolute top-full right-0 z-50 mt-2 w-56 rounded-2xl border border-white/10 bg-[#15111f] p-3 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.95)]"
-															>
-																{@render volumeControl('Playback volume', true)}
-															</div>
-														{/if}
+
+														<button
+															type="button"
+															class="flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/70 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none sm:h-9 sm:w-9"
+															onclick={openExpandedNowPlaying}
+															aria-label="Expand now playing"
+															title="Expand now playing"
+														>
+															<Maximize2 class="h-4 w-4" />
+														</button>
 													</div>
-
-													<button
-														type="button"
-														class="flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/70 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none sm:h-9 sm:w-9"
-														onclick={openExpandedLyrics}
-														aria-label="Show lyrics"
-														title="Lyrics (L)"
-													>
-														<Captions class="h-4 w-4" />
-													</button>
-
-													<button
-														type="button"
-														class="flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/70 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none sm:h-9 sm:w-9"
-														onclick={openExpandedNowPlaying}
-														aria-label="Expand now playing"
-														title="Expand now playing"
-													>
-														<Maximize2 class="h-4 w-4" />
-													</button>
 												</div>
-											</div>
 
-											<div class="flex items-center gap-2 sm:gap-2.5">
-												<div class="min-w-0 flex-1">
-													{@render nowWaveform('lg')}
-												</div>
-												<span
-													class="shrink-0 font-mono text-[9.5px] whitespace-nowrap text-white/65 tabular-nums sm:text-[10.5px]"
-												>
-													{formatDuration(displayPosition ?? 0)} / {formatDuration(durationSecs)}
-												</span>
-												{#if waveformLoading}
-													<span class="hidden shrink-0 text-[10px] font-medium text-white/40 xl:inline">
-														Analyzing…
-													</span>
-												{:else if waveformUnavailable}
+												<div class="flex items-center gap-2 sm:gap-2.5">
+													<div class="min-w-0 flex-1">
+														{@render nowWaveform('lg')}
+													</div>
 													<span
-														class="hidden shrink-0 text-[10px] font-medium text-white/40 xl:inline"
-														title={waveform?.error ?? 'Waveform unavailable — using a linear progress bar'}
+														class="shrink-0 font-mono text-[9.5px] whitespace-nowrap text-white/65 tabular-nums sm:text-[10.5px]"
 													>
-														Linear bar
+														{formatDuration(displayPosition ?? 0)} / {formatDuration(durationSecs)}
 													</span>
+													{#if waveformLoading}
+														<span
+															class="hidden shrink-0 text-[10px] font-medium text-white/40 xl:inline"
+														>
+															Analyzing…
+														</span>
+													{:else if waveformUnavailable}
+														<span
+															class="hidden shrink-0 text-[10px] font-medium text-white/40 xl:inline"
+															title={waveform?.error ??
+																'Waveform unavailable — using a linear progress bar'}
+														>
+															Linear bar
+														</span>
+													{/if}
+												</div>
+
+												{@render skipVoteStatus(true)}
+
+												{#if audioState === 'loading'}
+													<div class="flex items-center gap-2">
+														<LoaderCircle class="h-3 w-3 shrink-0 animate-spin text-fuchsia-200" />
+														<span
+															class="min-w-0 truncate text-[10.5px] font-semibold text-white/65"
+														>
+															{preparingLabel}
+														</span>
+														<div
+															class="relative h-1 min-w-[60px] flex-1 overflow-hidden rounded-full bg-white/[0.1]"
+														>
+															{#if playback?.preparing && playback.prepare_progress != null}
+																<div
+																	class="bg-accent-gradient h-full rounded-full transition-[width] duration-300"
+																	style="width: {Math.min(
+																		100,
+																		Math.max(0, playback.prepare_progress * 100)
+																	)}%"
+																></div>
+															{:else}
+																<div class="progress-indeterminate"></div>
+															{/if}
+														</div>
+													</div>
 												{/if}
 											</div>
-
-											{@render skipVoteStatus(true)}
-
-											{#if audioState === 'loading'}
-												<div class="flex items-center gap-2">
-													<LoaderCircle class="h-3 w-3 shrink-0 animate-spin text-fuchsia-200" />
-													<span class="min-w-0 truncate text-[10.5px] font-semibold text-white/65">
-														{preparingLabel}
+										</div>
+									</section>
+								{:else}
+									<section
+										aria-label="Now playing"
+										class="flex min-h-[72px] items-center gap-2.5 rounded-2xl border border-white/[0.07] bg-white/[0.03] px-3 py-2.5 sm:min-h-[84px] sm:gap-3 sm:px-3.5 sm:py-3"
+									>
+										{#if runtime && !runtime.active}
+											<span
+												class="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-white/10 bg-white/[0.04] text-white/65"
+											>
+												<Power class="h-5 w-5" />
+											</span>
+											<div class="min-w-0 flex-1">
+												<p class="text-sm font-bold text-white/90">
+													The party is taking a quick break
+												</p>
+												<p class="mt-0.5 truncate text-[11.5px] text-white/50">
+													Start the party to open guest access and bring the music back.
+												</p>
+											</div>
+											<button
+												type="button"
+												class={buttonClass('primary', 'sm')}
+												onclick={() => void startPartyAction()}
+												disabled={runtimeBusy !== null}
+											>
+												{#if runtimeBusy === 'start'}
+													<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+												{:else}
+													<Power class="h-3.5 w-3.5" />
+												{/if}
+												Start party
+											</button>
+										{:else if pendingProposals.length > 0}
+											<span
+												class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-fuchsia-200"
+											>
+												<LoaderCircle class="h-5 w-5 animate-spin" />
+											</span>
+											<div class="min-w-0 flex-1">
+												<p class="text-sm font-bold text-white/90">Cueing up the next track…</p>
+												<p class="mt-0.5 truncate text-[11.5px] text-white/50">
+													<span class="font-semibold text-white/75">
+														{pendingProposals[0].title}
 													</span>
-													<div class="relative h-1 min-w-[60px] flex-1 overflow-hidden rounded-full bg-white/[0.1]">
-														{#if playback?.preparing && playback.prepare_progress != null}
-															<div
-																class="bg-accent-gradient h-full rounded-full transition-[width] duration-300"
-																style="width: {Math.min(
-																	100,
-																	Math.max(0, playback.prepare_progress * 100)
-																)}%"
-															></div>
-														{:else}
-															<div class="progress-indeterminate"></div>
-														{/if}
-													</div>
-												</div>
-											{/if}
-										</div>
-									</div>
-								</section>
-							{:else}
-								<section
-									aria-label="Now playing"
-									class="flex min-h-[72px] items-center gap-2.5 rounded-2xl border border-white/[0.07] bg-white/[0.03] px-3 py-2.5 sm:min-h-[84px] sm:gap-3 sm:px-3.5 sm:py-3"
-								>
-									{#if runtime && !runtime.active}
-										<span
-											class="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-white/10 bg-white/[0.04] text-white/65"
-										>
-											<Power class="h-5 w-5" />
-										</span>
-										<div class="min-w-0 flex-1">
-											<p class="text-sm font-bold text-white/90">The party is taking a quick break</p>
-											<p class="mt-0.5 truncate text-[11.5px] text-white/50">
-												Start the party to open guest access and bring the music back.
-											</p>
-										</div>
-										<button
-											type="button"
-											class={buttonClass('primary', 'sm')}
-											onclick={() => void startPartyAction()}
-											disabled={runtimeBusy !== null}
-										>
-											{#if runtimeBusy === 'start'}
-												<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-											{:else}
-												<Power class="h-3.5 w-3.5" />
-											{/if}
-											Start party
-										</button>
-									{:else if pendingProposals.length > 0}
-										<span
-											class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-fuchsia-200"
-										>
-											<LoaderCircle class="h-5 w-5 animate-spin" />
-										</span>
-										<div class="min-w-0 flex-1">
-											<p class="text-sm font-bold text-white/90">Cueing up the next track…</p>
-											<p class="mt-0.5 truncate text-[11.5px] text-white/50">
-												<span class="font-semibold text-white/75">{pendingProposals[0].title}</span>
-												by {pendingProposals[0].display_name} starts automatically.
-											</p>
-										</div>
-									{:else}
-										<span
-											class="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-white/10 bg-white/[0.04] text-white/65"
-										>
-											<Search class="h-5 w-5" />
-										</span>
-										<div class="min-w-0 flex-1">
-											<p class="text-sm font-bold text-white/90">Waiting for the first track</p>
-											<p class="mt-0.5 truncate text-[11.5px] text-white/50">
-												Search a song above or let a guest queue one — playback starts automatically.
-											</p>
-										</div>
-										<button
-											type="button"
-											class={buttonClass('secondary', 'sm')}
-											onclick={focusSearch}
-										>
-											<Search class="h-3.5 w-3.5" />
-											Search
-										</button>
-									{/if}
-								</section>
-							{/if}
-						</div>
-					{:else if current}
-						<!-- Compact mobile Now Playing dock; advanced controls live in the expanded sheet -->
-						<div
-							class="sticky bottom-0 z-20 border-t border-white/[0.07] bg-[#090711]/95 px-3 pt-2 pb-2 backdrop-blur-xl"
-						>
-							{@render playbackErrorBanner('mb-2')}
-							<section aria-label="Now playing" class="relative flex flex-col gap-2">
-								<div class="grid grid-cols-[40px_minmax(0,1fr)_auto] items-center gap-2.5">
-									<TrackThumb
-										baseUrl={localBaseUrl}
-										provider={current.provider}
-										sourceId={current.source_id}
-										label={current.title}
-										eager
-										class="h-10 w-10 rounded-xl text-xs ring-1 ring-white/15"
-									/>
-									<div class="min-w-0">
-										<p
-											class="truncate text-[13px] leading-tight font-bold tracking-tight text-white"
-											title={current.title}
-										>
-											{current.title}
-										</p>
-										<p class="mt-0.5 truncate text-[11px] leading-tight text-white/50 max-[349px]:hidden">
-											{#if audioState === 'loading'}
-												{preparingLabel}
-											{:else}
-												{current.display_name ?? 'a guest'}<span class="hidden min-[380px]:inline"> · {providerLabel(current.provider)}</span>
-											{/if}
-										</p>
-									</div>
-									<div class="flex shrink-0 items-center gap-1.5">
-										<button
-											type="button"
-											class="bg-accent-gradient flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-white shadow-[0_10px_24px_-12px_rgba(217,70,239,0.8)] transition duration-150 hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none active:scale-95 disabled:pointer-events-none disabled:opacity-40"
-											onclick={() => void togglePlayback()}
-											disabled={audioBusy || (audioState !== 'playing' && audioState !== 'paused')}
-											aria-label={audioState === 'paused'
-												? 'Resume playback'
-												: audioState === 'playing'
-													? 'Pause playback'
-													: 'Playback unavailable'}
-											title={audioState === 'paused'
-												? 'Resume (Space)'
-												: audioState === 'playing'
-													? 'Pause (Space)'
-													: audioState === 'loading'
-														? 'Starting audio…'
-														: 'Audio idle'}
-										>
-											{#if audioBusy || audioState === 'loading'}
-												<LoaderCircle class="h-4 w-4 animate-spin" />
-											{:else if audioState === 'paused'}
-												<Play class="h-4 w-4 translate-x-[1px] fill-current" />
-											{:else}
-												<Pause class="h-4 w-4 fill-current" />
-											{/if}
-										</button>
-										<button
-											type="button"
-											class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/75 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-40"
-											onclick={() => void skipAction()}
-											disabled={skipVoteDisabled}
-											title={skipVoteActionTitle}
-											aria-label="Skip vote (vote Yes on the current track)"
-										>
-											{#if skipBusy}
-												<LoaderCircle class="h-4 w-4 animate-spin" />
-											{:else}
-												<SkipForward class="h-4 w-4" />
-											{/if}
-										</button>
-										<button
-											type="button"
-											class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/75 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
-											onclick={openExpandedNowPlaying}
-											aria-label="Expand now playing"
-											title="Expand now playing"
-										>
-											<Maximize2 class="h-4 w-4" />
-										</button>
-									</div>
-								</div>
-								<div class="flex items-center gap-2">
-									<div class="min-w-0 flex-1">
-										{@render nowWaveform('md')}
-									</div>
-									<span
-										class="shrink-0 font-mono text-[10px] whitespace-nowrap text-white/55 tabular-nums"
-									>
-										{formatDuration(displayPosition ?? 0)} / {formatDuration(durationSecs)}
-									</span>
-									<button
-										type="button"
-										class="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2 text-[10px] font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40 {currentLikedByHost
-											? 'border-rose-400/40 bg-rose-500/15 text-rose-100 hover:bg-rose-500/25'
-											: 'border-white/10 bg-white/[0.04] text-white/70 hover:bg-white/[0.09] hover:text-white'}"
-										onclick={() => void toggleLikeCurrent()}
-										disabled={likeBusy || !current}
-										aria-pressed={currentLikedByHost}
-										aria-label={currentLikedByHost ? 'Unlike this track' : 'Like this track'}
-										title={currentLikedByHost ? 'Unlike this track' : 'Like this track'}
-									>
-										<Heart
-											class="h-3.5 w-3.5 shrink-0 {currentLikedByHost
-												? 'fill-current'
-												: ''} {likeBusy ? 'animate-pulse' : ''}"
+													by {pendingProposals[0].display_name} starts automatically.
+												</p>
+											</div>
+										{:else}
+											<span
+												class="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-white/10 bg-white/[0.04] text-white/65"
+											>
+												<Search class="h-5 w-5" />
+											</span>
+											<div class="min-w-0 flex-1">
+												<p class="text-sm font-bold text-white/90">Waiting for the first track</p>
+												<p class="mt-0.5 truncate text-[11.5px] text-white/50">
+													Search a song above or let a guest queue one — playback starts
+													automatically.
+												</p>
+											</div>
+											<button
+												type="button"
+												class={buttonClass('secondary', 'sm')}
+												onclick={focusSearch}
+											>
+												<Search class="h-3.5 w-3.5" />
+												Search
+											</button>
+										{/if}
+									</section>
+								{/if}
+							</div>
+						{:else if current}
+							<!-- Compact mobile Now Playing dock; advanced controls live in the expanded sheet -->
+							<div
+								class="sticky bottom-0 z-20 border-t border-white/[0.07] bg-[#090711]/95 px-3 pt-2 pb-2 backdrop-blur-xl"
+							>
+								{@render playbackErrorBanner('mb-2')}
+								<section aria-label="Now playing" class="relative flex flex-col gap-2">
+									<div class="grid grid-cols-[40px_minmax(0,1fr)_auto] items-center gap-2.5">
+										<TrackThumb
+											baseUrl={localBaseUrl}
+											provider={current.provider}
+											sourceId={current.source_id}
+											label={current.title}
+											eager
+											class="h-10 w-10 rounded-xl text-xs ring-1 ring-white/15"
 										/>
-										<span class="font-mono tabular-nums">{currentLikeCount}</span>
-									</button>
-								</div>
-								<div class="flex flex-wrap items-center gap-1.5">
-									{#if transitionChipView}
-										{@render transitionChip(true)}
-									{/if}
-									{@render autoDjToggleChip(true)}
-								</div>
-							</section>
-						</div>
-					{/if}
+										<div class="min-w-0">
+											<p
+												class="truncate text-[13px] leading-tight font-bold tracking-tight text-white"
+												title={current.title}
+											>
+												{current.title}
+											</p>
+											<p
+												class="mt-0.5 truncate text-[11px] leading-tight text-white/50 max-[349px]:hidden"
+											>
+												{#if audioState === 'loading'}
+													{preparingLabel}
+												{:else}
+													{current.display_name ?? 'a guest'}<span
+														class="hidden min-[380px]:inline"
+													>
+														· {providerLabel(current.provider)}
+													</span>
+												{/if}
+											</p>
+										</div>
+										<div class="flex shrink-0 items-center gap-1.5">
+											<button
+												type="button"
+												class="bg-accent-gradient flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-white shadow-[0_10px_24px_-12px_rgba(217,70,239,0.8)] transition duration-150 hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none active:scale-95 disabled:pointer-events-none disabled:opacity-40"
+												onclick={() => void togglePlayback()}
+												disabled={audioBusy ||
+													(audioState !== 'playing' && audioState !== 'paused')}
+												aria-label={audioState === 'paused'
+													? 'Resume playback'
+													: audioState === 'playing'
+														? 'Pause playback'
+														: 'Playback unavailable'}
+												title={audioState === 'paused'
+													? 'Resume (Space)'
+													: audioState === 'playing'
+														? 'Pause (Space)'
+														: audioState === 'loading'
+															? 'Starting audio…'
+															: 'Audio idle'}
+											>
+												{#if audioBusy || audioState === 'loading'}
+													<LoaderCircle class="h-4 w-4 animate-spin" />
+												{:else if audioState === 'paused'}
+													<Play class="h-4 w-4 translate-x-[1px] fill-current" />
+												{:else}
+													<Pause class="h-4 w-4 fill-current" />
+												{/if}
+											</button>
+											<button
+												type="button"
+												class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/75 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-40"
+												onclick={() => void skipAction()}
+												disabled={skipVoteDisabled}
+												title={skipVoteActionTitle}
+												aria-label="Skip vote (vote Yes on the current track)"
+											>
+												{#if skipBusy}
+													<LoaderCircle class="h-4 w-4 animate-spin" />
+												{:else}
+													<SkipForward class="h-4 w-4" />
+												{/if}
+											</button>
+											<button
+												type="button"
+												class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/75 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
+												onclick={openExpandedNowPlaying}
+												aria-label="Expand now playing"
+												title="Expand now playing"
+											>
+												<Maximize2 class="h-4 w-4" />
+											</button>
+										</div>
+									</div>
+									<div class="flex items-center gap-2">
+										<div class="min-w-0 flex-1">
+											{@render nowWaveform('md')}
+										</div>
+										<span
+											class="shrink-0 font-mono text-[10px] whitespace-nowrap text-white/55 tabular-nums"
+										>
+											{formatDuration(displayPosition ?? 0)} / {formatDuration(durationSecs)}
+										</span>
+										<button
+											type="button"
+											class="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2 text-[10px] font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40 {currentLikedByHost
+												? 'border-rose-400/40 bg-rose-500/15 text-rose-100 hover:bg-rose-500/25'
+												: 'border-white/10 bg-white/[0.04] text-white/70 hover:bg-white/[0.09] hover:text-white'}"
+											onclick={() => void toggleLikeCurrent()}
+											disabled={likeBusy || !current}
+											aria-pressed={currentLikedByHost}
+											aria-label={currentLikedByHost ? 'Unlike this track' : 'Like this track'}
+											title={currentLikedByHost ? 'Unlike this track' : 'Like this track'}
+										>
+											<Heart
+												class="h-3.5 w-3.5 shrink-0 {currentLikedByHost
+													? 'fill-current'
+													: ''} {likeBusy ? 'animate-pulse' : ''}"
+											/>
+											<span class="font-mono tabular-nums">{currentLikeCount}</span>
+										</button>
+									</div>
+									<div class="flex flex-wrap items-center gap-1.5">
+										{#if transitionChipView}
+											{@render transitionChip(true)}
+										{/if}
+										{@render autoDjToggleChip(true)}
+									</div>
+								</section>
+							</div>
+						{/if}
 					</div>
-
 				{/if}
 			</main>
 
@@ -5862,7 +5931,7 @@
 				aria-label="Queue and playback history"
 				inert={expandedOpen || (!isDesktop && !mobileQueueOpen)}
 				aria-hidden={expandedOpen || (!isDesktop && !mobileQueueOpen) ? 'true' : undefined}
-				class="fixed inset-y-0 right-0 z-50 flex w-[92vw] max-w-[360px] flex-col overflow-hidden border-l border-white/[0.07] bg-[#0a0812] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] shadow-[-24px_0_60px_-30px_rgba(0,0,0,0.9)] transition-[transform,opacity] duration-200 ease-out lg:static lg:z-auto lg:w-[330px] lg:shrink-0 lg:translate-x-0 lg:bg-[#0a0812]/60 lg:pt-0 lg:pb-0 lg:opacity-100 lg:shadow-none lg:pointer-events-auto {mobileQueueOpen
+				class="fixed inset-y-0 right-0 z-50 flex w-[92vw] max-w-[360px] flex-col overflow-hidden border-l border-white/[0.07] bg-[#0a0812] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] shadow-[-24px_0_60px_-30px_rgba(0,0,0,0.9)] transition-[transform,opacity] duration-200 ease-out lg:pointer-events-auto lg:static lg:z-auto lg:w-[330px] lg:shrink-0 lg:translate-x-0 lg:bg-[#0a0812]/60 lg:pt-0 lg:pb-0 lg:opacity-100 lg:shadow-none {mobileQueueOpen
 					? 'translate-x-0 opacity-100'
 					: 'pointer-events-none translate-x-full opacity-0'}"
 			>
@@ -5951,8 +6020,7 @@
 						</div>
 					{:else}
 						<p class="text-[11.5px] leading-relaxed text-white/45">
-							All plays across sessions, newest first. Replays reuse cached audio when
-							available.
+							All plays across sessions, newest first. Replays reuse cached audio when available.
 						</p>
 					{/if}
 				</header>
@@ -6052,7 +6120,9 @@
 												>
 													{proposal.title}
 												</p>
-												<p class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] text-white/45">
+												<p
+													class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] text-white/45"
+												>
 													<span class="truncate">{proposal.display_name}</span>
 												</p>
 												<TrackStatusBadges
@@ -6176,8 +6246,8 @@
 									</span>
 									<p class="mt-3 text-sm font-semibold text-white/80">No history yet</p>
 									<p class="mt-1 max-w-[240px] text-xs leading-relaxed text-white/45">
-										Tracks appear here once they start playing and can be re-added to the queue
-										with one click.
+										Tracks appear here once they start playing and can be re-added to the queue with
+										one click.
 									</p>
 								</div>
 							{:else if filteredHistory.length === 0}
@@ -6191,8 +6261,7 @@
 									</span>
 									<p class="mt-3 text-sm font-semibold text-white/80">No matching history</p>
 									<p class="mt-1 max-w-[250px] text-xs leading-relaxed text-white/45">
-										Nothing matches “{historyQuery.trim()}”. Try a title, guest, provider or
-										round.
+										Nothing matches “{historyQuery.trim()}”. Try a title, guest, provider or round.
 									</p>
 									<button
 										type="button"
@@ -6209,9 +6278,7 @@
 								<ol class="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
 									{#each filteredHistory as entry (entry.id)}
 										{const state = $derived(queueState(entry.provider, entry.source_id))}
-										{const busy = $derived(
-											addingKey === `${entry.provider}:${entry.source_id}`
-										)}
+										{const busy = $derived(addingKey === `${entry.provider}:${entry.source_id}`)}
 										{const playedLabel = $derived(formatHistoryTimestamp(entry.played_at_secs))}
 										{const replayBlocked = $derived(!entry.cached && !browserOnline)}
 										{const outcome = $derived(historyOutcome(entry))}
@@ -6234,7 +6301,9 @@
 												>
 													{entry.title}
 												</p>
-												<p class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] text-white/45">
+												<p
+													class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] text-white/45"
+												>
 													<span class="truncate">
 														{entry.display_name?.trim() || entry.participant || 'a guest'}
 													</span>
@@ -6460,12 +6529,14 @@
 						<div class="min-w-0 flex-1">
 							<h2
 								id="expanded-now-title"
-								class="line-clamp-2 text-lg leading-[1.08] font-extrabold tracking-[-0.03em] text-balance text-white [overflow-wrap:anywhere] sm:text-2xl lg:text-3xl"
+								class="line-clamp-2 text-lg leading-[1.08] font-extrabold tracking-[-0.03em] text-balance [overflow-wrap:anywhere] text-white sm:text-2xl lg:text-3xl"
 								title={current.title}
 							>
 								{current.title}
 							</h2>
-							<div class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-white/55 sm:mt-2 sm:gap-x-2.5 sm:gap-y-1.5 sm:text-sm">
+							<div
+								class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-white/55 sm:mt-2 sm:gap-x-2.5 sm:gap-y-1.5 sm:text-sm"
+							>
 								<Avatar name={current.display_name ?? current.participant ?? 'Guest'} size="sm" />
 								<span>
 									Proposed by
@@ -6479,407 +6550,417 @@
 								showMetrics
 								showTransition
 								class="mt-2 sm:mt-2.5"
-								onRetryAnalysis={() =>
-									void retryAnalysis(current.provider, current.source_id)}
+								onRetryAnalysis={() => void retryAnalysis(current.provider, current.source_id)}
 								retrying={isRetryingAnalysis(current.provider, current.source_id)}
 							/>
-						{#if transitionChipView}
-							<div class="mt-2 min-w-0 sm:mt-2.5">
-								{@render transitionChip(false)}
-							</div>
-						{/if}
-						{#if currentInsight?.transition?.reasons?.[0]}
-							<p class="mt-1.5 line-clamp-2 text-xs leading-relaxed text-white/45">
-								{currentInsight.transition.reasons.join(' · ')}
-							</p>
-						{/if}
-						{#if analysisDetails}
-							<details
-								class="group mt-2 rounded-2xl border border-white/[0.07] bg-white/[0.03] px-2.5 py-2 sm:mt-2.5 sm:px-3"
-							>
-								<summary
-									class="flex cursor-pointer list-none items-center justify-between gap-2 text-[11px] font-semibold text-white/65 select-none [&::-webkit-details-marker]:hidden"
+							{#if transitionChipView}
+								<div class="mt-2 min-w-0 sm:mt-2.5">
+									{@render transitionChip(false)}
+								</div>
+							{/if}
+							{#if currentInsight?.transition?.reasons?.[0]}
+								<p class="mt-1.5 line-clamp-2 text-xs leading-relaxed text-white/45">
+									{currentInsight.transition.reasons.join(' · ')}
+								</p>
+							{/if}
+							{#if analysisDetails}
+								<details
+									class="group mt-2 rounded-2xl border border-white/[0.07] bg-white/[0.03] px-2.5 py-2 sm:mt-2.5 sm:px-3"
 								>
-									<span class="inline-flex items-center gap-1.5">
-										<Activity class="h-3.5 w-3.5 text-sky-200" />
-										Track analysis
-									</span>
-									<ChevronDown class="h-3.5 w-3.5 transition group-open:rotate-180" />
-								</summary>
-								<div class="mt-2 flex flex-wrap gap-1.5">
-									{#each analysisDetails as item (item.label)}
-										<span
-											class="inline-flex max-w-full min-w-0 items-center gap-1 rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] text-white/65"
-											title={item.value}
-										>
-											<span class="shrink-0 font-semibold text-white/40">{item.label}</span>
-											<span class="min-w-0 truncate font-mono">{item.value}</span>
+									<summary
+										class="flex cursor-pointer list-none items-center justify-between gap-2 text-[11px] font-semibold text-white/65 select-none [&::-webkit-details-marker]:hidden"
+									>
+										<span class="inline-flex items-center gap-1.5">
+											<Activity class="h-3.5 w-3.5 text-sky-200" />
+											Track analysis
 										</span>
-									{/each}
-								</div>
-							</details>
-						{/if}
-
-						<div class="mt-2.5 sm:mt-3">
-							{@render nowWaveform('lg')}
-							{#if nowMixMarkers}
-								<p
-									class="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10.5px] leading-relaxed text-white/45"
-								>
-									<span class="inline-block h-2 w-2 shrink-0 rounded-full {nowMixLegendTone}"></span>
-									<span>
-										Mix {formatDuration(nowMixMarkers.startSecs)}–{formatDuration(
-											nowMixMarkers.endSecs
-										)} · overlap {nowMixMarkers.overlapSecs.toFixed(1)}s
-									</span>
-								</p>
-							{/if}
-							<div class="mt-1.5 flex items-center justify-between gap-3">
-								<span class="font-mono text-xs text-white/65 tabular-nums">
-									{formatDuration(displayPosition ?? 0)} / {formatDuration(durationSecs)}
-								</span>
-								<span
-									class="inline-flex items-center gap-1.5 text-xs font-semibold {audioState ===
-									'playing'
-										? 'text-emerald-200'
-										: audioState === 'paused'
-											? 'text-amber-200'
-											: audioState === 'loading'
-												? 'text-fuchsia-200'
-												: 'text-white/40'}"
-								>
-									{#if audioState === 'playing'}
-										<span class="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
-										Playing
-									{:else if audioState === 'paused'}
-										<span class="h-1.5 w-1.5 rounded-full bg-amber-300"></span>
-										Paused
-									{:else if audioState === 'loading'}
-										<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-										{preparingLabel}
-									{:else}
-										<span class="h-1.5 w-1.5 rounded-full bg-white/25"></span>
-										Audio idle
-									{/if}
-								</span>
-							</div>
-							{#if !seekable}
-								<div class="mt-1.5 text-[11px] text-white/40">
-									<span>{seekDisabledReason}</span>
-								</div>
-							{:else if waveformUnavailable}
-								<p class="mt-1.5 text-[11px] text-white/40">
-									Waveform unavailable — using a linear seek bar.
-								</p>
-							{/if}
-						</div>
-
-						<div class="mt-3 flex flex-wrap items-center gap-2 sm:mt-4 sm:gap-2.5">
-							{#if audioState === 'playing' || audioState === 'paused'}
-								<button
-									type="button"
-									class="bg-accent-gradient flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-white shadow-[0_16px_40px_-12px_rgba(217,70,239,0.8)] transition duration-150 hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none active:scale-95 disabled:opacity-50 sm:h-12 sm:w-12"
-									onclick={() => void togglePlayback()}
-									disabled={audioBusy}
-									aria-label={audioState === 'paused' ? 'Resume playback' : 'Pause playback'}
-									title={audioState === 'paused' ? 'Resume (Space)' : 'Pause (Space)'}
-								>
-									{#if audioBusy}
-										<LoaderCircle class="h-5 w-5 animate-spin" />
-									{:else if audioState === 'paused'}
-										<Play class="h-5 w-5 translate-x-[1px] fill-current" />
-									{:else}
-										<Pause class="h-5 w-5 fill-current" />
-									{/if}
-								</button>
-							{:else if audioState === 'loading'}
-								<span
-									class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.05] text-fuchsia-200 sm:h-12 sm:w-12"
-									title="Audio starts automatically — nothing to press"
-								>
-									<LoaderCircle class="h-5 w-5 animate-spin" />
-								</span>
-							{:else}
-								<span
-									class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/25 sm:h-12 sm:w-12"
-									title="Audio starts automatically — nothing to press"
-								>
-									<Play class="h-5 w-5 translate-x-[1px] fill-current" />
-								</span>
+										<ChevronDown class="h-3.5 w-3.5 transition group-open:rotate-180" />
+									</summary>
+									<div class="mt-2 flex flex-wrap gap-1.5">
+										{#each analysisDetails as item (item.label)}
+											<span
+												class="inline-flex max-w-full min-w-0 items-center gap-1 rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] text-white/65"
+												title={item.value}
+											>
+												<span class="shrink-0 font-semibold text-white/40">{item.label}</span>
+												<span class="min-w-0 truncate font-mono">{item.value}</span>
+											</span>
+										{/each}
+									</div>
+								</details>
 							{/if}
 
-							<button
-								type="button"
-								class={buttonClass(
-									'secondary',
-									'lg',
-									`h-10 px-3.5 text-[13px] sm:h-12 sm:px-5 sm:text-sm ${currentLikedByHost
-										? 'border-rose-400/40 bg-rose-500/15 text-rose-100 hover:bg-rose-500/25'
-										: ''}`
-								)}
-								onclick={() => void toggleLikeCurrent()}
-								disabled={likeBusy || !current}
-								aria-pressed={currentLikedByHost}
-								aria-label={currentLikedByHost ? 'Unlike this track' : 'Like this track'}
-								title={currentLikedByHost ? 'Unlike this track' : 'Like this track'}
-							>
-								<Heart
-									class="h-4 w-4 {currentLikedByHost ? 'fill-current' : ''} {likeBusy
-										? 'animate-pulse'
-										: ''}"
-								/>
-								{currentLikedByHost ? 'Liked' : 'Like'}
-								<span class="font-mono text-xs opacity-75 tabular-nums">
-									{currentLikeCount}
-								</span>
-							</button>
-
-							<button
-								type="button"
-								class={buttonClass(
-									'primary',
-									'lg',
-									'h-10 px-3.5 text-[13px] sm:h-12 sm:px-5 sm:text-sm'
-								)}
-								onclick={() => void skipAction()}
-								disabled={skipVoteDisabled}
-								title={skipVoteActionTitle}
-							>
-								{#if skipBusy}
-									<LoaderCircle class="h-4 w-4 animate-spin" />
-								{:else}
-									<SkipForward class="h-4 w-4" />
+							<div class="mt-2.5 sm:mt-3">
+								{@render nowWaveform('lg')}
+								{#if nowMixMarkers}
+									<p
+										class="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10.5px] leading-relaxed text-white/45"
+									>
+										<span class="inline-block h-2 w-2 shrink-0 rounded-full {nowMixLegendTone}"
+										></span>
+										<span>
+											Mix {formatDuration(nowMixMarkers.startSecs)}–{formatDuration(
+												nowMixMarkers.endSecs
+											)} · overlap {nowMixMarkers.overlapSecs.toFixed(1)}s
+										</span>
+									</p>
 								{/if}
-								Skip vote
-							</button>
+								<div class="mt-1.5 flex items-center justify-between gap-3">
+									<span class="font-mono text-xs text-white/65 tabular-nums">
+										{formatDuration(displayPosition ?? 0)} / {formatDuration(durationSecs)}
+									</span>
+									<span
+										class="inline-flex items-center gap-1.5 text-xs font-semibold {audioState ===
+										'playing'
+											? 'text-emerald-200'
+											: audioState === 'paused'
+												? 'text-amber-200'
+												: audioState === 'loading'
+													? 'text-fuchsia-200'
+													: 'text-white/40'}"
+									>
+										{#if audioState === 'playing'}
+											<span class="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+											Playing
+										{:else if audioState === 'paused'}
+											<span class="h-1.5 w-1.5 rounded-full bg-amber-300"></span>
+											Paused
+										{:else if audioState === 'loading'}
+											<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+											{preparingLabel}
+										{:else}
+											<span class="h-1.5 w-1.5 rounded-full bg-white/25"></span>
+											Audio idle
+										{/if}
+									</span>
+								</div>
+								{#if !seekable}
+									<div class="mt-1.5 text-[11px] text-white/40">
+										<span>{seekDisabledReason}</span>
+									</div>
+								{:else if waveformUnavailable}
+									<p class="mt-1.5 text-[11px] text-white/40">
+										Waveform unavailable — using a linear seek bar.
+									</p>
+								{/if}
+							</div>
 
-							{#if currentSkipOpen && !hostHasVoted}
+							<div class="mt-3 flex flex-wrap items-center gap-2 sm:mt-4 sm:gap-2.5">
+								{#if audioState === 'playing' || audioState === 'paused'}
+									<button
+										type="button"
+										class="bg-accent-gradient flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-white shadow-[0_16px_40px_-12px_rgba(217,70,239,0.8)] transition duration-150 hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none active:scale-95 disabled:opacity-50 sm:h-12 sm:w-12"
+										onclick={() => void togglePlayback()}
+										disabled={audioBusy}
+										aria-label={audioState === 'paused' ? 'Resume playback' : 'Pause playback'}
+										title={audioState === 'paused' ? 'Resume (Space)' : 'Pause (Space)'}
+									>
+										{#if audioBusy}
+											<LoaderCircle class="h-5 w-5 animate-spin" />
+										{:else if audioState === 'paused'}
+											<Play class="h-5 w-5 translate-x-[1px] fill-current" />
+										{:else}
+											<Pause class="h-5 w-5 fill-current" />
+										{/if}
+									</button>
+								{:else if audioState === 'loading'}
+									<span
+										class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.05] text-fuchsia-200 sm:h-12 sm:w-12"
+										title="Audio starts automatically — nothing to press"
+									>
+										<LoaderCircle class="h-5 w-5 animate-spin" />
+									</span>
+								{:else}
+									<span
+										class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/25 sm:h-12 sm:w-12"
+										title="Audio starts automatically — nothing to press"
+									>
+										<Play class="h-5 w-5 translate-x-[1px] fill-current" />
+									</span>
+								{/if}
+
 								<button
 									type="button"
 									class={buttonClass(
 										'secondary',
 										'lg',
-										'h-10 px-3.5 text-[13px] sm:h-12 sm:px-5 sm:text-sm'
+										`h-10 px-3.5 text-[13px] sm:h-12 sm:px-5 sm:text-sm ${
+											currentLikedByHost
+												? 'border-rose-400/40 bg-rose-500/15 text-rose-100 hover:bg-rose-500/25'
+												: ''
+										}`
 									)}
-									onclick={() => void skipAction('no')}
-									disabled={skipBusy}
-									title="Vote Keep on the open skip vote"
+									onclick={() => void toggleLikeCurrent()}
+									disabled={likeBusy || !current}
+									aria-pressed={currentLikedByHost}
+									aria-label={currentLikedByHost ? 'Unlike this track' : 'Like this track'}
+									title={currentLikedByHost ? 'Unlike this track' : 'Like this track'}
 								>
-									<ShieldCheck class="h-4 w-4" />
-									Keep
+									<Heart
+										class="h-4 w-4 {currentLikedByHost ? 'fill-current' : ''} {likeBusy
+											? 'animate-pulse'
+											: ''}"
+									/>
+									{currentLikedByHost ? 'Liked' : 'Like'}
+									<span class="font-mono text-xs tabular-nums opacity-75">
+										{currentLikeCount}
+									</span>
 								</button>
-							{/if}
 
-							<button
-								type="button"
-								class={buttonClass(
-									'danger',
-									'lg',
-									'h-10 px-3.5 text-[13px] sm:h-12 sm:px-5 sm:text-sm'
-								)}
-								onclick={requestModerateSkip}
-								disabled={moderateBusy}
-								title="Host override — remove the current track immediately without a vote (Recorded in audit log)"
-							>
-								{#if moderateBusy}
-									<LoaderCircle class="h-4 w-4 animate-spin" />
-								{:else}
-									<Trash2 class="h-4 w-4" />
-								{/if}
-								Remove track
-							</button>
-
-							<button
-								type="button"
-								class={buttonClass(
-									'secondary',
-									'lg',
-									`h-10 px-3.5 text-[13px] sm:h-12 sm:px-5 sm:text-sm ${autoDjEnabled
-										? 'border-fuchsia-300/30 bg-fuchsia-500/10 text-fuchsia-100 hover:bg-fuchsia-500/20'
-										: ''}`
-								)}
-								aria-pressed={autoDjEnabled}
-								aria-label={autoDjEnabled ? 'Turn Auto-DJ off' : 'Turn Auto-DJ on'}
-								title={autoDjEnabled
-									? 'Auto-DJ is on — turn off automatic mixes and play full tracks'
-									: 'Auto-DJ is off — turn on for automatic mixes'}
-								disabled={settingsBusy}
-								onclick={toggleAutoDj}
-							>
-								{#if settingsBusy}
-									<LoaderCircle class="h-4 w-4 animate-spin" />
-								{:else if autoDjEnabled}
-									<Sparkles class="h-4 w-4" />
-								{:else}
-									<PowerOff class="h-4 w-4" />
-								{/if}
-								Auto-DJ {autoDjEnabled ? 'On' : 'Off'}
-							</button>
-
-							<button
-								type="button"
-								class={buttonClass('secondary', 'lg', 'h-10 px-3.5 text-[13px] sm:hidden')}
-								onclick={scrollToLyrics}
-								aria-label="Show lyrics"
-								title="Jump to lyrics"
-							>
-								<Captions class="h-4 w-4" />
-								Lyrics
-							</button>
-						</div>
-
-						{@render skipVoteStatus(false)}
-
-						<div class="mt-2.5 rounded-2xl border border-white/[0.06] bg-white/[0.03] p-2.5 sm:mt-3 sm:p-3">
-							{@render volumeControl('Playback volume', true)}
-						</div>
-					</div>
-				</div>
-
-				<section
-					bind:this={lyricsPanelEl}
-					aria-labelledby="expanded-lyrics-title"
-					class="flex min-h-0 flex-1 scroll-mt-16 flex-col rounded-2xl border border-white/[0.08] bg-white/[0.035] p-3.5 sm:p-4"
-				>
-					<div class="flex shrink-0 flex-wrap items-center justify-between gap-3">
-						<div class="flex items-center gap-2.5">
-							<span
-								class="flex h-9 w-9 items-center justify-center rounded-xl border border-fuchsia-300/20 bg-fuchsia-500/10 text-fuchsia-100"
-							>
-								<Captions class="h-4 w-4" />
-							</span>
-							<div>
-								<h3
-									id="expanded-lyrics-title"
-									class="text-sm font-extrabold tracking-tight text-white"
-								>
-									Lyrics
-								</h3>
-								<p class="mt-0.5 text-[11px] text-white/45">
-									{#if lyrics?.status === 'synced'}
-										Synchronized lyrics — click a line to seek
-									{:else if lyrics?.status === 'plain'}
-										Plain lyrics
-									{:else}
-										Powered by {lyrics?.source ?? 'LRCLIB'}
-									{/if}
-								</p>
-							</div>
-						</div>
-						{#if lyrics?.status === 'synced' || lyrics?.status === 'plain'}
-							<button
-								type="button"
-								class="flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/60 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-40"
-								onclick={() => void ensureLyrics(true)}
-								disabled={lyricsLoading}
-								aria-label="Refresh lyrics"
-								title="Refresh lyrics"
-							>
-								<RefreshCw class="h-3.5 w-3.5" />
-							</button>
-						{/if}
-					</div>
-
-					<div class="mt-2.5 flex min-h-0 flex-1 flex-col sm:mt-3">
-						{#if lyricsLoading}
-							<div class="flex flex-1 items-center justify-center gap-2 text-sm text-white/60">
-								<LoaderCircle class="h-4 w-4 animate-spin text-fuchsia-200" />
-								Looking up lyrics…
-							</div>
-						{:else if lyricsError}
-							<div class="flex flex-1 flex-col items-center justify-center gap-3 px-2 text-center">
-								<p class="text-sm text-white/60">Lyrics unavailable right now.</p>
 								<button
 									type="button"
-									class={buttonClass('secondary', 'sm')}
-									onclick={() => void ensureLyrics(true)}
+									class={buttonClass(
+										'primary',
+										'lg',
+										'h-10 px-3.5 text-[13px] sm:h-12 sm:px-5 sm:text-sm'
+									)}
+									onclick={() => void skipAction()}
+									disabled={skipVoteDisabled}
+									title={skipVoteActionTitle}
 								>
-									Retry
+									{#if skipBusy}
+										<LoaderCircle class="h-4 w-4 animate-spin" />
+									{:else}
+										<SkipForward class="h-4 w-4" />
+									{/if}
+									Skip vote
 								</button>
-							</div>
-						{:else if lyrics?.status === 'instrumental'}
-							<div class="flex flex-1 items-center justify-center px-2 text-center">
-								<p class="text-sm text-white/60">
-									This track is instrumental — no lyrics to display.
-								</p>
-							</div>
-						{:else if lyrics?.status === 'not_found'}
-							<div class="flex flex-1 items-center justify-center px-2 text-center">
-								<p class="text-sm text-white/60">No lyrics found for this track.</p>
-							</div>
-						{:else if lyrics?.status === 'synced'}
-							<div
-								bind:this={lyricsListEl}
-								class="relative min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain pr-1 select-none [-webkit-touch-callout:none] [-webkit-user-select:none]"
-								style="-webkit-user-select: none; -webkit-touch-callout: none; user-select: none;"
-								role="region"
-								aria-label="Synchronized lyrics"
-								onwheel={() => pauseLyricsAutoFollow()}
-								ontouchstart={handleLyricsTouchStart}
-								ontouchmove={() => pauseLyricsAutoFollow()}
-								onpointerdown={handleLyricsPointerDown}
-							>
-								{#each lyrics.lines as line, index (index)}
+
+								{#if currentSkipOpen && !hostHasVoted}
 									<button
 										type="button"
-										data-lyric-index={index}
-										data-lyric-seek="true"
-										class="block w-full rounded-xl px-3 py-1.5 text-left text-sm leading-relaxed transition select-none [-webkit-touch-callout:none] [-webkit-user-select:none] {index ===
-										lyricsActiveIndex
-											? 'bg-fuchsia-500/15 font-semibold text-white'
-											: 'text-white/45 hover:bg-white/[0.04] hover:text-white/75'} {!line.text.trim()
-											? 'opacity-40'
-											: ''} {line.time_secs != null && playbackSeekAvailable
-											? 'cursor-pointer'
-											: 'cursor-default'}"
-										style="-webkit-user-select: none; -webkit-touch-callout: none; user-select: none;"
-										onpointerdown={preventLyricSelection}
-										onmousedown={preventLyricSelection}
-										onclick={() => seekToLyricLine(line.time_secs)}
-										aria-disabled={line.time_secs == null || !playbackSeekAvailable}
-										aria-current={index === lyricsActiveIndex ? 'true' : undefined}
-										title={line.time_secs != null && playbackSeekAvailable
-											? 'Jump to this line'
-											: undefined}
+										class={buttonClass(
+											'secondary',
+											'lg',
+											'h-10 px-3.5 text-[13px] sm:h-12 sm:px-5 sm:text-sm'
+										)}
+										onclick={() => void skipAction('no')}
+										disabled={skipBusy}
+										title="Vote Keep on the open skip vote"
 									>
-										{line.text.trim() ? line.text : '♪'}
+										<ShieldCheck class="h-4 w-4" />
+										Keep
 									</button>
-								{/each}
+								{/if}
+
+								<button
+									type="button"
+									class={buttonClass(
+										'danger',
+										'lg',
+										'h-10 px-3.5 text-[13px] sm:h-12 sm:px-5 sm:text-sm'
+									)}
+									onclick={requestModerateSkip}
+									disabled={moderateBusy}
+									title="Host override — remove the current track immediately without a vote (Recorded in audit log)"
+								>
+									{#if moderateBusy}
+										<LoaderCircle class="h-4 w-4 animate-spin" />
+									{:else}
+										<Trash2 class="h-4 w-4" />
+									{/if}
+									Remove track
+								</button>
+
+								<button
+									type="button"
+									class={buttonClass(
+										'secondary',
+										'lg',
+										`h-10 px-3.5 text-[13px] sm:h-12 sm:px-5 sm:text-sm ${
+											autoDjEnabled
+												? 'border-fuchsia-300/30 bg-fuchsia-500/10 text-fuchsia-100 hover:bg-fuchsia-500/20'
+												: ''
+										}`
+									)}
+									aria-pressed={autoDjEnabled}
+									aria-label={autoDjEnabled ? 'Turn Auto-DJ off' : 'Turn Auto-DJ on'}
+									title={autoDjEnabled
+										? 'Auto-DJ is on — turn off automatic mixes and play full tracks'
+										: 'Auto-DJ is off — turn on for automatic mixes'}
+									disabled={settingsBusy}
+									onclick={toggleAutoDj}
+								>
+									{#if settingsBusy}
+										<LoaderCircle class="h-4 w-4 animate-spin" />
+									{:else if autoDjEnabled}
+										<Sparkles class="h-4 w-4" />
+									{:else}
+										<PowerOff class="h-4 w-4" />
+									{/if}
+									Auto-DJ {autoDjEnabled ? 'On' : 'Off'}
+								</button>
+
+								<button
+									type="button"
+									class={buttonClass('secondary', 'lg', 'h-10 px-3.5 text-[13px] sm:hidden')}
+									onclick={scrollToLyrics}
+									aria-label="Show lyrics"
+									title="Jump to lyrics"
+								>
+									<Captions class="h-4 w-4" />
+									Lyrics
+								</button>
 							</div>
-						{:else if lyrics?.status === 'plain'}
+
+							{@render skipVoteStatus(false)}
+
 							<div
-								bind:this={lyricsListEl}
-								class="min-h-0 flex-1 overflow-y-auto overscroll-contain pr-1 text-sm leading-7 text-white/75"
-								role="region"
-								aria-label="Lyrics"
-								onwheel={() => pauseLyricsAutoFollow()}
-								ontouchstart={handleLyricsTouchStart}
-								ontouchmove={() => pauseLyricsAutoFollow()}
-								onpointerdown={handleLyricsPointerDown}
+								class="mt-2.5 rounded-2xl border border-white/[0.06] bg-white/[0.03] p-2.5 sm:mt-3 sm:p-3"
 							>
-								{#each lyrics.lines as line, index (index)}
-									<p class="min-h-[1.25rem]">{line.text}</p>
-								{/each}
+								{@render volumeControl('Playback volume', true)}
 							</div>
-						{:else}
-							<div class="flex flex-1 items-center justify-center px-2 text-center">
-								<p class="text-sm text-white/50">
-									Lyrics will appear here when a track is playing.
-								</p>
-							</div>
-						{/if}
+						</div>
 					</div>
 
-					{#if lyrics?.status === 'synced' || lyrics?.status === 'plain'}
-						<p class="mt-2.5 shrink-0 border-t border-white/[0.06] pt-2.5 text-[11px] text-white/35">
-							{#if lyrics.track_name}
-								{lyrics.track_name}{#if lyrics.artist_name}
-									· {lyrics.artist_name}{/if} ·
+					<section
+						bind:this={lyricsPanelEl}
+						aria-labelledby="expanded-lyrics-title"
+						class="flex min-h-0 flex-1 scroll-mt-16 flex-col rounded-2xl border border-white/[0.08] bg-white/[0.035] p-3.5 sm:p-4"
+					>
+						<div class="flex shrink-0 flex-wrap items-center justify-between gap-3">
+							<div class="flex items-center gap-2.5">
+								<span
+									class="flex h-9 w-9 items-center justify-center rounded-xl border border-fuchsia-300/20 bg-fuchsia-500/10 text-fuchsia-100"
+								>
+									<Captions class="h-4 w-4" />
+								</span>
+								<div>
+									<h3
+										id="expanded-lyrics-title"
+										class="text-sm font-extrabold tracking-tight text-white"
+									>
+										Lyrics
+									</h3>
+									<p class="mt-0.5 text-[11px] text-white/45">
+										{#if lyrics?.status === 'synced'}
+											Synchronized lyrics — click a line to seek
+										{:else if lyrics?.status === 'plain'}
+											Plain lyrics
+										{:else}
+											Powered by {lyrics?.source ?? 'LRCLIB'}
+										{/if}
+									</p>
+								</div>
+							</div>
+							{#if lyrics?.status === 'synced' || lyrics?.status === 'plain'}
+								<button
+									type="button"
+									class="flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/60 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-40"
+									onclick={() => void ensureLyrics(true)}
+									disabled={lyricsLoading}
+									aria-label="Refresh lyrics"
+									title="Refresh lyrics"
+								>
+									<RefreshCw class="h-3.5 w-3.5" />
+								</button>
 							{/if}
-							Lyrics from {lyrics.source}
-						</p>
-					{/if}
-				</section>
+						</div>
+
+						<div class="mt-2.5 flex min-h-0 flex-1 flex-col sm:mt-3">
+							{#if lyricsLoading}
+								<div class="flex flex-1 items-center justify-center gap-2 text-sm text-white/60">
+									<LoaderCircle class="h-4 w-4 animate-spin text-fuchsia-200" />
+									Looking up lyrics…
+								</div>
+							{:else if lyricsError}
+								<div
+									class="flex flex-1 flex-col items-center justify-center gap-3 px-2 text-center"
+								>
+									<p class="text-sm text-white/60">Lyrics unavailable right now.</p>
+									<button
+										type="button"
+										class={buttonClass('secondary', 'sm')}
+										onclick={() => void ensureLyrics(true)}
+									>
+										Retry
+									</button>
+								</div>
+							{:else if lyrics?.status === 'instrumental'}
+								<div class="flex flex-1 items-center justify-center px-2 text-center">
+									<p class="text-sm text-white/60">
+										This track is instrumental — no lyrics to display.
+									</p>
+								</div>
+							{:else if lyrics?.status === 'not_found'}
+								<div class="flex flex-1 items-center justify-center px-2 text-center">
+									<p class="text-sm text-white/60">No lyrics found for this track.</p>
+								</div>
+							{:else if lyrics?.status === 'synced'}
+								<div
+									bind:this={lyricsListEl}
+									class="relative min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain pr-1 select-none [-webkit-touch-callout:none] [-webkit-user-select:none]"
+									style="-webkit-user-select: none; -webkit-touch-callout: none; user-select: none;"
+									role="region"
+									aria-label="Synchronized lyrics"
+									onwheel={() => pauseLyricsAutoFollow()}
+									ontouchstart={handleLyricsTouchStart}
+									ontouchmove={() => pauseLyricsAutoFollow()}
+									onpointerdown={handleLyricsPointerDown}
+								>
+									{#each lyrics.lines as line, index (index)}
+										<button
+											type="button"
+											data-lyric-index={index}
+											data-lyric-seek="true"
+											class="block w-full rounded-xl px-3 py-1.5 text-left text-sm leading-relaxed transition select-none [-webkit-touch-callout:none] [-webkit-user-select:none] {index ===
+											lyricsActiveIndex
+												? 'bg-fuchsia-500/15 font-semibold text-white'
+												: 'text-white/45 hover:bg-white/[0.04] hover:text-white/75'} {!line.text.trim()
+												? 'opacity-40'
+												: ''} {line.time_secs != null && playbackSeekAvailable
+												? 'cursor-pointer'
+												: 'cursor-default'}"
+											style="-webkit-user-select: none; -webkit-touch-callout: none; user-select: none;"
+											onpointerdown={preventLyricSelection}
+											onmousedown={preventLyricSelection}
+											onclick={() => seekToLyricLine(line.time_secs)}
+											aria-disabled={line.time_secs == null || !playbackSeekAvailable}
+											aria-current={index === lyricsActiveIndex ? 'true' : undefined}
+											title={line.time_secs != null && playbackSeekAvailable
+												? 'Jump to this line'
+												: undefined}
+										>
+											{line.text.trim() ? line.text : '♪'}
+										</button>
+									{/each}
+								</div>
+							{:else if lyrics?.status === 'plain'}
+								<div
+									bind:this={lyricsListEl}
+									class="min-h-0 flex-1 overflow-y-auto overscroll-contain pr-1 text-sm leading-7 text-white/75"
+									role="region"
+									aria-label="Lyrics"
+									onwheel={() => pauseLyricsAutoFollow()}
+									ontouchstart={handleLyricsTouchStart}
+									ontouchmove={() => pauseLyricsAutoFollow()}
+									onpointerdown={handleLyricsPointerDown}
+								>
+									{#each lyrics.lines as line, index (index)}
+										<p class="min-h-[1.25rem]">{line.text}</p>
+									{/each}
+								</div>
+							{:else}
+								<div class="flex flex-1 items-center justify-center px-2 text-center">
+									<p class="text-sm text-white/50">
+										Lyrics will appear here when a track is playing.
+									</p>
+								</div>
+							{/if}
+						</div>
+
+						{#if lyrics?.status === 'synced' || lyrics?.status === 'plain'}
+							<p
+								class="mt-2.5 shrink-0 border-t border-white/[0.06] pt-2.5 text-[11px] text-white/35"
+							>
+								{#if lyrics.track_name}
+									{lyrics.track_name}{#if lyrics.artist_name}
+										· {lyrics.artist_name}{/if} ·
+								{/if}
+								Lyrics from {lyrics.source}
+							</p>
+						{/if}
+					</section>
 				</div>
 			</div>
 		</div>
@@ -6895,7 +6976,7 @@
 		onclose={closeTransitionSheet}
 		onretry={() => void loadTransitionOptions()}
 		onselect={(style) => void selectTransitionOverride(style)}
-		autoDjEnabled={autoDjEnabled}
+		{autoDjEnabled}
 		autoDjBusy={settingsBusy}
 		ontoggleautodj={toggleAutoDj}
 	/>

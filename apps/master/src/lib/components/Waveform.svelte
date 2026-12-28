@@ -62,9 +62,7 @@
 		const ratio = dragRatio ?? progress / 100;
 		return Math.min(100, Math.max(0, Number.isFinite(ratio) ? ratio * 100 : 0));
 	});
-	const heightClass = $derived(
-		size === 'lg' ? 'h-12 sm:h-16' : size === 'sm' ? 'h-7' : 'h-10'
-	);
+	const heightClass = $derived(size === 'lg' ? 'h-12 sm:h-16' : size === 'sm' ? 'h-7' : 'h-10');
 	const showLinearFallback = $derived(!hasPeaks);
 	const linearTrackClass = $derived(
 		size === 'lg' ? 'h-3.5 sm:h-4' : size === 'sm' ? 'h-2.5' : 'h-3'
@@ -93,8 +91,7 @@
 		const incomingPct = (incomingPlayAtSecs / duration) * 100;
 		const style = markers.style ?? '';
 		const isOverlapStyle =
-			overlapSecs > 0.05 ||
-			/crossfade|blend|echo|bass_swap|filter_sweep|downbeat_cut/i.test(style);
+			overlapSecs > 0.05 || /crossfade|blend|echo|bass_swap|filter_sweep|downbeat_cut/i.test(style);
 		return {
 			startSecs,
 			endSecs,
@@ -303,7 +300,7 @@
 				x={index + 0.16}
 				y={(100 - height) / 2}
 				width="0.68"
-				height={height}
+				{height}
 				rx="0.25"
 				fill={played ? `url(#${gradientId})` : 'currentColor'}
 			/>
@@ -400,7 +397,7 @@
 			: 'cursor-pointer'}"
 		role="slider"
 		aria-label={label}
-		title={title}
+		{title}
 		aria-orientation="horizontal"
 		aria-valuemin={0}
 		aria-valuemax={100}
@@ -422,7 +419,7 @@
 		class="relative w-full overflow-hidden rounded-xl select-none {heightClass}"
 		role={showLinearFallback ? 'progressbar' : 'img'}
 		aria-label={label}
-		title={title}
+		{title}
 		aria-valuemin={showLinearFallback ? 0 : undefined}
 		aria-valuemax={showLinearFallback ? 100 : undefined}
 		aria-valuenow={showLinearFallback ? Math.round(displayPct) : undefined}

@@ -1,0 +1,76 @@
+name: Bug report
+description: Report something that is broken or behaves unexpectedly
+title: "bug: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please remove invite tokens, session tokens, private logs, passwords and personal data before posting.
+        Security vulnerabilities must be reported privately via SECURITY.md, not in this form.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: List the exact steps that trigger the issue.
+      placeholder: |
+        1. Start the party...
+        2. Search for...
+        3. Observe...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Party Player version
+      description: Shown in Settings → App information or the release asset name.
+      placeholder: "0.1.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Linux
+        - Windows
+        - Android
+        - Guest web browser
+        - Other / unsure
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Operating system, device and installation type
+      description: For example Ubuntu 24.04 AppImage, Windows 11 NSIS, Android 15 arm64 APK, iPhone Safari guest.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted diagnostics or logs
+      description: Optional. Remove any tokens, URLs with tokens, passwords or personal data.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and the FAQ first.
+          required: true
+        - label: I removed secrets and personal data from this report.
+          required: true

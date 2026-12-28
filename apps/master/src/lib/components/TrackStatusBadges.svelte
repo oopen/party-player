@@ -129,9 +129,7 @@
 			);
 		}
 		if (insight.musical_key || insight.key_camelot) {
-			bits.push(
-				`key ${[insight.musical_key, insight.key_camelot].filter(Boolean).join(' / ')}`
-			);
+			bits.push(`key ${[insight.musical_key, insight.key_camelot].filter(Boolean).join(' / ')}`);
 		}
 		const intro = percentLabel(insight.intro_energy);
 		if (intro) bits.push(`intro energy ${intro}`);
@@ -179,8 +177,7 @@
 		if (!transition.ready) return transition.override ? 'Manual mix pending' : 'Mix pending';
 		const prefix = transition.override ? 'Manual mix' : 'Mix';
 		const style = styleLabel(transition.style);
-		const overlap =
-			transition.overlap_secs > 0 ? ` ${transition.overlap_secs.toFixed(1)}s` : '';
+		const overlap = transition.overlap_secs > 0 ? ` ${transition.overlap_secs.toFixed(1)}s` : '';
 		if (!transition.attached) return `${prefix} planned · ${style}${overlap}`;
 		return `${prefix} ready · ${style}${overlap}`;
 	}

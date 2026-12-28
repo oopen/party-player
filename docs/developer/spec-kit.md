@@ -1,0 +1,77 @@
+# Spec Kit workflow
+
+Spec Kit is mandatory for feature work in Party Player. The project follows:
+
+```text
+speckit.specify -> speckit.plan -> speckit.tasks -> speckit.implement -> speckit.converge
+```
+
+The OpenCode command definitions live in `.opencode/commands/`. Configuration, templates
+and the constitution live under `.specify/`. Specs, plans and tasks are written in
+English under `specs/<id>-<slug>/`.
+
+## Constitution
+
+[`.specify/memory/constitution.md`](../../.specify/memory/constitution.md) is the
+source of truth for product and engineering principles. It covers local-first single
+authority, zero-install guests, fairness and security, English-first content, quality
+gates and governance. Do not weaken those principles without an explicit amendment.
+
+## Feature workflow
+
+1. **Start from `develop`** and create a feature branch such as
+   `feature/011-my-feature`.
+2. **Specify** with `/speckit.specify`: describe user scenarios, requirements,
+   constraints and independent test criteria in `specs/<id>-<slug>/spec.md`.
+3. **Plan** with `/speckit.plan`: record architecture, crate/UI impact, data model,
+   contracts, validation and risks in `plan.md`.
+4. **Tasks** with `/speckit.tasks`: produce an ordered, testable checklist in
+   `tasks.md` with requirement references.
+5. **Clarify / analyze / checklist** when needed using the corresponding commands.
+6. **Implement** with `/speckit.implement`; keep tasks checked and scoped to the spec.
+   Follow `AGENTS.md`, run `just` checks and update documentation in the same branch.
+7. **Converge** with `/speckit.converge`: verify coverage, tests and docs, then open a
+   pull request against `develop`.
+
+`.specify/feature.json` is a machine-local pointer ignored by Git; switching features
+updates it locally. Do not commit it.
+
+## Existing specs
+
+| Spec | Scope |
+| --- | --- |
+| `specs/000-foundation` | Workspace, governance, foundation walking skeleton |
+| `specs/001-core-fair-queue` | Fair rounds, lobby, skip voting, Auto-DJ Director |
+| `specs/002-toolchain-manager` | Managed verified toolchain |
+| `specs/003-ux-stability` | Master layout, guest and playback stability |
+| `specs/004-responsive-ui` | Desktop and mobile Master console |
+| `specs/005-sliding-rounds-autodj` | Sliding rounds, ordering and Smart Auto-DJ |
+| `specs/006-realtime-ws-ui` | WebSocket-first guest UI, unified screen, analysis reliability |
+| `specs/007-anticipatory-mixed-autodj` | Anticipatory preparations and real transitions |
+| `specs/008-ui-build-matrix-mobile` | Party screen, moderation, cached builds, mobile targets |
+| `specs/009-release-updater` | Release checks, signed desktop updater and Android APK updater |
+| `specs/010-docs-community-tooling` | Documentation, community files, Dependabot, `justfile` |
+
+Historical specs are retained as the feature record. Do not rewrite merged specs to match
+later behavior; add a new spec or an architecture/decision note instead.
+
+## Exceptions
+
+Small bug fixes, documentation-only changes and Dependabot maintenance pull requests do
+not need a new feature spec. They still require:
+
+- the relevant `just` checks and tests;
+- updated active documentation;
+- no secrets, local paths or unrelated changes;
+- CI green before merge.
+
+## Quality gates for a feature
+
+- `just check-all` passes.
+- Relevant tests cover the new behavior, including offline golden-render tests for
+  audio/DSP changes and contract tests for protocol changes.
+- User docs (`docs/users/`) and developer docs (`docs/developer/`) are updated when
+  behavior, configuration or commands change.
+- `just check-docs`, `just check-versions` and `just check-scripts` pass.
+- `tasks.md` reflects completed work and any deliberate follow-up is documented in the
+  PR or a new issue.

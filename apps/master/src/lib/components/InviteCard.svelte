@@ -50,11 +50,15 @@
 
 	{#if active}
 		<div class="mt-2.5">
-			<div class="qr-frame w-full overflow-hidden rounded-xl bg-white shadow-[0_14px_30px_-16px_rgba(0,0,0,0.85)] ring-1 ring-white/20">
+			<div
+				class="qr-frame w-full overflow-hidden rounded-xl bg-white shadow-[0_14px_30px_-16px_rgba(0,0,0,0.85)] ring-1 ring-white/20"
+			>
 				{#if qrSvg}
 					{@html qrSvg}
 				{:else}
-					<div class="flex aspect-square items-center justify-center text-center text-[10px] font-semibold text-slate-500">
+					<div
+						class="flex aspect-square items-center justify-center text-center text-[10px] font-semibold text-slate-500"
+					>
 						QR unavailable
 					</div>
 				{/if}
@@ -109,7 +113,9 @@
 			<div class="skeleton h-9 rounded-full"></div>
 		</div>
 	{:else}
-		<div class="mt-2.5 flex flex-col items-center gap-1.5 rounded-xl border border-dashed border-white/10 px-2 py-4 text-center">
+		<div
+			class="mt-2.5 flex flex-col items-center gap-1.5 rounded-xl border border-dashed border-white/10 px-2 py-4 text-center"
+		>
 			<QrCode class="h-6 w-6 text-white/30" />
 			<p class="text-[11px] leading-relaxed text-white/45">
 				The invite QR appears here when the party starts.

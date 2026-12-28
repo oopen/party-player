@@ -1,0 +1,85 @@
+# Guest guide
+
+Party Player guests use a normal phone browser — no app install, no account and no
+download required.
+
+## Join a party
+
+1. Scan the QR code shown by the host or the party screen, or open the shared invite
+   link.
+2. Enter a display name.
+3. If the host requires approval, wait until your join request is accepted. Otherwise
+   you join immediately.
+
+Your nickname is remembered for the next time you join. If the connection drops, reopen
+the invite link or refresh the page; your session and queued tracks are preserved.
+
+## Search and propose music
+
+Use the **Search** tab:
+
+- Type a song, artist or mood, pick a provider filter if you want, and choose a result
+  to add it to the queue.
+- Suggestions and recent searches help you find tracks quickly.
+- The host can enable a **search duration filter**; results above the limit and live
+  results with unknown duration are hidden and apply to everyone.
+- Long titles are shortened to fit the queue.
+
+After proposing a track, you appear in the fair queue and the lobby updates instantly.
+
+## Queue and fair rounds
+
+Open the **Queue** tab to see:
+
+- the current round and upcoming rounds;
+- your pending track and everyone else's;
+- BPM/style badges and cache status;
+- the fair ordering chosen by the host.
+
+Each participant can have one pending track per round; you can add more for later
+rounds. A late newcomer joins the active round first, and the host can moderate the
+queue.
+
+## Now playing and lyrics
+
+The fixed player bar shows the current track, artwork, progress and skip controls.
+Tap the artwork or player to open the full-screen player with:
+
+- large artwork and waveform/progress;
+- playback and volume information;
+- synchronized lyrics when available, with highlighting and tap-to-seek;
+- a clear fallback when lyrics are plain, unavailable or still loading.
+
+Instrumental breaks are shown as `♪` markers.
+
+## Skip voting
+
+- Press **Skip** to open or join a vote on the current track. Your click counts as a
+  **Yes** vote.
+- Press **Keep** to vote **No**. Not voting counts as keep.
+- A skip passes only with a strict majority of eligible online participants.
+- Each person gets one final vote per track; the vote applies only to the currently
+  playing track.
+
+## Likes and room
+
+- Tap the heart to like a track; likes are shared across Now Playing, queue, history
+  and the party screen.
+- Open the **Room** tab to see who is online, the join policy and the TV screen link.
+- If a join is pending, the host sees it in the Room panel and can approve or reject it.
+
+## Party screen (TV)
+
+If a TV or second screen is available, the host can open the party screen. It shows the
+current song, queue, lyrics, presence, clock and QR code for new guests. The screen is
+read-only.
+
+## Privacy and tips
+
+- Your device talks only to the host's Master app; Party Player has no cloud account
+  and no telemetry.
+- The invite token stays in the URL fragment and is exchanged for a revocable session.
+- Use the same Wi-Fi as the host for the LAN link. If you are remote, use the OpenTunnel
+  invite shown by the host.
+- If the invite does not load, confirm you are on the venue network or ask the host for
+  the remote link and to check their firewall.

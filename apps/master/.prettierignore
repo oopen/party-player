@@ -7,3 +7,9 @@ bun.lockb
 
 # Miscellaneous
 /static/
+
+# Generated / native Tauri project files
+/src-tauri/
+/.svelte-kit/
+/build/
+/node_modules/
