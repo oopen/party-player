@@ -948,6 +948,53 @@ mod tests {
     }
 
     #[test]
+    fn update_progress_events_use_frontend_channel_shape() {
+        assert_eq!(
+            serde_json::to_value(UpdateEvent::Started {
+                content_length: Some(123)
+            })
+            .expect("started event"),
+            serde_json::json!({ "event": "started", "content_length": 123 })
+        );
+        assert_eq!(
+            serde_json::to_value(UpdateEvent::Progress { chunk_length: 456 })
+                .expect("progress event"),
+            serde_json::json!({ "event": "progress", "chunk_length": 456 })
+        );
+        assert_eq!(
+            serde_json::to_value(UpdateEvent::PermissionRequired).expect("permission event"),
+            serde_json::json!({ "event": "permission_required" })
+        );
+    }
+
+    #[test]
+    #[ignore = "requires network access to GitHub Releases"]
+    fn live_release_check_reads_published_release_manifest() {
+        let status = check_release_blocking("0.0.9", "x86_64-unknown-linux-gnu")
+            .expect("live GitHub release check");
+        assert!(status.update_available);
+        assert!(status.latest_version.is_some());
+        assert!(
+            status
+                .latest_tag
+                .as_deref()
+                .is_some_and(|tag| tag.starts_with('v'))
+        );
+        assert!(
+            status
+                .release_url
+                .as_deref()
+                .is_some_and(is_allowed_release_url)
+        );
+        assert!(
+            status.download_url.is_some(),
+            "published release manifest should provide a Linux amd64 download"
+        );
+        assert!(status.download_asset_sha256.is_some());
+        assert!(status.download_label.is_some());
+    }
+
+    #[test]
     fn rejects_invalid_release_tag_and_description_limit() {
         let mut invalid = release("../../bad", vec![]);
         invalid.tag_name = "v0.1.1/../../".to_owned();
