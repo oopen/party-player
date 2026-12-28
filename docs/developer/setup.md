@@ -14,8 +14,8 @@ command. Do not invoke `cargo`, `pnpm`, `node` or low-level build scripts direct
 | Git | any recent version |
 | Just | 1.60+ (<https://just.systems/manual/>) |
 | Rust | pinned by [`rust-toolchain.toml`](../../rust-toolchain.toml) (1.101.0) |
-| Node.js | 22+; CI uses 26.15.1 |
-| pnpm | pinned by `packageManager` in [`package.json`](../../package.json) (12.30.1) |
+| Node.js | 26.15.1 LTS (minimum 22.17) |
+| pnpm | pinned by `packageManager` in [`package.json`](../../package.json) (12.31.0) |
 | C/C++ toolchain, pkg-config | required for Tauri and native dependencies |
 | Linux Tauri libraries | GTK3, WebKit2GTK 4.1, libsoup 3, JavaScriptCore, librsvg, OpenSSL, ALSA |
 
@@ -39,6 +39,10 @@ just env-js           # install JavaScript workspace dependencies
 just dev-native       # run the Tauri Master with incremental Cargo + Vite HMR
 ```
 
+Dev builds keep the realtime audio crates optimized (`profile.dev.package` overrides in
+the root `Cargo.toml`) so local playback remains glitch-free on ARM SBCs even without a
+release build.
+
 Other day-to-day commands:
 
 ```bash
@@ -50,7 +54,7 @@ just build-linux      # Linux arm64 release bundles in the cached Podman builder
 ```
 
 Build details for Android, Podman and Tauri are in [build.md](build.md); tests are in
-[testing.md](testing.md).
+[testing.md](testing.md). The audited stable version matrix lives in [versions.md](versions.md).
 
 ## JavaScript workspace
 

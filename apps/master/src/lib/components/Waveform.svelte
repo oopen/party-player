@@ -62,6 +62,11 @@
 		const ratio = dragRatio ?? progress / 100;
 		return Math.min(100, Math.max(0, Number.isFinite(ratio) ? ratio * 100 : 0));
 	});
+	const valueText = $derived(
+		durationSecs && durationSecs > 0
+			? `${formatDuration((displayPct / 100) * durationSecs)} of ${formatDuration(durationSecs)}`
+			: undefined
+	);
 	const heightClass = $derived(size === 'lg' ? 'h-12 sm:h-16' : size === 'sm' ? 'h-7' : 'h-10');
 	const showLinearFallback = $derived(!hasPeaks);
 	const linearTrackClass = $derived(
@@ -365,7 +370,7 @@
 		</div>
 		{#if loading && size !== 'sm'}
 			<span
-				class="pointer-events-none absolute top-0.5 right-1.5 text-[8.5px] leading-none font-semibold tracking-[0.12em] text-white/40 uppercase select-none"
+				class="pointer-events-none absolute top-0.5 right-1.5 text-[10px] leading-none font-semibold tracking-[0.1em] text-white/60 uppercase select-none"
 			>
 				Analyzing waveform…
 			</span>
@@ -402,6 +407,7 @@
 		aria-valuemin={0}
 		aria-valuemax={100}
 		aria-valuenow={Math.round(displayPct)}
+		aria-valuetext={valueText}
 		aria-disabled={disabled}
 		aria-busy={loading && showLinearFallback}
 		onpointerdown={beginDrag}
@@ -423,6 +429,7 @@
 		aria-valuemin={showLinearFallback ? 0 : undefined}
 		aria-valuemax={showLinearFallback ? 100 : undefined}
 		aria-valuenow={showLinearFallback ? Math.round(displayPct) : undefined}
+		aria-valuetext={showLinearFallback ? valueText : undefined}
 		aria-busy={loading && showLinearFallback}
 	>
 		{@render content()}

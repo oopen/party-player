@@ -65,7 +65,7 @@
 		aria-valuetext="{pct} percent"
 	/>
 	{#if showValue}
-		<span class="w-9 shrink-0 text-right font-mono text-[11px] text-white/45 tabular-nums">
+		<span class="w-9 shrink-0 text-right font-mono text-[11px] text-white/65 tabular-nums">
 			{pct}%
 		</span>
 	{/if}

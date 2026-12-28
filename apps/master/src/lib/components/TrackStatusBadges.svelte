@@ -5,7 +5,9 @@
 		insight?: TrackInsight | null;
 		showMetrics?: boolean;
 		showTransition?: boolean;
+		showStatus?: boolean;
 		compact?: boolean;
+		minimal?: boolean;
 		class?: string;
 		onRetryAnalysis?: () => void;
 		retrying?: boolean;
@@ -15,11 +17,43 @@
 		insight = null,
 		showMetrics = false,
 		showTransition = false,
+		showStatus = true,
 		compact = false,
+		minimal = false,
 		class: className = '',
 		onRetryAnalysis,
 		retrying = false
 	}: Props = $props();
+
+	function uniqueStyleTags(value: TrackInsight): string[] {
+		const seen = new Set<string>();
+		const tags: string[] = [];
+		for (const raw of value.style_tags) {
+			const tag = raw.trim();
+			if (!tag) continue;
+			const key = tag.toLowerCase();
+			if (seen.has(key)) continue;
+			seen.add(key);
+			tags.push(tag);
+		}
+		return tags.slice(0, minimal ? 1 : 2);
+	}
+
+	const visibleCache = $derived(
+		showStatus &&
+			(!minimal ||
+				insight?.cache_state === 'prefetching' ||
+				insight?.cache_state === 'failed' ||
+				Boolean(insight?.error))
+	);
+	const visibleAnalysis = $derived(
+		showStatus &&
+			(!minimal ||
+				Boolean(insight?.error) ||
+				insight?.analysis_state === 'analyzing' ||
+				insight?.analysis_state === 'failed')
+	);
+	const visibleStyleTags = $derived(insight ? uniqueStyleTags(insight) : []);
 
 	function cacheLabel(insight: TrackInsight): string {
 		switch (insight.cache_state) {
@@ -211,38 +245,39 @@
 </script>
 
 {#if insight}
-	<div
-		class="flex flex-wrap items-center gap-1 {className}"
-		title={sourceTitle(insight) || insight.title}
-	>
-		<span
-			class="inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 font-semibold whitespace-nowrap {cacheTone} {compact
-				? 'text-[9.5px]'
-				: 'text-[11px]'}"
-		>
+	<div class="flex min-w-0 flex-wrap items-center gap-1 {className}">
+		{#if visibleCache}
 			<span
-				class="h-1.5 w-1.5 rounded-full bg-current {insight.cache_state === 'prefetching'
-					? 'animate-pulse'
-					: ''}"
-			></span>
-			{cacheLabel(insight)}
-		</span>
-		<span
-			class="inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 font-semibold whitespace-nowrap {analysisTone} {compact
-				? 'text-[9.5px]'
-				: 'text-[11px]'}"
-			title={analysisTitle(insight)}
-		>
-			{#if insight.analysis_state === 'analyzing'}
-				<span class="h-1.5 w-1.5 animate-pulse rounded-full bg-current"></span>
-			{/if}
-			{analysisLabel(insight)}
-		</span>
-		{#if (insight.analysis_state === 'failed' || insight.error) && onRetryAnalysis}
+				class="inline-flex max-w-full min-w-0 items-center gap-1 rounded-full border px-1.5 py-0.5 font-semibold {cacheTone} {compact
+					? 'text-[10px]'
+					: 'text-[11px]'}"
+			>
+				<span
+					class="h-1.5 w-1.5 shrink-0 rounded-full bg-current {insight.cache_state === 'prefetching'
+						? 'animate-pulse'
+						: ''}"
+				></span>
+				<span class="truncate">{cacheLabel(insight)}</span>
+			</span>
+		{/if}
+		{#if visibleAnalysis}
+			<span
+				class="inline-flex max-w-full min-w-0 items-center gap-1 rounded-full border px-1.5 py-0.5 font-semibold {analysisTone} {compact
+					? 'text-[10px]'
+					: 'text-[11px]'}"
+				title={analysisTitle(insight)}
+			>
+				{#if insight.analysis_state === 'analyzing'}
+					<span class="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-current"></span>
+				{/if}
+				<span class="truncate">{analysisLabel(insight)}</span>
+			</span>
+		{/if}
+		{#if showStatus && (insight.analysis_state === 'failed' || insight.error) && onRetryAnalysis}
 			<button
 				type="button"
 				class="inline-flex items-center rounded-full border border-rose-300/25 bg-rose-500/10 px-1.5 py-0.5 font-semibold text-rose-100 transition hover:border-rose-300/45 hover:bg-rose-500/20 focus-visible:ring-2 focus-visible:ring-rose-300 focus-visible:outline-none disabled:opacity-50 {compact
-					? 'text-[9.5px]'
+					? 'text-[10px]'
 					: 'text-[11px]'}"
 				onclick={(event) => {
 					event.stopPropagation();
@@ -254,19 +289,19 @@
 				{retrying ? 'Retrying…' : 'Retry'}
 			</button>
 		{/if}
-		{#if insight.error}
+		{#if showStatus && insight.error}
 			<span
-				class="inline-flex max-w-[180px] items-center truncate rounded-full border border-rose-400/20 bg-rose-500/[0.08] px-1.5 py-0.5 text-[9.5px] text-rose-100/80"
+				class="inline-flex max-w-[180px] min-w-0 items-center rounded-full border border-rose-400/20 bg-rose-500/[0.08] px-1.5 py-0.5 text-[10px] text-rose-100/80"
 				title={insight.error}
 			>
-				{insight.error}
+				<span class="truncate">{insight.error}</span>
 			</span>
 		{/if}
 		{#if showMetrics}
 			{#if insight.bpm}
 				<span
-					class="inline-flex items-center rounded-full border border-violet-300/20 bg-violet-500/10 px-1.5 py-0.5 font-mono font-semibold text-violet-100 {compact
-						? 'text-[9.5px]'
+					class="inline-flex shrink-0 items-center rounded-full border border-violet-300/20 bg-violet-500/10 px-1.5 py-0.5 font-mono font-semibold text-violet-100 {compact
+						? 'text-[10px]'
 						: 'text-[11px]'}"
 				>
 					{Math.round(insight.bpm)} BPM
@@ -274,8 +309,8 @@
 			{/if}
 			{#if keyLabel(insight)}
 				<span
-					class="inline-flex items-center rounded-full border border-teal-300/20 bg-teal-500/10 px-1.5 py-0.5 font-mono font-semibold text-teal-100 {compact
-						? 'text-[9.5px]'
+					class="inline-flex shrink-0 items-center rounded-full border border-teal-300/20 bg-teal-500/10 px-1.5 py-0.5 font-mono font-semibold text-teal-100 {compact
+						? 'text-[10px]'
 						: 'text-[11px]'}"
 					title={[
 						insight.musical_key ? `Key ${insight.musical_key}` : null,
@@ -287,24 +322,25 @@
 					{keyLabel(insight)}
 				</span>
 			{/if}
-			{#each insight.style_tags.slice(0, 2) as tag (tag)}
+			{#each visibleStyleTags as tag (tag)}
 				<span
-					class="inline-flex max-w-[120px] items-center truncate rounded-full border border-sky-300/15 bg-sky-500/[0.08] px-1.5 py-0.5 font-semibold text-sky-100 {compact
-						? 'text-[9.5px]'
+					class="inline-flex max-w-full min-w-0 items-center rounded-full border border-sky-300/15 bg-sky-500/[0.08] px-1.5 py-0.5 font-semibold text-sky-100 {compact
+						? 'text-[10px]'
 						: 'text-[11px]'}"
+					title={tag}
 				>
-					{tag}
+					<span class="truncate">{tag}</span>
 				</span>
 			{/each}
 		{/if}
 		{#if showTransition && insight.transition}
 			<span
-				class="inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 font-semibold whitespace-nowrap {transitionTone(
+				class="inline-flex max-w-full min-w-0 items-center gap-1 rounded-full border px-1.5 py-0.5 font-semibold {transitionTone(
 					insight.transition
-				)} {compact ? 'text-[9.5px]' : 'text-[11px]'}"
+				)} {compact ? 'text-[10px]' : 'text-[11px]'}"
 				title={insight.transition.reasons.join(' · ')}
 			>
-				{transitionLabel(insight.transition)}
+				<span class="truncate">{transitionLabel(insight.transition)}</span>
 			</span>
 		{/if}
 	</div>

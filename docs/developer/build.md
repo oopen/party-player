@@ -89,7 +89,15 @@ just assets-icons
 ```
 
 Regenerates desktop PNG/ICO/ICNS icons and Android legacy/adaptive/monochrome resources
-from the SVG sources in `apps/master/src-tauri` and syncs the Android resources.
+from the SVG sources in `apps/master/src-tauri` and syncs the Android resources. It also
+keeps standard `256x256.png` and `512x512.png` hicolor sizes for Linux bundles and the
+runtime desktop icon registration.
+
+On Linux the release binary registers `app.partyplayer.master.desktop` and the hicolor
+PNG/SVG icons in the user's XDG data directory on launch (skipped in debug builds; set
+`PARTY_PLAYER_NO_DESKTOP_INTEGRATION=1` to opt out). This associates the Wayland app id
+with the desktop entry so docks/taskbars show the Party Player icon even when running a
+raw AppImage or standalone binary.
 
 ## Local signing arguments
 

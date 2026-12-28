@@ -51,6 +51,13 @@ updates it locally. Do not commit it.
 | `specs/008-ui-build-matrix-mobile` | Party screen, moderation, cached builds, mobile targets |
 | `specs/009-release-updater` | Release checks, signed desktop updater and Android APK updater |
 | `specs/010-docs-community-tooling` | Documentation, community files, Dependabot, `justfile` |
+| `specs/011-player-ux` | Player dock, Up next, Now Playing and guest UX polish |
+| `specs/012-sounds-collection` | Sounds/Collection library, local folders, persisted analysis and cached music |
+| `specs/013-history-workspace` | History workspace, deduplicated plays, Up next layout and analysis progress |
+| `specs/014-soundcloud-preview-seek` | Reject SoundCloud preview snippets, heal preview caches and clamp hardened seeks |
+| `specs/015-room-reliability` | Domain-event notifications, heartbeat presence, offline grace, stable server endpoint/restart reconnects (implemented locally) |
+| `specs/016-guest-relay` | Automatic salted-hash IPv4/IPv6 + throughput detection, consent-based browser Audio Fetch Relay, IPv4/IPv6 relay lanes, optional native helper and Master fallback (planned) |
+| `specs/017-smart-transition-cuts` | Smart Auto-DJ early intro/outro cuts, outro-aware handoffs, Echo out timing and long-cue analysis (implemented locally) |
 
 Historical specs are retained as the feature record. Do not rewrite merged specs to match
 later behavior; add a new spec or an architecture/decision note instead.

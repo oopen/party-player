@@ -1,10 +1,10 @@
 {
   "name": "party-player",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "license": "AGPL-3.0-or-later",
   "private": true,
   "description": "Local-first democratic party music player",
-  "packageManager": "pnpm@12.30.1",
+  "packageManager": "pnpm@12.31.0",
   "engines": {
     "node": ">=22.17"
   },

@@ -1072,6 +1072,7 @@ mod tests {
             duration_secs: duration,
             grid: Some(grid_for(bpm, duration, 0.9)),
             intro_cue: None,
+            outro_cue: None,
             intro_energy,
             outro_energy,
             low_band_energy,

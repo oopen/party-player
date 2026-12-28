@@ -56,8 +56,9 @@
 //!   parameters use URNs such as `soundcloud:tracks:308946187`; numeric ids are deprecated, so
 //!   [`SoundCloudProvider::resolve_stream`] converts a numeric id to its URN and accepts full
 //!   track URNs directly. The progressive `http_mp3_128_url` was removed in the 2026-08-14
-//!   release and is intentionally ignored. Highest documented quality is HLS AAC 160, then
-//!   HLS MP3 128, then the preview MP3 128 snippet.
+//!   release and is intentionally ignored. `preview_mp3_128_url` is a short preview snippet and
+//!   is never selected as a full track; it only produces a clear preview-only error. Highest
+//!   documented full quality is HLS AAC 160, then HLS MP3 128.
 //!
 //! # Stream URL fetching caveat (unverified live)
 //!
@@ -127,11 +128,12 @@ const PKCE_VERIFIER_MIN_CHARS: usize = 43;
 const PKCE_VERIFIER_MAX_CHARS: usize = 128;
 const PKCE_RANDOM_BYTES: usize = 32;
 
-/// Highest-quality-first stream candidates from the OpenAPI `Streams` schema.
+/// Highest-quality-first full-stream candidates from the OpenAPI `Streams` schema.
 ///
 /// Tuple fields: JSON key, MIME type, quality label. The 2026-08-14 release removed the
-/// progressive `http_mp3_128_url`, so only HLS and preview fields are considered.
-const STREAM_CANDIDATES: [(&str, &str, &str); 3] = [
+/// progressive `http_mp3_128_url`, and `preview_mp3_128_url` is a short preview snippet that is
+/// never selected as a full track.
+const STREAM_CANDIDATES: [(&str, &str, &str); 2] = [
     (
         "hls_aac_160_url",
         "application/vnd.apple.mpegurl",
@@ -142,7 +144,6 @@ const STREAM_CANDIDATES: [(&str, &str, &str); 3] = [
         "application/vnd.apple.mpegurl",
         "hls_mp3_128",
     ),
-    ("preview_mp3_128_url", "audio/mpeg", "preview_mp3_128"),
 ];
 
 /// Configuration for an official SoundCloud OAuth application.
@@ -535,17 +536,17 @@ impl fmt::Debug for SoundCloudTokens {
 /// A resolved SoundCloud stream URL.
 ///
 /// The `/streams` response contains HLS playlist URLs (`hls_aac_160_url` preferred, then
-/// `hls_mp3_128_url`, then the preview snippet `preview_mp3_128_url`). Fetching these URLs is
-/// expected to require `Authorization: OAuth <access_token>` plus authenticated redirect
-/// resolution; see the module documentation. This module only resolves the URL and never
-/// downloads audio or writes files.
+/// `hls_mp3_128_url`). The `preview_mp3_128_url` preview snippet is rejected instead of being
+/// returned as a full stream. Fetching these URLs is expected to require
+/// `Authorization: OAuth <access_token>` plus authenticated redirect resolution; see the module
+/// documentation. This module only resolves the URL and never downloads audio or writes files.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SoundCloudStream {
     /// HTTPS URL from the `/streams` response (for example an HLS `.m3u8` playlist).
     pub url: String,
     /// Best-effort MIME type for the representation.
     pub mime_type: Option<String>,
-    /// Selected transcoding label: `hls_aac_160`, `hls_mp3_128`, or `preview_mp3_128`.
+    /// Selected transcoding label: `hls_aac_160` or `hls_mp3_128`.
     pub quality: Option<String>,
     /// Unix timestamp in seconds when known; always `None` because `/streams` documents no
     /// expiry field.
@@ -616,12 +617,13 @@ impl<H: SoundCloudHttp> SoundCloudProvider<H> {
         parse_search(&response.body, limit)
     }
 
-    /// Resolves the highest-quality documented stream URL for a track.
+    /// Resolves the highest-quality documented full stream URL for a track.
     ///
     /// `track_id` may be a numeric SoundCloud track id or a `soundcloud:tracks:<id>` URN; the
     /// request path always uses the URN form required by the OpenAPI spec:
-    /// `GET /tracks/{track_urn}/streams`. Only HTTPS stream URLs are accepted. The returned URL
-    /// is expected to need the same OAuth header when fetched (see module docs).
+    /// `GET /tracks/{track_urn}/streams`. Only HTTPS stream URLs are accepted. Preview snippets
+    /// are rejected with a clear preview-only error. The returned URL is expected to need the
+    /// same OAuth header when fetched (see module docs).
     pub fn resolve_stream(
         &self,
         token: &str,
@@ -1060,6 +1062,21 @@ fn parse_streams(body: &str) -> Result<SoundCloudStream, MediaError> {
             quality: Some(quality.to_owned()),
             expires_at: None,
         });
+    }
+    let preview_offered = match object.get("preview_mp3_128_url") {
+        Some(Value::String(text)) => !text.trim().is_empty(),
+        Some(Value::Null) | None => false,
+        Some(_) => {
+            return Err(MediaError::Parse(
+                "SoundCloud streams field preview_mp3_128_url must be a string".to_owned(),
+            ));
+        }
+    };
+    if preview_offered {
+        return Err(MediaError::Upstream(
+            "SoundCloud only provides a preview snippet for this track; full track playback is not supported"
+                .to_owned(),
+        ));
     }
     Err(MediaError::Upstream(
         "SoundCloud streams response contains no playable stream URL".to_owned(),
@@ -1922,7 +1939,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_stream_falls_back_through_hls_mp3_and_preview() {
+    fn resolve_stream_falls_back_to_hls_mp3_but_rejects_preview_only_tracks() {
         let mp3_body = r#"{"hls_aac_160_url":null,"hls_mp3_128_url":"https://api.soundcloud.com/streams/mp3.m3u8","preview_mp3_128_url":"https://api.soundcloud.com/streams/preview.mp3"}"#;
         let preview_body = r#"{"hls_aac_160_url":"","preview_mp3_128_url":"https://api.soundcloud.com/streams/preview.mp3"}"#;
         let http = FakeHttp::new()
@@ -1939,12 +1956,16 @@ mod tests {
         );
         assert_eq!(stream.quality.as_deref(), Some("hls_mp3_128"));
 
-        let stream = provider
+        let error = provider
             .resolve_stream("token", "42")
-            .expect("preview fallback should resolve");
-        assert_eq!(stream.url, "https://api.soundcloud.com/streams/preview.mp3");
-        assert_eq!(stream.mime_type.as_deref(), Some("audio/mpeg"));
-        assert_eq!(stream.quality.as_deref(), Some("preview_mp3_128"));
+            .expect_err("preview-only stream must not resolve as a full track");
+        match error {
+            MediaError::Upstream(message) => {
+                assert!(message.contains("preview"), "{message}");
+                assert!(message.contains("full track"), "{message}");
+            }
+            other => panic!("expected preview-only upstream error, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2001,7 +2022,12 @@ mod tests {
             .expect_err("404 must fail");
         assert!(matches!(error, MediaError::Upstream(message) if message.contains("404")));
 
-        for body in ["not json", "[]", r#"{"hls_aac_160_url":123}"#] {
+        for body in [
+            "not json",
+            "[]",
+            r#"{"hls_aac_160_url":123}"#,
+            r#"{"preview_mp3_128_url":123}"#,
+        ] {
             let http = FakeHttp::new().with_ok(200, body);
             let error = test_provider(http)
                 .resolve_stream("token", "42")
