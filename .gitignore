@@ -53,3 +53,11 @@ lcov.info
 
 # Local git worktrees for parallel subagent work
 .worktrees/
+
+# Local website/Screenshot workspace (not part of this repository)
+docs/website/
+
+# Release/staging/build outputs
+/staging/
+/release-assets/
+/build/
