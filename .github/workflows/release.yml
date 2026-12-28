@@ -411,6 +411,21 @@ jobs:
           while IFS= read -r -d '' file; do
             gh release upload "$tag" "$file" --clobber
           done < <(find release-assets -type f -print0 | sort -z)
+      - name: Trigger website deploy
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::warning::SITE_DISPATCH_TOKEN is not configured; skipping oopen.github.io dispatch."
+            exit 0
+          fi
+          gh api repos/oOpen/oopen.github.io/dispatches \
+            -f event_type=party-player-release \
+            -f "client_payload[tag]=${GITHUB_REF_NAME}" \
+            -f "client_payload[release_url]=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}"
+          echo "Dispatched oopen.github.io deploy for ${GITHUB_REF_NAME}."
       - uses: actions/upload-artifact@v7
         with:
           name: party-player-release-checksums
