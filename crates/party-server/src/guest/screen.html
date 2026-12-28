@@ -759,12 +759,12 @@
     </div>
     <div class="pills">
       <span id="connection-pill" class="pill pill-warn"><span class="spinner" aria-hidden="true"></span><span id="connection-label">Connecting…</span></span>
-      <span id="network-pill" class="pill"><span class="dot" aria-hidden="true"></span><span id="network-label">Local</span></span>
+      <span id="network-pill" class="pill" title="Checking network availability" aria-label="Checking network availability"><span class="dot" aria-hidden="true"></span><span id="network-label">Checking…</span></span>
       <button id="fullscreen-btn" class="pill pill-button" type="button">
         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
         <span id="fullscreen-label">Fullscreen</span>
       </button>
-      <span class="clock" aria-label="Local time">
+      <span class="clock" role="timer" aria-label="Local time" title="Local time on this device">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
         <span id="clock">--:--</span>
       </span>
@@ -814,7 +814,7 @@
 
       <div class="hero-footer">
         <div class="footer-left">
-          <span id="date-label" class="footer-item"></span>
+          <span id="date-label" class="footer-item" aria-label="Local date" title="Local date"></span>
           <span class="footer-item">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h10"/></svg>
             <span><span id="queued-count" class="mono">0</span> queued</span>
@@ -1303,15 +1303,23 @@
     return 'tunnel';
   }
 
+  // "Remote ready" means the internet tunnel is usable from anywhere; "LAN only" means guests
+  // must be on the same Wi-Fi. The longer title/aria text explains the compact pill wording.
   function renderNetwork() {
     var invite = state.invite;
     var publicAvailable = tunnelAvailable(invite);
     if (publicAvailable) {
       el.networkPill.className = 'pill pill-sky';
-      el.networkLabel.textContent = 'Internet ready';
+      el.networkLabel.textContent = 'Remote ready';
+      var remoteTitle = 'Remote access is ready: guests can join from anywhere over the internet tunnel';
+      el.networkPill.title = remoteTitle;
+      el.networkPill.setAttribute('aria-label', remoteTitle);
     } else {
       el.networkPill.className = 'pill';
-      el.networkLabel.textContent = 'Local';
+      el.networkLabel.textContent = 'LAN only';
+      var lanTitle = 'LAN only: guests must be on the same Wi-Fi network; no internet tunnel is active';
+      el.networkPill.title = lanTitle;
+      el.networkPill.setAttribute('aria-label', lanTitle);
     }
   }
 
@@ -1329,12 +1337,20 @@
       return;
     }
     var tone = skip.open ? 'is-open' : (skip.outcome === 'passed' ? 'is-passed' : 'is-rejected');
+    var requester = skip && typeof skip.requested_by_name === 'string' && skip.requested_by_name.trim()
+      ? skip.requested_by_name.trim()
+      : '';
     var label = skip.open
-      ? 'Skip vote open'
+      ? (requester ? requester + ' wants to skip' : 'Skip vote open')
       : (skip.outcome === 'passed' ? 'Skip vote passed' : 'Skip vote rejected');
     var threshold = Math.floor((Number(skip.eligible_voters) || 0) / 2) + 1;
     el.skipPill.className = 'skip-pill ' + tone;
     el.skipPill.hidden = false;
+    el.skipPill.setAttribute(
+      'aria-label',
+      label + ', ' + skip.yes_votes + ' of ' + threshold + ' yes votes, ' +
+        skip.votes_cast + ' of ' + skip.eligible_voters + ' voted'
+    );
     clearChildren(el.skipPill);
     el.skipPill.appendChild(document.createTextNode(label));
     var sep1 = document.createElement('span');
@@ -2130,13 +2146,17 @@
     updateLyricsSync();
   }
 
+  // The footer date is the local device date; keep its accessible label descriptive.
   function renderDate() {
     var now = new Date();
-    el.dateLabel.textContent = now.toLocaleDateString('en-GB', {
+    var label = now.toLocaleDateString('en-GB', {
       weekday: 'long',
       day: 'numeric',
       month: 'long'
     });
+    el.dateLabel.textContent = label;
+    el.dateLabel.setAttribute('aria-label', 'Local date: ' + label);
+    el.dateLabel.title = 'Local date: ' + label;
   }
 
   function render(snapshot) {

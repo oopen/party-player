@@ -245,6 +245,12 @@ pub struct SkipView {
     /// Ballot cast by the reserved host participant, if any.
     #[serde(default)]
     pub host_vote: Option<SkipVoteChoice>,
+    /// Participant who opened the skip motion through the guest skip flow, when known.
+    #[serde(default)]
+    pub requested_by: Option<String>,
+    /// Display name of the participant who opened the skip motion, when known.
+    #[serde(default)]
+    pub requested_by_name: Option<String>,
 }
 
 /// Serializable snapshot of the party sent to the UI.
@@ -283,6 +289,12 @@ struct PlaybackState {
     proposal: Proposal,
 }
 
+#[derive(Clone, Debug)]
+struct SkipRequester {
+    participant: ParticipantId,
+    display_name: Option<String>,
+}
+
 /// In-memory party orchestration service.
 #[derive(Debug)]
 pub struct PartyService {
@@ -302,6 +314,7 @@ pub struct PartyService {
     track_features: BTreeMap<(String, String), TrackFeatures>,
     likes: BTreeMap<(String, String), BTreeSet<ParticipantId>>,
     skip: Option<SkipMotion>,
+    skip_requester: Option<SkipRequester>,
     events: Arc<EventBus>,
 }
 
@@ -357,6 +370,7 @@ impl PartyService {
             track_features: BTreeMap::new(),
             likes: BTreeMap::new(),
             skip: None,
+            skip_requester: None,
             events,
         }
     }
@@ -983,6 +997,7 @@ impl PartyService {
     /// An open motion is expired, audited and emits a rejected domain event with reason
     /// `expired`; an already resolved motion is simply dropped.
     fn expire_skip_motion(&mut self) {
+        self.skip_requester = None;
         if let Some(mut motion) = self.skip.take() {
             let playback = motion.playback_id().clone();
             let was_open = motion.is_open();
@@ -1073,9 +1088,9 @@ impl PartyService {
             return Ok(false);
         }
         let participant = playback.proposal.participant.clone();
-        if !self.scheduler.record_play_completed(&participant) {
-            return Ok(false);
-        }
+        // A guest who left while their track kept playing is no longer in the scheduler, but
+        // the playback itself still completes normally for history/audit coherence.
+        let _ = self.scheduler.record_play_completed(&participant);
         self.set_history_outcome(playback_id, PlaybackOutcome::Completed);
         self.audit.record(AuditEvent::TrackCompleted {
             playback: playback_id.clone(),
@@ -1134,6 +1149,14 @@ impl PartyService {
     /// `elapsed_secs` is supplied by the caller (playback engine in the real app, a test or
     /// demo value in the console UI).
     pub fn open_skip_motion(&mut self, elapsed_secs: f64) -> Result<(), ServiceError> {
+        self.open_skip_motion_for(elapsed_secs, None)
+    }
+
+    fn open_skip_motion_for(
+        &mut self,
+        elapsed_secs: f64,
+        requester: Option<&ParticipantId>,
+    ) -> Result<(), ServiceError> {
         let playback_id = self
             .current_playback
             .as_ref()
@@ -1155,22 +1178,28 @@ impl PartyService {
             eligible_voters,
             GraceWindow::default(),
         )?;
+        let skip_requester = requester.map(|participant| SkipRequester {
+            participant: participant.clone(),
+            display_name: self.display_names.get(participant).cloned(),
+        });
         let eligible_voters = motion.eligible_count();
         self.audit.record(AuditEvent::VoteOpened {
             playback: playback_id.clone(),
             eligible_voters,
         });
         self.skip = Some(motion);
-        let event = self.event_with_playback_track(
-            DomainEvent::new(
-                Self::now_unix_secs(),
-                DomainEventKind::SkipVoteOpened {
-                    playback_id: playback_id.to_string(),
-                    eligible_voters: u32::try_from(eligible_voters).unwrap_or(u32::MAX),
-                },
-            ),
-            &playback_id,
+        self.skip_requester = skip_requester.clone();
+        let mut event = DomainEvent::new(
+            Self::now_unix_secs(),
+            DomainEventKind::SkipVoteOpened {
+                playback_id: playback_id.to_string(),
+                eligible_voters: u32::try_from(eligible_voters).unwrap_or(u32::MAX),
+            },
         );
+        if let Some(requester) = skip_requester {
+            event = event.with_actor(requester.participant.as_str(), requester.display_name);
+        }
+        let event = self.event_with_playback_track(event, &playback_id);
         self.events.publish(event);
         Ok(())
     }
@@ -1178,7 +1207,8 @@ impl PartyService {
     /// Requests a skip vote as an approved participant, mirroring the guest `request_skip` flow.
     ///
     /// - If no motion exists for the current playback, opens one using `elapsed_secs` (the
-    ///   grace period is disabled, so it opens immediately) and casts a `Yes` ballot for `voter`.
+    ///   grace period is disabled, so it opens immediately), records the requester for client
+    ///   notifications and casts a `Yes` ballot for `voter`.
     /// - If an open motion exists for the current playback, casts `voter`'s `Yes` ballot.
     /// - If the motion for the current playback is already closed, returns
     ///   [`ServiceError::SkipVoteClosed`] without reopening it.
@@ -1204,7 +1234,7 @@ impl PartyService {
                 return Err(ServiceError::SkipVoteClosed(motion.outcome()));
             }
         } else {
-            self.open_skip_motion(elapsed_secs)?;
+            self.open_skip_motion_for(elapsed_secs, Some(voter))?;
         }
         self.cast_vote(voter, SkipVoteChoice::Yes)
     }
@@ -1308,6 +1338,7 @@ impl PartyService {
             entry.skip_eligible = Some(skip_eligible);
         }
         self.skip = None;
+        self.skip_requester = None;
         self.current_playback = None;
         Ok(())
     }
@@ -1364,13 +1395,13 @@ impl PartyService {
     /// Removes an approved non-host participant after an explicit guest leave.
     ///
     /// The participant is removed from the lobby, scheduler rotation and pending queues, and
-    /// the display-name table. If they own the current playback, any open skip motion expires
-    /// and the playback is cleared like a host removal, but no host-kick audit entry is
-    /// recorded. Emits a [`DomainEventKind::GuestQuit`] event. The reserved host and
-    /// non-members are rejected with [`ServiceError::NotApproved`].
+    /// the display-name table. Current playback continues if the departing guest owned it;
+    /// only host moderation clears playback. Any open skip motion stays open for the remaining
+    /// voters, no host-kick audit entry is recorded, and a [`DomainEventKind::GuestQuit`] event
+    /// is emitted. The reserved host and non-members are rejected with
+    /// [`ServiceError::NotApproved`].
     pub fn leave_participant(&mut self, participant: &ParticipantId) -> Result<(), ServiceError> {
         let request = self.remove_approved_member(participant)?;
-        self.clear_current_playback_if_owned_by(participant);
         self.publish_participant_event(
             DomainEventKind::GuestQuit,
             participant,
@@ -1381,8 +1412,9 @@ impl PartyService {
 
     /// Removes an approved non-host participant after their offline grace period expired.
     ///
-    /// Performs the same membership, scheduler and owned-playback cleanup as an explicit leave
-    /// without a host-kick audit entry, and emits [`DomainEventKind::GuestRemoved`] with reason
+    /// Performs the same membership and scheduler cleanup as an explicit leave without
+    /// stopping current playback or recording a host-kick audit entry, and emits
+    /// [`DomainEventKind::GuestRemoved`] with reason
     /// [`REMOVAL_REASON_OFFLINE_GRACE_EXPIRED`]. The reserved host and non-members are rejected
     /// with [`ServiceError::NotApproved`].
     pub fn remove_offline_participant(
@@ -1390,7 +1422,6 @@ impl PartyService {
         participant: &ParticipantId,
     ) -> Result<(), ServiceError> {
         let request = self.remove_approved_member(participant)?;
-        self.clear_current_playback_if_owned_by(participant);
         self.publish_participant_event(
             DomainEventKind::GuestRemoved {
                 reason: REMOVAL_REASON_OFFLINE_GRACE_EXPIRED.to_owned(),
@@ -1529,7 +1560,13 @@ impl PartyService {
                 display_name: self
                     .display_names
                     .get(&playback.proposal.participant)
-                    .cloned(),
+                    .cloned()
+                    .or_else(|| {
+                        self.history
+                            .iter()
+                            .find(|entry| entry.playback_id == playback.playback_id)
+                            .and_then(|entry| entry.display_name.clone())
+                    }),
                 title: self
                     .proposal_titles
                     .get(&playback.proposal.id)
@@ -1557,6 +1594,14 @@ impl PartyService {
                 .host_participant
                 .as_ref()
                 .and_then(|host| motion.vote_of(host)),
+            requested_by: self
+                .skip_requester
+                .as_ref()
+                .map(|requester| requester.participant.as_str().to_owned()),
+            requested_by_name: self
+                .skip_requester
+                .as_ref()
+                .and_then(|requester| requester.display_name.clone()),
         });
 
         PartySnapshot {
@@ -1944,6 +1989,8 @@ mod tests {
         assert_eq!(skip.yes_votes, 1);
         assert_eq!(skip.eligible_voters, 2);
         assert_eq!(skip.host_vote, Some(SkipVoteChoice::Yes));
+        assert_eq!(skip.requested_by.as_deref(), Some(host.as_str()));
+        assert_eq!(skip.requested_by_name.as_deref(), Some("Host"));
 
         let duplicate = service.request_skip_vote(&host, 60.0).unwrap_err();
         assert!(matches!(
@@ -3799,7 +3846,12 @@ mod tests {
         assert_eq!(events[0].track, None);
 
         let snapshot = service.snapshot();
-        assert!(snapshot.current_playback.is_none());
+        let playback = snapshot
+            .current_playback
+            .as_ref()
+            .expect("leaving must not stop the current playback");
+        assert_eq!(playback.playback_id, first_playback);
+        assert_eq!(playback.display_name.as_deref(), Some("Alice"));
         assert!(snapshot.skip.is_none());
         assert_eq!(
             snapshot
@@ -3822,9 +3874,23 @@ mod tests {
             .iter()
             .find(|entry| entry.playback_id == first_playback)
             .expect("history entry");
-        assert_eq!(history_entry.outcome, PlaybackOutcome::SkippedByHost);
+        assert_eq!(history_entry.outcome, PlaybackOutcome::Playing);
         let audit_text = serde_json::to_string(&snapshot.audit).expect("audit json");
         assert!(!audit_text.contains("host_override"));
+
+        // The departed owner's track can still complete normally for history/audit coherence.
+        assert!(
+            service
+                .mark_playback_completed(&first_playback)
+                .expect("mark completed")
+        );
+        let snapshot = service.snapshot();
+        let history_entry = snapshot
+            .history
+            .iter()
+            .find(|entry| entry.playback_id == first_playback)
+            .expect("history entry");
+        assert_eq!(history_entry.outcome, PlaybackOutcome::Completed);
 
         // The active turn slot is released and the remaining participant advances in-round.
         let next = service.auto_advance().expect("advance").expect("next turn");
@@ -3849,7 +3915,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_offline_participant_emits_grace_reason_and_expires_open_skip() {
+    fn remove_offline_participant_emits_grace_reason_and_keeps_playback_and_skip() {
         let (mut service, _bus, captured) = recording_service("Offline Events", JoinPolicy::Open);
         let host = service.ensure_host_member("Host").expect("host");
         let alice = service.request_join("Alice").expect("join").participant;
@@ -3877,40 +3943,34 @@ mod tests {
             .remove_offline_participant(&bob)
             .expect("offline removal");
         let events = take_events(&captured);
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 1);
         assert_eq!(
             events[0].kind,
-            DomainEventKind::SkipVoteRejected {
-                playback_id: playback_id.to_string(),
-                reason: SKIP_REJECTION_REASON_EXPIRED.to_owned(),
-            }
-        );
-        assert_eq!(events[0].actor, None);
-        assert_eq!(
-            events[0]
-                .track
-                .as_ref()
-                .and_then(|track| track.title.as_deref()),
-            Some("B1")
-        );
-        assert_eq!(
-            events[1].kind,
             DomainEventKind::GuestRemoved {
                 reason: REMOVAL_REASON_OFFLINE_GRACE_EXPIRED.to_owned(),
             }
         );
         assert_eq!(
-            events[1].actor,
+            events[0].actor,
             Some(EventActor {
                 participant: bob.as_str().to_owned(),
                 display_name: Some("Bob".to_owned()),
             })
         );
-        assert_eq!(events[1].track, None);
+        assert_eq!(events[0].track, None);
 
         let snapshot = service.snapshot();
-        assert!(snapshot.current_playback.is_none());
-        assert!(snapshot.skip.is_none());
+        let playback = snapshot
+            .current_playback
+            .as_ref()
+            .expect("offline removal must not stop the current playback");
+        assert_eq!(playback.playback_id, playback_id);
+        assert_eq!(playback.display_name.as_deref(), Some("Bob"));
+        let skip = snapshot.skip.as_ref().expect("open skip stays open");
+        assert!(skip.open);
+        assert_eq!(skip.yes_votes, 0);
+        assert_eq!(skip.requested_by, None);
+        assert_eq!(skip.requested_by_name, None);
         assert_eq!(
             snapshot
                 .members
@@ -3932,15 +3992,44 @@ mod tests {
             .iter()
             .find(|entry| entry.playback_id == playback_id)
             .expect("history entry");
-        assert_eq!(history_entry.outcome, PlaybackOutcome::SkippedByHost);
-        assert!(snapshot.audit.iter().any(|entry| matches!(
-            &entry.event,
-            AuditEvent::MotionExpired { playback } if playback == &playback_id
-        )));
+        assert_eq!(history_entry.outcome, PlaybackOutcome::Playing);
+        assert!(
+            snapshot
+                .audit
+                .iter()
+                .all(|entry| !matches!(&entry.event, AuditEvent::MotionExpired { .. }))
+        );
         let audit_text = serde_json::to_string(&snapshot.audit).expect("audit json");
         assert!(!audit_text.contains("host_override"));
 
-        // The expired participant's active turn slot is released.
+        // The removed participant can no longer vote, but the remaining voters still can.
+        assert!(matches!(
+            service.cast_vote(&bob, SkipVoteChoice::Yes).unwrap_err(),
+            ServiceError::NotApproved(participant) if participant == bob
+        ));
+        assert_eq!(
+            service
+                .cast_vote(&host, SkipVoteChoice::No)
+                .expect("host vote"),
+            VoteOutcome::Open
+        );
+        assert_eq!(
+            service
+                .cast_vote(&alice, SkipVoteChoice::No)
+                .expect("alice vote"),
+            VoteOutcome::Rejected
+        );
+        let events = take_events(&captured);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].kind,
+            DomainEventKind::SkipVoteRejected {
+                playback_id: playback_id.to_string(),
+                reason: SKIP_REJECTION_REASON_REJECTED.to_owned(),
+            }
+        );
+
+        // The removed participant's active turn slot is released.
         let next = service.auto_advance().expect("advance").expect("next turn");
         assert_eq!(next.participant, alice);
         assert_eq!(next.round, first_round);
@@ -4132,7 +4221,13 @@ mod tests {
                 eligible_voters: 1,
             }
         );
-        assert_eq!(events[0].actor, None);
+        assert_eq!(
+            events[0].actor,
+            Some(EventActor {
+                participant: host.as_str().to_owned(),
+                display_name: Some("Host".to_owned()),
+            })
+        );
         assert_eq!(
             events[1].kind,
             DomainEventKind::SkipVotePassed {

@@ -270,11 +270,12 @@ pub fn draft_from_domain_event(event: &DomainEvent) -> NotificationDraft {
             eligible_voters,
         } => {
             let track = track_label_for_event(event, None, None, Some(playback_id));
-            (
-                "Skip vote opened".to_owned(),
-                format!("Voting is open to skip {track} ({eligible_voters} eligible voters)"),
-                "info",
-            )
+            let detail = if event.actor.is_some() {
+                format!("{actor} wants to skip {track} — do you want to skip too?")
+            } else {
+                format!("Voting is open to skip {track} ({eligible_voters} eligible voters)")
+            };
+            ("Skip vote opened".to_owned(), detail, "info")
         }
         DomainEventKind::SkipVotePassed {
             playback_id,
@@ -412,13 +413,34 @@ mod tests {
                     eligible_voters: 3,
                 },
             )
+            .with_actor("p-1", Some("Alice".to_owned()))
             .with_track("youtube", "vid-1", Some("Song".to_owned())),
         );
         assert_eq!(opened.category, NotificationCategory::SkipVotes);
         assert_eq!(opened.title, "Skip vote opened");
-        assert!(opened.detail.contains("Song"));
-        assert!(opened.detail.contains("3 eligible voters"));
+        assert_eq!(
+            opened.detail,
+            "Alice wants to skip Song — do you want to skip too?"
+        );
         assert_eq!(opened.group_key, "skip:playback-1");
+
+        let host_opened = draft_from_domain_event(
+            &DomainEvent::new(
+                100,
+                DomainEventKind::SkipVoteOpened {
+                    playback_id: "playback-1".to_owned(),
+                    eligible_voters: 3,
+                },
+            )
+            .with_track("youtube", "vid-1", Some("Song".to_owned())),
+        );
+        assert_eq!(host_opened.category, NotificationCategory::SkipVotes);
+        assert_eq!(host_opened.title, "Skip vote opened");
+        assert_eq!(
+            host_opened.detail,
+            "Voting is open to skip Song (3 eligible voters)"
+        );
+        assert_eq!(host_opened.group_key, "skip:playback-1");
 
         let passed = draft_from_domain_event(
             &DomainEvent::new(

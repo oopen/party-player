@@ -51,7 +51,9 @@ The **Search** workspace is the home screen.
   cached and failure-tolerant.
 
 Long titles are shortened to the 120-character proposal limit. Duplicate or failed
-additions show clear feedback.
+additions show clear feedback. Scrolling near the bottom of search results automatically
+loads more pages. Search rows and collection suggestions show a **Cached** badge for
+already cached music and a **Local** badge for local-folder tracks.
 
 Some SoundCloud tracks only expose a short preview snippet instead of a full stream.
 Party Player rejects those previews with a clear message instead of caching or playing a
@@ -72,6 +74,8 @@ folders on the host device in one library.
   score and loudness. Progress appears in the library and rows. Results persist in app
   data across restarts. Analysis runs below playback/UI priority with bounded CPU threads;
   interrupted tracks are retried instead of being saved as partial results.
+- The native multi-folder picker is available on desktop. On mobile, enter a folder path
+  manually in the **Music folders** dialog.
 - Use **Reanalyze all** or a folder's reanalyze button in the folder manager, or a row's
   reanalyze button, to force fresh analysis. **Rescan** refreshes a folder after files
   were added or removed.
@@ -119,7 +123,8 @@ in the party history.
 ## Skip voting and moderation
 
 - A guest pressing **Skip** casts an automatic **Yes** vote on the current track;
-  **Keep** casts **No**. Absence counts as keep.
+  **Keep** casts **No**. Absence counts as keep. Connected guests receive a small
+  notification naming the requester with quick Skip/Keep actions when a vote opens.
 - A skip motion passes on a strict majority of eligible online participants.
 - Each participant gets one final vote per track, and there is one motion per track.
 - The host **Skip** button is an immediate host override, while **Remove** on a queue
@@ -190,6 +195,7 @@ joins, guests going offline, quitting or being removed, skip votes and track lik
   slot is released, while their session cookie stays valid so they can return under the
   current join policy without scanning a new QR code.
 - Guests can use **Leave party** in Room to leave deliberately and release their queue slot.
+  Leaving does not stop the music currently playing, even if that guest proposed the track.
 - Remove a guest from the Room panel; host overrides are attributed in history. Removed
   guests and revoked sessions are disconnected immediately.
 - **Host access controls** in the Share workspace let you **Rotate invite link** (old links

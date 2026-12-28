@@ -155,6 +155,7 @@
 	import InviteCard from '../lib/components/InviteCard.svelte';
 	import NotificationCenter from '../lib/components/NotificationCenter.svelte';
 	import NowPlayingBackdrop from '../lib/components/NowPlayingBackdrop.svelte';
+	import SearchSourceBadges from '../lib/components/SearchSourceBadges.svelte';
 	import Toasts from '../lib/components/Toasts.svelte';
 	import TrackStatusBadges from '../lib/components/TrackStatusBadges.svelte';
 	import TrackThumb from '../lib/components/TrackThumb.svelte';
@@ -403,14 +404,20 @@
 	let loadingMore = $state(false);
 	let loadMoreError = $state<string | null>(null);
 	let searchError = $state<string | null>(null);
+	let searchLoadMorePaused = $state(false);
+	let searchSentinelEl = $state<HTMLElement | null>(null);
 	const MAX_SEARCH_RESULTS = 120;
 	const DEFAULT_SEARCH_DURATION_MINUTES = 8;
 	const MAX_SEARCH_DURATION_MINUTES = 240;
-	const LOAD_MORE_SCROLL_THRESHOLD = 240;
+	const SEARCH_PAGE_SIZE = 12;
+	const MAX_EMPTY_SEARCH_PAGES_PER_LOAD = 5;
+	const LOAD_MORE_SCROLL_THRESHOLD = 280;
 	const LOAD_MORE_MIN_INTERVAL_MS = 350;
 	let loadMoreRaf: number | null = null;
 	let loadMoreTimer: ReturnType<typeof setTimeout> | undefined;
 	let lastLoadMoreAt = 0;
+	let seenSearchCursors = new Set<string>();
+	let searchAutoFillQueued = false;
 	let providerFilter = $state<ProviderFilter>('all');
 	let suggestions = $state<string[]>([]);
 	let activeSuggestion = $state(-1);
@@ -3612,6 +3619,40 @@
 		return `${item.provider}:${item.source_id}`;
 	}
 
+	function normalizeSearchCursor(value: unknown): string | null {
+		return typeof value === 'string' && value.length > 0 ? value : null;
+	}
+
+	function isSearchNearBottom(): boolean {
+		if (workspace !== 'search') return false;
+		const node = mainEl;
+		if (!node) return false;
+		if (node.scrollHeight - node.scrollTop - node.clientHeight <= LOAD_MORE_SCROLL_THRESHOLD) {
+			return true;
+		}
+		const sentinel = searchSentinelEl;
+		if (!sentinel) return false;
+		const rootRect = node.getBoundingClientRect();
+		const sentinelRect = sentinel.getBoundingClientRect();
+		return (
+			sentinelRect.top <= rootRect.bottom + LOAD_MORE_SCROLL_THRESHOLD &&
+			sentinelRect.bottom >= rootRect.top - LOAD_MORE_SCROLL_THRESHOLD
+		);
+	}
+
+	function scheduleSearchAutoFill() {
+		if (disposed || searchAutoFillQueued) return;
+		searchAutoFillQueued = true;
+		void tick().then(() => {
+			searchAutoFillQueued = false;
+			if (disposed || workspace !== 'search') return;
+			if (!hasMoreResults || loadingMore || searching || loadMoreError || searchLoadMorePaused) {
+				return;
+			}
+			if (isSearchNearBottom()) void loadMore({ auto: true });
+		});
+	}
+
 	function mergeSearchResults(
 		existing: MusicSearchResult[],
 		incoming: MusicSearchResult[]
@@ -3647,6 +3688,8 @@
 		loadingMore = false;
 		searching = false;
 		loadMoreError = null;
+		searchLoadMorePaused = false;
+		seenSearchCursors = new Set();
 		lastLoadMoreAt = 0;
 		submittedQuery = '';
 		results = [];
@@ -3879,6 +3922,8 @@
 		searching = true;
 		loadingMore = false;
 		loadMoreError = null;
+		searchLoadMorePaused = false;
+		seenSearchCursors = new Set();
 		lastLoadMoreAt = 0;
 		searchError = null;
 		results = [];
@@ -3896,14 +3941,11 @@
 		addedKeys = new Set();
 		void tick().then(() => mainEl?.scrollTo({ top: 0 }));
 		try {
-			const page = await searchMusicPage(trimmed, null, 12);
+			const page = await searchMusicPage(trimmed, null, SEARCH_PAGE_SIZE);
 			if (disposed || seq !== searchSeq) return;
 			const incoming = Array.isArray(page.results) ? page.results : [];
 			results = mergeSearchResults([], incoming).items;
-			nextCursor =
-				typeof page.next_cursor === 'string' && page.next_cursor.length > 0
-					? page.next_cursor
-					: null;
+			nextCursor = normalizeSearchCursor(page.next_cursor);
 			searched = true;
 			rememberResultDurations(incoming);
 		} catch (err) {
@@ -3913,7 +3955,10 @@
 			nextCursor = null;
 			searched = true;
 		} finally {
-			if (seq === searchSeq) searching = false;
+			if (seq === searchSeq) {
+				searching = false;
+				scheduleSearchAutoFill();
+			}
 		}
 	}
 
@@ -3921,7 +3966,7 @@
 		if (loadingMore || searching || !nextCursor || !submittedQuery) return;
 		if (results.length >= MAX_SEARCH_RESULTS) return;
 		if (options.auto) {
-			if (loadMoreError) return;
+			if (loadMoreError || searchLoadMorePaused) return;
 			const elapsed = Date.now() - lastLoadMoreAt;
 			if (elapsed < LOAD_MORE_MIN_INTERVAL_MS) {
 				if (!loadMoreTimer) {
@@ -3937,31 +3982,48 @@
 			loadMoreTimer = undefined;
 		}
 		const seq = searchSeq;
-		const cursor = nextCursor;
+		let cursor = nextCursor;
+		let addedTotal = 0;
+		let pagesFetched = 0;
 		loadingMore = true;
 		lastLoadMoreAt = Date.now();
 		loadMoreError = null;
+		searchLoadMorePaused = false;
 		try {
-			const page = await searchMusicPage(submittedQuery, cursor, 12);
-			if (disposed || seq !== searchSeq) return;
-			const incoming = Array.isArray(page.results) ? page.results : [];
-			const { items, added } = mergeSearchResults(results, incoming);
-			results = items;
-			rememberResultDurations(incoming);
-			const next =
-				typeof page.next_cursor === 'string' && page.next_cursor.length > 0
-					? page.next_cursor
-					: null;
-			if (next === cursor || (added === 0 && !next)) {
-				nextCursor = null;
-			} else {
+			while (pagesFetched < MAX_EMPTY_SEARCH_PAGES_PER_LOAD) {
+				pagesFetched += 1;
+				seenSearchCursors.add(cursor);
+				const page = await searchMusicPage(submittedQuery, cursor, SEARCH_PAGE_SIZE);
+				if (disposed || seq !== searchSeq) return;
+				const incoming = Array.isArray(page.results) ? page.results : [];
+				const { items, added } = mergeSearchResults(results, incoming);
+				results = items;
+				addedTotal += added;
+				rememberResultDurations(incoming);
+				const next = normalizeSearchCursor(page.next_cursor);
+				if (!next || next === cursor || seenSearchCursors.has(next)) {
+					nextCursor = null;
+					break;
+				}
 				nextCursor = next;
+				if (results.length >= MAX_SEARCH_RESULTS || added > 0) break;
+				cursor = next;
+				if (pagesFetched >= MAX_EMPTY_SEARCH_PAGES_PER_LOAD) {
+					// Keep the cursor, but require an explicit retry instead of spinning forever.
+					searchLoadMorePaused = true;
+					break;
+				}
 			}
 		} catch (err) {
 			if (disposed || seq !== searchSeq) return;
 			loadMoreError = errorMessage(err);
 		} finally {
-			if (seq === searchSeq) loadingMore = false;
+			if (seq === searchSeq) {
+				loadingMore = false;
+				if (!loadMoreError && !searchLoadMorePaused && addedTotal > 0) {
+					scheduleSearchAutoFill();
+				}
+			}
 		}
 	}
 
@@ -3971,6 +4033,7 @@
 			loadingMore ||
 			searching ||
 			loadMoreError ||
+			searchLoadMorePaused ||
 			!nextCursor ||
 			results.length >= MAX_SEARCH_RESULTS
 		) {
@@ -3989,20 +4052,43 @@
 			loadMoreRaf = requestAnimationFrame(() => {
 				loadMoreRaf = null;
 				if (workspace !== 'search') return;
-				const currentMain = mainEl;
-				if (
-					currentMain &&
-					currentMain.scrollHeight - currentMain.scrollTop - currentMain.clientHeight >=
-						LOAD_MORE_SCROLL_THRESHOLD
-				) {
-					return;
-				}
+				if (!isSearchNearBottom()) return;
 				void loadMore({ auto: true });
 			});
 		} else {
 			void loadMore({ auto: true });
 		}
 	}
+
+	$effect(() => {
+		if (workspace !== 'search') return;
+		// Re-check the sentinel after result or filter changes so short pages keep filling.
+		void results.length;
+		void filteredResults.length;
+		void nextCursor;
+		if (hasMoreResults && !searchLoadMorePaused) scheduleSearchAutoFill();
+	});
+
+	$effect(() => {
+		if (workspace !== 'search' || !hasMoreResults || searchLoadMorePaused) return;
+		const sentinel = searchSentinelEl;
+		const root = mainEl;
+		if (!sentinel || !root || typeof IntersectionObserver !== 'function') return;
+		const observer = new IntersectionObserver(
+			(entries) => {
+				if (entries.some((entry) => entry.isIntersecting)) {
+					void loadMore({ auto: true });
+				}
+			},
+			{
+				root,
+				rootMargin: `0px 0px ${LOAD_MORE_SCROLL_THRESHOLD}px 0px`,
+				threshold: 0
+			}
+		);
+		observer.observe(sentinel);
+		return () => observer.disconnect();
+	});
 
 	const MAX_PROPOSAL_TITLE_CHARS = 120;
 
@@ -4578,13 +4664,25 @@
 									{/if}
 								</span>
 								<span class="min-w-0 flex-1">
-									<span class="block truncate text-sm font-semibold text-white/90">
-										{track.title}
+									<span class="flex min-w-0 items-center gap-1.5">
+										<span class="min-w-0 flex-1 truncate text-sm font-semibold text-white/90">
+											{track.title}
+										</span>
+										<SearchSourceBadges
+											cached={track.origin === 'cache'}
+											local={track.origin === 'folder'}
+											compact
+										/>
 									</span>
-									<span class="block truncate text-[11px] text-white/45">
-										{[track.artist?.trim(), track.origin === 'cache' ? 'Cached' : 'Local folder']
-											.filter(Boolean)
-											.join(' · ')}
+									<span
+										class="mt-0.5 flex min-w-0 flex-wrap items-center gap-1.5 text-[11px] text-white/45"
+									>
+										{#if track.artist?.trim()}
+											<span class="truncate">{track.artist.trim()}</span>
+										{/if}
+										<span class="truncate">
+											{track.origin === 'cache' ? 'Cached offline' : 'Local folder'}
+										</span>
 									</span>
 								</span>
 								<span
@@ -5254,12 +5352,19 @@
 																	class="h-12 w-12 rounded-xl text-sm sm:h-[68px] sm:w-[68px] sm:rounded-2xl sm:text-lg"
 																/>
 																<div class="min-w-0 flex-1">
-																	<p
-																		class="line-clamp-2 text-[13px] leading-snug font-semibold text-white/95 sm:text-sm"
-																		title={item.title}
-																	>
-																		{item.title}
-																	</p>
+																	<div class="flex min-w-0 items-start gap-2">
+																		<p
+																			class="line-clamp-2 min-w-0 flex-1 text-[13px] leading-snug font-semibold text-white/95 sm:text-sm"
+																			title={item.title}
+																		>
+																			{item.title}
+																		</p>
+																		{#if item.provider === 'local'}
+																			<SearchSourceBadges local compact class="mt-0.5" />
+																		{:else if item.cached}
+																			<SearchSourceBadges cached compact class="mt-0.5" />
+																		{/if}
+																	</div>
 																	<p
 																		class="mt-0.5 truncate text-[11px] text-white/45 sm:mt-1 sm:text-xs"
 																	>
@@ -5325,18 +5430,51 @@
 															>
 																Couldn't load more results: {loadMoreError}
 															</p>
-														{/if}
-														<button
-															type="button"
-															class={buttonClass('secondary', 'sm')}
-															disabled={loadingMore}
-															onclick={() => void loadMore()}
-														>
-															{#if loadingMore}
+															<button
+																type="button"
+																class={buttonClass('secondary', 'sm')}
+																disabled={loadingMore}
+																onclick={() => void loadMore()}
+															>
+																{#if loadingMore}
+																	<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+																{/if}
+																{loadingMore ? 'Loading…' : 'Try again'}
+															</button>
+														{:else if searchLoadMorePaused}
+															<p class="text-center text-xs leading-relaxed text-white/45">
+																More results are available.
+															</p>
+															<button
+																type="button"
+																class={buttonClass('secondary', 'sm')}
+																disabled={loadingMore}
+																onclick={() => void loadMore()}
+															>
+																{#if loadingMore}
+																	<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+																{/if}
+																{loadingMore ? 'Loading…' : 'Load more'}
+															</button>
+														{:else if loadingMore}
+															<p
+																class="inline-flex items-center gap-2 text-xs text-white/45"
+																role="status"
+																aria-live="polite"
+															>
 																<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-															{/if}
-															{loadingMore ? 'Loading…' : 'Load more'}
-														</button>
+																Loading more results…
+															</p>
+														{:else}
+															<p class="sr-only" role="status" aria-live="polite">
+																More results load automatically as you scroll.
+															</p>
+														{/if}
+														<div
+															bind:this={searchSentinelEl}
+															class="h-px w-full"
+															aria-hidden="true"
+														></div>
 													</div>
 												{:else if searchResultsCapped}
 													<p class="mt-3 text-center text-[11px] text-white/35 sm:mt-4">
@@ -5789,15 +5927,11 @@
 																	>
 																		{track.title}
 																	</p>
-																	{#if track.origin === 'cache'}
-																		<span
-																			class="inline-flex shrink-0 items-center gap-1 rounded-full border border-sky-400/20 bg-sky-500/10 px-2 py-0.5 text-[9.5px] font-bold tracking-wide text-sky-100 uppercase"
-																			title="Downloaded audio cache"
-																		>
-																			<HardDrive class="h-2.5 w-2.5" />
-																			Cached
-																		</span>
-																	{:else if !track.cached}
+																	<SearchSourceBadges
+																		cached={track.origin === 'cache'}
+																		local={track.origin === 'folder'}
+																	/>
+																	{#if track.origin === 'folder' && !track.cached}
 																		<span
 																			class="inline-flex shrink-0 items-center gap-1 rounded-full border border-rose-400/25 bg-rose-500/10 px-2 py-0.5 text-[9.5px] font-bold tracking-wide text-rose-100 uppercase"
 																		>

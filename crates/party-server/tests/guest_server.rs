@@ -7,13 +7,13 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use party_core::VoteOutcome;
 use party_core::events::{DomainEvent, DomainEventKind, REMOVAL_REASON_OFFLINE_GRACE_EXPIRED};
-use party_node::{PartyService, PartySnapshot};
+use party_node::{PartyService, PartySnapshot, PlaybackOutcome};
 use party_server::{
     GUEST_PROTOCOL_VERSION, GuestInviteView, GuestLyrics, GuestLyricsLine, GuestLyricsProvider,
     GuestPlaybackView, GuestPresence, GuestSearchItem, GuestSearchPage, GuestSearchProvider,
@@ -331,6 +331,7 @@ fn sample_item(
         author: author.map(str::to_owned),
         duration_secs,
         thumbnail_url: None,
+        cached: false,
     }
 }
 
@@ -343,6 +344,24 @@ impl Drop for TestServer {
 fn json_body(response: &mut ureq::http::Response<ureq::Body>) -> Value {
     let text = response.body_mut().read_to_string().expect("response body");
     serde_json::from_str(&text).unwrap_or_else(|err| panic!("invalid JSON body ({err}): {text}"))
+}
+
+fn post_search_json_at(url: &str, cookie: &str, query: &str) -> (u16, Value) {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .into();
+    let mut response = agent
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .header("Cookie", cookie)
+        .send(&json!({ "query": query }).to_string())
+        .expect("POST /api/search");
+    let status = response.status().as_u16();
+    let body = json_body(&mut response);
+    (status, body)
 }
 
 fn connect_request(
@@ -779,6 +798,41 @@ fn guest_page_is_embedded_self_contained_and_hardened() {
         assert!(body.contains("Voted skip"));
         assert!(body.contains("Voted keep"));
         assert!(body.contains("Keep"));
+        // Guest search pagination, serialization and result badges.
+        assert!(body.contains("id=\"search-sentinel\""));
+        assert!(body.contains("IntersectionObserver"));
+        assert!(body.contains("function maybeLoadMoreResults"));
+        assert!(body.contains("function sentinelIsNearViewport"));
+        assert!(body.contains("function scheduleSentinelCheck"));
+        assert!(body.contains("window.addEventListener('scroll', maybeLoadMoreResults"));
+        assert!(body.contains("function postSearchJson"));
+        assert!(body.contains("function enqueueSearchNetwork"));
+        assert!(body.contains("state.searchSeq"));
+        assert!(body.contains("state.searchMoreBusy"));
+        assert!(body.contains("seenSearchKeys"));
+        assert!(body.contains("response.status === 429"));
+        assert!(body.contains("state.searchRetryTimer"));
+        assert!(body.contains("searchSentinel.addEventListener('keydown'"));
+        assert!(!body.contains("a search is already in progress"));
+        assert!(body.contains("result.cached === true"));
+        assert!(body.contains("createSearchBadge('Cached', 'cached')"));
+        assert!(body.contains("createSearchBadge('Local', 'local')"));
+        assert!(body.contains("normalizeSuggestion"));
+        assert!(body.contains("Only YouTube and SoundCloud tracks can be queued from a guest."));
+        assert!(body.contains("Local only"));
+        // Skip-vote broadcast toast and requester metadata.
+        assert!(body.contains("id=\"skip-notice\""));
+        assert!(body.contains("id=\"skip-notice-yes\""));
+        assert!(body.contains("id=\"skip-notice-no\""));
+        assert!(body.contains("id=\"skip-notice-dismiss\""));
+        assert!(body.contains("role=\"status\" aria-live=\"polite\" aria-atomic=\"true\""));
+        assert!(body.contains("maybeNotifySkipOpened"));
+        assert!(body.contains("skipRequesterName"));
+        assert!(body.contains("wants to skip this track — do you want to skip too?"));
+        assert!(body.contains("skip.requested_by_name"));
+        assert!(body.contains("SKIP_NOTICE_STORAGE_KEY"));
+        assert!(body.contains("skipNoticeYes.addEventListener"));
+        assert!(body.contains("skipNoticeNo.addEventListener"));
         assert!(body.contains("up next"));
         assert!(body.contains("peaks"));
         assert!(!body.contains("The host pinged you"));
@@ -1089,6 +1143,8 @@ async fn websocket_join_approval_proposal_and_skip_votes() {
     let skip = playing.skip.as_ref().expect("skip view");
     assert!(skip.open);
     assert_eq!(skip.eligible_voters, 1);
+    assert_eq!(skip.requested_by, None);
+    assert_eq!(skip.requested_by_name, None);
 
     // Vote yes -> motion passes.
     send_json(&mut stream, json!({ "type": "vote", "choice": "yes" })).await;
@@ -1759,6 +1815,75 @@ fn search_provider_error_returns_bounded_sanitized_502_json() {
     assert_eq!(body["error"], "search provider failed");
 }
 
+#[test]
+fn rapid_repeated_search_submissions_queue_without_already_in_progress_error() {
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let provider_gate = Arc::clone(&gate);
+    let provider = FakeSearchProvider::new(move |query, _limit| {
+        let (lock, condvar) = &*provider_gate;
+        let mut state = lock.lock().expect("gate lock");
+        if !state.0 {
+            state.0 = true;
+            condvar.notify_all();
+            while !state.1 {
+                state = condvar.wait(state).expect("gate wait");
+            }
+        }
+        Ok(vec![sample_item(
+            &format!("id-{query}"),
+            &format!("Result for {query}"),
+            None,
+            None,
+        )])
+    });
+    let server = TestServer::start_search(provider.clone());
+    let cookie = server.create_session();
+    let url = server.url("/api/search");
+
+    let (first, second) = std::thread::scope(|scope| {
+        let first_url = url.clone();
+        let first_cookie = cookie.clone();
+        let first = scope.spawn(move || post_search_json_at(&first_url, &first_cookie, "first"));
+
+        {
+            let (lock, condvar) = &*gate;
+            let mut state = lock.lock().expect("gate lock");
+            while !state.0 {
+                state = condvar.wait(state).expect("gate wait");
+            }
+        }
+
+        let second_url = url.clone();
+        let second_cookie = cookie.clone();
+        let second =
+            scope.spawn(move || post_search_json_at(&second_url, &second_cookie, "second"));
+        std::thread::sleep(Duration::from_millis(80));
+        {
+            let (lock, condvar) = &*gate;
+            let mut state = lock.lock().expect("gate lock");
+            state.1 = true;
+            condvar.notify_all();
+        }
+
+        (
+            first.join().expect("first request"),
+            second.join().expect("second request"),
+        )
+    });
+
+    assert_eq!(first.0, 200, "first body: {}", first.1);
+    assert_eq!(second.0, 200, "second body: {}", second.1);
+    for (_, body) in [&first, &second] {
+        assert!(
+            !body.to_string().contains("already in progress"),
+            "busy wording must not be exposed: {body}"
+        );
+    }
+    assert_eq!(first.1["results"][0]["source_id"], "id-first");
+    assert_eq!(second.1["results"][0]["source_id"], "id-second");
+    assert_eq!(provider.calls().len(), 2);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn websocket_external_proposal_queues_youtube_source() {
     let server = TestServer::start();
@@ -2224,6 +2349,17 @@ fn screen_page_is_public_read_only_and_uses_session_and_playback_apis() {
     assert!(body.contains("id=\"lyrics-source\""));
     assert!(body.contains("id=\"like-badge\""));
     assert!(body.contains("like_count"));
+    // Clear HUD labels for remote/LAN availability and accessible local time/date.
+    assert!(body.contains("Remote ready"));
+    assert!(body.contains("LAN only"));
+    assert!(body.contains("Remote access is ready"));
+    assert!(body.contains("guests must be on the same Wi-Fi network"));
+    assert!(!body.contains("Internet ready"));
+    assert!(body.contains("role=\"timer\" aria-label=\"Local time\""));
+    assert!(body.contains("id=\"date-label\" class=\"footer-item\" aria-label=\"Local date\""));
+    assert!(body.contains("Local date: "));
+    assert!(body.contains("skip.requested_by_name"));
+    assert!(body.contains("wants to skip"));
     assert!(
         body.contains("class=\"brand-mark\" aria-hidden=\"true\""),
         "screen header must keep the accessible brand-mark wrapper"
@@ -2355,6 +2491,7 @@ impl GuestSearchProvider for PaginatedSearchProvider {
                     author: Some("Artist".to_owned()),
                     duration_secs: Some(200),
                     thumbnail_url: Some("/api/thumbnail/soundcloud/123".to_owned()),
+                    cached: false,
                 }],
                 None,
             )
@@ -2367,6 +2504,7 @@ impl GuestSearchProvider for PaginatedSearchProvider {
                     author: Some("Daft Punk".to_owned()),
                     duration_secs: Some(321),
                     thumbnail_url: Some("/api/thumbnail/youtube/A2VpR8HahKc".to_owned()),
+                    cached: true,
                 }],
                 Some("page-2".to_owned()),
             )
@@ -2412,6 +2550,7 @@ fn search_pages_forward_cursor_and_include_thumbnails_plus_suggestions() {
     assert_eq!(first.status(), 200);
     let body = json_body(&mut first);
     assert_eq!(body["results"][0]["provider"], "youtube");
+    assert_eq!(body["results"][0]["cached"], true);
     assert_eq!(
         body["results"][0]["thumbnail_url"],
         "/api/thumbnail/youtube/A2VpR8HahKc"
@@ -2426,7 +2565,19 @@ fn search_pages_forward_cursor_and_include_thumbnails_plus_suggestions() {
     let body = json_body(&mut second);
     assert_eq!(body["results"][0]["provider"], "soundcloud");
     assert_eq!(body["results"][0]["source_id"], "123");
+    assert_eq!(body["results"][0]["cached"], false);
     assert!(body["next_cursor"].is_null());
+
+    // Older providers/clients that omit `cached` deserialize as not cached.
+    let legacy: GuestSearchItem = serde_json::from_value(json!({
+        "provider": "youtube",
+        "source_id": "legacy-id",
+        "title": "Legacy",
+        "author": null,
+        "duration_secs": null,
+    }))
+    .expect("legacy result");
+    assert!(!legacy.cached);
 
     let mut third = server.post_search(Some(&cookie), &json!({ "query": "daft punk" }));
     assert_eq!(third.status(), 200);
@@ -3648,6 +3799,7 @@ fn set_playback(server: &TestServer, position_secs: f64) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn request_skip_opens_auto_votes_and_requires_strict_majority() {
     let server = TestServer::start();
+    let events = subscribe_events(&server.party);
     let mut guests = connect_guests(&server, &["Alice", "Bob", "Carol"]).await;
     start_playback(&server, &mut guests, "Track One").await;
 
@@ -3663,6 +3815,33 @@ async fn request_skip_opens_auto_votes_and_requires_strict_majority() {
     assert_eq!(skip.votes_cast, 1);
     assert_eq!(skip.eligible_voters, 3);
     assert_eq!(skip.outcome, VoteOutcome::Open);
+    assert_eq!(
+        skip.requested_by.as_deref(),
+        Some(guests[0].participant.as_str())
+    );
+    assert_eq!(skip.requested_by_name.as_deref(), Some("Alice"));
+    let opened_events: Vec<_> = events
+        .lock()
+        .expect("events")
+        .iter()
+        .filter(|event| matches!(event.kind, DomainEventKind::SkipVoteOpened { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(opened_events.len(), 1);
+    assert_eq!(
+        opened_events[0]
+            .actor
+            .as_ref()
+            .and_then(|actor| actor.display_name.as_deref()),
+        Some("Alice")
+    );
+    assert_eq!(
+        opened_events[0]
+            .track
+            .as_ref()
+            .and_then(|track| track.title.as_deref()),
+        Some("Track One")
+    );
 
     // Requesting skip again after already voting returns a friendly error and changes nothing.
     send_json(&mut guests[0].stream, json!({ "type": "request_skip" })).await;
@@ -3690,6 +3869,21 @@ async fn request_skip_opens_auto_votes_and_requires_strict_majority() {
     assert_eq!(skip.no_votes, 0);
     assert_eq!(skip.votes_cast, 2);
     assert_eq!(skip.eligible_voters, 3);
+    // The second requester only voted yes on the existing motion; requester metadata stays.
+    assert_eq!(
+        skip.requested_by.as_deref(),
+        Some(guests[0].participant.as_str())
+    );
+    assert_eq!(skip.requested_by_name.as_deref(), Some("Alice"));
+    assert_eq!(
+        events
+            .lock()
+            .expect("events")
+            .iter()
+            .filter(|event| matches!(event.kind, DomainEventKind::SkipVoteOpened { .. }))
+            .count(),
+        1
+    );
 
     // A closed motion for the same playback is never reopened by a guest request_skip.
     send_json(&mut guests[2].stream, json!({ "type": "request_skip" })).await;
@@ -3717,6 +3911,11 @@ async fn request_skip_absence_keeps_track_and_existing_no_vote_rejects() {
     assert_eq!(skip.yes_votes, 1);
     assert_eq!(skip.no_votes, 0);
     assert_eq!(skip.eligible_voters, 2);
+    assert_eq!(
+        skip.requested_by.as_deref(),
+        Some(guests[0].participant.as_str())
+    );
+    assert_eq!(skip.requested_by_name.as_deref(), Some("Alice"));
 
     tokio::time::sleep(Duration::from_millis(50)).await;
     let still_open = server.party.lock().expect("party").snapshot();
@@ -4762,15 +4961,14 @@ async fn offline_grace_expiry_removes_participant_releases_turn_and_preserves_se
     }
     server.handle().notify_state_changed();
     expect_snapshot(&mut stream).await;
-    assert!(
-        server
-            .party
-            .lock()
-            .expect("party")
-            .snapshot()
-            .current_playback
-            .is_some()
-    );
+    let playback_id = server
+        .party
+        .lock()
+        .expect("party")
+        .snapshot()
+        .current_playback
+        .expect("current playback")
+        .playback_id;
 
     drop(stream);
     wait_for(
@@ -4788,11 +4986,20 @@ async fn offline_grace_expiry_removes_participant_releases_turn_and_preserves_se
     )
     .await;
     let snapshot = server.party.lock().expect("party").snapshot();
-    assert!(
-        snapshot.current_playback.is_none(),
-        "owned playback must be released"
-    );
+    let playing = snapshot
+        .current_playback
+        .as_ref()
+        .expect("offline grace expiry must not stop current playback");
+    assert_eq!(playing.playback_id, playback_id);
+    assert_eq!(playing.title, "Alice Track");
+    assert_eq!(playing.display_name.as_deref(), Some("Alice"));
     assert!(snapshot.pending_proposals.is_empty());
+    let history = snapshot
+        .history
+        .iter()
+        .find(|entry| entry.playback_id == playback_id)
+        .expect("history entry");
+    assert_eq!(history.outcome, PlaybackOutcome::Playing);
 
     wait_for(
         || {
@@ -5218,6 +5425,33 @@ async fn leave_party_removes_member_revokes_session_and_closes_with_4003_left() 
     server.handle().notify_state_changed();
     expect_snapshot(&mut stream).await;
 
+    // Alice owns the current playback when she explicitly leaves.
+    send_json(
+        &mut stream,
+        json!({
+            "type": "submit_proposal",
+            "title": "Alice Track",
+            "source_id": "A2VpR8HahKc"
+        }),
+    )
+    .await;
+    expect_snapshot(&mut stream).await;
+    {
+        let mut party = server.party.lock().expect("party");
+        party.start_next_round().expect("round");
+        party.next_turn().expect("turn").expect("turn exists");
+    }
+    server.handle().notify_state_changed();
+    expect_snapshot(&mut stream).await;
+    let playback_id = server
+        .party
+        .lock()
+        .expect("party")
+        .snapshot()
+        .current_playback
+        .expect("current playback")
+        .playback_id;
+
     send_json(&mut stream, json!({ "type": "leave_party" })).await;
     let (code, reason) = next_close_code(&mut stream).await;
     assert_eq!(code, 4003);
@@ -5229,6 +5463,20 @@ async fn leave_party_removes_member_revokes_session_and_closes_with_4003_left() 
             .iter()
             .all(|member| member.participant != alice)
     );
+    let playing = snapshot
+        .current_playback
+        .as_ref()
+        .expect("leaving must not stop current playback");
+    assert_eq!(playing.playback_id, playback_id);
+    assert_eq!(playing.title, "Alice Track");
+    assert_eq!(playing.display_name.as_deref(), Some("Alice"));
+    assert!(snapshot.pending_proposals.is_empty());
+    let history = snapshot
+        .history
+        .iter()
+        .find(|entry| entry.playback_id == playback_id)
+        .expect("history entry");
+    assert_eq!(history.outcome, PlaybackOutcome::Playing);
     assert_eq!(server.state(Some(&cookie)).status(), 401);
     let saved: Value = serde_json::from_str(&fs::read_to_string(&state_path).expect("state file"))
         .expect("state JSON");

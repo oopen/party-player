@@ -58,6 +58,7 @@ updates it locally. Do not commit it.
 | `specs/015-room-reliability` | Domain-event notifications, heartbeat presence, offline grace, stable server endpoint/restart reconnects (implemented locally) |
 | `specs/016-guest-relay` | Automatic salted-hash IPv4/IPv6 + throughput detection, consent-based browser Audio Fetch Relay, IPv4/IPv6 relay lanes, optional native helper and Master fallback (planned) |
 | `specs/017-smart-transition-cuts` | Smart Auto-DJ early intro/outro cuts, outro-aware handoffs, Echo out timing and long-cue analysis (implemented locally) |
+| `specs/018-party-ux-fixes` | Automatic search pagination, cached/local result badges, leave-party playback preservation, skip-vote guest notifications, guest search concurrency, party-screen HUD and Android folder-picker build fix (implemented locally) |
 
 Historical specs are retained as the feature record. Do not rewrite merged specs to match
 later behavior; add a new spec or an architecture/decision note instead.

@@ -32,6 +32,10 @@ Use the **Search** tab:
 - The host can enable a **search duration filter**; results above the limit and live
   results with unknown duration are hidden and apply to everyone.
 - Long titles are shortened to fit the queue.
+- Scrolling to the bottom of search results loads more results automatically. Results
+  already cached on the host show a **Cached** badge; local-folder tracks show **Local**.
+- When someone opens a skip vote, other guests receive a small notification naming them
+  with quick **Skip** / **Keep** actions.
 
 After proposing a track, you appear in the fair queue and the lobby updates instantly.
 
