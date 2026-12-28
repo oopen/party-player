@@ -103,7 +103,7 @@
 						Transition mix
 					</h2>
 				</div>
-				<p class="mt-1.5 text-xs leading-relaxed text-white/50 [overflow-wrap:anywhere]">
+				<p class="mt-1.5 text-xs leading-relaxed [overflow-wrap:anywhere] text-white/50">
 					{#if options?.next_title}
 						Next: <span class="font-semibold text-white/80">{options.next_title}</span>
 					{:else}
@@ -165,7 +165,7 @@
 						<TriangleExclamationPoint class="h-5 w-5" />
 					</span>
 					<p class="text-sm font-semibold text-white/85">Couldn't load transition options</p>
-					<p class="max-w-[280px] text-xs leading-relaxed text-white/50 [overflow-wrap:anywhere]">
+					<p class="max-w-[280px] text-xs leading-relaxed [overflow-wrap:anywhere] text-white/50">
 						{error}
 					</p>
 					<button type="button" class={buttonClass('secondary', 'sm')} onclick={onretry}>
@@ -226,7 +226,8 @@
 								{#if options.failure_reason}
 									Auto-DJ couldn't attach this mix ({options.current_style
 										? styleLabel(options.current_style)
-										: 'planned transition'}); a standard fade will be used unless you pick another style.
+										: 'planned transition'}); a standard fade will be used unless you pick another
+									style.
 								{:else if options.current_style}
 									Auto-DJ will pick the best compatible mix — currently
 									{styleLabel(options.current_style)}.

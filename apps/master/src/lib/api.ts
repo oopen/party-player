@@ -77,11 +77,7 @@ export interface HistoryEntry {
 }
 
 export type HistoryOutcome =
-	| 'playing'
-	| 'completed'
-	| 'skipped_by_vote'
-	| 'skipped_by_host'
-	| 'failed';
+	'playing' | 'completed' | 'skipped_by_vote' | 'skipped_by_host' | 'failed';
 
 export interface TrackHistoryEntry {
 	id: string;
