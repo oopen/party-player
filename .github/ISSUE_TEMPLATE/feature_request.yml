@@ -1,0 +1,48 @@
+name: Feature request
+description: Propose a new capability or improvement
+title: "feat: "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Feature implementation follows the mandatory Spec Kit workflow. This issue is for discussing the problem and desired outcome; accepted work needs a `specs/<id>-<slug>/` spec, plan and tasks before implementation. See CONTRIBUTING.md.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What problem are you trying to solve? Who benefits?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Describe the desired behavior, not implementation details.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: dropdown
+    id: platforms
+    attributes:
+      label: Relevant platforms
+      multiple: true
+      options:
+        - Master desktop
+        - Master Android
+        - Guest web app
+        - Party / TV screen
+        - Documentation / developer tooling
+        - Release / CI
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and the Wiki first.
+          required: true
+        - label: I understand that feature implementation requires a Spec Kit specification and plan.
+          required: true
