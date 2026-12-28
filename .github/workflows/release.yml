@@ -37,11 +37,11 @@ jobs:
           - name: windows-x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
-            bundle: none
+            bundle: nsis
           - name: windows-arm64
             os: windows-11-arm
             target: aarch64-pc-windows-msvc
-            bundle: none
+            bundle: nsis
     steps:
       - uses: actions/checkout@v7
       - name: Compute release suffix
@@ -90,20 +90,25 @@ jobs:
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           NO_STRIP: "true"
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           pnpm --dir apps/master tauri build \
             --target "${{ matrix.target }}" \
             --bundles appimage \
             --ci
-      - name: Build standalone binary
+      - name: Build Windows binary and NSIS installer
         if: runner.os != 'Linux'
         shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           pnpm --dir apps/master tauri build \
             --target "${{ matrix.target }}" \
-            --no-bundle \
+            --bundles nsis \
             --ci
       - name: Stage release binary
         shell: bash
@@ -126,11 +131,34 @@ jobs:
             for appimage in "$release_dir"/bundle/appimage/*.AppImage; do
               if [ -f "$appimage" ]; then
                 cp "$appimage" "$stage/party-player-master-${{ matrix.name }}-${RELEASE_SUFFIX}.AppImage"
+                if [ ! -f "$appimage.sig" ]; then
+                  echo "No updater signature produced for $appimage" >&2
+                  exit 1
+                fi
+                cp "$appimage.sig" "$stage/party-player-master-${{ matrix.name }}-${RELEASE_SUFFIX}.AppImage.sig"
                 found_appimage=1
               fi
             done
             if [ "$found_appimage" -ne 1 ]; then
               echo "No AppImage produced under $release_dir/bundle/appimage" >&2
+              exit 1
+            fi
+          fi
+          if [ "${{ matrix.bundle }}" = "nsis" ]; then
+            found_nsis=0
+            for installer in "$release_dir"/bundle/nsis/*-setup.exe; do
+              if [ -f "$installer" ]; then
+                cp "$installer" "$stage/party-player-master-${{ matrix.name }}-${RELEASE_SUFFIX}-setup.exe"
+                if [ ! -f "$installer.sig" ]; then
+                  echo "No updater signature produced for $installer" >&2
+                  exit 1
+                fi
+                cp "$installer.sig" "$stage/party-player-master-${{ matrix.name }}-${RELEASE_SUFFIX}-setup.exe.sig"
+                found_nsis=1
+              fi
+            done
+            if [ "$found_nsis" -ne 1 ]; then
+              echo "No NSIS installer produced under $release_dir/bundle/nsis" >&2
               exit 1
             fi
           fi
@@ -370,10 +398,16 @@ jobs:
           for required in \
             "party-player-master-linux-amd64-${suffix}" \
             "party-player-master-linux-amd64-${suffix}.AppImage" \
+            "party-player-master-linux-amd64-${suffix}.AppImage.sig" \
             "party-player-master-linux-arm64-${suffix}" \
             "party-player-master-linux-arm64-${suffix}.AppImage" \
+            "party-player-master-linux-arm64-${suffix}.AppImage.sig" \
             "party-player-master-windows-x64-${suffix}.exe" \
+            "party-player-master-windows-x64-${suffix}-setup.exe" \
+            "party-player-master-windows-x64-${suffix}-setup.exe.sig" \
             "party-player-master-windows-arm64-${suffix}.exe" \
+            "party-player-master-windows-arm64-${suffix}-setup.exe" \
+            "party-player-master-windows-arm64-${suffix}-setup.exe.sig" \
             "party-player-master-android-arm64-${suffix}.apk" \
             "party-player-master-android-armv7-${suffix}.apk" \
             "party-player-master-android-x86_64-${suffix}.apk" \
@@ -394,6 +428,15 @@ jobs:
           manifest_file="party-player-${suffix}-release.json"
           if [ ! -f "release-assets/$manifest_file" ]; then
             echo "Missing release manifest: $manifest_file" >&2
+            exit 1
+          fi
+          node scripts/generate-updater-manifest.mjs \
+            release-assets \
+            "$suffix" \
+            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}" \
+            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
+          if [ ! -f "release-assets/latest.json" ]; then
+            echo "Missing updater manifest: latest.json" >&2
             exit 1
           fi
           node scripts/generate-checksums.mjs release-assets "SHA256SUMS-${suffix}"

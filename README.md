@@ -174,6 +174,15 @@ and presence across desktop, kiosk, TV and guest clients.
 >   (lives). The setting is persisted in Master `settings.json` and applies to both Master and
 >   guest searches; guest search responses carry the filter configuration and guests have no
 >   filter controls.
+> - **App updates & release checks:** Master checks GitHub Releases automatically at most once
+>   a day (and on demand from Settings → App updates), shows a dismissible update banner with
+>   release controls, and opens the release page or matching build in the default browser.
+>   Desktop self-updates use the signed Tauri updater with a `latest.json` manifest and `.sig`
+>   artifacts: Linux AppImage bundles are updated in place; Windows uses the NSIS installer while
+>   keeping the standalone `.exe` for manual downloads. Android downloads the matching ABI APK
+>   in-app, verifies its SHA-256 against the release manifest, and opens the system package
+>   installer with explicit user confirmation (Android always requires confirmation and
+>   "Install unknown apps"; update in place requires release-signed APKs).
 > - **Thumbnails & search:** high-resolution thumbnails everywhere with fallback and a v2
 >   on-disk cache through the validated `/api/thumbnail/{provider}/{source_id}` proxy; that
 >   route alone carries `Cross-Origin-Resource-Policy: cross-origin` and immutable browser
@@ -254,15 +263,19 @@ scripts/build-linux-arm64.sh
 
 ## Releases
 
-The GitHub Actions release workflow publishes binaries only. The build matrix covers Linux
-amd64 and arm64 (standalone binary + AppImage), Windows x64 and arm64 (standalone `.exe`), and
-Android APKs per ABI (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`). Apple builds are skipped for
-now; deb/rpm/msi/nsis/dmg packages are deferred. A manual `workflow_dispatch` validates the full
-matrix without publishing and suffixes artifacts with `g<short-sha>`; pushing a version tag
-suffixes every binary, checksum file, SBOM and manifest with the tag (for example `-v0.1.0`).
-The release publishes `SHA256SUMS-<tag>`, `sbom-<tag>.cdx.json` and
-`party-player-<tag>-release.json` (tag, commit, build names, sizes, SHA-256 hashes and links)
-for the oOpen app page.
+The GitHub Actions release workflow publishes binaries and signed updater artifacts. The build
+matrix covers Linux amd64 and arm64 (standalone binary + AppImage), Windows x64 and arm64
+(standalone `.exe` + NSIS installer), and Android APKs per ABI (`arm64-v8a`, `armeabi-v7a`,
+`x86_64`, `x86`). Apple builds are skipped for now; deb/rpm/msi/dmg packages are deferred.
+A manual `workflow_dispatch` validates the full matrix without publishing and suffixes artifacts
+with `g<short-sha>`; pushing a version tag suffixes every artifact with the tag (for example
+`-v0.1.1`). The release publishes `SHA256SUMS-<tag>`, `sbom-<tag>.cdx.json`,
+`party-player-<tag>-release.json` (tag, commit, build names, sizes, SHA-256 hashes and links) and
+`latest.json` (the signed static manifest consumed by Tauri's updater on desktop), plus `.sig`
+files for updater-capable AppImage and NSIS artifacts. Windows NSIS signing, updater signing, and
+Android release APK signing use GitHub Actions secrets (`TAURI_SIGNING_PRIVATE_KEY`,
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`,
+`ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`); signing keys are never committed to the repository.
 
 ## License and source
 
