@@ -14,14 +14,23 @@ searching for music, managing the queue and configuring Auto-DJ.
 ## Start the party
 
 1. Open the **Share** workspace.
-2. Choose **Start party**. The Master starts its embedded guest server, advertises a
-   local network address and opens the optional OpenTunnel remote route.
+2. Choose **Start party**. The Master starts its embedded guest server, preferring the
+   saved port `43123`, advertises a local network address and opens the optional OpenTunnel
+   remote route using the port actually bound.
 3. A QR code appears in the invite card. The OpenTunnel QR is selected by default when
    remote access is active; switch the LAN/Tunnel selector to show the local network QR.
 4. Guests scan the QR or open the shared link. The raw invite URL is never printed; use
    **Share** or **Copy** to send it.
-5. To restart guest access, use **Restart party**. **Stop party** closes guest access
-   and tears down the remote route.
+5. To restart guest access, use **Restart party**. Running guest and screen sessions are
+   preserved and reconnect automatically once the server is back. **Stop party** closes
+   guest access and tears down the remote route; active guests receive an explicit
+   `party-stopped` close and must join again after the host restarts the party.
+6. If the preferred port is unavailable, the party still starts on another port and the
+   Master shows a warning asking you to reshare the new link/QR. The saved preferred port is
+   kept and retried on the next start; use **Reset preferred port** in the host access
+   controls if needed. If the OpenTunnel public URL changes after a restart, old tunnel
+   links stop reaching the party, so reshare the new tunnel link/QR; LAN links follow the
+   bound port.
 
 The party screen is available from **Share → TV screen** or by opening `/screen` on a
 second display. It shows now playing, up next, lyrics, presence, the clock and the QR
@@ -33,7 +42,8 @@ The **Search** workspace is the home screen.
 
 - Type a song, artist or mood, choose a provider filter if needed and select a result
   to add it to the queue.
-- Search suggestions and history are available from the search bar.
+- Search suggestions and history are available from the search bar. Typing also surfaces
+  matching titles from **Sounds & collection**; selecting one queues it directly.
 - **Search duration filter** in Settings hides results at or above the configured
   limit and hides results with unknown duration (for example live streams). It applies
   to both Master and guest searches.
@@ -42,6 +52,36 @@ The **Search** workspace is the home screen.
 
 Long titles are shortened to the 120-character proposal limit. Duplicate or failed
 additions show clear feedback.
+
+Some SoundCloud tracks only expose a short preview snippet instead of a full stream.
+Party Player rejects those previews with a clear message instead of caching or playing a
+30-second clip as the full track; stale cached previews are cleaned up automatically on
+the next play attempt.
+
+## Sounds and local music
+
+The **Sounds** workspace collects cached tracks from YouTube/SoundCloud and music
+folders on the host device in one library.
+
+- **Music folders** in the Sounds header opens the folder manager dialog: add folders
+  with the multi-folder picker, enter a path manually, rescan/reanalyze or remove folders
+  without cluttering the library. Folders are scanned recursively for common audio formats
+  (MP3, M4A/AAC, FLAC, WAV, OGG, Opus, WebM, MKV). Embedded title/artist tags are read,
+  with filename `Artist - Title` fallback.
+- New files are analyzed in the background for BPM, key, style tags, energy, vocal
+  score and loudness. Progress appears in the library and rows. Results persist in app
+  data across restarts. Analysis runs below playback/UI priority with bounded CPU threads;
+  interrupted tracks are retried instead of being saved as partial results.
+- Use **Reanalyze all** or a folder's reanalyze button in the folder manager, or a row's
+  reanalyze button, to force fresh analysis. **Rescan** refreshes a folder after files
+  were added or removed.
+- Search by title, artist, filename or folder, filter by source (all/cached/folders),
+  style and artist, and sort by title, artist, duration, BPM or recent additions.
+- **Queue** adds a row to the normal fair queue. Local files use an opaque library ID;
+  guest devices never see filesystem paths. Cached tracks remain queueable offline.
+- Removing a folder from Sounds only removes it from the library; files on disk are
+  untouched. Party Player never writes analysis or waveform files into your music
+  folders.
 
 ## The fair queue
 
@@ -52,8 +92,14 @@ Pending tracks are grouped into **sliding rounds**:
 - Host moderation can remove a queued title and free that participant's slot.
 - Tracks inside each round are ordered by BPM, style and energy compatibility, starting
   from the previous round's last track.
-- **Up next** shows round separators, BPM/style badges and live cache/analysis status.
-- **History** stores previous tracks with outcomes and lets you replay a cached track.
+- **Up next** shows round separators, BPM/style metrics, and a per-track analysis
+  progress bar with stage markers (Waveform, BPM, Style, Details, Done) while work is in
+  progress; completed analyses collapse to a compact **Analyzed** marker, with cache/
+  prefetch status and retry when analysis fails.
+- **History** is its own workspace: previous tracks appear once with their latest play
+  first, older repeats are collapsed, search filters the unique list, and cached tracks
+  can be replayed offline.
+- The right-hand Up next column contains only the queue; History no longer shares it.
 
 Use the remove button on a queue row to moderate the queue. Host overrides are recorded
 in the party history.
@@ -63,8 +109,10 @@ in the party history.
 - The sticky **Now Playing** dock shows artwork, waveform, progress, play/pause, skip,
   volume and an expand button.
 - **Expand** opens the full player with large artwork, waveform, transport and lyrics.
-- Press `Space` to play/pause, `S` to skip, `Ctrl/Cmd+K` or `/` to focus search, `M` to
-  toggle mute and `Esc` to close dialogs. Some shortcuts depend on the focused control.
+- On desktop, start typing any letter or number outside an input to focus the search
+  field and type there directly.
+- Press `Space` to play/pause, `Ctrl/Cmd+K` or `/` to focus search, and `Esc` to close
+  dialogs. Some shortcuts depend on the focused control.
 - Seeking works during normal playback and during active Auto-DJ transitions; seeking
   cancels the current mix and replans from the new position.
 
@@ -82,33 +130,71 @@ in the party history.
 
 Open **Settings → Auto-DJ** and choose a profile:
 
-- **Smart** (default) chooses the best available transition from analysis data.
-- **Smooth** uses fades and crossfades only.
+- **Smart** (default) chooses the best available transition from analysis data,
+  including early intro/outro cuts and handoffs aligned to the detected outro cue.
+- **Smooth** uses fades and crossfades only and keeps the conservative behavior.
 - **Off** plays full tracks with standard fades.
 
 Smart analysis combines BPM, beat/downbeat timing, style tags, energy, vocal presence,
-key (Camelot) and loudness. The Director can plan fade out/in, beat-aligned fades,
-bar-aligned crossfades, bass-swap crossfades, filter fades, downbeat cuts, long blends
-and echo-out transitions. If analysis or the next track is not ready, it falls back to a
-plain timed fade — playback is never blocked and no time-stretch is used.
+key (Camelot) and loudness. New analyses and cached tracks with an existing energy curve
+detect long intros and outros and refine intro/outro cues automatically (cached tracks
+are refined in memory without rewriting files or forcing reanalysis). For Smart only,
+early cuts can trim up to 90 seconds (or 50%) of the outgoing outro and up to 60 seconds
+(or 40%) of the incoming intro, but only on trusted, downbeat-aligned cues and never
+before the minimum played portion of the song (at least 90 seconds and 55% of the track
+when it is long enough). If a cue is missing, uncertain or off-grid, Smart falls back to
+its previous conservative behavior or a plain timed fade; short tracks with no safe room
+are not cut early.
+
+When a reliable outro cue is available, Smart's downbeat-based styles (including
+**Echo out**) start at a downbeat near that cue instead of waiting for the final seconds
+of the track. A later phrase boundary near the end no longer overrides a clearly earlier
+cue-aligned handoff. If analysis or the next track is not ready, or a planned handoff
+window has already passed (for example after seeking), Smart replans to the next valid
+future downbeat or falls back to a timed fade — playback is never blocked and no
+time-stretch is used. **Smooth** and **Off** do not use these aggressive Smart cuts.
 
 The upcoming transition is shown with the next track in Now Playing/Up next and can be
 overridden for the next handoff. Auto-DJ also displays mix markers on the waveform.
 
 ## Lyrics
 
-Press `L` or use the captions button to open lyrics. Lyrics come from LRCLIB, are cached
+Use the captions button or expand Now Playing to open lyrics. Lyrics come from LRCLIB, are cached
 locally and attributed to LRCLIB. Synchronized LRC lyrics highlight the active line and
 auto-scroll; click a line to seek. Instrumental breaks appear as `♪` markers. Plain
 lyrics appear when no synced version exists, and clear empty/offline states are shown.
+
+## Notifications
+
+The bell in the Master header opens the notification center. Notifications are generated
+from authoritative party events, not screen refreshes, for guest joins/requests, approved
+joins, guests going offline, quitting or being removed, skip votes and track likes.
+
+- Toasts appear while the Master is active; related events (such as repeated likes on one
+  track or several guests going offline together) are grouped with a count.
+- Unread counts, timestamps, category filters, mark-all-read and clear work in the panel.
+  History is stored locally and stays Master-only.
+- **Settings → Notifications** lets you enable or disable guest presence, skip-vote and like
+  categories, or mute all notification toasts. Muted categories still keep history, marked
+  as muted, unless you turn them off.
+- Transient WebSocket reconnects and brief network blips do not create notifications.
 
 ## Room and guests
 
 - **Room** consolidates join requests, join policy and moderation.
 - Choose who can join: open, approval required or closed.
-- Online presence uses live guest connections; disconnected guests disappear after a
-  short grace period without losing their session or queued tracks.
-- Remove a guest from the Room panel; host overrides are attributed in history.
+- Online presence requires a live heartbeat-verified WebSocket connection. A guest whose
+  phone sleeps, browser is closed or Wi-Fi drops is shown offline immediately and has a
+  15-minute grace period to reconnect without joining again.
+- If the grace period expires, the guest is removed from Room and their active queue turn
+  slot is released, while their session cookie stays valid so they can return under the
+  current join policy without scanning a new QR code.
+- Guests can use **Leave party** in Room to leave deliberately and release their queue slot.
+- Remove a guest from the Room panel; host overrides are attributed in history. Removed
+  guests and revoked sessions are disconnected immediately.
+- **Host access controls** in the Share workspace let you **Rotate invite link** (old links
+  and QR codes stop working and new ones are broadcast to the party screen) and **Revoke
+  all guest sessions** (active guests are disconnected and must scan a new code).
 
 ## Party screen
 
@@ -120,9 +206,15 @@ cursor hides automatically.
 
 ## Data and privacy
 
-Party Player stores settings, history, likes, cache, lyrics and analysis locally. It
-does not send telemetry or create accounts. Guest invites use a token in the URL
-fragment exchanged for a revocable session; the token is never logged.
+Party Player stores settings, history, likes, cache, lyrics, analysis, the Sounds
+collection index, notification history and guest-server state locally. Guest-server state
+includes the invite token, signed guest sessions, signing secret, preferred port and server
+instance id so guests can reconnect after restarts; on Unix these files are user-only
+readable and tampered state is discarded safely. It does not send telemetry or create
+accounts. Folder paths stay on the Master device; guest track references contain only
+provider, opaque ID, title and public metadata. Guest invites use a token in the URL
+fragment exchanged for a signed revocable session; tokens, sessions and signing secrets are
+never logged.
 
 To reset local data, close the app and remove its application data directory, or remove
 the app data from the device settings.

@@ -68,11 +68,14 @@ mod qr;
 mod search;
 mod session;
 mod state;
+mod storage;
 
+use std::collections::HashSet;
 use std::future::IntoFuture;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use party_node::{PartyService, PartySnapshot};
@@ -90,12 +93,68 @@ pub use search::{
 pub use state::SharedParty;
 
 use http::build_router;
-use session::{InviteToken, SessionStore, generate_invite_token, generate_short_id};
-use state::AppState;
+use session::{SessionStore, generate_invite_token, generate_short_id};
+use state::{
+    AppState, CLOSE_PARTY_STOPPED, CLOSE_SESSION_ENDED, ConnectionRegistry, PresenceTracker,
+};
+
+/// Test-overridable heartbeat, presence and housekeeping timings for the guest server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestServerTimings {
+    /// Interval between native WebSocket Ping frames.
+    pub ping_interval: Duration,
+    /// Maximum time without a native Pong before a connection is closed as stale.
+    pub stale_timeout: Duration,
+    /// Stable offline debounce before a `GuestOffline` domain event is published.
+    pub offline_debounce: Duration,
+    /// Offline grace period before a disconnected participant is removed from the room.
+    pub offline_grace: Duration,
+    /// Server-runtime housekeeping tick period.
+    pub housekeeping_tick: Duration,
+}
+
+impl Default for GuestServerTimings {
+    fn default() -> Self {
+        Self {
+            ping_interval: Duration::from_secs(15),
+            stale_timeout: Duration::from_secs(45),
+            offline_debounce: Duration::from_secs(30),
+            offline_grace: Duration::from_secs(15 * 60),
+            housekeeping_tick: Duration::from_secs(1),
+        }
+    }
+}
 
 /// Grace period granted to in-flight connections after shutdown is signalled before the server
 /// future is dropped.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+/// While a track is playing, position-only updates are broadcast at most this often; clients
+/// extrapolate between anchors.
+const PLAYBACK_RESYNC_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Whether a playback update must be broadcast.
+///
+/// Semantic state changes always broadcast; pure position progress only broadcasts as a
+/// low-frequency resync anchor.
+fn playback_update_needs_broadcast(
+    previous: &GuestPlaybackView,
+    next: &GuestPlaybackView,
+    since_last_broadcast: Option<Duration>,
+) -> bool {
+    let state_changed = previous.playback_id != next.playback_id
+        || previous.playing != next.playing
+        || previous.paused != next.paused
+        || previous.preparing != next.preparing
+        || previous.duration_secs != next.duration_secs
+        || previous.prepare_progress != next.prepare_progress;
+    if state_changed {
+        return true;
+    }
+    if previous == next || next.playback_id.is_none() {
+        return false;
+    }
+    since_last_broadcast.is_none_or(|elapsed| elapsed >= PLAYBACK_RESYNC_INTERVAL)
+}
 
 /// Configuration for starting the guest web server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +174,16 @@ pub struct GuestServerConfig {
     /// (falling back to loopback only when no LAN address is available or the listener is bound
     /// to loopback).
     pub advertised_host: Option<String>,
+    /// Preferred stable TCP port attempted before falling back to `port`/an ephemeral port.
+    ///
+    /// When state persistence is enabled and no explicit preference is provided, the persisted
+    /// preference (default `43123`) is used.
+    #[serde(default)]
+    pub preferred_port: Option<u16>,
+    /// Optional path of the versioned server state file. When `None`, identity, secrets and
+    /// sessions stay in memory (test/ephemeral mode).
+    #[serde(default)]
+    pub state_path: Option<PathBuf>,
 }
 
 impl Default for GuestServerConfig {
@@ -124,13 +193,24 @@ impl Default for GuestServerConfig {
             port: 0,
             enable_mdns: true,
             advertised_host: None,
+            preferred_port: None,
+            state_path: None,
         }
     }
 }
 
-/// Guest-safe playback view shared by the Master with `/screen` and the guest page.
+/// Version of the guest WebSocket/HTTP realtime protocol.
+pub const GUEST_PROTOCOL_VERSION: u8 = 2;
+
+/// Guest-safe playback state and position anchor shared with `/screen` and the guest page.
+///
+/// Waveform peaks are intentionally not part of this high-frequency state: they travel once per
+/// playback in [`GuestWaveformView`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct GuestPlaybackView {
+    /// Playback instance identifier matching the current snapshot track, when known.
+    #[serde(default)]
+    pub playback_id: Option<String>,
     /// Whether audio is currently playing.
     pub playing: bool,
     /// Whether audio is paused.
@@ -143,12 +223,38 @@ pub struct GuestPlaybackView {
     pub duration_secs: Option<f64>,
     /// Download progress fraction `0.0..=1.0` while preparing.
     pub prepare_progress: Option<f64>,
-    /// Normalized waveform peaks (`0.0..=1.0`) for the current track, when available.
-    ///
-    /// Defaults to an empty vector for backward compatibility; an empty list means the guest
-    /// page and TV screen fall back to a plain progress bar.
+}
+
+/// Static waveform peaks for one playback instance.
+///
+/// Sent once when ready and cached by clients keyed by `playback_id`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GuestWaveformView {
+    /// Playback instance identifier matching the current snapshot track.
+    #[serde(default)]
+    pub playback_id: Option<String>,
+    /// Normalized waveform peaks (`0.0..=1.0`), or empty when unavailable.
     #[serde(default)]
     pub peaks: Vec<f32>,
+}
+
+/// Atomic initial/reconnect state sent over WebSocket `sync` and HTTP `/api/sync`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GuestSyncView {
+    /// Stable, non-secret server instance id for safe protocol/debug detection.
+    #[serde(default)]
+    pub server_instance_id: String,
+    /// Current guest-safe party snapshot.
+    pub snapshot: PartySnapshot,
+    /// Current lightweight playback state and position anchor.
+    pub playback: GuestPlaybackView,
+    /// Waveform peaks for the current playback when already computed.
+    #[serde(default)]
+    pub waveform: Option<GuestWaveformView>,
+    /// Current visible presence list.
+    pub presence: Vec<GuestPresence>,
+    /// Current invite links and QR codes.
+    pub invite: GuestInviteView,
 }
 
 /// Presence entry for one approved party member.
@@ -205,6 +311,15 @@ pub struct GuestServerInfo {
     pub qr_svg: String,
     /// Bound TCP port.
     pub port: u16,
+    /// Preferred port that was attempted on startup, when one is configured/persisted.
+    #[serde(default)]
+    pub preferred_port: Option<u16>,
+    /// Whether the preferred port was unavailable and the server fell back to another port.
+    #[serde(default)]
+    pub preferred_port_fallback: bool,
+    /// Stable non-secret server instance id (persisted when state persistence is enabled).
+    #[serde(default)]
+    pub server_instance_id: String,
     /// Full DNS-SD service instance name (`<instance>._partyplayer._tcp.local.`) when mDNS is
     /// active.
     pub mdns_service_name: Option<String>,
@@ -222,11 +337,15 @@ pub struct GuestServerInfo {
 pub struct GuestServerHandle {
     info: GuestServerInfo,
     party: SharedParty,
-    updates: broadcast::Sender<PartySnapshot>,
+    app_state: AppState,
+    updates: broadcast::Sender<Arc<String>>,
     playback: Arc<Mutex<GuestPlaybackView>>,
-    playback_updates: broadcast::Sender<GuestPlaybackView>,
+    playback_updates: broadcast::Sender<Arc<String>>,
+    last_playback_broadcast: Mutex<Option<Instant>>,
+    waveform: Arc<Mutex<GuestWaveformView>>,
+    waveform_updates: broadcast::Sender<Arc<String>>,
     invite: Arc<Mutex<GuestInviteView>>,
-    invite_updates: broadcast::Sender<GuestInviteView>,
+    invite_updates: broadcast::Sender<Arc<String>>,
     presence: state::PresenceTracker,
     shutdown: watch::Sender<bool>,
     server_thread: Option<std::thread::JoinHandle<()>>,
@@ -246,16 +365,73 @@ impl GuestServerHandle {
     /// granting a turn, opening a skip motion, host skip, policy changes) so guests update
     /// immediately over the real-time socket.
     pub fn notify_state_changed(&self) {
+        // Detect host kicks/removals and revoke/close affected sessions with `4003 removed`.
+        self.app_state.reconcile_removed_participants();
         let snapshot = match self.party.lock() {
             Ok(party) => party.snapshot(),
             Err(_) => return,
         };
-        let _ = self.updates.send(snapshot);
+        if let Some(encoded) = actions::encode_server_message(&actions::ServerMessage::Snapshot {
+            data: Box::new(snapshot),
+        }) {
+            let _ = self.updates.send(encoded);
+        }
+        self.app_state.broadcast_presence();
     }
 
-    /// Updates the guest-safe playback view and broadcasts it when it changed.
+    /// Updates the guest-safe playback view.
+    ///
+    /// The stored view is refreshed on every call so reconnects and HTTP sync get the latest
+    /// position, but broadcasts are limited to state changes and a low-frequency position resync.
     pub fn set_playback(&self, view: GuestPlaybackView) {
-        let changed = match self.playback.lock() {
+        self.set_playback_inner(view, false);
+    }
+
+    /// Like [`Self::set_playback`], but always broadcasts the new position anchor immediately
+    /// (for seeks and other discrete playback jumps).
+    pub fn set_playback_immediate(&self, view: GuestPlaybackView) {
+        self.set_playback_inner(view, true);
+    }
+
+    fn set_playback_inner(&self, view: GuestPlaybackView, force: bool) {
+        let now = Instant::now();
+        let (previous, clear_stale_waveform) = match self.playback.lock() {
+            Ok(mut guard) => {
+                let previous = guard.clone();
+                let clear_stale_waveform = guard.playback_id != view.playback_id;
+                *guard = view.clone();
+                (previous, clear_stale_waveform)
+            }
+            Err(_) => return,
+        };
+        if clear_stale_waveform
+            && let Ok(mut waveform) = self.waveform.lock()
+            && waveform.playback_id != view.playback_id
+        {
+            *waveform = GuestWaveformView::default();
+        }
+        let since_last = self
+            .last_playback_broadcast
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .map(|last| now.saturating_duration_since(last));
+        if !force && !playback_update_needs_broadcast(&previous, &view, since_last) {
+            return;
+        }
+        if let Ok(mut last) = self.last_playback_broadcast.lock() {
+            *last = Some(now);
+        }
+        if let Some(encoded) =
+            actions::encode_server_message(&actions::ServerMessage::Playback { data: view })
+        {
+            let _ = self.playback_updates.send(encoded);
+        }
+    }
+
+    /// Updates the waveform peaks for one playback instance and broadcasts them once when changed.
+    pub fn set_waveform(&self, view: GuestWaveformView) {
+        let changed = match self.waveform.lock() {
             Ok(mut guard) => {
                 if *guard == view {
                     false
@@ -266,9 +442,25 @@ impl GuestServerHandle {
             }
             Err(_) => false,
         };
-        if changed {
-            let _ = self.playback_updates.send(view);
+        if changed
+            && let Some(encoded) =
+                actions::encode_server_message(&actions::ServerMessage::Waveform { data: view })
+        {
+            let _ = self.waveform_updates.send(encoded);
         }
+    }
+
+    /// Returns the waveform for the current playback, if it is ready and still relevant.
+    #[must_use]
+    pub fn waveform(&self) -> Option<GuestWaveformView> {
+        let current_id = self
+            .playback
+            .lock()
+            .ok()
+            .and_then(|playback| playback.playback_id.clone())?;
+        let waveform = self.waveform.lock().ok()?.clone();
+        (waveform.playback_id.as_deref() == Some(current_id.as_str()) && !waveform.peaks.is_empty())
+            .then_some(waveform)
     }
 
     /// Updates the public tunnel invitation URL exposed to the read-only party screen.
@@ -292,7 +484,11 @@ impl GuestServerHandle {
             }
             Err(_) => return,
         };
-        let _ = self.invite_updates.send(updated);
+        if let Some(encoded) =
+            actions::encode_server_message(&actions::ServerMessage::Invite { data: updated })
+        {
+            let _ = self.invite_updates.send(encoded);
+        }
     }
 
     /// Returns the invite links and QR codes for the read-only party screen.
@@ -312,14 +508,82 @@ impl GuestServerHandle {
     /// Returns the presence of every visible member in the current party snapshot.
     ///
     /// Online participants are sorted first, then by display name. Recently disconnected guests
-    /// remain visible for a grace period; stale guests are omitted until they reconnect. The
+    /// remain visible for the grace period; stale guests are omitted after grace expiry. The
     /// reserved host participant is always reported online with `last_seen_secs = None`.
     #[must_use]
     pub fn presence(&self) -> Vec<GuestPresence> {
         state::collect_presence(&self.party, &self.presence)
     }
 
+    /// Regenerates the invite token, persists it, updates the invite URL/QR, broadcasts the new
+    /// invite to active clients and returns the updated invite view. Old invites stop working.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when secure randomness/QR generation fails or the persisted state cannot
+    /// be written.
+    pub fn rotate_invite_token(&self) -> Result<GuestInviteView, ServerError> {
+        let token = generate_invite_token()?;
+        let invite_url = format!("{}/join#{token}", self.info.base_url);
+        let new_qr = qr_svg(&invite_url)?;
+        self.app_state.sessions.rotate_invite_token(token)?;
+        let updated = match self.invite.lock() {
+            Ok(mut guard) => {
+                guard.lan_invite_url = invite_url;
+                guard.lan_qr_svg = new_qr;
+                guard.clone()
+            }
+            Err(_) => {
+                return Err(ServerError::Runtime(
+                    "invite state is unavailable".to_owned(),
+                ));
+            }
+        };
+        if let Some(encoded) = actions::encode_server_message(&actions::ServerMessage::Invite {
+            data: updated.clone(),
+        }) {
+            let _ = self.invite_updates.send(encoded);
+        }
+        Ok(updated)
+    }
+
+    /// Clears all guest sessions (including persisted state) and closes every active WebSocket
+    /// with application close code `4003` and reason `session-revoked`.
+    pub fn revoke_all_sessions(&self) {
+        let _ = self.app_state.sessions.revoke_all();
+        self.app_state
+            .connections
+            .close_all(CLOSE_SESSION_ENDED, "session-revoked");
+    }
+
+    /// Resets the persisted preferred port to the default (`43123` or the configured default) and
+    /// returns the new preference.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the persisted state cannot be written.
+    pub fn reset_preferred_port(&self) -> Result<Option<u16>, ServerError> {
+        self.app_state.sessions.reset_preferred_port()
+    }
+
+    /// Deliberately stops the party: persists/clears guest sessions, closes active WebSockets
+    /// with close code `4001` (`party-stopped`), then shuts the server down.
+    pub fn stop_party(mut self) {
+        let _ = self.app_state.sessions.revoke_all();
+        self.app_state
+            .connections
+            .close_all(CLOSE_PARTY_STOPPED, "party-stopped");
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while self.app_state.connections.active_count() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.stop();
+    }
+
     /// Stops the HTTP/WebSocket server, closes guest WebSockets and unregisters mDNS.
+    ///
+    /// This is a transient shutdown: sessions and persisted state are preserved and no
+    /// `party-stopped` close code is sent, so guests reconnect after a Master restart.
     ///
     /// Blocks until the server thread has exited (at most about 500 ms of connection grace plus
     /// mDNS unregister time) so the TCP port is released before this returns.
@@ -328,6 +592,8 @@ impl GuestServerHandle {
     }
 
     fn stop(&mut self) {
+        // Transient shutdown/Drop preserves persisted sessions; flush best-effort before exit.
+        let _ = self.app_state.sessions.persist();
         let _ = self.shutdown.send(true);
         if let Some(thread) = self.server_thread.take() {
             let _ = thread.join();
@@ -394,6 +660,25 @@ impl GuestServer {
         thumbnails: Option<Arc<dyn GuestThumbnailProvider>>,
         lyrics: Option<Arc<dyn GuestLyricsProvider>>,
     ) -> Result<GuestServerHandle, ServerError> {
+        Self::start_with_services_and_timings(
+            party,
+            config,
+            search,
+            thumbnails,
+            lyrics,
+            GuestServerTimings::default(),
+        )
+    }
+
+    /// Starts the server with optional backends and explicit heartbeat/presence timings.
+    pub fn start_with_services_and_timings(
+        party: Arc<Mutex<PartyService>>,
+        config: GuestServerConfig,
+        search: Option<Arc<dyn GuestSearchProvider>>,
+        thumbnails: Option<Arc<dyn GuestThumbnailProvider>>,
+        lyrics: Option<Arc<dyn GuestLyricsProvider>>,
+        timings: GuestServerTimings,
+    ) -> Result<GuestServerHandle, ServerError> {
         let advertised_host = config
             .advertised_host
             .as_deref()
@@ -403,10 +688,13 @@ impl GuestServer {
             validate_advertised_host(host)?;
         }
 
-        let listener = std::net::TcpListener::bind(SocketAddr::new(config.bind_addr, config.port))
-            .map_err(ServerError::Bind)?;
-        listener.set_nonblocking(true).map_err(ServerError::Bind)?;
-        let port = listener.local_addr().map_err(ServerError::Bind)?.port();
+        let sessions = SessionStore::load_or_new(config.state_path.clone(), config.preferred_port)?;
+        let preferred_port = sessions.preferred_port();
+        let (listener, port, preferred_port_fallback) =
+            bind_listener(config.bind_addr, config.port, preferred_port)?;
+        // Persist fresh/normalized state even when binding fell back to an ephemeral port; the
+        // preferred port preference is intentionally kept for the next start.
+        let _ = sessions.persist();
 
         // LAN detection connects a UDP socket (no packets are sent), so only do it when the URL
         // actually depends on the detected address.
@@ -422,51 +710,71 @@ impl GuestServer {
         let base_url = net::origin(&base_host, port);
         let local_url = net::origin(&local_host, port);
 
-        let token = generate_invite_token()?;
+        let token = sessions.invite_token_string();
+        let server_instance_id = sessions.server_instance_id();
         let short_id = generate_short_id()?;
         let invite_url = format!("{base_url}/join#{token}");
         let screen_url = format!("{base_url}/screen#{token}");
         let qr_svg = qr_svg(&invite_url)?;
-        let invite_token = InviteToken::new(token);
 
-        let (updates, _) = broadcast::channel::<PartySnapshot>(state::SNAPSHOT_CHANNEL_CAPACITY);
+        let (updates, _) = broadcast::channel::<Arc<String>>(state::SNAPSHOT_CHANNEL_CAPACITY);
         let (playback_updates, _) =
-            broadcast::channel::<GuestPlaybackView>(state::PLAYBACK_CHANNEL_CAPACITY);
-        let (invite_updates, _) =
-            broadcast::channel::<GuestInviteView>(state::INVITE_CHANNEL_CAPACITY);
+            broadcast::channel::<Arc<String>>(state::PLAYBACK_CHANNEL_CAPACITY);
+        let (waveform_updates, _) =
+            broadcast::channel::<Arc<String>>(state::WAVEFORM_CHANNEL_CAPACITY);
+        let (invite_updates, _) = broadcast::channel::<Arc<String>>(state::INVITE_CHANNEL_CAPACITY);
         let (presence_updates, _) =
-            broadcast::channel::<Vec<GuestPresence>>(state::PRESENCE_CHANNEL_CAPACITY);
+            broadcast::channel::<Arc<String>>(state::PRESENCE_CHANNEL_CAPACITY);
         let (shutdown, _) = watch::channel(false);
         let playback = Arc::new(Mutex::new(GuestPlaybackView::default()));
+        let waveform = Arc::new(Mutex::new(GuestWaveformView::default()));
         let invite = Arc::new(Mutex::new(GuestInviteView {
             lan_invite_url: invite_url.clone(),
             public_invite_url: None,
             lan_qr_svg: qr_svg.clone(),
             public_qr_svg: None,
         }));
-        let presence = state::PresenceTracker::new();
+        let presence = PresenceTracker::with_timings(&timings);
+        let known_approved = {
+            let mut known = HashSet::new();
+            if let Ok(party_guard) = party.lock() {
+                for member in party_guard.snapshot().members {
+                    known.insert(member.participant.as_str().to_owned());
+                }
+            }
+            Arc::new(Mutex::new(known))
+        };
 
         let state = AppState {
             party: Arc::clone(&party),
-            sessions: SessionStore::new(),
-            invite_token,
-            qr_svg: qr_svg.as_str().into(),
+            sessions,
             updates: updates.clone(),
             playback_updates: playback_updates.clone(),
+            waveform_updates: waveform_updates.clone(),
             invite_updates: invite_updates.clone(),
             presence_updates: presence_updates.clone(),
             last_presence: Arc::new(Mutex::new(Vec::new())),
             invite: Arc::clone(&invite),
             presence: presence.clone(),
             playback: Arc::clone(&playback),
+            waveform: Arc::clone(&waveform),
             shutdown: shutdown.clone(),
             search,
             thumbnails,
             lyrics,
             search_gate: search::SearchGate::new(),
+            timings: timings.clone(),
+            connections: ConnectionRegistry::new(),
+            known_approved,
         };
         let app = build_router(state.clone());
-        let server_thread = spawn_server(listener, app, state.shutdown.subscribe())?;
+        let server_thread = spawn_server(
+            listener,
+            app,
+            state.clone(),
+            timings.clone(),
+            state.shutdown.subscribe(),
+        )?;
 
         let party_name = state.party_name();
         let mut mdns_service_name = None;
@@ -503,14 +811,21 @@ impl GuestServer {
                 screen_url,
                 qr_svg,
                 port,
+                preferred_port,
+                preferred_port_fallback,
+                server_instance_id,
                 mdns_service_name,
                 mdns_host,
                 mdns_error,
             },
             party,
+            app_state: state,
             updates,
             playback,
             playback_updates,
+            last_playback_broadcast: Mutex::new(None),
+            waveform,
+            waveform_updates,
             invite,
             invite_updates,
             presence,
@@ -519,6 +834,52 @@ impl GuestServer {
             mdns,
         })
     }
+}
+
+fn prepare_listener(listener: &std::net::TcpListener) -> Result<u16, ServerError> {
+    listener.set_nonblocking(true).map_err(ServerError::Bind)?;
+    listener
+        .local_addr()
+        .map(|address| address.port())
+        .map_err(ServerError::Bind)
+}
+
+/// Binds the preferred stable port when available, otherwise falls back to `configured_port` (or
+/// an ephemeral port). The returned bool is `true` when a preferred port was requested but could
+/// not be bound.
+fn bind_listener(
+    bind_addr: IpAddr,
+    configured_port: u16,
+    preferred_port: Option<u16>,
+) -> Result<(std::net::TcpListener, u16, bool), ServerError> {
+    if let Some(preferred) = preferred_port {
+        match std::net::TcpListener::bind(SocketAddr::new(bind_addr, preferred)) {
+            Ok(listener) => {
+                let port = prepare_listener(&listener)?;
+                return Ok((listener, port, port != preferred));
+            }
+            Err(preferred_error) => {
+                let mut candidates = Vec::new();
+                if configured_port != 0 && configured_port != preferred {
+                    candidates.push(configured_port);
+                }
+                candidates.push(0);
+                for candidate in candidates {
+                    if let Ok(listener) =
+                        std::net::TcpListener::bind(SocketAddr::new(bind_addr, candidate))
+                    {
+                        let port = prepare_listener(&listener)?;
+                        return Ok((listener, port, true));
+                    }
+                }
+                return Err(ServerError::Bind(preferred_error));
+            }
+        }
+    }
+    let listener = std::net::TcpListener::bind(SocketAddr::new(bind_addr, configured_port))
+        .map_err(ServerError::Bind)?;
+    let port = prepare_listener(&listener)?;
+    Ok((listener, port, false))
 }
 
 /// Rejects advertised hosts that are really URLs, `host:port` pairs or contain whitespace.
@@ -582,6 +943,8 @@ fn mdns_address(
 fn spawn_server(
     listener: std::net::TcpListener,
     app: Router,
+    state: AppState,
+    timings: GuestServerTimings,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<std::thread::JoinHandle<()>, ServerError> {
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
@@ -611,7 +974,7 @@ fn spawn_server(
                 if ready_tx.send(Ok(())).is_err() {
                     return;
                 }
-                run_server(listener, app, shutdown_rx).await;
+                run_server(listener, app, state, timings, shutdown_rx).await;
             });
         })
         .map_err(|err| ServerError::Runtime(format!("failed to spawn server thread: {err}")))?;
@@ -633,7 +996,15 @@ fn spawn_server(
 
 /// Serves the router until shutdown is signalled, allowing in-flight connections a short grace
 /// period before the future (and listener) is dropped.
-async fn run_server(listener: TcpListener, app: Router, mut shutdown_rx: watch::Receiver<bool>) {
+async fn run_server(
+    listener: TcpListener,
+    app: Router,
+    state: AppState,
+    timings: GuestServerTimings,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let housekeeping_rx = shutdown_rx.clone();
+    let housekeeping = tokio::spawn(http::housekeeping_loop(state, timings, housekeeping_rx));
     let mut graceful_rx = shutdown_rx.clone();
     let graceful = async move {
         let _ = graceful_rx.wait_for(|stopped| *stopped).await;
@@ -652,6 +1023,7 @@ async fn run_server(listener: TcpListener, app: Router, mut shutdown_rx: watch::
         _ = &mut server => {}
         _ = force_exit => {}
     }
+    housekeeping.abort();
 }
 
 #[cfg(test)]
@@ -659,13 +1031,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn playback_broadcast_policy_only_resyncs_positions_at_low_frequency() {
+        let initial = GuestPlaybackView {
+            playback_id: Some("pb-1".to_owned()),
+            playing: true,
+            position_secs: Some(10.0),
+            duration_secs: Some(180.0),
+            ..GuestPlaybackView::default()
+        };
+        let moved = GuestPlaybackView {
+            position_secs: Some(11.0),
+            ..initial.clone()
+        };
+        assert!(!playback_update_needs_broadcast(
+            &initial,
+            &moved,
+            Some(Duration::from_secs(5))
+        ));
+        assert!(playback_update_needs_broadcast(
+            &initial,
+            &moved,
+            Some(PLAYBACK_RESYNC_INTERVAL)
+        ));
+        assert!(!playback_update_needs_broadcast(&initial, &initial, None));
+        let paused = GuestPlaybackView {
+            paused: true,
+            ..moved.clone()
+        };
+        assert!(playback_update_needs_broadcast(
+            &initial,
+            &paused,
+            Some(Duration::from_secs(1))
+        ));
+        let next_track = GuestPlaybackView {
+            playback_id: Some("pb-2".to_owned()),
+            ..initial.clone()
+        };
+        assert!(playback_update_needs_broadcast(
+            &initial,
+            &next_track,
+            Some(Duration::from_secs(1))
+        ));
+    }
+
+    #[test]
     fn public_types_are_send_and_sync_for_tauri_state() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<GuestServerHandle>();
         assert_send_sync::<GuestServerInfo>();
         assert_send_sync::<GuestServerConfig>();
+        assert_send_sync::<GuestServerTimings>();
         assert_send_sync::<GuestPresence>();
         assert_send_sync::<GuestInviteView>();
+        assert_send_sync::<GuestPlaybackView>();
+        assert_send_sync::<GuestWaveformView>();
+        assert_send_sync::<GuestSyncView>();
         assert_send_sync::<GuestLyrics>();
         assert_send_sync::<GuestLyricsLine>();
         assert_send_sync::<ServerError>();
@@ -678,6 +1098,14 @@ mod tests {
         assert_eq!(config.port, 0);
         assert!(config.enable_mdns);
         assert_eq!(config.advertised_host, None);
+        assert_eq!(config.preferred_port, None);
+        assert_eq!(config.state_path, None);
+
+        let timings = GuestServerTimings::default();
+        assert_eq!(timings.ping_interval, Duration::from_secs(15));
+        assert_eq!(timings.stale_timeout, Duration::from_secs(45));
+        assert_eq!(timings.offline_debounce, Duration::from_secs(30));
+        assert_eq!(timings.offline_grace, Duration::from_secs(900));
     }
 
     #[test]

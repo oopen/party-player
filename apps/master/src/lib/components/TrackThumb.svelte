@@ -25,7 +25,7 @@
 	let failedSrc = $state<string | null>(null);
 
 	const src = $derived.by(() => {
-		if (!baseUrl || !provider || !sourceId) return null;
+		if (!baseUrl || !provider || !sourceId || provider === 'local') return null;
 		return `${baseUrl.replace(/\/+$/, '')}/api/thumbnail/${encodeURIComponent(provider)}/${encodeURIComponent(sourceId)}`;
 	});
 	const loaded = $derived(Boolean(src) && loadedSrc === src && failedSrc !== src);

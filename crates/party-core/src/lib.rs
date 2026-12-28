@@ -8,8 +8,10 @@
 pub mod audit;
 pub mod autodj;
 pub mod error;
+pub mod events;
 pub mod ids;
 pub mod lobby;
+pub mod notifications;
 pub mod ordering;
 pub mod party;
 pub mod scheduler;
@@ -21,8 +23,16 @@ pub use autodj::{
     TransitionDecision, TransitionEffect, TransitionStyle,
 };
 pub use error::CoreError;
+pub use events::{
+    DomainEvent, DomainEventKind, EventActor, EventBus, EventTrack, REMOVAL_REASON_HOST_REMOVED,
+    REMOVAL_REASON_OFFLINE_GRACE_EXPIRED, SKIP_REJECTION_REASON_EXPIRED,
+    SKIP_REJECTION_REASON_REJECTED,
+};
 pub use ids::{ParticipantId, PlaybackId, ProposalId, TrackId};
 pub use lobby::{JoinOutcome, JoinPolicy, JoinRequest, Lobby, LobbyError, MAX_DISPLAY_NAME_CHARS};
+pub use notifications::{
+    NotificationCategory, NotificationDraft, NotificationPreferences, draft_from_domain_event,
+};
 pub use ordering::{TrackFeatures, order_proposals, transition_cost};
 pub use party::{Participant, Proposal, TrackRef};
 pub use scheduler::{

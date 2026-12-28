@@ -10,8 +10,9 @@ remotely when explicitly enabled.
 ### Application
 
 - **`apps/master`** — Tauri 2 shell with a SvelteKit 3 SPA (Svelte 5, Vite, Tailwind CSS
-  4). It contains the host console (Search, Share, Room, Settings), mobile layouts, the
-  party-screen window, native commands and the update flows.
+  4). It contains the host console (Search, Sounds, Share, Room, Settings), mobile
+  layouts, the party-screen window, native commands and the update flows. `collection.rs`
+  owns the host-only local music index, scanning and persisted analysis summaries.
 - **Embedded guest pages** — self-contained HTML/CSS/JS served by `party-server`:
   `index.html` is the WebSocket-first guest app (`/` and `/join`); `screen.html` is the
   read-only party/TV screen (`/screen`).
@@ -51,25 +52,54 @@ flowchart LR
 ### Startup and party lifecycle
 
 On launch the Master initializes settings, history, likes, cached analysis, model warmup
-and the audio engine. Starting the party starts the embedded guest server on an
-ephemeral TCP port (default bind `0.0.0.0`), advertises mDNS `_partyplayer._tcp.local.`
-when possible and creates the OpenTunnel route. Stopping the party tears down guest
-access, mDNS and the tunnel. Android runs a foreground media playback service with a
+and the audio engine. Starting the party starts the embedded guest server preferring the
+persisted TCP port `43123` (default bind `0.0.0.0`), binds an ephemeral port with a host
+warning and unchanged preferred-port retry when it is unavailable, advertises mDNS
+`_partyplayer._tcp.local.` when possible and creates the OpenTunnel route using the actual
+bound port. Stopping the party deliberately closes guest WebSockets with `4001`
+(`party-stopped`), clears/revokes sessions as configured and tears down guest access, mDNS
+and the tunnel; a Master exit or crash is a transient close and keeps persisted sessions so
+guests can resume after restart. Android runs a foreground media playback service with a
 MediaStyle notification and audio focus.
+
+The Master runs a typed `party-core` domain event bus shared with `PartyService` and the
+guest server. Authoritative transitions publish join, presence/removal, skip-vote and like
+events; a Master-only notification service applies preferences, coalescing, bounded persisted
+history and unread state and emits `party://notifications`/`party://notification-toast`.
+Notification data never enters guest snapshots or WebSocket payloads.
 
 ### Guest session and realtime flow
 
 1. The QR code contains an invite token in the URL fragment (`#token` / `#t=token`), so
    the token is not sent in the HTTP request line or `Referer`.
-2. `POST /api/session` validates the token and sets an `HttpOnly`, revocable session
-   cookie. The token is removed from the URL.
-3. The guest opens `/ws`; the server authenticates the session and pushes snapshots and
-   events (`snapshot`, `playback`, `presence`, `invite`, history/waveform updates).
-4. Guest actions over WebSocket (`join`, `submit_proposal`, `vote`, `request_skip`,
-   `refresh`) are validated against the session and party state. REST endpoints
-   (`/api/state`, `/api/playback`, `/api/search`, `/api/lyrics/current`, `/api/presence`,
-   `/api/invite`, `/api/qr`, `/api/thumbnail/...`) provide bootstrap and fallback.
-5. Host/admin operations are available only through Tauri IPC.
+2. `POST /api/session` validates the token and sets an `HttpOnly`, HMAC-signed revocable
+   session cookie backed by `guest-server-state.json`; the token is removed from the URL.
+   Rotation/revocation invalidates old signed cookies and closes affected sockets with
+   `4003` (`session-revoked`/`removed`/`left`).
+3. The guest opens `/ws` (and the read-only party screen opens `/ws?screen=1`, excluded from
+   guest presence); protocol v2 sends one atomic `sync` (`snapshot`, lightweight `playback`
+   anchor with `playback_id`, optional `waveform` peaks keyed by `playback_id`, `presence`,
+   `invite`, `server_instance_id`). Subsequent broadcasts are event-driven: `snapshot` on
+   party changes, `playback` on state/seek changes plus a 30 s position resync (clients
+   extrapolate progress locally), `waveform` once per playback when ready, `presence` only
+   on visible changes and `invite` on LAN/tunnel changes. Frames are serialized once per
+   broadcast and coalesced latest-wins per slow connection. Native WebSocket Ping frames are
+   sent every 15 s; only native Pong refreshes liveness, and a connection stale for 45 s is
+   closed with `4004` (`stale-heartbeat`). HTTP requests and application messages never
+   refresh presence. Clients reconnect with exponential backoff plus jitter, preserve their
+   rendered state, show `Reconnecting…`, honor `Retry-After`, and clear sessions only on
+   HTTP 401 or terminal `4001`/`4003` closes.
+4. A guest without a live heartbeat-verified socket is visible offline immediately; after a
+   15-minute grace period the participant is removed from Room and any active fair-queue turn
+   slot is released, while the persisted session/cookie is preserved. A 30 s debounced
+   `GuestOffline` event suppresses transient reconnect noise.
+5. Guest actions over WebSocket (`join`, `submit_proposal`, `vote`, `request_skip`,
+   `leave_party`, `refresh`) are validated against the session and party state. REST endpoints
+   (`/api/sync`, `/api/state`, `/api/playback`, `/api/waveform`, `/api/search`,
+   `/api/lyrics/current`, `/api/presence`, `/api/invite`, `/api/qr`,
+   `/api/thumbnail/...`) provide bootstrap and disconnected fallback; the pages use the single
+   `/api/sync` endpoint while `playback` stays free of waveform peaks.
+6. Host/admin operations are available only through Tauri IPC.
 
 `party-server` never trusts loopback peers, `Host` headers or forwarding headers. In
 particular OpenTunnel traffic is treated as untrusted and authenticated only through
@@ -82,18 +112,29 @@ the session exchange.
   handle HTTP 403 responses; provider failures trip a circuit breaker and search falls
   back to SoundCloud.
 - SoundCloud uses the anonymous `rsoundcloud` provider by default (search plus HLS fMP4
-  or MP3 downloads with progress, cancellation and cleanup). The official OAuth 2.1 +
-  PKCE provider remains optional.
+  or MP3 downloads with progress, cancellation and cleanup). Preview snippets (`snipped`
+  transcodings or `preview_mp3_128_url`) are rejected with a clear preview-only error and
+  stale cached previews are detected/cleaned before reuse. The official OAuth 2.1 + PKCE
+  provider remains optional.
 - Search duration filtering is applied by the host and returned to guests; guests have
   no filter controls.
 - Downloads are bounded and cache-aware; progressive playback can begin from a growing
   container (Opus/WebM, fragmented MP4/AAC, MP3) with fallback to complete-file
   playback. Prefetch runs independently in queue order. Orphaned `.part` files are
   cleaned at startup and audio cache is pruned to 2 GiB.
-- Analysis runs off the UI thread in bounded lanes (2 on desktop, 1 on Android),
-  prioritized to the current track, active round and new additions. A fast DSP partial
-  is published first, then rhythm/style enrichment. Sidecars are cached next to audio
-  and mirrored in app data.
+- Analysis runs off the UI thread in one bounded low-priority background lane,
+  prioritized to the current track, active round and new additions, then local-library
+  jobs. A fast DSP partial is published first, then rhythm/style enrichment; local ONNX
+  inference is capped at two Rayon threads on desktop and one on Android. Cached
+  provider audio may keep sidecars next to its cache file and mirrored in app data;
+  user-folder local tracks are **never** modified, and their analysis sidecar is written
+  only to app data.
+- **Sounds / collection:** the host can register multiple music folders, scan supported
+  audio files, read embedded tags with `lofty`, and persist folder metadata plus analysis
+  summaries in `collection.json`. Local tracks use `provider = "local"` with an opaque
+  stable `source_id` (SHA-256 of the canonical path). The audio cache is also listed as
+  cached YouTube/SoundCloud rows. Filesystem paths stay in host IPC; guests receive only
+  provider/source identifiers and cannot submit local proposals.
 
 ### Playback and Auto-DJ
 
@@ -115,19 +156,27 @@ Local persistence uses per-user application directories:
 
 - **Application cache directory:** `audio/`, `thumbnails/`, `models/`,
   `settings.json`, lyrics cache and related derived files.
-- **Application data directory:** `history.json`, `likes.json`, `analysis/` sidecar
-  mirror.
+- **Application data directory:** `history.json`, `likes.json`, `collection.json`
+  (folders, scanned tracks, persisted analysis summaries/status), `notifications.json`
+  (bounded Master notification history/read state), `guest-server-state.json` (versioned,
+  atomically written, HMAC-verified server instance id, preferred port, invite token,
+  session signing secret and persisted sessions), and `analysis/` sidecar mirror including
+  `local-<source_id>.analysis.v1` for user-folder tracks. State files use user-only
+  permissions (`0600` files/`0700` directories on Unix); corrupt or tampered server state
+  is quarantined/reset safely on startup.
+- User music folders are read-only to Party Player: removing a folder from Sounds deletes
+  only index entries and app-data analysis sidecars.
 - **Audio cache** is pruned to 2 GiB; timestamps and durations accompany cached files.
 - No telemetry or remote account storage exists.
-- Invite and session tokens are never written to logs.
+- Invite and session tokens, signed cookies and signing secrets are never written to logs.
 
 ## Security boundaries
 
 | Boundary | Exposure | Controls |
 | --- | --- | --- |
-| Guest listener | LAN HTTP + WebSocket | Invite exchange, revocable session cookie, per-session rate limits, self-only CSP, no host routes, proxied thumbnails, untrusted metadata |
+| Guest listener | LAN HTTP + WebSocket | Invite exchange, HMAC-signed persisted revocable session cookie, heartbeat Ping/Pong presence, per-session rate limits, self-only CSP, no host routes, proxied thumbnails, untrusted metadata |
 | OpenTunnel route | HTTPS + WSS relay | Explicit host start, same guest authentication, no trust in forwarding headers, automatic teardown |
-| Host/admin plane | Tauri IPC only | Not exposed by the guest server or tunnel; host overrides recorded in history |
+| Host/admin plane | Tauri IPC only | Not exposed by the guest server or tunnel; host overrides recorded in history; local files use opaque IDs and guests cannot submit `local` provider tracks; notification history/commands are Master-only; invite rotation and session revocation act on active sockets |
 | LAN discovery | Optional mDNS | Safe TXT metadata only; no invite URL or secrets |
 | Outbound media | Master only | Guests never contact providers directly and cannot submit arbitrary URLs |
 | Updates | HTTPS to GitHub Releases | Signed desktop updater with signature verification; Android SHA-256 manifest check plus system installer confirmation |

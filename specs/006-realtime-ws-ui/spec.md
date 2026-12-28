@@ -14,7 +14,7 @@
   `/api/thumbnail/{provider}/{source_id}` keeps `Cross-Origin-Resource-Policy: cross-origin` and
   adds `Cache-Control: public, max-age=86400` for successful images so realtime DOM updates reuse
   cached artwork.
-- **FR-002 Branding**: the product is **Party Player** with tagline **Good music, fair turns**;
+- **FR-002 Branding**: the product is **Party Player** with tagline **Fair play. Loud.**;
   the default party name is `Party Player` (no hardcoded `Friday Night Party`).
 - **FR-003 Unified party screen**: `/screen` served by `party-server` is the single read-only
   party screen. It mirrors the Master kiosk presentation (backdrop/artwork hero, waveform,
@@ -28,10 +28,13 @@
   period, then disappear from Room/presence until they reconnect; sessions and queued titles are
   preserved.
 - **FR-005 WebSocket-first realtime**: `/ws` is the primary realtime channel for guests and the
-  party screen. Initial messages carry `snapshot`, `playback`, `presence` and `invite`; server
-  broadcasts propagate snapshot mutations, playback updates, presence changes and invite
-  (LAN/tunnel QR) changes. Clients poll REST only during disconnected fallback; guest/screen DOM
-  updates are keyed (queue rows, round separators, member rows) to avoid flicker and focus loss.
+  party screen. Protocol v2 bootstraps with one atomic `sync` (`snapshot`, `playback`,
+  `waveform`, `presence`, `invite`); `playback` is a lightweight state/position anchor without
+  waveform peaks and broadcasts on state changes plus a low-frequency resync, `waveform` is sent
+  once per `playback_id`, `presence` broadcasts only on visible changes, and broadcast frames
+  are pre-serialized and coalesced latest-wins per connection. Clients extrapolate progress
+  locally and poll REST only during disconnected fallback; guest/screen DOM updates are keyed
+  (queue rows, round separators, member rows) to avoid flicker and focus loss.
 - **FR-006 Guest UI**: keep the validated 3-tab structure (Search / Queue / Room) with the fixed
   Now Playing + Skip dock and player sheet. Queue groups titles under `Round N · current`
   separators with BPM/style badges, player art and queue/search thumbnails are fixed, and

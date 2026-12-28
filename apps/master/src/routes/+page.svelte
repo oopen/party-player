@@ -2,14 +2,24 @@
 	import { onMount, tick } from 'svelte';
 	import {
 		Activity,
+		Bell,
+		BellOff,
 		Captions,
 		Check,
 		ChevronDown,
+		CircleCheck,
+		Clock3,
 		Copy,
 		Download,
+		FolderOpen,
+		FolderPlus,
+		FolderSearch,
 		Globe,
+		HardDrive,
 		Heart,
 		History as HistoryIcon,
+		KeyRound,
+		Library,
 		ListMusic,
 		LoaderCircle,
 		Maximize2,
@@ -23,12 +33,14 @@
 		QrCode,
 		Radio,
 		RefreshCw,
+		RotateCcw,
 		RotateCw,
 		ScrollText,
 		Search,
 		Settings,
 		Share2,
 		ShieldCheck,
+		ShieldOff,
 		SkipForward,
 		Sparkles,
 		Square,
@@ -43,18 +55,22 @@
 		type LucideIcon
 	} from '@lucide/svelte';
 	import {
+		addCollectionFolder,
 		analyzeTrackNow,
 		approveJoin,
 		auditSummary,
 		checkForUpdate,
 		checkProviderHealth,
+		clearNotifications,
 		downloadAndInstallAndroidUpdate,
 		errorMessage,
 		formatDuration,
 		getAppInfo,
+		getCollection,
 		getCurrentWaveform,
 		getHistory,
 		getLyrics,
+		getNotifications,
 		getPlaybackStatus,
 		getPresence,
 		getProviderHealth,
@@ -68,20 +84,30 @@
 		hostVoteSkip,
 		kickParticipant,
 		makeQrSvg,
+		markAllNotificationsRead,
+		markNotificationRead,
 		moderateSkipCurrent,
 		openKioskWindow,
 		openUpdateUrl,
 		pausePlayback,
+		pickCollectionFolders,
 		publicInviteUrl,
+		reanalyzeCollection,
 		rejectJoin,
+		removeCollectionFolder,
 		removePendingProposal,
 		requestSkipVote,
+		rescanCollectionFolder,
+		resetPreferredPort,
 		resumePlayback,
+		revokeGuestSessions,
+		rotateInviteToken,
 		searchMusicPage,
 		searchMusicSuggestions,
 		seekPlayback,
 		setAutoDjProfile,
 		setJoinPolicy,
+		setNotificationPreferences,
 		setPlaybackVolume,
 		setReccobeatsEnabled,
 		setSearchDurationFilter,
@@ -93,12 +119,19 @@
 		type AppInfo,
 		type AppSettings,
 		type AutoDjProfile,
+		type CollectionFolder,
+		type CollectionSnapshot,
+		type CollectionTrack,
+		type GuestInviteView,
 		type GuestPresence,
 		type HistoryEntry,
 		type HistoryOutcome,
 		type JoinPolicy,
 		type MemberView,
 		type MusicSearchResult,
+		type NotificationEntry,
+		type NotificationPreferences,
+		type NotificationState,
 		type PartySnapshot,
 		type PendingProposalView,
 		type PlaybackStatus,
@@ -116,9 +149,11 @@
 	import appLogoUrl from '../lib/assets/app-logo.svg';
 	import { EYEBROW, ICON_TILE, buttonClass, clamp01 } from '../lib/ui';
 	import { toasts } from '../lib/toast.svelte';
+	import AnalysisProgress from '../lib/components/AnalysisProgress.svelte';
 	import Avatar from '../lib/components/Avatar.svelte';
 	import ConfirmDialog from '../lib/components/ConfirmDialog.svelte';
 	import InviteCard from '../lib/components/InviteCard.svelte';
+	import NotificationCenter from '../lib/components/NotificationCenter.svelte';
 	import NowPlayingBackdrop from '../lib/components/NowPlayingBackdrop.svelte';
 	import Toasts from '../lib/components/Toasts.svelte';
 	import TrackStatusBadges from '../lib/components/TrackStatusBadges.svelte';
@@ -129,12 +164,18 @@
 	import Waveform from '../lib/components/Waveform.svelte';
 
 	type AudioState = 'playing' | 'paused' | 'loading' | 'idle';
-	type Workspace = 'search' | 'share' | 'salon' | 'settings';
-	type RightColumnTab = 'queue' | 'history';
+	type Workspace = 'search' | 'sounds' | 'history' | 'share' | 'salon' | 'settings';
 	type ProviderFilter = 'all' | 'youtube' | 'soundcloud';
+	type CollectionOriginFilter = 'all' | 'cache' | 'folder';
+	type CollectionSort = 'title' | 'artist' | 'duration' | 'bpm' | 'recent';
+	type SearchSuggestionItem =
+		| { kind: 'collection'; key: string; track: CollectionTrack }
+		| { kind: 'query'; key: string; value: string };
 	type ShareMobileTab = 'invite' | 'runtime' | 'tv';
 	type RuntimeAction = 'start' | 'stop' | 'restart';
 	type ConfirmRuntimeAction = 'stop' | 'restart';
+	type HostAccessAction = 'rotate' | 'revoke';
+	type NotificationCategoryKey = 'guest_presence' | 'skip_votes' | 'likes';
 
 	interface QrState {
 		url: string;
@@ -160,10 +201,35 @@
 
 	const NAV_ITEMS: { id: Workspace; label: string; icon: LucideIcon }[] = [
 		{ id: 'search', label: 'Search', icon: Search },
+		{ id: 'sounds', label: 'Sounds', icon: Library },
+		{ id: 'history', label: 'History', icon: HistoryIcon },
 		{ id: 'share', label: 'Share', icon: Share2 },
 		{ id: 'salon', label: 'Room', icon: Users },
 		{ id: 'settings', label: 'Settings', icon: Settings }
 	];
+
+	const COLLECTION_ORIGINS: { value: CollectionOriginFilter; label: string }[] = [
+		{ value: 'all', label: 'All sources' },
+		{ value: 'cache', label: 'Cached music' },
+		{ value: 'folder', label: 'Local folders' }
+	];
+
+	const COLLECTION_SORTS: { value: CollectionSort; label: string }[] = [
+		{ value: 'title', label: 'Title A–Z' },
+		{ value: 'artist', label: 'Artist A–Z' },
+		{ value: 'duration', label: 'Duration (longest)' },
+		{ value: 'bpm', label: 'BPM (low to high)' },
+		{ value: 'recent', label: 'Recently added' }
+	];
+
+	const COLLECTION_STAGE_LABELS: Record<string, string> = {
+		decoding: 'decoding',
+		dsp: 'measuring loudness',
+		rhythm: 'detecting beats',
+		style: 'classifying style',
+		metadata: 'enriching metadata',
+		done: 'finishing'
+	};
 
 	const POLICIES: { value: JoinPolicy; label: string; hint: string }[] = [
 		{
@@ -195,6 +261,35 @@
 		{ id: 'tv', label: 'TV screen' }
 	];
 
+	const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = {
+		master_muted: false,
+		guest_presence: true,
+		skip_votes: true,
+		likes: true
+	};
+
+	const NOTIFICATION_CATEGORY_OPTIONS: {
+		key: NotificationCategoryKey;
+		label: string;
+		description: string;
+	}[] = [
+		{
+			key: 'guest_presence',
+			label: 'Guests & presence',
+			description: 'Join requests, approvals, guests going offline, quitting or being removed.'
+		},
+		{
+			key: 'skip_votes',
+			label: 'Skip votes',
+			description: 'Skip votes opening, passing or being rejected.'
+		},
+		{
+			key: 'likes',
+			label: 'Likes',
+			description: 'Tracks being liked or unliked by guests.'
+		}
+	];
+
 	// -----------------------------------------------------------------------
 	// State
 	// -----------------------------------------------------------------------
@@ -211,7 +306,6 @@
 	let bootError = $state<string | null>(null);
 
 	let workspace = $state<Workspace>('search');
-	let rightTab = $state<RightColumnTab>('queue');
 	let shareMobileTab = $state<ShareMobileTab>('invite');
 	let mobileQueueOpen = $state(false);
 	let mobileQueueCloseEl = $state<HTMLButtonElement | null>(null);
@@ -238,7 +332,14 @@
 	let lyricsManualScrollTimer: ReturnType<typeof setTimeout> | undefined;
 	const LYRICS_AUTO_FOLLOW_RESUME_MS = 2000;
 	let confirmRuntimeAction = $state<ConfirmRuntimeAction | null>(null);
+	let confirmHostAccessAction = $state<HostAccessAction | null>(null);
+	let hostActionBusy = $state<'rotate' | 'revoke' | 'reset-port' | null>(null);
 	let confirmModerateSkip = $state(false);
+	let notifications = $state<NotificationState>({ items: [], unread_count: 0 });
+	let notificationCenterOpen = $state(false);
+	let notificationActionBusy = $state<string | null>(null);
+	let notificationReturnFocus: HTMLElement | null = null;
+	let notificationBellEl = $state<HTMLButtonElement | null>(null);
 	let volumeMenuOpen = $state(false);
 	let liveMessage = $state('Party Player ready');
 	let audioBusy = $state(false);
@@ -262,6 +363,29 @@
 	let history = $state<TrackHistoryEntry[]>([]);
 	let historyQuery = $state('');
 	let historyInputEl = $state<HTMLInputElement | null>(null);
+
+	// Sounds / local collection library
+	let collection = $state<CollectionSnapshot | null>(null);
+	let collectionLoading = $state(true);
+	let collectionError = $state<string | null>(null);
+	let collectionQuery = $state('');
+	let collectionOrigin = $state('all');
+	let collectionStyle = $state('all');
+	let collectionArtist = $state('all');
+	let collectionSort = $state('title');
+	let collectionManualPath = $state('');
+	let collectionPathOpen = $state(false);
+	let collectionPickBusy = $state(false);
+	let collectionAddPathBusy = $state(false);
+	let collectionReanalyzeAllBusy = $state(false);
+	let collectionFolderBusyId = $state<string | null>(null);
+	let collectionTrackBusyId = $state<string | null>(null);
+	let confirmRemoveFolder = $state<CollectionFolder | null>(null);
+	let removeFolderBusy = $state(false);
+	let collectionFoldersOpen = $state(false);
+	let collectionFoldersDialogEl = $state<HTMLDivElement | null>(null);
+	let collectionFoldersCloseEl = $state<HTMLButtonElement | null>(null);
+	let collectionFoldersTriggerEl = $state<HTMLButtonElement | null>(null);
 
 	// Provider health (YouTube 403 fallback etc.)
 	let providerHealth = $state<ProviderHealth | null>(null);
@@ -482,7 +606,7 @@
 			return transition.override ? 'Mix: Manual (pending)' : 'Mix: Auto (pending)';
 		}
 		const label = styleLabel(transition.style);
-		return `From current: ${label}${transition.override ? ' · Manual' : ''}`;
+		return `Mix: ${label}${transition.override ? ' · Manual' : ''}`;
 	});
 	const analysisDetails = $derived.by<Array<{ label: string; value: string }> | null>(() => {
 		const insight = currentInsight;
@@ -772,6 +896,25 @@
 		return 'One title per person per round';
 	});
 
+	const notificationPreferences = $derived<NotificationPreferences>({
+		...DEFAULT_NOTIFICATION_PREFERENCES,
+		...(appSettings?.notifications ?? {})
+	});
+	const notificationUnreadCount = $derived(
+		Math.max(0, Math.floor(Number(notifications.unread_count) || 0))
+	);
+	const notificationBellLabel = $derived(
+		notificationUnreadCount > 0
+			? `Notifications, ${notificationUnreadCount} unread${notificationPreferences.master_muted ? ', muted' : ''}`
+			: `Notifications${notificationPreferences.master_muted ? ', muted' : ''}`
+	);
+	const notificationBellTitle = $derived(
+		notificationUnreadCount > 0
+			? `${notificationUnreadCount} unread notification${notificationUnreadCount === 1 ? '' : 's'}${notificationPreferences.master_muted ? ' · muted' : ''}`
+			: notificationPreferences.master_muted
+				? 'Notifications · muted'
+				: 'Notifications'
+	);
 	const searchDurationFilterEnabled = $derived(appSettings?.search_duration_filter_enabled ?? true);
 	const normalizedSearchDurationMinutes = $derived(
 		normalizeSearchDurationMinutes(appSettings?.search_duration_filter_minutes ?? 8)
@@ -796,10 +939,23 @@
 			: durationFilteredResults.filter((item) => item.provider === providerFilter)
 	);
 
+	const deduplicatedHistory = $derived.by<TrackHistoryEntry[]>(() => {
+		const seen = new Set<string>();
+		const unique: TrackHistoryEntry[] = [];
+		for (const entry of sortHistoryNewestFirst(history)) {
+			const key = historyIdentityKey(entry);
+			if (seen.has(key)) continue;
+			seen.add(key);
+			unique.push(entry);
+		}
+		return unique;
+	});
+	const historyDuplicateCount = $derived(Math.max(0, history.length - deduplicatedHistory.length));
+	const historyCachedCount = $derived(deduplicatedHistory.filter((entry) => entry.cached).length);
 	const filteredHistory = $derived.by(() => {
 		const needle = historyQuery.trim().toLowerCase();
-		if (!needle) return history;
-		return history.filter((entry) => {
+		if (!needle) return deduplicatedHistory;
+		return deduplicatedHistory.filter((entry) => {
 			const outcome = historyOutcome(entry);
 			const outcomeSearch =
 				outcome === 'skipped_by_vote'
@@ -811,6 +967,7 @@
 							: '';
 			const haystack = [
 				entry.title,
+				entry.artist ?? '',
 				entry.display_name ?? '',
 				entry.participant,
 				providerLabel(entry.provider),
@@ -826,6 +983,184 @@
 				.toLowerCase();
 			return haystack.includes(needle);
 		});
+	});
+
+	const collectionFolders = $derived(collection?.folders ?? []);
+	const collectionTracks = $derived(collection?.tracks ?? []);
+	const collectionSearchSuggestions = $derived.by<CollectionTrack[]>(() => {
+		const raw = query.trim().toLowerCase();
+		if (!raw) return [];
+		const terms = raw.split(/\s+/).filter(Boolean);
+		const seen = new Set<string>();
+		const matches: CollectionTrack[] = [];
+		for (const track of collectionTracks) {
+			if (!track.cached) continue;
+			const key = `${track.provider}:${track.source_id}`;
+			if (seen.has(key)) continue;
+			const haystack = [
+				track.title,
+				track.artist ?? '',
+				track.folder_name ?? '',
+				track.file_name ?? '',
+				providerLabel(track.provider),
+				track.origin === 'cache' ? 'cached offline' : 'local folder'
+			]
+				.join(' ')
+				.toLowerCase();
+			if (!terms.every((term) => haystack.includes(term))) continue;
+			seen.add(key);
+			matches.push(track);
+		}
+		return matches
+			.sort((left, right) => {
+				const leftTitle = left.title.trim().toLowerCase();
+				const rightTitle = right.title.trim().toLowerCase();
+				const rank = (title: string) => (title.startsWith(raw) ? 0 : title.includes(raw) ? 1 : 2);
+				return (
+					rank(leftTitle) - rank(rightTitle) ||
+					leftTitle.localeCompare(rightTitle, undefined, { sensitivity: 'base' })
+				);
+			})
+			.slice(0, 4);
+	});
+	const filteredQuerySuggestions = $derived(
+		suggestions.filter((value) => {
+			const lower = value.trim().toLowerCase();
+			return !collectionSearchSuggestions.some(
+				(track) => track.title.trim().toLowerCase() === lower
+			);
+		})
+	);
+	const combinedSuggestions = $derived.by<SearchSuggestionItem[]>(() => [
+		...collectionSearchSuggestions.map((track) => ({
+			kind: 'collection' as const,
+			key: `collection:${track.key}`,
+			track
+		})),
+		...filteredQuerySuggestions.map((value) => ({
+			kind: 'query' as const,
+			key: `query:${value}`,
+			value
+		}))
+	]);
+	const hasSuggestionDropdown = $derived(suggestionsOpen && combinedSuggestions.length > 0);
+	const collectionPendingCount = $derived(collection?.pending_count ?? 0);
+	const collectionAnalyzingCount = $derived(collection?.analyzing_count ?? 0);
+	const collectionCacheCount = $derived(
+		collectionTracks.filter((track) => track.origin === 'cache').length
+	);
+	const collectionFolderTrackCount = $derived(
+		collectionTracks.filter((track) => track.origin === 'folder').length
+	);
+	const collectionAnalyzedCount = $derived(
+		collectionTracks.filter((track) => track.analysis_state === 'done').length
+	);
+	const collectionFailedCount = $derived(
+		collectionTracks.filter((track) => track.analysis_state === 'failed').length
+	);
+	const collectionFolderAnalyzedCount = $derived(
+		collectionTracks.filter((track) => track.origin === 'folder' && track.analysis_state === 'done')
+			.length
+	);
+	const collectionAnalysisPercent = $derived(
+		collectionFolderTrackCount > 0
+			? Math.round((collectionFolderAnalyzedCount / collectionFolderTrackCount) * 100)
+			: 100
+	);
+	const collectionStyles = $derived.by<string[]>(() => {
+		const tags = new Set<string>();
+		for (const track of collectionTracks) {
+			for (const tag of track.style_tags) {
+				if (tag.trim()) tags.add(tag);
+			}
+		}
+		return [...tags].sort((left, right) =>
+			styleTagLabel(left).localeCompare(styleTagLabel(right), undefined, {
+				sensitivity: 'base'
+			})
+		);
+	});
+	const collectionArtists = $derived.by<string[]>(() => {
+		const artists = new Set<string>();
+		for (const track of collectionTracks) {
+			const artist = track.artist?.trim();
+			if (artist) artists.add(artist);
+		}
+		return [...artists].sort((left, right) =>
+			left.localeCompare(right, undefined, { sensitivity: 'base' })
+		);
+	});
+	const collectionHasLibrary = $derived(
+		collectionTracks.length > 0 || collectionFolders.length > 0
+	);
+	const collectionFiltersActive = $derived(
+		Boolean(
+			collectionQuery.trim() ||
+			collectionOrigin !== 'all' ||
+			collectionStyle !== 'all' ||
+			collectionArtist !== 'all' ||
+			collectionSort !== 'title'
+		)
+	);
+	const filteredCollectionTracks = $derived.by<CollectionTrack[]>(() => {
+		const needle = collectionQuery.trim().toLowerCase();
+		const matching = collectionTracks.filter((track) => {
+			if (collectionOrigin === 'cache' && track.origin !== 'cache') return false;
+			if (collectionOrigin === 'folder' && track.origin !== 'folder') return false;
+			if (collectionStyle !== 'all' && !track.style_tags.includes(collectionStyle)) return false;
+			if (collectionArtist !== 'all' && (track.artist?.trim() ?? '') !== collectionArtist) {
+				return false;
+			}
+			if (needle) {
+				const haystack = [
+					track.title,
+					track.artist ?? '',
+					track.folder_name ?? '',
+					track.file_name ?? '',
+					providerLabel(track.provider),
+					track.origin === 'cache' ? 'cached offline' : 'local folder'
+				]
+					.join(' ')
+					.toLowerCase();
+				if (!haystack.includes(needle)) return false;
+			}
+			return true;
+		});
+		const sorted = [...matching];
+		const byTitle = (left: CollectionTrack, right: CollectionTrack) =>
+			left.title.localeCompare(right.title, undefined, { sensitivity: 'base' });
+		switch (collectionSort) {
+			case 'artist':
+				sorted.sort(
+					(left, right) =>
+						(left.artist ?? '~').localeCompare(right.artist ?? '~', undefined, {
+							sensitivity: 'base'
+						}) || byTitle(left, right)
+				);
+				break;
+			case 'duration':
+				sorted.sort(
+					(left, right) =>
+						(right.duration_secs ?? -1) - (left.duration_secs ?? -1) || byTitle(left, right)
+				);
+				break;
+			case 'bpm':
+				sorted.sort(
+					(left, right) =>
+						(left.bpm ?? Number.POSITIVE_INFINITY) - (right.bpm ?? Number.POSITIVE_INFINITY) ||
+						byTitle(left, right)
+				);
+				break;
+			case 'recent':
+				sorted.sort(
+					(left, right) =>
+						(right.added_at_secs ?? 0) - (left.added_at_secs ?? 0) || byTitle(left, right)
+				);
+				break;
+			default:
+				sorted.sort(byTitle);
+		}
+		return sorted;
 	});
 
 	const hasMoreResults = $derived(Boolean(nextCursor) && results.length < MAX_SEARCH_RESULTS);
@@ -936,7 +1271,26 @@
 	function providerLabel(provider: string): string {
 		if (provider === 'youtube') return 'YouTube';
 		if (provider === 'soundcloud') return 'SoundCloud';
+		if (provider === 'local') return 'Local';
 		return provider;
+	}
+
+	function styleTagLabel(tag: string): string {
+		return tag.replaceAll('_', ' ').trim() || tag;
+	}
+
+	function collectionStageLabel(stage: string | null): string {
+		if (!stage) return 'working';
+		const key = stage.trim().toLowerCase();
+		return COLLECTION_STAGE_LABELS[key] ?? key;
+	}
+
+	function formatCollectionSize(bytes: number | null): string {
+		if (bytes == null || !Number.isFinite(bytes) || bytes <= 0) return '';
+		if (bytes >= 1_073_741_824) return `${(bytes / 1_073_741_824).toFixed(1)} GB`;
+		if (bytes >= 1_048_576) return `${(bytes / 1_048_576).toFixed(1)} MB`;
+		if (bytes >= 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+		return `${Math.round(bytes)} B`;
 	}
 
 	function styleLabel(style: string): string {
@@ -1027,6 +1381,13 @@
 			const bTime = Number.isFinite(b.played_at_secs) ? b.played_at_secs : 0;
 			return bTime - aTime;
 		});
+	}
+
+	function historyIdentityKey(entry: TrackHistoryEntry): string {
+		const provider = entry.provider?.trim().toLowerCase() ?? '';
+		const sourceId = entry.source_id?.trim() ?? '';
+		if (sourceId) return `${provider}:${sourceId}`;
+		return `${entry.title.trim().toLowerCase()}|${(entry.artist ?? '').trim().toLowerCase()}`;
 	}
 
 	function historyFromSnapshot(entries: HistoryEntry[] | undefined): TrackHistoryEntry[] {
@@ -1716,6 +2077,8 @@
 									playbackErrorDismissed = false;
 								}
 							}
+						} else if (notice.level === 'warning') {
+							toasts.push('warning', notice.message);
 						} else {
 							toasts.push('info', notice.message);
 						}
@@ -1741,6 +2104,26 @@
 					onProviderHealth: (next) => {
 						if (disposed) return;
 						applyProviderHealth(next);
+					},
+					onCollection: (next) => {
+						if (!disposed) applyCollectionSnapshot(next);
+					},
+					onNotifications: (next) => {
+						if (!disposed) notifications = normalizeNotificationState(next);
+					},
+					onNotificationToast: (toast) => {
+						if (disposed) return;
+						if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+							return;
+						}
+						if (
+							notificationPreferences.master_muted ||
+							notificationPreferences[toast.category] === false
+						) {
+							return;
+						}
+						const tone = toast.tone === 'success' || toast.tone === 'warning' ? toast.tone : 'info';
+						toasts.push(tone, toast.title || 'Notification', toast.detail || undefined);
 					}
 				});
 				if (disposed) {
@@ -1970,21 +2353,36 @@
 	async function bootstrap() {
 		booting = true;
 		try {
-			const [snap, audio, rt, settings, insights, persistedHistory, health] = await Promise.all([
+			const [
+				snap,
+				audio,
+				rt,
+				settings,
+				insights,
+				persistedHistory,
+				health,
+				collectionSnapshot,
+				notificationSnapshot
+			] = await Promise.all([
 				getSnapshot(),
 				getPlaybackStatus(),
 				getRuntimeStatus(),
 				getSettings().catch(() => null),
 				getTrackInsights().catch(() => null),
 				getHistory().catch(() => null),
-				getProviderHealth().catch(() => null)
+				getProviderHealth().catch(() => null),
+				getCollection().catch(() => null),
+				getNotifications().catch(() => null)
 			]);
 			if (disposed) return;
 			snapshot = snap;
 			applyPlayback(audio);
 			runtime = rt;
 			if (settings) appSettings = settings;
+			if (notificationSnapshot) notifications = normalizeNotificationState(notificationSnapshot);
 			if (insights) mergeInsights(insights);
+			if (collectionSnapshot) applyCollectionSnapshot(collectionSnapshot);
+			else collectionLoading = false;
 			history = sortHistoryNewestFirst(
 				Array.isArray(persistedHistory) ? persistedHistory : historyFromSnapshot(snap.history)
 			);
@@ -2441,6 +2839,49 @@
 		}
 	}
 
+	async function updateNotificationPreferences(patch: Partial<NotificationPreferences>) {
+		const current = appSettings;
+		if (settingsBusy || !current) return;
+		const next: NotificationPreferences = {
+			...DEFAULT_NOTIFICATION_PREFERENCES,
+			...(current.notifications ?? {}),
+			...patch
+		};
+		settingsBusy = true;
+		try {
+			const returned = await setNotificationPreferences(next);
+			if (disposed) return;
+			const base = returned && typeof returned === 'object' ? returned : current;
+			const preferences: NotificationPreferences = {
+				...DEFAULT_NOTIFICATION_PREFERENCES,
+				...(returned?.notifications ?? next)
+			};
+			appSettings = { ...base, notifications: preferences };
+			if (patch.master_muted !== undefined) {
+				toasts.success(
+					preferences.master_muted ? 'Notifications muted' : 'Notifications unmuted',
+					preferences.master_muted
+						? 'History is still recorded in the center, but toasts are suppressed until you unmute.'
+						: 'Notification toasts are back on for enabled categories.'
+				);
+			} else {
+				toasts.success('Notification preferences updated');
+			}
+		} catch (err) {
+			if (!disposed) toasts.error("Couldn't update notification preferences", err);
+		} finally {
+			if (!disposed) settingsBusy = false;
+		}
+	}
+
+	function toggleNotificationCategory(key: NotificationCategoryKey) {
+		if (settingsBusy || !appSettings) return;
+		const patch: Partial<NotificationPreferences> = {
+			[key]: !notificationPreferences[key]
+		};
+		void updateNotificationPreferences(patch);
+	}
+
 	// -----------------------------------------------------------------------
 	// Runtime actions
 	// -----------------------------------------------------------------------
@@ -2507,6 +2948,273 @@
 	}
 
 	// -----------------------------------------------------------------------
+	// Notifications
+	// -----------------------------------------------------------------------
+
+	function normalizeNotificationState(
+		next: NotificationState | null | undefined
+	): NotificationState {
+		if (!next || !Array.isArray(next.items)) return { items: [], unread_count: 0 };
+		const items = next.items
+			.filter((item): item is NotificationEntry => Boolean(item && typeof item.id === 'string'))
+			.map((item) => ({
+				...item,
+				kind: typeof item.kind === 'string' ? item.kind : '',
+				group_key: typeof item.group_key === 'string' ? item.group_key : '',
+				title: typeof item.title === 'string' && item.title.trim() ? item.title : 'Notification',
+				detail: typeof item.detail === 'string' ? item.detail : '',
+				category:
+					item.category === 'guest_presence' ||
+					item.category === 'skip_votes' ||
+					item.category === 'likes'
+						? item.category
+						: ('guest_presence' as const),
+				tone: item.tone === 'success' || item.tone === 'warning' ? item.tone : ('info' as const),
+				timestamp_secs:
+					typeof item.timestamp_secs === 'number' && Number.isFinite(item.timestamp_secs)
+						? item.timestamp_secs
+						: 0,
+				read: Boolean(item.read),
+				count: typeof item.count === 'number' && item.count > 1 ? Math.floor(item.count) : 1,
+				muted: Boolean(item.muted),
+				event_id:
+					typeof item.event_id === 'number' && Number.isFinite(item.event_id) ? item.event_id : 0
+			}));
+		return {
+			items,
+			unread_count:
+				typeof next.unread_count === 'number' && Number.isFinite(next.unread_count)
+					? Math.max(0, next.unread_count)
+					: items.filter((item) => !item.read).length
+		};
+	}
+
+	function openNotificationCenter() {
+		if (notificationCenterOpen) return;
+		notificationReturnFocus =
+			document.activeElement instanceof HTMLElement ? document.activeElement : notificationBellEl;
+		notificationCenterOpen = true;
+	}
+
+	function closeNotificationCenter() {
+		if (!notificationCenterOpen) return;
+		notificationCenterOpen = false;
+		const target = notificationReturnFocus ?? notificationBellEl;
+		notificationReturnFocus = null;
+		if (target && target.isConnected) {
+			void tick().then(() => {
+				if (!notificationCenterOpen && target.isConnected) target.focus();
+			});
+		}
+	}
+
+	async function markNotificationReadAction(id: string) {
+		if (notificationActionBusy) return;
+		const target = notifications.items.find((item) => item.id === id);
+		if (!target || target.read) return;
+		notificationActionBusy = `read:${id}`;
+		try {
+			const next = await markNotificationRead(id);
+			if (disposed) return;
+			if (next && Array.isArray(next.items)) {
+				notifications = normalizeNotificationState(next);
+			} else {
+				const items = notifications.items.map((item) =>
+					item.id === id ? { ...item, read: true } : item
+				);
+				notifications = {
+					items,
+					unread_count: items.filter((item) => !item.read).length
+				};
+			}
+		} catch (err) {
+			if (!disposed) toasts.error("Couldn't mark notification as read", err);
+		} finally {
+			if (!disposed && notificationActionBusy === `read:${id}`) notificationActionBusy = null;
+		}
+	}
+
+	async function markAllNotificationsReadAction() {
+		if (notificationActionBusy || notifications.unread_count === 0) return;
+		notificationActionBusy = 'all';
+		try {
+			const next = await markAllNotificationsRead();
+			if (disposed) return;
+			if (next && Array.isArray(next.items)) {
+				notifications = normalizeNotificationState(next);
+			} else {
+				notifications = {
+					items: notifications.items.map((item) => ({ ...item, read: true })),
+					unread_count: 0
+				};
+			}
+		} catch (err) {
+			if (!disposed) toasts.error("Couldn't mark notifications as read", err);
+		} finally {
+			if (!disposed && notificationActionBusy === 'all') notificationActionBusy = null;
+		}
+	}
+
+	async function clearNotificationsAction() {
+		if (notificationActionBusy || notifications.items.length === 0) return;
+		notificationActionBusy = 'clear';
+		try {
+			const next = await clearNotifications();
+			if (disposed) return;
+			if (next && Array.isArray(next.items)) {
+				notifications = normalizeNotificationState(next);
+			} else {
+				notifications = { items: [], unread_count: 0 };
+			}
+			toasts.info('Notifications cleared');
+		} catch (err) {
+			if (!disposed) toasts.error("Couldn't clear notifications", err);
+		} finally {
+			if (!disposed && notificationActionBusy === 'clear') notificationActionBusy = null;
+		}
+	}
+
+	// -----------------------------------------------------------------------
+	// Host access controls (invite rotation/revocation, preferred port)
+	// -----------------------------------------------------------------------
+
+	function replaceUrlFragment(url: string | undefined, inviteUrl: string): string | undefined {
+		if (!url) return url;
+		const inviteHashIndex = inviteUrl.indexOf('#');
+		if (inviteHashIndex < 0) return url;
+		const urlHashIndex = url.indexOf('#');
+		const base = urlHashIndex >= 0 ? url.slice(0, urlHashIndex) : url;
+		return `${base}${inviteUrl.slice(inviteHashIndex)}`;
+	}
+
+	function applyGuestInviteView(invite: GuestInviteView | null | undefined) {
+		if (!invite || !runtime) return;
+		const info = runtime.info
+			? {
+					...runtime.info,
+					invite_url: invite.lan_invite_url || runtime.info.invite_url,
+					qr_svg: invite.lan_qr_svg || runtime.info.qr_svg,
+					screen_url:
+						replaceUrlFragment(runtime.info.screen_url, invite.lan_invite_url) ??
+						runtime.info.screen_url
+				}
+			: runtime.info;
+		runtime = {
+			...runtime,
+			info,
+			public_invite_url:
+				invite.public_invite_url !== undefined
+					? invite.public_invite_url
+					: (runtime.public_invite_url ?? null),
+			public_qr_svg:
+				invite.public_qr_svg !== undefined ? invite.public_qr_svg : (runtime.public_qr_svg ?? null)
+		};
+	}
+
+	async function rotateInviteTokenAction() {
+		if (hostActionBusy) return;
+		hostActionBusy = 'rotate';
+		try {
+			const invite = await rotateInviteToken();
+			if (disposed) return;
+			applyGuestInviteView(invite);
+			try {
+				const next = await getRuntimeStatus();
+				if (!disposed) runtime = next;
+			} catch {
+				// Keep the local invite update if the runtime refresh fails.
+			}
+			if (!disposed) {
+				toasts.success(
+					'Invite link rotated',
+					'Old invite links and QR codes no longer work. Share the new QR code or link with guests.'
+				);
+			}
+		} catch (err) {
+			if (!disposed) toasts.error("Couldn't rotate the invite link", err);
+		} finally {
+			if (!disposed) hostActionBusy = null;
+		}
+	}
+
+	async function revokeGuestSessionsAction() {
+		if (hostActionBusy) return;
+		hostActionBusy = 'revoke';
+		try {
+			const returned = await revokeGuestSessions();
+			if (disposed) return;
+			if (
+				returned &&
+				typeof returned === 'object' &&
+				'active' in returned &&
+				'guest_running' in returned
+			) {
+				runtime = returned;
+			}
+			try {
+				const [rt, snap] = await Promise.all([getRuntimeStatus(), getSnapshot().catch(() => null)]);
+				if (!disposed) {
+					runtime = rt;
+					if (snap) snapshot = snap;
+				}
+			} catch {
+				// Keep the previous runtime and snapshot; events will refresh them.
+			}
+			if (!disposed) {
+				toasts.success(
+					'Guest sessions revoked',
+					'All guests were signed out and must scan the invite again to reconnect.'
+				);
+			}
+		} catch (err) {
+			if (!disposed) toasts.error("Couldn't revoke guest sessions", err);
+		} finally {
+			if (!disposed) hostActionBusy = null;
+		}
+	}
+
+	async function resetPreferredPortAction() {
+		if (hostActionBusy) return;
+		hostActionBusy = 'reset-port';
+		try {
+			const returned = await resetPreferredPort();
+			if (disposed) return;
+			if (
+				returned &&
+				typeof returned === 'object' &&
+				'active' in returned &&
+				'guest_running' in returned
+			) {
+				runtime = returned;
+			}
+			try {
+				const rt = await getRuntimeStatus();
+				if (!disposed) runtime = rt;
+			} catch {
+				// Keep the returned or previous runtime state.
+			}
+			if (!disposed) {
+				toasts.info(
+					'Preferred port reset',
+					'Restart the party to bind a fresh preferred port. Guests may need the new link or QR code after restarting.'
+				);
+			}
+		} catch (err) {
+			if (!disposed) toasts.error("Couldn't reset the preferred port", err);
+		} finally {
+			if (!disposed) hostActionBusy = null;
+		}
+	}
+
+	async function confirmHostAccessActionNow() {
+		const action = confirmHostAccessAction;
+		if (!action || hostActionBusy) return;
+		if (action === 'rotate') await rotateInviteTokenAction();
+		else await revokeGuestSessionsAction();
+		if (!disposed) confirmHostAccessAction = null;
+	}
+
+	// -----------------------------------------------------------------------
 	// Room actions
 	// -----------------------------------------------------------------------
 
@@ -2567,6 +3275,10 @@
 	function selectWorkspace(next: Workspace) {
 		dismissKeyboard();
 		searchFocused = false;
+		if (collectionFoldersOpen) {
+			collectionFoldersOpen = false;
+			collectionPathOpen = false;
+		}
 		if (next !== 'search') closeSuggestions();
 		if (workspace === next) {
 			mobileQueueOpen = false;
@@ -2577,6 +3289,7 @@
 		mobileQueueOpen = false;
 		volumeMenuOpen = false;
 		workspace = next;
+		if (next === 'sounds' && !collection && !collectionLoading) void loadCollection();
 		void tick().then(() => mainEl?.scrollTo({ top: 0 }));
 	}
 
@@ -2589,7 +3302,7 @@
 		void tick().then(() => {
 			searchInputEl?.focus();
 			searchInputEl?.select();
-			if (suggestions.length > 0) suggestionsOpen = true;
+			if (combinedSuggestions.length > 0) suggestionsOpen = true;
 		});
 	}
 
@@ -2718,16 +3431,25 @@
 		expandedOpen = false;
 		const target = expandedReturnFocus;
 		expandedReturnFocus = null;
-		if (target) void tick().then(() => target.focus());
+		if (target) {
+			void tick().then(() => {
+				if (target.isConnected) target.focus();
+			});
+		}
 	}
 
-	function trapExpandedFocus(event: KeyboardEvent) {
-		if (!expandedDialogEl) return;
+	function trapDialogFocus(event: KeyboardEvent, container: HTMLElement | null) {
+		if (!container) return;
 		const focusables = Array.from(
-			expandedDialogEl.querySelectorAll<HTMLElement>(
-				'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+			container.querySelectorAll<HTMLElement>(
+				'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], summary, [tabindex]:not([tabindex="-1"])'
 			)
-		).filter((element) => !element.hasAttribute('hidden'));
+		).filter(
+			(element) =>
+				!element.hasAttribute('hidden') &&
+				element.getClientRects().length > 0 &&
+				!element.closest('[hidden]')
+		);
 		if (focusables.length === 0) {
 			event.preventDefault();
 			return;
@@ -2736,7 +3458,7 @@
 		const last = focusables[focusables.length - 1];
 		const active = document.activeElement;
 		if (event.shiftKey) {
-			if (active === first || !expandedDialogEl.contains(active)) {
+			if (active === first || !container.contains(active)) {
 				event.preventDefault();
 				last.focus();
 			}
@@ -2746,7 +3468,13 @@
 		}
 	}
 
+	function trapExpandedFocus(event: KeyboardEvent) {
+		trapDialogFocus(event, expandedDialogEl);
+	}
+
 	function handleGlobalKeydown(event: KeyboardEvent) {
+		// The notification center owns its own Escape/Tab handling while mounted.
+		if (notificationCenterOpen) return;
 		if (transitionSheetOpen) {
 			if (event.key === 'Escape') {
 				event.preventDefault();
@@ -2761,6 +3489,13 @@
 			}
 			return;
 		}
+		if (confirmHostAccessAction) {
+			if (event.key === 'Escape' && !hostActionBusy) {
+				event.preventDefault();
+				confirmHostAccessAction = null;
+			}
+			return;
+		}
 		if (confirmKick) {
 			if (event.key === 'Escape' && !kickBusy) {
 				event.preventDefault();
@@ -2772,6 +3507,22 @@
 			if (event.key === 'Escape' && !moderateBusy) {
 				event.preventDefault();
 				confirmModerateSkip = false;
+			}
+			return;
+		}
+		if (confirmRemoveFolder) {
+			if (event.key === 'Escape' && !removeFolderBusy) {
+				event.preventDefault();
+				confirmRemoveFolder = null;
+			}
+			return;
+		}
+		if (collectionFoldersOpen) {
+			if (event.key === 'Escape') {
+				event.preventDefault();
+				closeCollectionFoldersDialog();
+			} else if (event.key === 'Tab') {
+				trapDialogFocus(event, collectionFoldersDialogEl);
 			}
 			return;
 		}
@@ -2812,6 +3563,11 @@
 			tag === 'select' ||
 			Boolean(target?.isContentEditable);
 		if (editable || event.ctrlKey || event.metaKey || event.altKey || event.repeat) return;
+		if (isDesktop && event.key.length === 1 && /[\p{L}\p{N}]/u.test(event.key)) {
+			event.preventDefault();
+			focusSearchForTyping(event.key);
+			return;
+		}
 		if (event.key === '/') {
 			event.preventDefault();
 			focusSearch();
@@ -2914,8 +3670,7 @@
 		}
 	}
 
-	function handleQueryInput(event: Event) {
-		const value = (event.currentTarget as HTMLInputElement).value;
+	function applyQueryValue(value: string) {
 		query = value;
 		if (suggestTimer) {
 			clearTimeout(suggestTimer);
@@ -2930,14 +3685,36 @@
 			suggestSeq += 1;
 			suggestions = [];
 			activeSuggestion = -1;
-			suggestionsOpen = false;
+			suggestionsOpen = collectionSearchSuggestions.length > 0;
 			return;
 		}
 		const seq = ++suggestSeq;
+		suggestions = [];
+		activeSuggestion = -1;
+		suggestionsOpen = collectionSearchSuggestions.length > 0;
 		suggestTimer = setTimeout(() => {
 			suggestTimer = undefined;
 			void loadSuggestions(trimmed, seq);
 		}, 180);
+	}
+
+	function handleQueryInput(event: Event) {
+		applyQueryValue((event.currentTarget as HTMLInputElement).value);
+	}
+
+	function focusSearchForTyping(character: string) {
+		mobileQueueOpen = false;
+		volumeMenuOpen = false;
+		searchFocused = true;
+		applyQueryValue(character);
+		void tick().then(() => {
+			const input = searchInputEl;
+			if (!input) return;
+			input.focus();
+			const end = input.value.length;
+			input.setSelectionRange(end, end);
+			if (combinedSuggestions.length > 0) suggestionsOpen = true;
+		});
 	}
 
 	async function loadSuggestions(value: string, seq: number) {
@@ -2946,43 +3723,45 @@
 			if (disposed || seq !== suggestSeq || query.trim() !== value) return;
 			suggestions = found.slice(0, 8);
 			activeSuggestion = -1;
-			suggestionsOpen = suggestions.length > 0;
+			suggestionsOpen = suggestions.length > 0 || collectionSearchSuggestions.length > 0;
 		} catch {
 			if (seq === suggestSeq) {
 				suggestions = [];
 				activeSuggestion = -1;
-				suggestionsOpen = false;
+				suggestionsOpen = collectionSearchSuggestions.length > 0;
 			}
 		}
 	}
 
 	function onSearchKeydown(event: KeyboardEvent) {
 		if (event.key === 'Escape') {
-			if (suggestionsOpen || suggestions.length > 0) {
+			if (suggestionsOpen || combinedSuggestions.length > 0) {
 				event.preventDefault();
 				suggestionsOpen = false;
 				activeSuggestion = -1;
 			}
 			return;
 		}
-		if (suggestions.length === 0) return;
+		if (combinedSuggestions.length === 0) return;
 		if (event.key === 'ArrowDown') {
 			event.preventDefault();
 			if (!suggestionsOpen) {
 				suggestionsOpen = true;
 				activeSuggestion = 0;
 			} else {
-				activeSuggestion = (activeSuggestion + 1) % suggestions.length;
+				activeSuggestion = (activeSuggestion + 1) % combinedSuggestions.length;
 			}
 		} else if (event.key === 'ArrowUp') {
 			if (!suggestionsOpen) return;
 			event.preventDefault();
-			activeSuggestion = activeSuggestion <= 0 ? suggestions.length - 1 : activeSuggestion - 1;
+			activeSuggestion =
+				activeSuggestion <= 0 ? combinedSuggestions.length - 1 : activeSuggestion - 1;
 		} else if (event.key === 'Enter' && suggestionsOpen && activeSuggestion >= 0) {
-			const picked = suggestions[activeSuggestion];
+			const picked = combinedSuggestions[activeSuggestion];
 			if (picked) {
 				event.preventDefault();
-				chooseSuggestion(picked);
+				if (picked.kind === 'collection') chooseCollectionSuggestion(picked.track);
+				else chooseSuggestion(picked.value);
 			}
 		}
 	}
@@ -3059,6 +3838,14 @@
 		dismissKeyboard();
 		closeSuggestions();
 		submitSearch();
+	}
+
+	function chooseCollectionSuggestion(track: CollectionTrack) {
+		query = track.title;
+		searchFocused = false;
+		dismissKeyboard();
+		closeSuggestions();
+		queueCollectionTrackAction(track);
 	}
 
 	function chooseRecentSearch(term: string) {
@@ -3306,6 +4093,224 @@
 	}
 
 	// -----------------------------------------------------------------------
+	// Sounds / collection library
+	// -----------------------------------------------------------------------
+
+	function applyCollectionSnapshot(next: CollectionSnapshot) {
+		collection = next;
+		collectionLoading = false;
+		collectionError = null;
+		if (
+			collectionStyle !== 'all' &&
+			!next.tracks.some((track) => track.style_tags.includes(collectionStyle))
+		) {
+			collectionStyle = 'all';
+		}
+		if (
+			collectionArtist !== 'all' &&
+			!next.tracks.some((track) => (track.artist?.trim() ?? '') === collectionArtist)
+		) {
+			collectionArtist = 'all';
+		}
+	}
+
+	async function loadCollection() {
+		collectionLoading = true;
+		collectionError = null;
+		try {
+			const next = await getCollection();
+			if (!disposed) applyCollectionSnapshot(next);
+		} catch (err) {
+			if (!disposed) {
+				collectionError = errorMessage(err);
+				collectionLoading = false;
+			}
+		}
+	}
+
+	async function pickCollectionFoldersAction() {
+		if (collectionPickBusy) return;
+		dismissKeyboard();
+		collectionPickBusy = true;
+		const previous = collection;
+		try {
+			const next = await pickCollectionFolders();
+			if (disposed) return;
+			const changed =
+				!previous ||
+				previous.folders.length !== next.folders.length ||
+				previous.tracks.length !== next.tracks.length ||
+				JSON.stringify(previous.folders) !== JSON.stringify(next.folders);
+			applyCollectionSnapshot(next);
+			if (changed) {
+				toasts.success(
+					'Music folders updated',
+					'New and changed tracks are scanned and analyzed in the background.'
+				);
+			}
+		} catch (err) {
+			if (!disposed) toasts.error("Couldn't add music folders", err);
+		} finally {
+			if (!disposed) collectionPickBusy = false;
+		}
+	}
+
+	async function addCollectionPathAction() {
+		const path = collectionManualPath.trim();
+		if (!path || collectionAddPathBusy) return;
+		collectionAddPathBusy = true;
+		try {
+			const next = await addCollectionFolder(path);
+			if (disposed) return;
+			applyCollectionSnapshot(next);
+			collectionManualPath = '';
+			collectionPathOpen = false;
+			toasts.success('Folder added', 'Scanning and analyzing tracks in the background.');
+		} catch (err) {
+			if (!disposed) toasts.error("Couldn't add that folder", err);
+		} finally {
+			if (!disposed) collectionAddPathBusy = false;
+		}
+	}
+
+	async function rescanCollectionFolderAction(folder: CollectionFolder) {
+		if (collectionFolderBusyId) return;
+		collectionFolderBusyId = folder.id;
+		try {
+			const next = await rescanCollectionFolder(folder.id);
+			if (disposed) return;
+			applyCollectionSnapshot(next);
+			toasts.success('Folder rescanned', folder.name);
+		} catch (err) {
+			if (!disposed) toasts.error("Couldn't rescan that folder", err);
+		} finally {
+			if (!disposed) collectionFolderBusyId = null;
+		}
+	}
+
+	async function reanalyzeCollectionFolderAction(folder: CollectionFolder) {
+		if (collectionFolderBusyId) return;
+		const sourceIds = collectionTracks
+			.filter((track) => track.folder_id === folder.id && track.cached)
+			.map((track) => track.source_id);
+		if (sourceIds.length === 0) {
+			toasts.info('No tracks to reanalyze', `${folder.name} has no available audio files.`);
+			return;
+		}
+		collectionFolderBusyId = folder.id;
+		try {
+			const next = await reanalyzeCollection(sourceIds);
+			if (disposed) return;
+			applyCollectionSnapshot(next);
+			toasts.success(
+				'Reanalysis queued',
+				`${sourceIds.length} ${sourceIds.length === 1 ? 'track' : 'tracks'} in ${folder.name}.`
+			);
+		} catch (err) {
+			if (!disposed) toasts.error("Couldn't reanalyze that folder", err);
+		} finally {
+			if (!disposed) collectionFolderBusyId = null;
+		}
+	}
+
+	async function reanalyzeAllCollectionAction() {
+		if (collectionReanalyzeAllBusy) return;
+		const sourceIds = collectionTracks
+			.filter((track) => track.origin === 'folder' && track.cached)
+			.map((track) => track.source_id);
+		if (sourceIds.length === 0) {
+			toasts.info('No local tracks to analyze', 'Add a folder with audio files first.');
+			return;
+		}
+		collectionReanalyzeAllBusy = true;
+		try {
+			const next = await reanalyzeCollection(sourceIds);
+			if (disposed) return;
+			applyCollectionSnapshot(next);
+			toasts.success(
+				'Reanalysis queued',
+				`${sourceIds.length} ${sourceIds.length === 1 ? 'track' : 'tracks'} will be analyzed again.`
+			);
+		} catch (err) {
+			if (!disposed) toasts.error("Couldn't queue reanalysis", err);
+		} finally {
+			if (!disposed) collectionReanalyzeAllBusy = false;
+		}
+	}
+
+	async function reanalyzeCollectionTrackAction(track: CollectionTrack) {
+		if (collectionTrackBusyId || !track.cached || track.origin !== 'folder') return;
+		collectionTrackBusyId = track.key;
+		try {
+			const next = await reanalyzeCollection([track.source_id]);
+			if (disposed) return;
+			applyCollectionSnapshot(next);
+			toasts.success('Analysis queued', track.title);
+		} catch (err) {
+			if (!disposed) toasts.error("Couldn't reanalyze that track", err);
+		} finally {
+			if (!disposed) collectionTrackBusyId = null;
+		}
+	}
+
+	async function confirmRemoveFolderAction() {
+		const folder = confirmRemoveFolder;
+		if (!folder || removeFolderBusy) return;
+		removeFolderBusy = true;
+		try {
+			const next = await removeCollectionFolder(folder.id);
+			if (disposed) return;
+			applyCollectionSnapshot(next);
+			confirmRemoveFolder = null;
+			toasts.info('Folder removed', `${folder.name} and its files stay on disk.`);
+		} catch (err) {
+			if (!disposed) toasts.error("Couldn't remove that folder", err);
+		} finally {
+			if (!disposed) removeFolderBusy = false;
+		}
+	}
+
+	function openCollectionFoldersDialog(openPath = false) {
+		if (openPath) collectionPathOpen = true;
+		collectionFoldersOpen = true;
+		void tick().then(() => collectionFoldersCloseEl?.focus());
+	}
+
+	function closeCollectionFoldersDialog() {
+		if (removeFolderBusy) return;
+		collectionFoldersOpen = false;
+		collectionPathOpen = false;
+		const target = collectionFoldersTriggerEl;
+		void tick().then(() => {
+			if (target?.isConnected) target.focus();
+		});
+	}
+
+	function queueCollectionTrackAction(track: CollectionTrack) {
+		dismissKeyboard();
+		if (!track.cached) {
+			toasts.error(
+				"This track isn't available",
+				'The file is missing from disk. Rescan the folder or remove it from Sounds.'
+			);
+			return;
+		}
+		void queueTrack(track.provider, track.source_id, track.title, {
+			durationSecs: track.duration_secs,
+			artist: track.artist,
+			errorTitle: "Couldn't queue that track"
+		});
+	}
+
+	function clearCollectionFilters() {
+		collectionQuery = '';
+		collectionOrigin = 'all';
+		collectionStyle = 'all';
+		collectionArtist = 'all';
+		collectionSort = 'title';
+	}
+
+	// -----------------------------------------------------------------------
 	// Clipboard
 	// -----------------------------------------------------------------------
 
@@ -3349,7 +4354,7 @@
 	<title
 		>{snapshot?.party_name && snapshot.party_name !== 'Party Player'
 			? `${snapshot.party_name} · Party Player`
-			: 'Party Player · Good music, fair turns'}</title
+			: 'Party Player · Fair play. Loud.'}</title
 	>
 	<meta
 		name="description"
@@ -3379,7 +4384,7 @@
 		{size}
 		mixMarkers={nowMixMarkers}
 		{durationSecs}
-		label={seekDisabledReason}
+		label="Seek in current track"
 		title={seekDisabledReason}
 		onseek={(ratio) => {
 			if (durationSecs && durationSecs > 0) void seekTo(ratio * durationSecs);
@@ -3477,7 +4482,7 @@
 				value={query}
 				type="search"
 				maxlength="200"
-				placeholder="Search a song, artist…"
+				placeholder="Search a song, artist or collection…"
 				autocomplete="off"
 				autocapitalize="none"
 				autocorrect="off"
@@ -3488,9 +4493,9 @@
 				aria-label="Search music"
 				aria-autocomplete="list"
 				aria-controls="master-search-suggestions"
-				aria-expanded={(suggestionsOpen && suggestions.length > 0) ||
+				aria-expanded={hasSuggestionDropdown ||
 					(searchFocused && !query.trim() && searchHistory.length > 0)}
-				aria-activedescendant={suggestionsOpen && activeSuggestion >= 0
+				aria-activedescendant={hasSuggestionDropdown && activeSuggestion >= 0
 					? `master-search-suggestion-${activeSuggestion}`
 					: undefined}
 				class="h-10 w-full rounded-2xl border border-white/10 bg-white/[0.05] pl-9 text-sm text-white placeholder:text-white/35 focus:border-fuchsia-300/50 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none {query
@@ -3502,7 +4507,7 @@
 				onkeydown={onSearchKeydown}
 				onfocus={() => {
 					searchFocused = true;
-					if (suggestions.length > 0) suggestionsOpen = true;
+					if (combinedSuggestions.length > 0) suggestionsOpen = true;
 				}}
 				onblur={() => {
 					setTimeout(() => {
@@ -3532,33 +4537,96 @@
 			{/if}
 		</form>
 
-		{#if suggestionsOpen && suggestions.length > 0}
+		{#if hasSuggestionDropdown}
 			<ul
 				id="master-search-suggestions"
 				class="absolute inset-x-0 top-full z-50 mt-2 max-h-[min(60dvh,420px)] overflow-y-auto rounded-2xl border border-white/10 bg-[#15111f] p-1.5 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.9)]"
 				role="listbox"
 				aria-label="Search suggestions"
 			>
-				{#each suggestions as suggestion, index (suggestion)}
+				{#if collectionSearchSuggestions.length > 0}
 					<li
-						id="master-search-suggestion-{index}"
-						role="option"
-						aria-selected={index === activeSuggestion}
+						class="px-3 pt-1.5 pb-1 text-[10px] font-bold tracking-[0.16em] text-white/35 uppercase"
 					>
-						<button
-							type="button"
-							class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-sm text-white/85 transition {index ===
-							activeSuggestion
-								? 'bg-white/[0.09]'
-								: 'hover:bg-white/[0.06]'}"
-							onmousedown={(event) => event.preventDefault()}
-							onclick={() => chooseSuggestion(suggestion)}
-						>
-							<Search class="h-3.5 w-3.5 shrink-0 text-white/35" />
-							<span class="truncate">{suggestion}</span>
-						</button>
+						From your collection
 					</li>
-				{/each}
+					{#each collectionSearchSuggestions as track, index (track.key)}
+						<li
+							id="master-search-suggestion-{index}"
+							role="option"
+							aria-selected={index === activeSuggestion}
+						>
+							<button
+								type="button"
+								class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left transition {index ===
+								activeSuggestion
+									? 'bg-white/[0.09]'
+									: 'hover:bg-white/[0.06]'}"
+								onmousedown={(event) => event.preventDefault()}
+								onclick={() => chooseCollectionSuggestion(track)}
+							>
+								<span
+									class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/[0.07] bg-white/[0.04] {track.origin ===
+									'cache'
+										? 'text-sky-200'
+										: 'text-violet-200'}"
+								>
+									{#if track.origin === 'cache'}
+										<HardDrive class="h-3.5 w-3.5" />
+									{:else}
+										<FolderOpen class="h-3.5 w-3.5" />
+									{/if}
+								</span>
+								<span class="min-w-0 flex-1">
+									<span class="block truncate text-sm font-semibold text-white/90">
+										{track.title}
+									</span>
+									<span class="block truncate text-[11px] text-white/45">
+										{[track.artist?.trim(), track.origin === 'cache' ? 'Cached' : 'Local folder']
+											.filter(Boolean)
+											.join(' · ')}
+									</span>
+								</span>
+								<span
+									class="shrink-0 rounded-full border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 text-[9.5px] font-semibold text-white/45"
+								>
+									Queue
+								</span>
+							</button>
+						</li>
+					{/each}
+				{/if}
+				{#if filteredQuerySuggestions.length > 0}
+					<li
+						class="px-3 pt-1.5 pb-1 text-[10px] font-bold tracking-[0.16em] text-white/35 uppercase {collectionSearchSuggestions.length >
+						0
+							? 'mt-1 border-t border-white/[0.06] pt-2.5'
+							: ''}"
+					>
+						Search online
+					</li>
+					{#each filteredQuerySuggestions as suggestion, queryIndex (suggestion)}
+						<li
+							id="master-search-suggestion-{collectionSearchSuggestions.length + queryIndex}"
+							role="option"
+							aria-selected={collectionSearchSuggestions.length + queryIndex === activeSuggestion}
+						>
+							<button
+								type="button"
+								class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-sm text-white/85 transition {collectionSearchSuggestions.length +
+									queryIndex ===
+								activeSuggestion
+									? 'bg-white/[0.09]'
+									: 'hover:bg-white/[0.06]'}"
+								onmousedown={(event) => event.preventDefault()}
+								onclick={() => chooseSuggestion(suggestion)}
+							>
+								<Search class="h-3.5 w-3.5 shrink-0 text-white/35" />
+								<span class="truncate">{suggestion}</span>
+							</button>
+						</li>
+					{/each}
+				{/if}
 			</ul>
 		{:else if searchFocused && !query.trim() && searchHistory.length > 0}
 			<ul
@@ -3621,6 +4689,7 @@
 {/snippet}
 
 <div
+	inert={notificationCenterOpen}
 	class="w-full overflow-hidden"
 	style="height: 100vh; height: 100dvh; padding-top: env(safe-area-inset-top);"
 >
@@ -3629,7 +4698,7 @@
 
 		<!-- Top persistent bar: single compact row on mobile, rich bar on desktop -->
 		<header
-			inert={expandedOpen || mobileQueueOpen}
+			inert={expandedOpen || mobileQueueOpen || collectionFoldersOpen}
 			class="relative z-30 flex h-[52px] shrink-0 items-center gap-2 border-b border-white/[0.07] bg-[#0a0812] px-3 lg:h-16 lg:gap-3 lg:px-4"
 		>
 			<div
@@ -3650,8 +4719,11 @@
 					<span class="h-2 w-2 rounded-full {liveStatusDotClass}"></span>
 				</span>
 				<div class="min-w-0 flex-1 leading-tight">
-					<p class="hidden text-[10px] font-bold tracking-[0.2em] text-white/40 uppercase sm:block">
-						Good music, fair turns
+					<p
+						class="hidden truncate text-[10px] font-bold tracking-[0.2em] whitespace-nowrap text-white/40 uppercase sm:block"
+						title="Fair play. Loud."
+					>
+						Fair play. Loud.
 					</p>
 					<h1
 						class="truncate text-[14px] font-extrabold tracking-tight text-white lg:mt-0.5 lg:text-[15px]"
@@ -3737,13 +4809,34 @@
 					</span>
 				{/if}
 				<button
+					bind:this={notificationBellEl}
+					type="button"
+					class="relative inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/80 transition hover:border-white/20 hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none lg:h-10 lg:w-10"
+					onclick={openNotificationCenter}
+					aria-label={notificationBellLabel}
+					aria-haspopup="dialog"
+					aria-expanded={notificationCenterOpen}
+					aria-controls="notification-center"
+					title={notificationBellTitle}
+				>
+					<Bell class="h-4 w-4" />
+					{#if notificationUnreadCount > 0}
+						<span
+							class="absolute -top-1 -right-1 inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full border border-[#0a0812] bg-fuchsia-500 px-1 text-[9.5px] leading-none font-bold text-white tabular-nums shadow-[0_4px_12px_-4px_rgba(217,70,239,0.9)]"
+							aria-hidden="true"
+						>
+							{notificationUnreadCount > 99 ? '99+' : notificationUnreadCount}
+						</span>
+					{/if}
+				</button>
+				<button
 					type="button"
 					class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-2.5 text-[11px] font-semibold text-white/80 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none lg:hidden"
 					onclick={openMobileQueue}
-					aria-label="Open queue and history, {pendingProposals.length} up next"
-					aria-controls="queue-history-panel"
+					aria-label="Open up next, {pendingProposals.length} queued"
+					aria-controls="queue-panel"
 					aria-expanded={mobileQueueOpen}
-					title="Up next · queue and history"
+					title="Up next queue"
 				>
 					<ListMusic class="h-4 w-4 shrink-0" />
 					<span class="whitespace-nowrap">Up next</span>
@@ -3775,7 +4868,7 @@
 		<div class="flex min-h-0 flex-1">
 			<!-- Left sidebar: desktop navigation + sticky-bottom Invite card -->
 			<aside
-				inert={expandedOpen || mobileQueueOpen}
+				inert={expandedOpen || mobileQueueOpen || collectionFoldersOpen}
 				class="hidden w-[228px] shrink-0 flex-col overflow-hidden border-r border-white/[0.07] bg-[#0a0812]/60 lg:flex"
 			>
 				<nav class="min-h-0 flex-1 overflow-y-auto p-3" aria-label="Workspaces">
@@ -3821,6 +4914,14 @@
 											{onlineCount}
 										</span>
 									{/if}
+									{#if item.id === 'history' && deduplicatedHistory.length > 0}
+										<span
+											class="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-white/[0.06] px-1.5 text-[10px] font-bold text-white/50 tabular-nums"
+											title="{deduplicatedHistory.length} unique tracks in history"
+										>
+											{deduplicatedHistory.length > 999 ? '999+' : deduplicatedHistory.length}
+										</span>
+									{/if}
 								</button>
 							</li>
 						{/each}
@@ -3828,6 +4929,14 @@
 				</nav>
 
 				{#if booted}
+					{#if runtime?.preferred_port_fallback}
+						<div
+							class="mx-3 mb-2 shrink-0 rounded-xl border border-amber-400/25 bg-amber-400/10 px-3 py-2 text-[10.5px] leading-relaxed text-amber-100/90"
+							role="status"
+						>
+							Preferred port unavailable — reshare the new invite QR/link.
+						</div>
+					{/if}
 					<InviteCard
 						active={Boolean(guestInfo)}
 						opening={Boolean(partyActive && !guestInfo)}
@@ -3843,7 +4952,7 @@
 			<!-- Main column: workspace content + sticky bottom Now Playing -->
 			<main
 				bind:this={mainEl}
-				inert={expandedOpen || mobileQueueOpen}
+				inert={expandedOpen || mobileQueueOpen || collectionFoldersOpen}
 				class="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain"
 				onscroll={handleMainScroll}
 			>
@@ -4066,8 +5175,9 @@
 														Find a song for the queue
 													</h3>
 													<p class="mt-1 max-w-sm text-xs leading-relaxed text-white/45">
-														Type a song or artist in the search bar above. Suggestions appear as you
-														type, and results load here from YouTube and SoundCloud.
+														Type a song or artist in the search bar above. Suggestions include
+														tracks from your collection, and online results load here from YouTube
+														and SoundCloud.
 													</p>
 													<button
 														type="button"
@@ -4238,6 +5348,953 @@
 										</div>
 									</div>
 								</div>
+							{:else if workspace === 'sounds'}
+								<!-- =========================== SOUNDS =========================== -->
+								<div class="mx-auto w-full max-w-[1040px] space-y-3 p-3 sm:space-y-5 sm:p-5 lg:p-7">
+									<header class="flex flex-wrap items-start justify-between gap-3 sm:items-end">
+										<div class="min-w-0">
+											<p class={EYEBROW}>Sounds</p>
+											<h2
+												class="mt-0.5 text-xl font-extrabold tracking-tight text-white sm:mt-1 sm:text-2xl"
+											>
+												Sounds &amp; collection
+											</h2>
+											<p class="mt-1 max-w-2xl text-xs leading-relaxed text-white/50 sm:text-sm">
+												Your cached tracks and local music folders, analyzed for smart Auto-DJ
+												transitions.
+											</p>
+										</div>
+										<button
+											bind:this={collectionFoldersTriggerEl}
+											type="button"
+											class={buttonClass('primary', 'md', 'h-11 sm:h-10')}
+											onclick={() => openCollectionFoldersDialog()}
+											aria-haspopup="dialog"
+											aria-expanded={collectionFoldersOpen}
+											title="Manage music folders"
+										>
+											<FolderOpen class="h-4 w-4" />
+											Music folders
+											<span
+												class="inline-flex h-5 min-w-5 items-center justify-center rounded-full border border-white/15 bg-black/20 px-1.5 font-mono text-[10px] font-semibold text-white/80 tabular-nums"
+											>
+												{collectionFolders.length}
+											</span>
+										</button>
+									</header>
+
+									{#if collectionError}
+										<div
+											role="alert"
+											class="panel flex flex-wrap items-center gap-3 rounded-3xl border-rose-400/20 p-4"
+										>
+											<span
+												class="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-rose-400/25 bg-rose-500/10 text-rose-200"
+											>
+												<TriangleExclamationPoint class="h-5 w-5" />
+											</span>
+											<div class="min-w-0 flex-1">
+												<p class="text-sm font-bold text-white">Couldn't load your library</p>
+												<p class="mt-0.5 text-xs text-white/55">{collectionError}</p>
+											</div>
+											<button
+												type="button"
+												class={buttonClass('secondary', 'sm')}
+												onclick={() => void loadCollection()}
+											>
+												<RefreshCw class="h-3.5 w-3.5" />
+												Try again
+											</button>
+										</div>
+									{:else if collectionLoading && !collection}
+										<div
+											class="space-y-3 sm:space-y-4"
+											aria-busy="true"
+											aria-label="Loading Sounds library"
+										>
+											<div class="grid grid-cols-2 gap-2.5 sm:gap-3 xl:grid-cols-4">
+												{#each [0, 1, 2, 3] as index (index)}
+													<div class="skeleton h-20 rounded-2xl sm:rounded-3xl"></div>
+												{/each}
+											</div>
+											<div class="skeleton h-32 rounded-3xl"></div>
+											<div class="skeleton h-72 rounded-3xl"></div>
+										</div>
+									{:else if !collectionHasLibrary}
+										<section class="panel rounded-[28px] p-6 text-center sm:p-10">
+											<span
+												class="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl border border-fuchsia-300/20 bg-fuchsia-500/10 text-fuchsia-200"
+											>
+												<Library class="h-6 w-6" />
+											</span>
+											<h3 class="mt-4 text-lg font-extrabold tracking-tight text-white">
+												Build your party library
+											</h3>
+											<p
+												class="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-white/50 sm:text-sm"
+											>
+												Add music folders to scan and analyze local files, or play tracks you
+												already cached from YouTube and SoundCloud. Nothing is copied or uploaded.
+											</p>
+											<div class="mt-5 flex flex-wrap items-center justify-center gap-2">
+												<button
+													type="button"
+													class={buttonClass('primary', 'md', 'h-11 sm:h-10')}
+													onclick={() => void pickCollectionFoldersAction()}
+													disabled={collectionPickBusy}
+												>
+													{#if collectionPickBusy}
+														<LoaderCircle class="h-4 w-4 animate-spin" />
+													{:else}
+														<FolderPlus class="h-4 w-4" />
+													{/if}
+													Add music folders
+												</button>
+												<button
+													type="button"
+													class={buttonClass('secondary', 'md', 'h-11 sm:h-10')}
+													onclick={() => openCollectionFoldersDialog(true)}
+												>
+													<FolderOpen class="h-4 w-4" />
+													Enter a path
+												</button>
+											</div>
+										</section>
+									{:else}
+										<section
+											aria-label="Library summary"
+											class="grid grid-cols-2 gap-2.5 sm:gap-3 xl:grid-cols-4"
+										>
+											<div
+												class="panel flex items-start gap-2.5 rounded-2xl p-3 sm:rounded-3xl sm:p-4"
+											>
+												<span
+													class="{ICON_TILE} h-9 w-9 rounded-xl text-fuchsia-200 sm:h-10 sm:w-10 sm:rounded-2xl"
+												>
+													<Library class="h-4 w-4 sm:h-5 sm:w-5" />
+												</span>
+												<div class="min-w-0">
+													<p
+														class="font-mono text-xl font-extrabold text-white tabular-nums sm:text-2xl"
+													>
+														{collectionTracks.length}
+													</p>
+													<p
+														class="text-[10.5px] font-semibold tracking-[0.12em] text-white/40 uppercase"
+													>
+														Tracks
+													</p>
+												</div>
+											</div>
+											<div
+												class="panel flex items-start gap-2.5 rounded-2xl p-3 sm:rounded-3xl sm:p-4"
+											>
+												<span
+													class="{ICON_TILE} h-9 w-9 rounded-xl text-violet-200 sm:h-10 sm:w-10 sm:rounded-2xl"
+												>
+													<FolderOpen class="h-4 w-4 sm:h-5 sm:w-5" />
+												</span>
+												<div class="min-w-0">
+													<p
+														class="font-mono text-xl font-extrabold text-white tabular-nums sm:text-2xl"
+													>
+														{collectionFolders.length}
+													</p>
+													<p
+														class="text-[10.5px] font-semibold tracking-[0.12em] text-white/40 uppercase"
+													>
+														Folders
+													</p>
+													<p class="mt-0.5 truncate text-[10px] text-white/35">
+														{collectionFolderTrackCount} local {collectionFolderTrackCount === 1
+															? 'track'
+															: 'tracks'}
+													</p>
+												</div>
+											</div>
+											<div
+												class="panel flex items-start gap-2.5 rounded-2xl p-3 sm:rounded-3xl sm:p-4"
+											>
+												<span
+													class="{ICON_TILE} h-9 w-9 rounded-xl text-sky-200 sm:h-10 sm:w-10 sm:rounded-2xl"
+												>
+													<HardDrive class="h-4 w-4 sm:h-5 sm:w-5" />
+												</span>
+												<div class="min-w-0">
+													<p
+														class="font-mono text-xl font-extrabold text-white tabular-nums sm:text-2xl"
+													>
+														{collectionCacheCount}
+													</p>
+													<p
+														class="text-[10.5px] font-semibold tracking-[0.12em] text-white/40 uppercase"
+													>
+														Cached
+													</p>
+													<p class="mt-0.5 truncate text-[10px] text-white/35">Offline ready</p>
+												</div>
+											</div>
+											<div
+												class="panel flex items-start gap-2.5 rounded-2xl p-3 sm:rounded-3xl sm:p-4"
+											>
+												<span
+													class="{ICON_TILE} h-9 w-9 rounded-xl text-emerald-200 sm:h-10 sm:w-10 sm:rounded-2xl"
+												>
+													<CircleCheck class="h-4 w-4 sm:h-5 sm:w-5" />
+												</span>
+												<div class="min-w-0">
+													<p
+														class="font-mono text-xl font-extrabold text-white tabular-nums sm:text-2xl"
+													>
+														{collectionAnalyzedCount}
+													</p>
+													<p
+														class="text-[10.5px] font-semibold tracking-[0.12em] text-white/40 uppercase"
+													>
+														Analyzed
+													</p>
+													<p class="mt-0.5 truncate text-[10px] text-white/35">
+														{#if collectionAnalyzingCount + collectionPendingCount > 0}
+															{collectionAnalyzingCount + collectionPendingCount} in progress
+														{:else if collectionFailedCount > 0}
+															{collectionFailedCount} failed
+														{:else}
+															BPM, style &amp; key
+														{/if}
+													</p>
+												</div>
+											</div>
+										</section>
+
+										{#if collectionAnalyzingCount > 0 || collectionPendingCount > 0}
+											<section
+												role="status"
+												aria-live="polite"
+												class="panel flex items-start gap-3 rounded-3xl p-3 sm:p-4"
+											>
+												<span class="{ICON_TILE} text-fuchsia-200">
+													<LoaderCircle class="h-4 w-4 animate-spin" />
+												</span>
+												<div class="min-w-0 flex-1">
+													<div class="flex flex-wrap items-center justify-between gap-2">
+														<p class="text-sm font-bold text-white">
+															{#if collectionAnalyzingCount > 0}
+																Analyzing {collectionAnalyzingCount}
+																{collectionAnalyzingCount === 1 ? 'track' : 'tracks'}…
+															{:else}
+																{collectionPendingCount}
+																{collectionPendingCount === 1 ? 'track' : 'tracks'} queued for analysis
+															{/if}
+														</p>
+														<span class="font-mono text-[11px] text-white/50 tabular-nums">
+															{collectionFolderAnalyzedCount} / {collectionFolderTrackCount} analyzed
+														</span>
+													</div>
+													<div
+														class="mt-2 h-1.5 overflow-hidden rounded-full bg-white/[0.08]"
+														role="progressbar"
+														aria-label="Local folder analysis progress"
+														aria-valuemin="0"
+														aria-valuemax="100"
+														aria-valuenow={collectionAnalysisPercent}
+													>
+														<div
+															class="bg-accent-gradient h-full rounded-full transition-[width] duration-500"
+															style="width: {collectionAnalysisPercent}%"
+														></div>
+													</div>
+													<p class="mt-1.5 text-[11px] text-white/45">
+														Analysis runs in the background and keeps CPU headroom for playback.
+													</p>
+												</div>
+											</section>
+										{/if}
+
+										<section
+											aria-labelledby="collection-tracks-title"
+											class="panel overflow-hidden rounded-3xl sm:rounded-[28px]"
+										>
+											<div class="space-y-3 border-b border-white/[0.06] p-3 sm:p-4">
+												<div class="flex flex-wrap items-center justify-between gap-2">
+													<div class="flex min-w-0 items-center gap-2">
+														<h3
+															id="collection-tracks-title"
+															class="text-sm font-extrabold tracking-tight text-white sm:text-base"
+														>
+															Tracks
+														</h3>
+														<span
+															class="inline-flex h-5 min-w-5 items-center justify-center rounded-full border border-white/[0.07] bg-white/[0.04] px-1.5 font-mono text-[10px] font-semibold text-white/55 tabular-nums"
+														>
+															{collectionTracks.length}
+														</span>
+													</div>
+													{#if collectionFiltersActive}
+														<button
+															type="button"
+															class={buttonClass('ghost', 'xs')}
+															onclick={clearCollectionFilters}
+														>
+															<X class="h-3.5 w-3.5" />
+															Clear filters
+														</button>
+													{/if}
+												</div>
+
+												<div class="relative">
+													<Search
+														class="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-white/35"
+													/>
+													<input
+														bind:value={collectionQuery}
+														type="search"
+														maxlength="160"
+														placeholder="Search title, artist, album or folder…"
+														autocomplete="off"
+														autocapitalize="none"
+														autocorrect="off"
+														spellcheck="false"
+														inputmode="search"
+														aria-label="Search Sounds library"
+														class="h-11 w-full rounded-2xl border border-white/10 bg-black/25 pr-9 pl-9 text-sm text-white placeholder:text-white/30 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
+													/>
+													{#if collectionQuery}
+														<button
+															type="button"
+															class="absolute top-1/2 right-1.5 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full text-white/45 transition hover:bg-white/[0.08] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
+															onclick={() => (collectionQuery = '')}
+															aria-label="Clear library search"
+															title="Clear search"
+														>
+															<X class="h-3.5 w-3.5" />
+														</button>
+													{/if}
+												</div>
+
+												<div class="grid grid-cols-2 gap-2 sm:gap-3 xl:grid-cols-4">
+													<label class="block min-w-0">
+														<span
+															class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+														>
+															Source
+														</span>
+														<select
+															bind:value={collectionOrigin}
+															class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-[#120f1c] px-3 text-xs font-medium text-white/85 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
+														>
+															{#each COLLECTION_ORIGINS as option (option.value)}
+																<option value={option.value}>{option.label}</option>
+															{/each}
+														</select>
+													</label>
+													<label class="block min-w-0">
+														<span
+															class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+														>
+															Style
+														</span>
+														<select
+															bind:value={collectionStyle}
+															class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-[#120f1c] px-3 text-xs font-medium text-white/85 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
+														>
+															<option value="all">All styles</option>
+															{#each collectionStyles as style (style)}
+																<option value={style}>{styleTagLabel(style)}</option>
+															{/each}
+														</select>
+													</label>
+													<label class="block min-w-0">
+														<span
+															class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+														>
+															Artist
+														</span>
+														<select
+															bind:value={collectionArtist}
+															class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-[#120f1c] px-3 text-xs font-medium text-white/85 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
+														>
+															<option value="all">All artists</option>
+															{#each collectionArtists as artist (artist)}
+																<option value={artist}>{artist}</option>
+															{/each}
+														</select>
+													</label>
+													<label class="block min-w-0">
+														<span
+															class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+														>
+															Sort
+														</span>
+														<select
+															bind:value={collectionSort}
+															class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-[#120f1c] px-3 text-xs font-medium text-white/85 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
+														>
+															{#each COLLECTION_SORTS as option (option.value)}
+																<option value={option.value}>{option.label}</option>
+															{/each}
+														</select>
+													</label>
+												</div>
+												<p class="text-[11px] text-white/40">
+													Showing {filteredCollectionTracks.length} of {collectionTracks.length}
+													{collectionTracks.length === 1 ? 'track' : 'tracks'}
+												</p>
+											</div>
+
+											{#if filteredCollectionTracks.length === 0}
+												<div class="px-4 py-10 text-center">
+													<span
+														class="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl border border-white/[0.07] bg-white/[0.04] text-white/35"
+													>
+														<Search class="h-5 w-5" />
+													</span>
+													<p class="mt-3 text-sm font-semibold text-white/80">
+														No tracks match these filters
+													</p>
+													<p class="mx-auto mt-1 max-w-sm text-xs leading-relaxed text-white/45">
+														Try a different search, or clear the filters to see the whole library
+														again.
+													</p>
+													<button
+														type="button"
+														class={buttonClass('secondary', 'sm', 'mt-3')}
+														onclick={clearCollectionFilters}
+													>
+														Clear filters
+													</button>
+												</div>
+											{:else}
+												<ul class="divide-y divide-white/[0.06]">
+													{#each filteredCollectionTracks as track (track.key)}
+														{const qState = $derived(queueState(track.provider, track.source_id))}
+														{const queueBusy = $derived(
+															addingKey === `${track.provider}:${track.source_id}`
+														)}
+														{const reanalyzing = $derived(collectionTrackBusyId === track.key)}
+														<li
+															class="flex flex-wrap items-start gap-3 px-3 py-3 sm:flex-nowrap sm:px-4 sm:py-3.5"
+														>
+															<TrackThumb
+																baseUrl={localBaseUrl}
+																provider={track.provider}
+																sourceId={track.source_id}
+																label={track.title}
+																class="h-12 w-12 rounded-2xl text-sm ring-1 ring-white/10 sm:h-14 sm:w-14"
+															/>
+															<div class="min-w-0 flex-1">
+																<div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+																	<p
+																		class="min-w-0 truncate text-sm font-bold text-white"
+																		title={track.title}
+																	>
+																		{track.title}
+																	</p>
+																	{#if track.origin === 'cache'}
+																		<span
+																			class="inline-flex shrink-0 items-center gap-1 rounded-full border border-sky-400/20 bg-sky-500/10 px-2 py-0.5 text-[9.5px] font-bold tracking-wide text-sky-100 uppercase"
+																			title="Downloaded audio cache"
+																		>
+																			<HardDrive class="h-2.5 w-2.5" />
+																			Cached
+																		</span>
+																	{:else if !track.cached}
+																		<span
+																			class="inline-flex shrink-0 items-center gap-1 rounded-full border border-rose-400/25 bg-rose-500/10 px-2 py-0.5 text-[9.5px] font-bold tracking-wide text-rose-100 uppercase"
+																		>
+																			<TriangleExclamationPoint class="h-2.5 w-2.5" />
+																			Missing file
+																		</span>
+																	{/if}
+																</div>
+																<p
+																	class="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] text-white/55"
+																>
+																	<span class="truncate text-white/75">
+																		{track.artist || 'Unknown artist'}
+																	</span>
+																	<span aria-hidden="true" class="text-white/25">·</span>
+																	<span class="truncate">
+																		{track.origin === 'cache'
+																			? 'Cached offline'
+																			: track.folder_name || 'Local folder'}
+																	</span>
+																	{#if track.duration_secs != null}
+																		<span aria-hidden="true" class="text-white/25">·</span>
+																		<span class="font-mono text-[10.5px] tabular-nums">
+																			{formatDuration(track.duration_secs)}
+																		</span>
+																	{/if}
+																	{#if track.origin === 'folder' && track.file_size != null}
+																		<span aria-hidden="true" class="hidden text-white/25 sm:inline">
+																			·
+																		</span>
+																		<span
+																			class="hidden font-mono text-[10px] text-white/35 sm:inline"
+																		>
+																			{formatCollectionSize(track.file_size)}
+																		</span>
+																	{/if}
+																</p>
+																<div class="mt-1.5 flex flex-wrap items-center gap-1.5">
+																	{#if track.analysis_state === 'analyzing'}
+																		<span
+																			class="inline-flex items-center gap-1 text-[10.5px] font-semibold text-fuchsia-200"
+																		>
+																			<LoaderCircle class="h-3 w-3 animate-spin" />
+																			Analyzing {collectionStageLabel(track.analysis_stage)}
+																			{#if track.analysis_progress != null}
+																				{Math.round(clamp01(track.analysis_progress) * 100)}%
+																			{/if}
+																		</span>
+																	{:else if track.analysis_state === 'pending'}
+																		<span
+																			class="inline-flex items-center gap-1 text-[10.5px] text-white/45"
+																		>
+																			<Clock3 class="h-3 w-3" />
+																			{track.origin === 'cache'
+																				? 'Not analyzed yet'
+																				: 'Queued for analysis'}
+																		</span>
+																	{:else if track.analysis_state === 'failed'}
+																		<span
+																			class="inline-flex items-center gap-1 text-[10.5px] text-rose-200/80"
+																			title={track.analysis_error ?? undefined}
+																		>
+																			<TriangleExclamationPoint class="h-3 w-3" />
+																			Analysis failed
+																		</span>
+																	{:else}
+																		<span
+																			class="inline-flex items-center gap-1 text-[10.5px] text-emerald-200/80"
+																			title={track.analysis_source
+																				? `Analysis source: ${track.analysis_source}`
+																				: undefined}
+																		>
+																			<CircleCheck class="h-3 w-3" />
+																			Analyzed
+																		</span>
+																	{/if}
+																	{#if track.bpm != null}
+																		<span
+																			class="rounded-full border border-white/[0.07] bg-white/[0.04] px-2 py-0.5 font-mono text-[10px] font-semibold text-white/70 tabular-nums"
+																		>
+																			{Math.round(track.bpm)} BPM
+																		</span>
+																	{/if}
+																	{#if track.key_camelot || track.musical_key}
+																		<span
+																			class="rounded-full border border-white/[0.07] bg-white/[0.04] px-2 py-0.5 text-[10px] font-semibold text-white/65"
+																		>
+																			{[track.key_camelot, track.musical_key]
+																				.filter(Boolean)
+																				.join(' · ')}
+																		</span>
+																	{/if}
+																	{#each track.style_tags.slice(0, 3) as tag, tagIndex (tag + ':' + tagIndex)}
+																		<span
+																			class="max-w-[9rem] truncate rounded-full border border-fuchsia-300/15 bg-fuchsia-500/[0.08] px-2 py-0.5 text-[10px] font-semibold text-fuchsia-100/85"
+																			title={styleTagLabel(tag)}
+																		>
+																			{styleTagLabel(tag)}
+																		</span>
+																	{/each}
+																	{#if track.style_tags.length > 3}
+																		<span class="text-[10px] text-white/35">
+																			+{track.style_tags.length - 3}
+																		</span>
+																	{/if}
+																</div>
+																{#if track.analysis_state === 'analyzing'}
+																	<div
+																		class="mt-1.5 h-1 w-full max-w-[260px] overflow-hidden rounded-full bg-white/[0.08]"
+																	>
+																		<div
+																			class="bg-accent-gradient h-full rounded-full transition-[width] duration-300"
+																			style="width: {Math.round(
+																				clamp01(track.analysis_progress ?? 0.05) * 100
+																			)}%"
+																		></div>
+																	</div>
+																{/if}
+															</div>
+															<div class="ml-auto flex shrink-0 items-center gap-1.5 sm:ml-0">
+																{#if track.origin === 'folder'}
+																	<button
+																		type="button"
+																		class={buttonClass(
+																			'ghost',
+																			'iconSm',
+																			'h-11 w-11 sm:h-9 sm:w-9'
+																		)}
+																		onclick={() => void reanalyzeCollectionTrackAction(track)}
+																		disabled={!track.cached ||
+																			reanalyzing ||
+																			track.analysis_state === 'analyzing'}
+																		title={!track.cached
+																			? 'File missing from disk'
+																			: 'Reanalyze this track'}
+																		aria-label="Reanalyze {track.title}"
+																	>
+																		{#if reanalyzing}
+																			<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+																		{:else}
+																			<RotateCw class="h-3.5 w-3.5" />
+																		{/if}
+																	</button>
+																{/if}
+																<button
+																	type="button"
+																	class={buttonClass(
+																		qState === 'idle' && track.cached ? 'primary' : 'secondary',
+																		'sm',
+																		'h-11 px-3.5 sm:h-9 sm:px-3'
+																	)}
+																	onclick={() => queueCollectionTrackAction(track)}
+																	disabled={!track.cached ||
+																		qState === 'playing' ||
+																		qState === 'queued' ||
+																		queueBusy}
+																	title={!track.cached
+																		? 'File missing from disk'
+																		: qState === 'playing'
+																			? 'Currently playing'
+																			: qState === 'queued'
+																				? 'Already in the queue'
+																				: 'Add to the party queue'}
+																	aria-label={qState === 'playing'
+																		? `${track.title} is playing`
+																		: qState === 'queued'
+																			? `${track.title} is already queued`
+																			: `Queue ${track.title}`}
+																>
+																	{#if queueBusy}
+																		<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+																	{:else if qState === 'playing'}
+																		<Play class="h-3.5 w-3.5 fill-current" />
+																	{:else if qState === 'queued'}
+																		<Check class="h-3.5 w-3.5" />
+																	{:else}
+																		<Plus class="h-3.5 w-3.5" />
+																	{/if}
+																	{queueBusy
+																		? 'Adding…'
+																		: qState === 'playing'
+																			? 'Playing'
+																			: qState === 'queued'
+																				? 'Queued'
+																				: !track.cached
+																					? 'Missing'
+																					: 'Queue'}
+																</button>
+															</div>
+														</li>
+													{/each}
+												</ul>
+											{/if}
+										</section>
+									{/if}
+								</div>
+							{:else if workspace === 'history'}
+								<!-- =========================== HISTORY =========================== -->
+								<div class="mx-auto w-full max-w-[1000px] space-y-3 p-3 sm:space-y-5 sm:p-5 lg:p-7">
+									<header class="flex flex-wrap items-start justify-between gap-3 sm:items-end">
+										<div class="min-w-0">
+											<p class={EYEBROW}>History</p>
+											<h2
+												class="mt-0.5 text-xl font-extrabold tracking-tight text-white sm:mt-1 sm:text-2xl"
+											>
+												Playback history
+											</h2>
+											<p class="mt-1 max-w-2xl text-xs leading-relaxed text-white/50 sm:text-sm">
+												Unique tracks with their latest play first. Replays reuse cached audio when
+												available.
+											</p>
+										</div>
+										{#if booted && deduplicatedHistory.length > 0}
+											<div class="flex flex-wrap items-center gap-2">
+												<span
+													class="inline-flex h-7 items-center rounded-full border border-violet-300/20 bg-violet-500/10 px-2.5 text-[11px] font-semibold text-violet-100 tabular-nums"
+												>
+													{deduplicatedHistory.length} unique
+													{deduplicatedHistory.length === 1 ? 'track' : 'tracks'}
+												</span>
+												{#if historyDuplicateCount > 0}
+													<span
+														class="inline-flex h-7 items-center rounded-full border border-white/[0.08] bg-white/[0.04] px-2.5 text-[11px] font-semibold text-white/55 tabular-nums"
+														title="Older plays of the same track are hidden"
+													>
+														{historyDuplicateCount} older
+														{historyDuplicateCount === 1 ? 'play' : 'plays'} collapsed
+													</span>
+												{/if}
+												<span
+													class="inline-flex h-7 items-center rounded-full border border-emerald-400/20 bg-emerald-500/10 px-2.5 text-[11px] font-semibold text-emerald-100 tabular-nums"
+													title="Cached tracks can be replayed offline"
+												>
+													{historyCachedCount} offline ready
+												</span>
+											</div>
+										{/if}
+									</header>
+
+									{#if !booted}
+										<div
+											class="panel space-y-2 rounded-3xl p-3 sm:rounded-[28px] sm:p-4"
+											aria-busy="true"
+											aria-label="Loading playback history"
+										>
+											{#each [0, 1, 2, 3] as index (index)}
+												<div
+													class="flex items-center gap-3 rounded-2xl border border-white/[0.04] bg-white/[0.025] p-2.5"
+												>
+													<div class="skeleton h-14 w-14 shrink-0 rounded-2xl"></div>
+													<div class="min-w-0 flex-1 space-y-2">
+														<div class="skeleton h-3.5 w-4/5 rounded-full"></div>
+														<div class="skeleton h-3 w-1/2 rounded-full"></div>
+													</div>
+												</div>
+											{/each}
+										</div>
+									{:else if history.length === 0}
+										<section class="panel rounded-[28px] p-6 text-center sm:p-10">
+											<span
+												class="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl border border-white/[0.07] bg-white/[0.04] text-white/40"
+											>
+												<HistoryIcon class="h-6 w-6" />
+											</span>
+											<h3 class="mt-4 text-lg font-extrabold tracking-tight text-white">
+												No history yet
+											</h3>
+											<p
+												class="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-white/50 sm:text-sm"
+											>
+												Tracks appear here once they start playing. Each track keeps only its latest
+												play and can be re-added to the queue with one click.
+											</p>
+											<button
+												type="button"
+												class={buttonClass('secondary', 'md', 'mt-5')}
+												onclick={() => selectWorkspace('search')}
+											>
+												<Search class="h-4 w-4" />
+												Search a track
+											</button>
+										</section>
+									{:else}
+										<section class="panel overflow-hidden rounded-3xl sm:rounded-[28px]">
+											<div class="space-y-2 border-b border-white/[0.06] p-3 sm:p-4">
+												<div class="relative">
+													<Search
+														class="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-white/35"
+													/>
+													<input
+														bind:this={historyInputEl}
+														bind:value={historyQuery}
+														type="search"
+														maxlength="120"
+														placeholder="Search title, artist, guest, provider, round, outcome…"
+														autocomplete="off"
+														autocapitalize="none"
+														autocorrect="off"
+														spellcheck="false"
+														inputmode="search"
+														enterkeyhint="search"
+														aria-label="Search playback history"
+														class="h-11 w-full rounded-2xl border border-white/10 bg-black/25 pr-10 pl-9 text-sm text-white placeholder:text-white/30 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
+														onkeydown={handleHistorySearchKeydown}
+													/>
+													{#if historyQuery}
+														<button
+															type="button"
+															class="absolute top-1/2 right-1.5 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full text-white/45 transition hover:bg-white/[0.08] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
+															onclick={() => {
+																historyQuery = '';
+																historyInputEl?.focus();
+															}}
+															aria-label="Clear history search"
+															title="Clear search"
+														>
+															<X class="h-3.5 w-3.5" />
+														</button>
+													{/if}
+												</div>
+												<p class="text-[11px] text-white/40">
+													Showing {filteredHistory.length} of {deduplicatedHistory.length} unique
+													{deduplicatedHistory.length === 1 ? 'track' : 'tracks'}
+													{#if historyDuplicateCount > 0}
+														· older duplicates hidden
+													{/if}
+												</p>
+											</div>
+
+											{#if filteredHistory.length === 0}
+												<div class="px-4 py-10 text-center">
+													<span
+														class="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl border border-white/[0.07] bg-white/[0.04] text-white/35"
+													>
+														<Search class="h-5 w-5" />
+													</span>
+													<p class="mt-3 text-sm font-semibold text-white/80">
+														No matching history
+													</p>
+													<p class="mx-auto mt-1 max-w-sm text-xs leading-relaxed text-white/45">
+														Nothing matches “{historyQuery.trim()}”. Try a title, artist, guest,
+														provider, round or outcome.
+													</p>
+													<button
+														type="button"
+														class={buttonClass('secondary', 'sm', 'mt-3')}
+														onclick={() => {
+															historyQuery = '';
+															historyInputEl?.focus();
+														}}
+													>
+														Clear search
+													</button>
+												</div>
+											{:else}
+												<ol class="divide-y divide-white/[0.06]">
+													{#each filteredHistory as entry (entry.id)}
+														{const state = $derived(queueState(entry.provider, entry.source_id))}
+														{const busy = $derived(
+															addingKey === `${entry.provider}:${entry.source_id}`
+														)}
+														{const playedLabel = $derived(
+															formatHistoryTimestamp(entry.played_at_secs)
+														)}
+														{const replayBlocked = $derived(!entry.cached && !browserOnline)}
+														{const outcome = $derived(historyOutcome(entry))}
+														{const likeCount = $derived(historyLikeCount(entry))}
+														{const outcomeLabel = $derived(historyOutcomeLabel(outcome))}
+														<li
+															class="rise-in flex flex-wrap items-center gap-3 px-3 py-3.5 transition duration-150 sm:flex-nowrap sm:px-4"
+														>
+															<TrackThumb
+																baseUrl={localBaseUrl}
+																provider={entry.provider}
+																sourceId={entry.source_id}
+																label={entry.title}
+																class="h-14 w-14 rounded-2xl text-base ring-1 ring-white/10"
+															/>
+															<div class="min-w-0 flex-1">
+																<div class="flex min-w-0 items-start gap-2">
+																	<p
+																		class="line-clamp-2 min-w-0 flex-1 text-sm leading-snug font-bold [overflow-wrap:anywhere] text-white/95 sm:line-clamp-1"
+																		title={entry.title}
+																	>
+																		{entry.title}
+																	</p>
+																	{#if playedLabel}
+																		<span
+																			class="mt-0.5 shrink-0 text-[10.5px] whitespace-nowrap text-white/40"
+																			title={historyTimestampTitle(entry.played_at_secs)}
+																		>
+																			{playedLabel}
+																		</span>
+																	{/if}
+																</div>
+																<p
+																	class="mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] text-white/50"
+																>
+																	{#if entry.artist?.trim()}
+																		<span class="truncate text-white/70">
+																			{entry.artist.trim()}
+																		</span>
+																		<span aria-hidden="true" class="text-white/25">·</span>
+																	{/if}
+																	<span class="truncate">
+																		{entry.display_name?.trim() || entry.participant || 'a guest'}
+																	</span>
+																	<span aria-hidden="true" class="text-white/25">·</span>
+																	<span class="shrink-0">{providerLabel(entry.provider)}</span>
+																</p>
+																<div class="mt-2 flex flex-wrap items-center gap-1.5">
+																	<span
+																		class="inline-flex h-5 items-center rounded-full border border-white/[0.08] bg-white/[0.04] px-2 text-[10px] font-semibold text-white/55"
+																	>
+																		Round {entry.round}
+																	</span>
+																	<span
+																		class="inline-flex h-5 items-center rounded-full border px-2 text-[10px] font-semibold {historyOutcomeTone(
+																			outcome
+																		)}"
+																		title={outcome === 'skipped_by_vote'
+																			? historySkipTitle(entry)
+																			: undefined}
+																	>
+																		{outcomeLabel}
+																	</span>
+																	<span
+																		class="inline-flex h-5 items-center gap-1 rounded-full border px-2 text-[10px] font-semibold {entry.cached
+																			? 'border-emerald-400/20 bg-emerald-500/10 text-emerald-100'
+																			: 'border-white/[0.08] bg-white/[0.04] text-white/45'}"
+																		title={entry.cached
+																			? 'Cached — available offline'
+																			: 'Not cached — needs the internet to replay'}
+																	>
+																		{entry.cached ? 'Offline ready' : 'Not cached'}
+																	</span>
+																	{#if entry.liked || likeCount > 0}
+																		<span
+																			class="inline-flex h-5 items-center gap-1 rounded-full border px-2 text-[10px] font-semibold {entry.liked
+																				? 'border-rose-400/25 bg-rose-500/10 text-rose-100'
+																				: 'border-white/[0.08] bg-white/[0.04] text-white/60'}"
+																			title={`Liked by ${likeCount}`}
+																			aria-label={`Liked by ${likeCount}`}
+																		>
+																			<Heart class="h-3 w-3 fill-current" />
+																			<span class="font-mono tabular-nums">{likeCount}</span>
+																		</span>
+																	{/if}
+																</div>
+															</div>
+															<button
+																type="button"
+																class={buttonClass(
+																	state === 'idle' || state === 'added' ? 'primary' : 'success',
+																	'sm',
+																	'h-11 px-3.5 sm:h-9 sm:px-3'
+																)}
+																disabled={addingKey != null ||
+																	state === 'playing' ||
+																	state === 'queued' ||
+																	replayBlocked}
+																onclick={() => replayHistoryEntry(entry)}
+																aria-label={replayBlocked
+																	? `${entry.title} is not cached — connect to the internet to replay`
+																	: state === 'playing' || state === 'queued'
+																		? `${entry.title} is already ${state}`
+																		: `Replay ${entry.title}`}
+																title={replayBlocked
+																	? 'Not cached — connect to the internet to replay'
+																	: state === 'playing' || state === 'queued'
+																		? 'Already in the queue'
+																		: entry.cached
+																			? 'Replay from history (offline ready)'
+																			: 'Replay from history (needs the internet)'}
+															>
+																{#if busy}
+																	<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+																{:else if state === 'playing' || state === 'queued'}
+																	<Check class="h-3.5 w-3.5" />
+																{:else}
+																	<Plus class="h-3.5 w-3.5" />
+																{/if}
+																{replayBlocked
+																	? 'Offline'
+																	: state === 'playing'
+																		? 'Playing'
+																		: state === 'queued'
+																			? 'Queued'
+																			: 'Replay'}
+															</button>
+														</li>
+													{/each}
+												</ol>
+											{/if}
+										</section>
+									{/if}
+								</div>
 							{:else if workspace === 'share'}
 								<!-- =========================== SHARE =========================== -->
 								<div class="mx-auto w-full max-w-[980px] space-y-3 p-3 sm:space-y-5 sm:p-5 lg:p-7">
@@ -4257,6 +6314,29 @@
 											on mobile.
 										</p>
 									</header>
+
+									{#if runtime?.preferred_port_fallback}
+										<div
+											role="status"
+											class="flex items-start gap-2.5 rounded-2xl border border-amber-400/25 bg-amber-400/10 px-3 py-2.5 text-amber-50/90 sm:gap-3 sm:px-3.5 sm:py-3"
+										>
+											<TriangleExclamationPoint class="mt-0.5 h-4 w-4 shrink-0 text-amber-200" />
+											<div class="min-w-0">
+												<p class="text-xs font-semibold text-amber-100 sm:text-sm">
+													Preferred port unavailable — reshare the new invite link/QR
+												</p>
+												<p class="mt-0.5 text-[11px] leading-relaxed text-amber-100/70 sm:text-xs">
+													The party started on {runtime.info?.port != null
+														? `port ${runtime.info.port}`
+														: 'an alternate port'}{runtime.preferred_port
+														? ` instead of preferred port ${runtime.preferred_port}`
+														: ''}. Old links may not reach the party. Use Share / Copy link or the
+													new QR code below, and reset the preferred port if needed. The preferred
+													port will be retried on the next start.
+												</p>
+											</div>
+										</div>
+									{/if}
 
 									<div
 										class="grid grid-cols-3 gap-1 rounded-2xl border border-white/[0.07] bg-black/25 p-1 sm:hidden"
@@ -4466,6 +6546,10 @@
 																>
 																	{publicUrl}
 																</p>
+																<p class="mt-1 text-[10px] leading-relaxed text-white/40">
+																	If this tunnel URL changes after a restart, reshare the new link
+																	or QR code. LAN links follow the bound port.
+																</p>
 															{:else}
 																<p class="mt-0.5 text-[11px] text-white/45">
 																	Assigning tunnel URL…
@@ -4492,6 +6576,75 @@
 													{runtime.error}
 												</p>
 											{/if}
+
+											<div
+												class="mt-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] p-3 sm:mt-4 sm:p-4"
+											>
+												<div class="flex items-start gap-3">
+													<span
+														class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-amber-400/20 bg-amber-500/10 text-amber-100"
+													>
+														<KeyRound class="h-4 w-4" />
+													</span>
+													<div class="min-w-0">
+														<p class="text-xs font-semibold text-white/85 sm:text-sm">
+															Host access controls
+														</p>
+														<p class="mt-0.5 text-[11px] leading-relaxed text-white/45 sm:text-xs">
+															Rotate the invite link to invalidate old QR codes, revoke all guest
+															sessions, or reset the saved preferred port.
+														</p>
+													</div>
+												</div>
+												<div class="mt-3 flex flex-wrap items-center gap-2">
+													<button
+														type="button"
+														class={buttonClass('secondary', 'sm')}
+														onclick={() => (confirmHostAccessAction = 'rotate')}
+														disabled={hostActionBusy !== null}
+														title="Rotate the invite link and invalidate old links and QR codes"
+													>
+														{#if hostActionBusy === 'rotate'}
+															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+														{:else}
+															<KeyRound class="h-3.5 w-3.5" />
+														{/if}
+														Rotate invite link
+													</button>
+													<button
+														type="button"
+														class={buttonClass('danger', 'sm')}
+														onclick={() => (confirmHostAccessAction = 'revoke')}
+														disabled={hostActionBusy !== null}
+														title="Sign out every guest and require a fresh invite scan"
+													>
+														{#if hostActionBusy === 'revoke'}
+															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+														{:else}
+															<ShieldOff class="h-3.5 w-3.5" />
+														{/if}
+														Revoke guest sessions
+													</button>
+													<button
+														type="button"
+														class={buttonClass('secondary', 'sm')}
+														onclick={() => void resetPreferredPortAction()}
+														disabled={hostActionBusy !== null}
+														title="Forget the saved preferred port; the next start picks a fresh one"
+													>
+														{#if hostActionBusy === 'reset-port'}
+															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+														{:else}
+															<RotateCcw class="h-3.5 w-3.5" />
+														{/if}
+														Reset preferred port
+													</button>
+												</div>
+												<p class="mt-2 text-[10.5px] leading-relaxed text-white/40">
+													Rotating or revoking affects links and guest sessions only; the current
+													party queue and playback continue.
+												</p>
+											</div>
 										</section>
 
 										<!-- TV screen -->
@@ -4878,7 +7031,7 @@
 											Settings
 										</h2>
 										<p class="mt-1 text-xs text-white/50 sm:text-sm">
-											Playback, audio health and recent activity.
+											Playback, notifications, audio health and recent activity.
 										</p>
 									</header>
 
@@ -5044,6 +7197,125 @@
 																: 'left-1'}"
 														></span>
 													</button>
+												</div>
+											</div>
+										</div>
+									</section>
+
+									<!-- Notification preferences -->
+									<section
+										aria-labelledby="settings-notifications-title"
+										class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6"
+									>
+										<div class="flex items-center gap-2.5 sm:gap-3">
+											<span class="{ICON_TILE} text-fuchsia-200">
+												{#if notificationPreferences.master_muted}
+													<BellOff class="h-5 w-5" />
+												{:else}
+													<Bell class="h-5 w-5" />
+												{/if}
+											</span>
+											<div class="min-w-0">
+												<h3
+													id="settings-notifications-title"
+													class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
+												>
+													Notifications
+												</h3>
+												<p class="mt-0.5 text-[11px] text-white/45 sm:text-xs">
+													Choose which party events show toasts in the Master. History stays
+													available in the notification center.
+												</p>
+											</div>
+										</div>
+										<div class="mt-3 space-y-2 sm:mt-4">
+											<div
+												class="rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:p-4"
+											>
+												<div class="flex items-center justify-between gap-3">
+													<div class="min-w-0">
+														<p class="text-sm font-semibold text-white/90">Do not disturb</p>
+														<p class="mt-0.5 text-[11px] leading-relaxed text-white/50 sm:text-xs">
+															Mutes every notification toast. Events are still recorded in the
+															notification center with a muted indicator.
+														</p>
+													</div>
+													<button
+														type="button"
+														role="switch"
+														aria-checked={notificationPreferences.master_muted}
+														aria-label="Do not disturb — mute all notification toasts"
+														class="relative h-7 w-12 shrink-0 rounded-full border transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 {notificationPreferences.master_muted
+															? 'border-amber-300/30 bg-amber-400/30'
+															: 'border-white/10 bg-white/[0.06]'}"
+														disabled={settingsBusy || !appSettings}
+														onclick={() =>
+															void updateNotificationPreferences({
+																master_muted: !notificationPreferences.master_muted
+															})}
+														title="Mute or unmute all notification toasts"
+													>
+														<span
+															class="absolute top-1/2 h-5 w-5 -translate-y-1/2 rounded-full bg-white shadow transition-all {notificationPreferences.master_muted
+																? 'left-6'
+																: 'left-1'}"
+														></span>
+													</button>
+												</div>
+											</div>
+											<div
+												class="rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:p-4"
+											>
+												<p
+													class="text-[11px] font-semibold tracking-[0.12em] text-white/40 uppercase"
+												>
+													Categories
+												</p>
+												<p class="mt-1 text-[11px] leading-relaxed text-white/45 sm:text-xs">
+													Muted categories keep history but suppress toasts.
+													{#if notificationPreferences.master_muted}
+														<span class="text-amber-200/80">
+															Do not disturb currently mutes all toasts.
+														</span>
+													{/if}
+												</p>
+												<div class="mt-3 space-y-2.5">
+													{#each NOTIFICATION_CATEGORY_OPTIONS as option (option.key)}
+														<div
+															class="flex items-center justify-between gap-3 border-t border-white/[0.05] pt-2.5 first:border-t-0 first:pt-0"
+														>
+															<div class="min-w-0">
+																<p class="text-xs font-semibold text-white/85 sm:text-sm">
+																	{option.label}
+																</p>
+																<p class="mt-0.5 text-[11px] leading-relaxed text-white/45">
+																	{option.description}
+																</p>
+															</div>
+															<button
+																type="button"
+																role="switch"
+																aria-checked={notificationPreferences[option.key]}
+																aria-label={option.label}
+																class="relative h-7 w-12 shrink-0 rounded-full border transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 {notificationPreferences[
+																	option.key
+																]
+																	? 'border-emerald-300/30 bg-emerald-400/30'
+																	: 'border-white/10 bg-white/[0.06]'}"
+																disabled={settingsBusy || !appSettings}
+																onclick={() => toggleNotificationCategory(option.key)}
+																title="Enable or mute {option.label} notification toasts"
+															>
+																<span
+																	class="absolute top-1/2 h-5 w-5 -translate-y-1/2 rounded-full bg-white shadow transition-all {notificationPreferences[
+																		option.key
+																	]
+																		? 'left-6'
+																		: 'left-1'}"
+																></span>
+															</button>
+														</div>
+													{/each}
 												</div>
 											</div>
 										</div>
@@ -5419,66 +7691,62 @@
 						</div>
 						{#if isDesktop}
 							<!-- Desktop Now Playing dock: rich controls, full-height artwork, expanded-size waveform -->
-							<div
-								class="sticky bottom-0 z-20 border-t border-white/[0.07] bg-[#090711] px-5 py-2.5"
-							>
-								{@render playbackErrorBanner('mb-2')}
-								{#if current}
-									<section
-										aria-label="Now playing"
-										class="relative overflow-hidden rounded-2xl border border-white/[0.1] bg-[#0d0a17] shadow-[0_18px_45px_-28px_rgba(0,0,0,0.95)]"
-									>
-										<NowPlayingBackdrop
-											baseUrl={localBaseUrl}
-											provider={current.provider}
-											sourceId={current.source_id}
-											label={current.title}
-										/>
-										<div class="relative z-10 flex items-stretch gap-2.5 p-2.5 sm:gap-3 sm:p-3">
-											<button
-												type="button"
-												class="flex shrink-0 self-stretch rounded-2xl transition hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none"
-												onclick={openExpandedNowPlaying}
-												aria-label="Expand now playing"
-												title="Expand now playing"
-											>
-												<TrackThumb
-													baseUrl={localBaseUrl}
-													provider={current.provider}
-													sourceId={current.source_id}
-													label={current.title}
-													eager
-													class="h-full min-h-[72px] w-24 rounded-2xl text-xl ring-1 ring-white/15 sm:min-h-[88px] sm:w-24 sm:text-2xl lg:min-h-[104px] lg:w-28"
-												/>
-											</button>
+							{#if current || pendingProposals.length > 0 || (runtime && !runtime.active)}
+								<div
+									class="sticky bottom-0 z-20 border-t border-white/[0.07] bg-[#090711] px-5 py-2.5"
+								>
+									{@render playbackErrorBanner('mb-2')}
+									{#if current}
+										<section
+											aria-label="Now playing"
+											class="relative overflow-hidden rounded-2xl border border-white/[0.1] bg-[#0d0a17] shadow-[0_18px_45px_-28px_rgba(0,0,0,0.95)]"
+										>
+											<NowPlayingBackdrop
+												baseUrl={localBaseUrl}
+												provider={current.provider}
+												sourceId={current.source_id}
+												label={current.title}
+											/>
+											<div class="relative z-10 flex items-center gap-2.5 p-2.5 sm:gap-3 sm:p-3">
+												<button
+													type="button"
+													class="flex shrink-0 self-center rounded-2xl transition hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none"
+													onclick={openExpandedNowPlaying}
+													aria-label="Expand now playing"
+													title="Expand now playing"
+												>
+													<TrackThumb
+														baseUrl={localBaseUrl}
+														provider={current.provider}
+														sourceId={current.source_id}
+														label={current.title}
+														eager
+														class="h-20 w-20 rounded-2xl text-xl ring-1 ring-white/15 sm:h-24 sm:w-24 sm:text-2xl"
+													/>
+												</button>
 
-											<div class="flex min-w-0 flex-1 flex-col justify-center gap-2">
-												<div class="flex flex-wrap items-center gap-x-3 gap-y-2">
-													<div class="min-w-[7.5rem] flex-1">
-														<div class="flex min-w-0 items-center gap-2">
-															<p
-																class="truncate text-[15px] leading-tight font-extrabold tracking-tight text-white"
-																title={current.title}
-															>
-																{current.title}
-															</p>
-															<span
-																class="hidden shrink-0 items-center rounded-full border border-white/[0.08] bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-white/60 sm:inline-flex"
-															>
-																{providerLabel(current.provider)}
+												<div class="flex min-w-0 flex-1 flex-col justify-center gap-2">
+													<div class="w-full min-w-0">
+														<p
+															class="truncate text-[15px] leading-tight font-extrabold tracking-tight text-white"
+															title={current.title}
+														>
+															{current.title}
+														</p>
+														<p
+															class="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] leading-snug text-white/65"
+														>
+															<span class="min-w-0 truncate">
+																Proposed by
+																<span class="font-semibold text-white/85">
+																	{current.display_name ?? 'a guest'}
+																</span>
 															</span>
-															<span
-																class="hidden shrink-0 items-center rounded-full border border-white/[0.08] bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-white/60 xl:inline-flex"
-															>
-																Round {current.round}
-															</span>
-														</div>
-														<p class="mt-0.5 truncate text-[11.5px] text-white/55">
-															Proposed by
-															<span class="font-semibold text-white/85">
-																{current.display_name ?? 'a guest'}
-															</span>
-															<span class="text-white/25"> · </span>
+															<span class="text-white/30" aria-hidden="true">·</span>
+															<span class="shrink-0">{providerLabel(current.provider)}</span>
+															<span class="text-white/30" aria-hidden="true">·</span>
+															<span class="shrink-0">Round {current.round}</span>
+															<span class="text-white/30" aria-hidden="true">·</span>
 															<span
 																class={audioState === 'playing'
 																	? 'text-emerald-200'
@@ -5486,7 +7754,7 @@
 																		? 'text-amber-200'
 																		: audioState === 'loading'
 																			? 'text-fuchsia-200'
-																			: 'text-white/45'}
+																			: 'text-white/50'}
 															>
 																{#if audioState === 'playing'}Playing{:else if audioState === 'paused'}Paused{:else if audioState === 'loading'}{preparingLabel}{:else}Audio
 																	idle{/if}
@@ -5495,8 +7763,8 @@
 														<TrackStatusBadges
 															insight={currentInsight}
 															showMetrics
-															showTransition
 															compact
+															minimal
 															class="mt-1.5"
 															onRetryAnalysis={() =>
 																void retryAnalysis(current.provider, current.source_id)}
@@ -5509,281 +7777,263 @@
 															{@render autoDjToggleChip(true)}
 														</div>
 													</div>
-
-													<div
-														class="flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1 sm:gap-1.5"
-													>
-														<button
-															type="button"
-															class="bg-accent-gradient flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-white shadow-[0_10px_24px_-12px_rgba(217,70,239,0.8)] transition duration-150 hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none active:scale-95 disabled:pointer-events-none disabled:opacity-40 sm:h-10 sm:w-10"
-															onclick={() => void togglePlayback()}
-															disabled={audioBusy ||
-																(audioState !== 'playing' && audioState !== 'paused')}
-															aria-label={audioState === 'paused'
-																? 'Resume playback'
-																: audioState === 'playing'
-																	? 'Pause playback'
-																	: 'Playback unavailable'}
-															title={audioState === 'paused'
-																? 'Resume (Space)'
-																: audioState === 'playing'
-																	? 'Pause (Space)'
-																	: audioState === 'loading'
-																		? 'Starting audio…'
-																		: 'Audio idle'}
+													<div class="flex flex-wrap items-center gap-2 xl:flex-nowrap">
+														<div
+															class="flex max-w-full shrink-0 flex-wrap items-center gap-1 sm:gap-1.5"
 														>
-															{#if audioBusy || audioState === 'loading'}
-																<LoaderCircle class="h-4 w-4 animate-spin" />
-															{:else if audioState === 'paused'}
-																<Play class="h-4 w-4 translate-x-[1px] fill-current" />
-															{:else}
-																<Pause class="h-4 w-4 fill-current" />
-															{/if}
-														</button>
+															<button
+																type="button"
+																class="bg-accent-gradient flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-white shadow-[0_10px_24px_-12px_rgba(217,70,239,0.8)] transition duration-150 hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none active:scale-95 disabled:pointer-events-none disabled:opacity-40 sm:h-10 sm:w-10"
+																onclick={() => void togglePlayback()}
+																disabled={audioBusy ||
+																	(audioState !== 'playing' && audioState !== 'paused')}
+																aria-label={audioState === 'paused'
+																	? 'Resume playback'
+																	: audioState === 'playing'
+																		? 'Pause playback'
+																		: 'Playback unavailable'}
+																title={audioState === 'paused'
+																	? 'Resume (Space)'
+																	: audioState === 'playing'
+																		? 'Pause (Space)'
+																		: audioState === 'loading'
+																			? 'Starting audio…'
+																			: 'Audio idle'}
+															>
+																{#if audioBusy || audioState === 'loading'}
+																	<LoaderCircle class="h-4 w-4 animate-spin" />
+																{:else if audioState === 'paused'}
+																	<Play class="h-4 w-4 translate-x-[1px] fill-current" />
+																{:else}
+																	<Pause class="h-4 w-4 fill-current" />
+																{/if}
+															</button>
 
-														<button
-															type="button"
-															class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-xs font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40 {currentLikedByHost
-																? 'border-rose-400/40 bg-rose-500/15 text-rose-100 hover:bg-rose-500/25'
-																: 'border-white/10 bg-white/[0.04] text-white/70 hover:bg-white/[0.09] hover:text-white'}"
-															onclick={() => void toggleLikeCurrent()}
-															disabled={likeBusy || !current}
-															aria-pressed={currentLikedByHost}
-															aria-label={currentLikedByHost
-																? 'Unlike this track'
-																: 'Like this track'}
-															title={currentLikedByHost ? 'Unlike this track' : 'Like this track'}
-														>
-															<Heart
-																class="h-3.5 w-3.5 shrink-0 {currentLikedByHost
-																	? 'fill-current'
-																	: ''} {likeBusy ? 'animate-pulse' : ''}"
-															/>
-															<span class="font-mono text-[10.5px] tabular-nums">
-																{currentLikeCount}
-															</span>
-														</button>
+															<button
+																type="button"
+																class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-xs font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40 {currentLikedByHost
+																	? 'border-rose-400/40 bg-rose-500/15 text-rose-100 hover:bg-rose-500/25'
+																	: 'border-white/10 bg-white/[0.04] text-white/70 hover:bg-white/[0.09] hover:text-white'}"
+																onclick={() => void toggleLikeCurrent()}
+																disabled={likeBusy || !current}
+																aria-pressed={currentLikedByHost}
+																aria-label={currentLikedByHost
+																	? 'Unlike this track'
+																	: 'Like this track'}
+																title={currentLikedByHost ? 'Unlike this track' : 'Like this track'}
+															>
+																<Heart
+																	class="h-3.5 w-3.5 shrink-0 {currentLikedByHost
+																		? 'fill-current'
+																		: ''} {likeBusy ? 'animate-pulse' : ''}"
+																/>
+																<span class="font-mono text-[10.5px] tabular-nums">
+																	{currentLikeCount}
+																</span>
+															</button>
 
-														<button
-															type="button"
-															class={buttonClass('secondary', 'sm', 'px-2 sm:px-3')}
-															onclick={() => void skipAction()}
-															disabled={skipVoteDisabled}
-															title={skipVoteActionTitle}
-															aria-label="Skip vote (vote Yes on the current track)"
-														>
-															{#if skipBusy}
-																<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-															{:else}
-																<SkipForward class="h-3.5 w-3.5" />
-															{/if}
-															<span class="hidden xl:inline">Skip vote</span>
-														</button>
-
-														{#if currentSkipOpen && !hostHasVoted}
 															<button
 																type="button"
 																class={buttonClass('secondary', 'sm', 'px-2 sm:px-3')}
-																onclick={() => void skipAction('no')}
-																disabled={skipBusy}
-																title="Vote Keep on the open skip vote"
-																aria-label="Keep this track (vote No on the skip vote)"
+																onclick={() => void skipAction()}
+																disabled={skipVoteDisabled}
+																title={skipVoteActionTitle}
+																aria-label="Skip vote (vote Yes on the current track)"
 															>
-																<ShieldCheck class="h-3.5 w-3.5" />
-																<span class="hidden xl:inline">Keep</span>
+																{#if skipBusy}
+																	<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+																{:else}
+																	<SkipForward class="h-3.5 w-3.5" />
+																{/if}
+																<span class="hidden xl:inline">Skip vote</span>
 															</button>
-														{/if}
 
-														<button
-															type="button"
-															class={buttonClass('danger', 'sm', 'px-2 sm:px-3')}
-															onclick={requestModerateSkip}
-															disabled={moderateBusy}
-															title="Host override — remove the current track immediately without a vote (Recorded in audit log)"
-															aria-label="Remove current track (host override)"
-														>
-															{#if moderateBusy}
-																<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-															{:else}
-																<Trash2 class="h-3.5 w-3.5" />
+															{#if currentSkipOpen && !hostHasVoted}
+																<button
+																	type="button"
+																	class={buttonClass('secondary', 'sm', 'px-2 sm:px-3')}
+																	onclick={() => void skipAction('no')}
+																	disabled={skipBusy}
+																	title="Vote Keep on the open skip vote"
+																	aria-label="Keep this track (vote No on the skip vote)"
+																>
+																	<ShieldCheck class="h-3.5 w-3.5" />
+																	<span class="hidden xl:inline">Keep</span>
+																</button>
 															{/if}
-															<span class="hidden xl:inline">Remove</span>
-														</button>
 
-														<div class="relative">
+															<button
+																type="button"
+																class={buttonClass('danger', 'sm', 'px-2 sm:px-3')}
+																onclick={requestModerateSkip}
+																disabled={moderateBusy}
+																title="Host override — remove the current track immediately without a vote (Recorded in audit log)"
+																aria-label="Remove current track (host override)"
+															>
+																{#if moderateBusy}
+																	<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+																{:else}
+																	<Trash2 class="h-3.5 w-3.5" />
+																{/if}
+																<span class="hidden xl:inline">Remove</span>
+															</button>
+
+															<div class="relative">
+																<button
+																	type="button"
+																	class="flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/70 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none sm:h-9 sm:w-9"
+																	onclick={() => (volumeMenuOpen = !volumeMenuOpen)}
+																	aria-label={volume <= 0.005 ? 'Unmute' : 'Volume'}
+																	aria-expanded={volumeMenuOpen}
+																	title="Volume (M to mute)"
+																>
+																	{#if volume <= 0.005}
+																		<VolumeX class="h-4 w-4" />
+																	{:else}
+																		<Volume2 class="h-4 w-4" />
+																	{/if}
+																</button>
+																{#if volumeMenuOpen}
+																	<div
+																		class="absolute right-0 bottom-full z-50 mb-2 w-56 rounded-2xl border border-white/10 bg-[#15111f] p-3 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.95)]"
+																	>
+																		{@render volumeControl('Playback volume', true)}
+																	</div>
+																{/if}
+															</div>
+
 															<button
 																type="button"
 																class="flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/70 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none sm:h-9 sm:w-9"
-																onclick={() => (volumeMenuOpen = !volumeMenuOpen)}
-																aria-label={volume <= 0.005 ? 'Unmute' : 'Volume'}
-																aria-expanded={volumeMenuOpen}
-																title="Volume (M to mute)"
+																onclick={openExpandedLyrics}
+																aria-label="Show lyrics"
+																title="Lyrics (L)"
 															>
-																{#if volume <= 0.005}
-																	<VolumeX class="h-4 w-4" />
-																{:else}
-																	<Volume2 class="h-4 w-4" />
-																{/if}
+																<Captions class="h-4 w-4" />
 															</button>
-															{#if volumeMenuOpen}
-																<div
-																	class="absolute top-full right-0 z-50 mt-2 w-56 rounded-2xl border border-white/10 bg-[#15111f] p-3 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.95)]"
+
+															<button
+																type="button"
+																class="flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/70 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none sm:h-9 sm:w-9"
+																onclick={openExpandedNowPlaying}
+																aria-label="Expand now playing"
+																title="Expand now playing"
+															>
+																<Maximize2 class="h-4 w-4" />
+															</button>
+														</div>
+														<div class="flex min-w-[10rem] flex-1 items-center gap-2 sm:gap-2.5">
+															<div class="min-w-0 flex-1">
+																{@render nowWaveform('md')}
+															</div>
+															<span
+																class="shrink-0 font-mono text-[9.5px] whitespace-nowrap text-white/65 tabular-nums sm:text-[10.5px]"
+															>
+																{formatDuration(displayPosition ?? 0)} / {formatDuration(
+																	durationSecs
+																)}
+															</span>
+															{#if waveformLoading}
+																<span
+																	class="hidden shrink-0 text-[10px] font-medium text-white/40 xl:inline"
 																>
-																	{@render volumeControl('Playback volume', true)}
-																</div>
+																	Analyzing…
+																</span>
+															{:else if waveformUnavailable}
+																<span
+																	class="hidden shrink-0 text-[10px] font-medium text-white/40 xl:inline"
+																	title={waveform?.error ??
+																		'Waveform unavailable — using a linear progress bar'}
+																>
+																	Linear bar
+																</span>
 															{/if}
 														</div>
-
-														<button
-															type="button"
-															class="flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/70 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none sm:h-9 sm:w-9"
-															onclick={openExpandedLyrics}
-															aria-label="Show lyrics"
-															title="Lyrics (L)"
-														>
-															<Captions class="h-4 w-4" />
-														</button>
-
-														<button
-															type="button"
-															class="flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/70 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none sm:h-9 sm:w-9"
-															onclick={openExpandedNowPlaying}
-															aria-label="Expand now playing"
-															title="Expand now playing"
-														>
-															<Maximize2 class="h-4 w-4" />
-														</button>
 													</div>
-												</div>
+													{@render skipVoteStatus(true)}
 
-												<div class="flex items-center gap-2 sm:gap-2.5">
-													<div class="min-w-0 flex-1">
-														{@render nowWaveform('lg')}
-													</div>
-													<span
-														class="shrink-0 font-mono text-[9.5px] whitespace-nowrap text-white/65 tabular-nums sm:text-[10.5px]"
-													>
-														{formatDuration(displayPosition ?? 0)} / {formatDuration(durationSecs)}
-													</span>
-													{#if waveformLoading}
-														<span
-															class="hidden shrink-0 text-[10px] font-medium text-white/40 xl:inline"
-														>
-															Analyzing…
-														</span>
-													{:else if waveformUnavailable}
-														<span
-															class="hidden shrink-0 text-[10px] font-medium text-white/40 xl:inline"
-															title={waveform?.error ??
-																'Waveform unavailable — using a linear progress bar'}
-														>
-															Linear bar
-														</span>
+													{#if audioState === 'loading'}
+														<div class="flex items-center gap-2">
+															<LoaderCircle
+																class="h-3 w-3 shrink-0 animate-spin text-fuchsia-200"
+															/>
+															<span
+																class="min-w-0 truncate text-[10.5px] font-semibold text-white/65"
+															>
+																{preparingLabel}
+															</span>
+															<div
+																class="relative h-1 min-w-[60px] flex-1 overflow-hidden rounded-full bg-white/[0.1]"
+															>
+																{#if playback?.preparing && playback.prepare_progress != null}
+																	<div
+																		class="bg-accent-gradient h-full rounded-full transition-[width] duration-300"
+																		style="width: {Math.min(
+																			100,
+																			Math.max(0, playback.prepare_progress * 100)
+																		)}%"
+																	></div>
+																{:else}
+																	<div class="progress-indeterminate"></div>
+																{/if}
+															</div>
+														</div>
 													{/if}
 												</div>
-
-												{@render skipVoteStatus(true)}
-
-												{#if audioState === 'loading'}
-													<div class="flex items-center gap-2">
-														<LoaderCircle class="h-3 w-3 shrink-0 animate-spin text-fuchsia-200" />
-														<span
-															class="min-w-0 truncate text-[10.5px] font-semibold text-white/65"
-														>
-															{preparingLabel}
+											</div>
+										</section>
+									{:else if (runtime && !runtime.active) || pendingProposals.length > 0}
+										<section
+											aria-label="Now playing"
+											class="flex min-h-[72px] items-center gap-2.5 rounded-2xl border border-white/[0.07] bg-white/[0.03] px-3 py-2.5 sm:min-h-[84px] sm:gap-3 sm:px-3.5 sm:py-3"
+										>
+											{#if runtime && !runtime.active}
+												<span
+													class="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-white/10 bg-white/[0.04] text-white/65"
+												>
+													<Power class="h-5 w-5" />
+												</span>
+												<div class="min-w-0 flex-1">
+													<p class="text-sm font-bold text-white/90">
+														The party is taking a quick break
+													</p>
+													<p class="mt-0.5 truncate text-[11.5px] text-white/55">
+														Start the party to open guest access and bring the music back.
+													</p>
+												</div>
+												<button
+													type="button"
+													class={buttonClass('primary', 'sm')}
+													onclick={() => void startPartyAction()}
+													disabled={runtimeBusy !== null}
+												>
+													{#if runtimeBusy === 'start'}
+														<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+													{:else}
+														<Power class="h-3.5 w-3.5" />
+													{/if}
+													Start party
+												</button>
+											{:else if pendingProposals.length > 0}
+												<span
+													class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-fuchsia-200"
+												>
+													<LoaderCircle class="h-5 w-5 animate-spin" />
+												</span>
+												<div class="min-w-0 flex-1">
+													<p class="text-sm font-bold text-white/90">Cueing up the next track…</p>
+													<p class="mt-0.5 truncate text-[11.5px] text-white/55">
+														<span class="font-semibold text-white/75">
+															{pendingProposals[0].title}
 														</span>
-														<div
-															class="relative h-1 min-w-[60px] flex-1 overflow-hidden rounded-full bg-white/[0.1]"
-														>
-															{#if playback?.preparing && playback.prepare_progress != null}
-																<div
-																	class="bg-accent-gradient h-full rounded-full transition-[width] duration-300"
-																	style="width: {Math.min(
-																		100,
-																		Math.max(0, playback.prepare_progress * 100)
-																	)}%"
-																></div>
-															{:else}
-																<div class="progress-indeterminate"></div>
-															{/if}
-														</div>
-													</div>
-												{/if}
-											</div>
-										</div>
-									</section>
-								{:else}
-									<section
-										aria-label="Now playing"
-										class="flex min-h-[72px] items-center gap-2.5 rounded-2xl border border-white/[0.07] bg-white/[0.03] px-3 py-2.5 sm:min-h-[84px] sm:gap-3 sm:px-3.5 sm:py-3"
-									>
-										{#if runtime && !runtime.active}
-											<span
-												class="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-white/10 bg-white/[0.04] text-white/65"
-											>
-												<Power class="h-5 w-5" />
-											</span>
-											<div class="min-w-0 flex-1">
-												<p class="text-sm font-bold text-white/90">
-													The party is taking a quick break
-												</p>
-												<p class="mt-0.5 truncate text-[11.5px] text-white/50">
-													Start the party to open guest access and bring the music back.
-												</p>
-											</div>
-											<button
-												type="button"
-												class={buttonClass('primary', 'sm')}
-												onclick={() => void startPartyAction()}
-												disabled={runtimeBusy !== null}
-											>
-												{#if runtimeBusy === 'start'}
-													<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-												{:else}
-													<Power class="h-3.5 w-3.5" />
-												{/if}
-												Start party
-											</button>
-										{:else if pendingProposals.length > 0}
-											<span
-												class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-fuchsia-200"
-											>
-												<LoaderCircle class="h-5 w-5 animate-spin" />
-											</span>
-											<div class="min-w-0 flex-1">
-												<p class="text-sm font-bold text-white/90">Cueing up the next track…</p>
-												<p class="mt-0.5 truncate text-[11.5px] text-white/50">
-													<span class="font-semibold text-white/75">
-														{pendingProposals[0].title}
-													</span>
-													by {pendingProposals[0].display_name} starts automatically.
-												</p>
-											</div>
-										{:else}
-											<span
-												class="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-white/10 bg-white/[0.04] text-white/65"
-											>
-												<Search class="h-5 w-5" />
-											</span>
-											<div class="min-w-0 flex-1">
-												<p class="text-sm font-bold text-white/90">Waiting for the first track</p>
-												<p class="mt-0.5 truncate text-[11.5px] text-white/50">
-													Search a song above or let a guest queue one — playback starts
-													automatically.
-												</p>
-											</div>
-											<button
-												type="button"
-												class={buttonClass('secondary', 'sm')}
-												onclick={focusSearch}
-											>
-												<Search class="h-3.5 w-3.5" />
-												Search
-											</button>
-										{/if}
-									</section>
-								{/if}
-							</div>
+														by {pendingProposals[0].display_name} starts automatically.
+													</p>
+												</div>
+											{/if}
+										</section>
+									{/if}
+								</div>
+							{/if}
 						{:else if current}
 							<!-- Compact mobile Now Playing dock; advanced controls live in the expanded sheet -->
 							<div
@@ -5791,24 +8041,32 @@
 							>
 								{@render playbackErrorBanner('mb-2')}
 								<section aria-label="Now playing" class="relative flex flex-col gap-2">
-									<div class="grid grid-cols-[40px_minmax(0,1fr)_auto] items-center gap-2.5">
-										<TrackThumb
-											baseUrl={localBaseUrl}
-											provider={current.provider}
-											sourceId={current.source_id}
-											label={current.title}
-											eager
-											class="h-10 w-10 rounded-xl text-xs ring-1 ring-white/15"
-										/>
+									<div class="grid grid-cols-[44px_minmax(0,1fr)_auto] items-center gap-2.5">
+										<button
+											type="button"
+											class="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl transition hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none"
+											onclick={openExpandedNowPlaying}
+											aria-label="Expand now playing"
+											title="Expand now playing"
+										>
+											<TrackThumb
+												baseUrl={localBaseUrl}
+												provider={current.provider}
+												sourceId={current.source_id}
+												label={current.title}
+												eager
+												class="h-11 w-11 rounded-xl text-xs ring-1 ring-white/15"
+											/>
+										</button>
 										<div class="min-w-0">
 											<p
-												class="truncate text-[13px] leading-tight font-bold tracking-tight text-white"
+												class="line-clamp-2 text-[13px] leading-tight font-bold tracking-tight [overflow-wrap:anywhere] text-white"
 												title={current.title}
 											>
 												{current.title}
 											</p>
 											<p
-												class="mt-0.5 truncate text-[11px] leading-tight text-white/50 max-[349px]:hidden"
+												class="mt-0.5 truncate text-[11px] leading-tight text-white/65 max-[349px]:hidden"
 											>
 												{#if audioState === 'loading'}
 													{preparingLabel}
@@ -5821,10 +8079,10 @@
 												{/if}
 											</p>
 										</div>
-										<div class="flex shrink-0 items-center gap-1.5">
+										<div class="flex shrink-0 items-center gap-1">
 											<button
 												type="button"
-												class="bg-accent-gradient flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-white shadow-[0_10px_24px_-12px_rgba(217,70,239,0.8)] transition duration-150 hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none active:scale-95 disabled:pointer-events-none disabled:opacity-40"
+												class="bg-accent-gradient flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-white shadow-[0_10px_24px_-12px_rgba(217,70,239,0.8)] transition duration-150 hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none active:scale-95 disabled:pointer-events-none disabled:opacity-40"
 												onclick={() => void togglePlayback()}
 												disabled={audioBusy ||
 													(audioState !== 'playing' && audioState !== 'paused')}
@@ -5851,7 +8109,7 @@
 											</button>
 											<button
 												type="button"
-												class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/75 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-40"
+												class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/75 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-40"
 												onclick={() => void skipAction()}
 												disabled={skipVoteDisabled}
 												title={skipVoteActionTitle}
@@ -5865,7 +8123,7 @@
 											</button>
 											<button
 												type="button"
-												class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/75 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
+												class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/75 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
 												onclick={openExpandedNowPlaying}
 												aria-label="Expand now playing"
 												title="Expand now playing"
@@ -5879,13 +8137,13 @@
 											{@render nowWaveform('md')}
 										</div>
 										<span
-											class="shrink-0 font-mono text-[10px] whitespace-nowrap text-white/55 tabular-nums"
+											class="shrink-0 font-mono text-[10px] whitespace-nowrap text-white/60 tabular-nums"
 										>
 											{formatDuration(displayPosition ?? 0)} / {formatDuration(durationSecs)}
 										</span>
 										<button
 											type="button"
-											class="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2 text-[10px] font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40 {currentLikedByHost
+											class="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2.5 text-[10px] font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40 {currentLikedByHost
 												? 'border-rose-400/40 bg-rose-500/15 text-rose-100 hover:bg-rose-500/25'
 												: 'border-white/10 bg-white/[0.04] text-white/70 hover:bg-white/[0.09] hover:text-white'}"
 											onclick={() => void toggleLikeCurrent()}
@@ -5902,12 +8160,6 @@
 											<span class="font-mono tabular-nums">{currentLikeCount}</span>
 										</button>
 									</div>
-									<div class="flex flex-wrap items-center gap-1.5">
-										{#if transitionChipView}
-											{@render transitionChip(true)}
-										{/if}
-										{@render autoDjToggleChip(true)}
-									</div>
 								</section>
 							</div>
 						{/if}
@@ -5915,509 +8167,241 @@
 				{/if}
 			</main>
 
-			<!-- Mobile backdrop for the queue/history slide-over -->
+			<!-- Mobile backdrop for the Up next slide-over -->
 			{#if mobileQueueOpen}
 				<button
 					type="button"
 					class="fixed inset-0 z-40 bg-black/70 lg:hidden"
 					onclick={() => (mobileQueueOpen = false)}
-					aria-label="Close queue and history"
+					aria-label="Close up next"
 				></button>
 			{/if}
 
-			<!-- Right column: full-height on desktop, slide-over on mobile -->
+			<!-- Right column: Up next queue on desktop, slide-over on mobile -->
 			<aside
-				id="queue-history-panel"
-				aria-label="Queue and playback history"
-				inert={expandedOpen || (!isDesktop && !mobileQueueOpen)}
-				aria-hidden={expandedOpen || (!isDesktop && !mobileQueueOpen) ? 'true' : undefined}
+				id="queue-panel"
+				aria-label="Up next queue"
+				inert={expandedOpen || collectionFoldersOpen || (!isDesktop && !mobileQueueOpen)}
+				aria-hidden={expandedOpen || collectionFoldersOpen || (!isDesktop && !mobileQueueOpen)
+					? 'true'
+					: undefined}
 				class="fixed inset-y-0 right-0 z-50 flex w-[92vw] max-w-[360px] flex-col overflow-hidden border-l border-white/[0.07] bg-[#0a0812] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] shadow-[-24px_0_60px_-30px_rgba(0,0,0,0.9)] transition-[transform,opacity] duration-200 ease-out lg:pointer-events-auto lg:static lg:z-auto lg:w-[330px] lg:shrink-0 lg:translate-x-0 lg:bg-[#0a0812]/60 lg:pt-0 lg:pb-0 lg:opacity-100 lg:shadow-none {mobileQueueOpen
 					? 'translate-x-0 opacity-100'
 					: 'pointer-events-none translate-x-full opacity-0'}"
 			>
-				<header class="shrink-0 space-y-2.5 border-b border-white/[0.07] px-4 py-3.5">
+				<header class="shrink-0 space-y-2 border-b border-white/[0.07] px-4 py-3.5">
 					<div class="flex items-center justify-between gap-2">
-						<div
-							class="inline-flex rounded-full border border-white/[0.07] bg-black/25 p-1"
-							role="tablist"
-							aria-label="Queue and history"
-						>
-							<button
-								type="button"
-								role="tab"
-								id="right-tab-queue"
-								aria-selected={rightTab === 'queue'}
-								aria-controls="right-panel-queue"
-								class="inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none {rightTab ===
-								'queue'
-									? 'bg-accent-gradient text-white shadow-[0_8px_20px_-10px_rgba(217,70,239,0.8)]'
-									: 'text-white/55 hover:bg-white/[0.06] hover:text-white'}"
-								onclick={() => (rightTab = 'queue')}
-							>
-								Up next
-								<span class="font-mono text-[10px] tabular-nums opacity-75">
-									{pendingProposals.length}
-								</span>
-							</button>
-							<button
-								type="button"
-								role="tab"
-								id="right-tab-history"
-								aria-selected={rightTab === 'history'}
-								aria-controls="right-panel-history"
-								class="inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none {rightTab ===
-								'history'
-									? 'bg-accent-gradient text-white shadow-[0_8px_20px_-10px_rgba(217,70,239,0.8)]'
-									: 'text-white/55 hover:bg-white/[0.06] hover:text-white'}"
-								onclick={() => (rightTab = 'history')}
-							>
-								History
-								<span class="font-mono text-[10px] tabular-nums opacity-75">
-									{history.length}
-								</span>
-							</button>
-						</div>
-						<div class="flex items-center gap-1.5">
-							<span
-								class="{ICON_TILE} hidden h-9 w-9 rounded-xl sm:inline-flex {rightTab === 'queue'
-									? 'text-sky-200'
-									: 'text-violet-200'}"
-							>
-								{#if rightTab === 'queue'}
-									<ListMusic class="h-4 w-4" />
-								{:else}
-									<HistoryIcon class="h-4 w-4" />
-								{/if}
+						<div class="flex min-w-0 items-center gap-2.5">
+							<span class="{ICON_TILE} h-9 w-9 rounded-xl text-sky-200">
+								<ListMusic class="h-4 w-4" />
 							</span>
-							<button
-								bind:this={mobileQueueCloseEl}
-								type="button"
-								class="flex h-9 w-9 items-center justify-center rounded-full border border-white/10 bg-white/[0.05] text-white/70 transition hover:bg-white/[0.1] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none lg:hidden"
-								onclick={() => (mobileQueueOpen = false)}
-								aria-label="Close queue and history"
-								title="Close"
-							>
-								<X class="h-4 w-4" />
-							</button>
-						</div>
-					</div>
-					{#if rightTab === 'queue'}
-						<div class="flex flex-wrap items-center gap-2">
-							{#if queueDurationLabel}
-								<span
-									class="inline-flex h-6 items-center rounded-full border border-white/[0.08] bg-white/[0.04] px-2 text-[10.5px] font-semibold text-white/55 tabular-nums"
-									title="Estimated total duration of queued tracks"
+							<div class="min-w-0">
+								<h3
+									class="flex items-center gap-2 text-sm font-extrabold tracking-tight text-white"
 								>
-									{queueDurationLabel}
-								</span>
-							{/if}
-							<p
-								class="cursor-help text-[11.5px] leading-relaxed text-white/45"
-								title={fairnessTooltip}
-							>
-								Fair queue · {fairQueueHint}
-							</p>
+									Up next
+									<span
+										class="inline-flex h-5 min-w-5 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] px-1.5 font-mono text-[10px] font-semibold text-white/60 tabular-nums"
+									>
+										{pendingProposals.length}
+									</span>
+								</h3>
+								<p class="truncate text-[11px] leading-snug text-white/45">
+									Fair queue · one title per person
+								</p>
+							</div>
 						</div>
-					{:else}
-						<p class="text-[11.5px] leading-relaxed text-white/45">
-							All plays across sessions, newest first. Replays reuse cached audio when available.
+						<button
+							bind:this={mobileQueueCloseEl}
+							type="button"
+							class="flex h-9 w-9 items-center justify-center rounded-full border border-white/10 bg-white/[0.05] text-white/70 transition hover:bg-white/[0.1] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none lg:hidden"
+							onclick={() => (mobileQueueOpen = false)}
+							aria-label="Close up next"
+							title="Close"
+						>
+							<X class="h-4 w-4" />
+						</button>
+					</div>
+					<div class="flex flex-wrap items-center gap-2">
+						{#if queueDurationLabel}
+							<span
+								class="inline-flex h-6 items-center rounded-full border border-white/[0.08] bg-white/[0.04] px-2 text-[10.5px] font-semibold text-white/55 tabular-nums"
+								title="Estimated total duration of queued tracks"
+							>
+								{queueDurationLabel}
+							</span>
+						{/if}
+						<p
+							class="cursor-help text-[11.5px] leading-relaxed text-white/55"
+							title={fairnessTooltip}
+						>
+							{fairQueueHint}
 						</p>
-					{/if}
+					</div>
 				</header>
 
-				{#if rightTab === 'queue'}
-					<div
-						id="right-panel-queue"
-						role="tabpanel"
-						aria-labelledby="right-tab-queue"
-						class="flex min-h-0 flex-1 flex-col"
-					>
-						{#if !booted}
-							<div class="space-y-2 p-3" aria-busy="true" aria-label="Loading queue">
-								{#each [0, 1, 2] as index (index)}
-									<div
-										class="flex items-center gap-3 rounded-2xl border border-white/[0.04] bg-white/[0.025] p-2.5"
-									>
-										<div class="skeleton h-12 w-12 shrink-0 rounded-xl"></div>
-										<div class="min-w-0 flex-1 space-y-2">
-											<div class="skeleton h-3.5 w-4/5 rounded-full"></div>
-											<div class="skeleton h-3 w-1/2 rounded-full"></div>
-										</div>
+				<div
+					id="right-panel-queue"
+					role="region"
+					aria-label="Up next queue"
+					class="flex min-h-0 flex-1 flex-col"
+				>
+					{#if !booted}
+						<div class="space-y-2 p-3" aria-busy="true" aria-label="Loading queue">
+							{#each [0, 1, 2] as index (index)}
+								<div
+									class="flex items-center gap-3 rounded-2xl border border-white/[0.04] bg-white/[0.025] p-2.5"
+								>
+									<div class="skeleton h-12 w-12 shrink-0 rounded-xl"></div>
+									<div class="min-w-0 flex-1 space-y-2">
+										<div class="skeleton h-3.5 w-4/5 rounded-full"></div>
+										<div class="skeleton h-3 w-1/2 rounded-full"></div>
 									</div>
-								{/each}
-							</div>
-						{:else if pendingProposals.length === 0}
-							<div
-								class="flex min-h-0 flex-1 flex-col items-center justify-center px-6 py-8 text-center"
+								</div>
+							{/each}
+						</div>
+					{:else if pendingProposals.length === 0}
+						<div
+							class="flex min-h-0 flex-1 flex-col items-center justify-center px-6 py-8 text-center"
+						>
+							<span
+								class="flex h-11 w-11 items-center justify-center rounded-2xl border border-white/[0.07] bg-white/[0.04] text-white/35"
 							>
-								<span
-									class="flex h-11 w-11 items-center justify-center rounded-2xl border border-white/[0.07] bg-white/[0.04] text-white/35"
+								<ListMusic class="h-5 w-5" />
+							</span>
+							<p class="mt-3 text-sm font-semibold text-white/80">The queue is empty</p>
+							<p class="mt-1 max-w-[240px] text-xs leading-relaxed text-white/45">
+								Guests can propose from their phone, or search a track yourself. It starts
+								automatically once it's first in line.
+							</p>
+							<button
+								type="button"
+								class={buttonClass('secondary', 'sm', 'mt-4')}
+								onclick={focusSearch}
+							>
+								<Search class="h-3.5 w-3.5" />
+								Search a track
+							</button>
+						</div>
+					{:else}
+						<ol class="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
+							{#each queueGroups as group, groupIndex (group.round)}
+								<li
+									class="flex items-center gap-2 px-1 {groupIndex === 0 ? 'pt-0' : 'pt-2'} pb-1"
+									role="separator"
+									aria-label="Round {group.round}"
 								>
-									<ListMusic class="h-5 w-5" />
-								</span>
-								<p class="mt-3 text-sm font-semibold text-white/80">The queue is empty</p>
-								<p class="mt-1 max-w-[240px] text-xs leading-relaxed text-white/45">
-									Guests can propose from their phone, or search a track yourself. It starts
-									automatically once it's first in line.
-								</p>
-								<button
-									type="button"
-									class={buttonClass('secondary', 'sm', 'mt-4')}
-									onclick={focusSearch}
-								>
-									<Search class="h-3.5 w-3.5" />
-									Search a track
-								</button>
-							</div>
-						{:else}
-							<ol class="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
-								{#each queueGroups as group, groupIndex (group.round)}
-									<li
-										class="flex items-center gap-2 px-1 {groupIndex === 0 ? 'pt-0' : 'pt-2'} pb-1"
-										role="separator"
-										aria-label="Round {group.round}"
+									<span class="h-px flex-1 bg-white/[0.08]"></span>
+									<span
+										class="inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-bold tracking-[0.14em] uppercase {group.round ===
+										(snapshot?.current_round?.number ?? queueGroups[0]?.round)
+											? 'border-fuchsia-300/20 bg-fuchsia-500/10 text-fuchsia-100'
+											: 'border-white/[0.07] bg-white/[0.03] text-white/45'}"
 									>
-										<span class="h-px flex-1 bg-white/[0.08]"></span>
-										<span
-											class="inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-bold tracking-[0.14em] uppercase {group.round ===
-											(snapshot?.current_round?.number ?? queueGroups[0]?.round)
-												? 'border-fuchsia-300/20 bg-fuchsia-500/10 text-fuchsia-100'
-												: 'border-white/[0.07] bg-white/[0.03] text-white/45'}"
-										>
-											Round {group.round}
-											{#if group.round === (snapshot?.current_round?.number ?? queueGroups[0]?.round)}
-												· current
-											{/if}
-											<span class="font-mono text-[9px] opacity-60">
-												{group.items.length}
-											</span>
+										Round {group.round}
+										{#if group.round === (snapshot?.current_round?.number ?? queueGroups[0]?.round)}
+											· current
+										{/if}
+										<span class="font-mono text-[9px] opacity-60">
+											{group.items.length}
 										</span>
-										<span class="h-px flex-1 bg-white/[0.08]"></span>
-									</li>
-									{#each group.items as proposal, itemIndex (proposal.proposal_id)}
-										<li
-											class="rise-in flex items-center gap-2.5 rounded-2xl border px-2.5 py-2.5 transition duration-150 {groupIndex ===
-												0 && itemIndex === 0
-												? 'border-fuchsia-300/20 bg-fuchsia-500/[0.06]'
-												: 'border-transparent bg-white/[0.03] hover:border-white/[0.07] hover:bg-white/[0.05]'}"
-										>
-											<span
-												class="w-5 shrink-0 text-center font-mono text-[11px] font-bold text-white/35 tabular-nums"
+									</span>
+									<span class="h-px flex-1 bg-white/[0.08]"></span>
+								</li>
+								{#each group.items as proposal, itemIndex (proposal.proposal_id)}
+									<li
+										class="rise-in flex items-center gap-3 rounded-2xl border px-3 py-2.5 transition duration-150 {groupIndex ===
+											0 && itemIndex === 0
+											? 'border-fuchsia-300/20 bg-fuchsia-500/[0.06]'
+											: 'border-transparent bg-white/[0.03] hover:border-white/[0.07] hover:bg-white/[0.05]'}"
+									>
+										<TrackThumb
+											baseUrl={localBaseUrl}
+											provider={proposal.provider ?? null}
+											sourceId={proposal.source_id ?? null}
+											label={proposal.title}
+											class="h-14 w-14 shrink-0 self-center rounded-2xl text-base ring-1 ring-white/10"
+										/>
+										<div class="min-w-0 flex-1">
+											<p
+												class="line-clamp-2 text-[13px] leading-snug font-semibold [overflow-wrap:anywhere] text-white/95"
+												title={proposal.title}
 											>
-												{String(itemIndex + 1).padStart(2, '0')}
-											</span>
-											<TrackThumb
-												baseUrl={localBaseUrl}
-												provider={proposal.provider ?? null}
-												sourceId={proposal.source_id ?? null}
-												label={proposal.title}
-												class="h-12 w-12 rounded-xl text-sm"
-											/>
-											<div class="min-w-0 flex-1">
-												<p
-													class="truncate text-[13px] font-semibold text-white/95"
-													title={proposal.title}
-												>
-													{proposal.title}
-												</p>
-												<p
-													class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] text-white/45"
-												>
-													<span class="truncate">{proposal.display_name}</span>
-												</p>
-												<TrackStatusBadges
-													insight={insightFor(proposal.provider, proposal.source_id)}
-													showMetrics
-													compact
-													class="mt-1.5"
-													onRetryAnalysis={() =>
-														void retryAnalysis(proposal.provider, proposal.source_id)}
-													retrying={isRetryingAnalysis(proposal.provider, proposal.source_id)}
-												/>
+												{proposal.title}
+											</p>
+											<p class="mt-1 flex min-w-0 items-center gap-1.5 text-[11.5px] text-white/60">
+												<span class="shrink-0 font-mono text-[10px] text-white/45 tabular-nums">
+													{String(itemIndex + 1).padStart(2, '0')}
+												</span>
+												<span class="truncate">{proposal.display_name}</span>
 												{#if groupIndex === 0 && itemIndex === 0}
 													<span
-														class="mt-1 inline-flex items-center gap-1 text-[10px] font-bold tracking-[0.12em] text-fuchsia-200 uppercase"
+														class="ml-auto inline-flex shrink-0 items-center gap-1 text-[10px] font-bold tracking-[0.12em] text-fuchsia-200 uppercase"
 													>
 														<span class="h-1 w-1 rounded-full bg-fuchsia-300"></span>
 														up next
 													</span>
-													{#if currentTransitionSummary}
-														<button
-															type="button"
-															class="mt-1 flex max-w-full min-w-0 items-center gap-1 rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] font-semibold text-white/60 transition hover:border-fuchsia-300/25 hover:bg-fuchsia-500/10 hover:text-fuchsia-100 focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
-															onclick={openTransitionSheet}
-															title="Change transition mix"
-														>
-															<Sparkles class="h-3 w-3 shrink-0 text-fuchsia-200" />
-															<span class="truncate">{currentTransitionSummary}</span>
-														</button>
-													{/if}
 												{/if}
-											</div>
-											<button
-												type="button"
-												class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/10 bg-black/20 text-white/45 transition hover:border-rose-400/30 hover:bg-rose-500/15 hover:text-rose-100 focus-visible:ring-2 focus-visible:ring-rose-400/70 focus-visible:outline-none disabled:opacity-40"
-												onclick={() => void removePendingProposalAction(proposal)}
-												disabled={removingProposalId !== null}
-												aria-label="Remove {proposal.title} from the queue"
-												title="Remove from queue (host moderation)"
-											>
-												{#if removingProposalId === proposal.proposal_id}
-													<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-												{:else}
-													<Trash2 class="h-3.5 w-3.5" />
-												{/if}
-											</button>
-										</li>
-									{/each}
-								{/each}
-							</ol>
-						{/if}
-					</div>
-				{:else}
-					<div
-						id="right-panel-history"
-						role="tabpanel"
-						aria-labelledby="right-tab-history"
-						class="flex min-h-0 flex-1 flex-col"
-					>
-						{#if !booted}
-							<div class="space-y-2 p-3" aria-busy="true" aria-label="Loading playback history">
-								{#each [0, 1, 2] as index (index)}
-									<div
-										class="flex items-center gap-3 rounded-2xl border border-white/[0.04] bg-white/[0.025] p-2.5"
-									>
-										<div class="skeleton h-12 w-12 shrink-0 rounded-xl"></div>
-										<div class="min-w-0 flex-1 space-y-2">
-											<div class="skeleton h-3.5 w-4/5 rounded-full"></div>
-											<div class="skeleton h-3 w-1/2 rounded-full"></div>
-										</div>
-									</div>
-								{/each}
-							</div>
-						{:else}
-							{#if history.length > 0}
-								<div class="shrink-0 border-b border-white/[0.06] px-3 pt-2.5 pb-2">
-									<div class="relative">
-										<Search
-											class="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-white/35"
-										/>
-										<input
-											bind:this={historyInputEl}
-											bind:value={historyQuery}
-											type="search"
-											maxlength="120"
-											placeholder="Search title, guest, provider, round, outcome…"
-											autocomplete="off"
-											autocapitalize="none"
-											autocorrect="off"
-											spellcheck="false"
-											inputmode="search"
-											enterkeyhint="search"
-											aria-label="Search playback history"
-											class="h-9 w-full rounded-xl border border-white/10 bg-white/[0.05] pr-9 pl-8 text-xs text-white placeholder:text-white/35 focus:border-fuchsia-300/50 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none"
-											onkeydown={handleHistorySearchKeydown}
-										/>
-										{#if historyQuery}
-											<button
-												type="button"
-												class="absolute top-1/2 right-1 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full text-white/45 transition hover:bg-white/[0.08] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
-												onclick={() => {
-													historyQuery = '';
-													historyInputEl?.focus();
-												}}
-												aria-label="Clear history search"
-												title="Clear search"
-											>
-												<X class="h-3.5 w-3.5" />
-											</button>
-										{/if}
-									</div>
-								</div>
-							{/if}
-							{#if history.length === 0}
-								<div
-									class="flex min-h-0 flex-1 flex-col items-center justify-center px-6 py-8 text-center"
-								>
-									<span
-										class="flex h-11 w-11 items-center justify-center rounded-2xl border border-white/[0.07] bg-white/[0.04] text-white/35"
-									>
-										<HistoryIcon class="h-5 w-5" />
-									</span>
-									<p class="mt-3 text-sm font-semibold text-white/80">No history yet</p>
-									<p class="mt-1 max-w-[240px] text-xs leading-relaxed text-white/45">
-										Tracks appear here once they start playing and can be re-added to the queue with
-										one click.
-									</p>
-								</div>
-							{:else if filteredHistory.length === 0}
-								<div
-									class="flex min-h-0 flex-1 flex-col items-center justify-center px-6 py-8 text-center"
-								>
-									<span
-										class="flex h-11 w-11 items-center justify-center rounded-2xl border border-white/[0.07] bg-white/[0.04] text-white/35"
-									>
-										<Search class="h-5 w-5" />
-									</span>
-									<p class="mt-3 text-sm font-semibold text-white/80">No matching history</p>
-									<p class="mt-1 max-w-[250px] text-xs leading-relaxed text-white/45">
-										Nothing matches “{historyQuery.trim()}”. Try a title, guest, provider or round.
-									</p>
-									<button
-										type="button"
-										class={buttonClass('secondary', 'sm', 'mt-3')}
-										onclick={() => {
-											historyQuery = '';
-											historyInputEl?.focus();
-										}}
-									>
-										Clear search
-									</button>
-								</div>
-							{:else}
-								<ol class="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
-									{#each filteredHistory as entry (entry.id)}
-										{const state = $derived(queueState(entry.provider, entry.source_id))}
-										{const busy = $derived(addingKey === `${entry.provider}:${entry.source_id}`)}
-										{const playedLabel = $derived(formatHistoryTimestamp(entry.played_at_secs))}
-										{const replayBlocked = $derived(!entry.cached && !browserOnline)}
-										{const outcome = $derived(historyOutcome(entry))}
-										{const likeCount = $derived(historyLikeCount(entry))}
-										{const outcomeLabel = $derived(historyOutcomeLabel(outcome))}
-										<li
-											class="rise-in flex items-center gap-2.5 rounded-2xl border border-transparent bg-white/[0.03] px-2.5 py-2.5 transition duration-150 hover:border-white/[0.07] hover:bg-white/[0.05]"
-										>
-											<TrackThumb
-												baseUrl={localBaseUrl}
-												provider={entry.provider}
-												sourceId={entry.source_id}
-												label={entry.title}
-												class="h-12 w-12 rounded-xl text-sm"
+											</p>
+											<AnalysisProgress
+												insight={insightFor(proposal.provider, proposal.source_id)}
+												class="mt-2"
+												onRetryAnalysis={() =>
+													void retryAnalysis(proposal.provider, proposal.source_id)}
+												retrying={isRetryingAnalysis(proposal.provider, proposal.source_id)}
 											/>
-											<div class="min-w-0 flex-1">
-												<p
-													class="truncate text-[13px] font-semibold text-white/95"
-													title={entry.title}
+											<TrackStatusBadges
+												insight={insightFor(proposal.provider, proposal.source_id)}
+												showMetrics
+												showStatus={false}
+												compact
+												minimal
+												class="mt-1.5"
+											/>
+											{#if groupIndex === 0 && itemIndex === 0 && currentTransitionSummary}
+												<button
+													type="button"
+													class="mt-1.5 flex max-w-full min-w-0 items-center gap-1 rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] font-semibold text-white/65 transition hover:border-fuchsia-300/25 hover:bg-fuchsia-500/10 hover:text-fuchsia-100 focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
+													onclick={openTransitionSheet}
+													aria-label="Change transition mix for the next track"
+													title="Change transition mix"
 												>
-													{entry.title}
-												</p>
-												<p
-													class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] text-white/45"
-												>
-													<span class="truncate">
-														{entry.display_name?.trim() || entry.participant || 'a guest'}
-													</span>
-													<span class="shrink-0 text-white/25">·</span>
-													<span class="shrink-0">{providerLabel(entry.provider)}</span>
-												</p>
-												<div class="mt-1 flex flex-wrap items-center gap-1.5">
-													<span
-														class="inline-flex h-5 items-center rounded-full border border-white/[0.08] bg-white/[0.04] px-2 text-[10px] font-semibold text-white/55"
-													>
-														Round {entry.round}
-													</span>
-													<span
-														class="inline-flex h-5 items-center gap-1 rounded-full border px-2 text-[10px] font-semibold {entry.cached
-															? 'border-emerald-400/20 bg-emerald-500/10 text-emerald-100'
-															: 'border-white/[0.08] bg-white/[0.04] text-white/45'}"
-														title={entry.cached
-															? 'Cached — available offline'
-															: 'Not cached — needs the internet to replay'}
-													>
-														{entry.cached ? 'Offline ready' : 'Not cached'}
-													</span>
-													{#if outcome !== 'completed'}
-														<span
-															class="inline-flex h-5 items-center gap-1 rounded-full border px-2 text-[10px] font-semibold {historyOutcomeTone(
-																outcome
-															)}"
-															title={outcome === 'skipped_by_vote'
-																? historySkipTitle(entry)
-																: undefined}
-														>
-															{outcomeLabel}
-														</span>
-													{/if}
-													{#if entry.liked || likeCount > 0}
-														<span
-															class="inline-flex h-5 items-center gap-1 rounded-full border px-2 text-[10px] font-semibold {entry.liked
-																? 'border-rose-400/25 bg-rose-500/10 text-rose-100'
-																: 'border-white/[0.08] bg-white/[0.04] text-white/60'}"
-															title={`Liked by ${likeCount}`}
-															aria-label={`Liked by ${likeCount}`}
-														>
-															<Heart class="h-3 w-3 fill-current" />
-															<span class="font-mono tabular-nums">{likeCount}</span>
-														</span>
-													{/if}
-													{#if playedLabel}
-														<span
-															class="text-[10px] whitespace-nowrap text-white/35"
-															title={historyTimestampTitle(entry.played_at_secs)}
-														>
-															{playedLabel}
-														</span>
-													{/if}
-												</div>
-											</div>
-											<button
-												type="button"
-												class={buttonClass(
-													state === 'idle' || state === 'added' ? 'primary' : 'success',
-													'sm',
-													'px-2.5'
-												)}
-												disabled={addingKey != null ||
-													state === 'playing' ||
-													state === 'queued' ||
-													replayBlocked}
-												onclick={() => replayHistoryEntry(entry)}
-												aria-label={replayBlocked
-													? `${entry.title} is not cached — connect to the internet to replay`
-													: state === 'playing' || state === 'queued'
-														? `${entry.title} is already ${state}`
-														: `Replay ${entry.title}`}
-												title={replayBlocked
-													? 'Not cached — connect to the internet to replay'
-													: state === 'playing' || state === 'queued'
-														? 'Already in the queue'
-														: entry.cached
-															? 'Replay from history (offline ready)'
-															: 'Replay from history (needs the internet)'}
-											>
-												{#if busy}
-													<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-												{:else if state === 'playing' || state === 'queued'}
-													<Check class="h-3.5 w-3.5" />
-												{:else}
-													<Plus class="h-3.5 w-3.5" />
-												{/if}
-												{replayBlocked
-													? 'Offline'
-													: state === 'playing'
-														? 'Playing'
-														: state === 'queued'
-															? 'Queued'
-															: 'Replay'}
-											</button>
-										</li>
-									{/each}
-								</ol>
-							{/if}
-						{/if}
-					</div>
-				{/if}
+													<Sparkles class="h-3 w-3 shrink-0 text-fuchsia-200" />
+													<span class="truncate">{currentTransitionSummary}</span>
+												</button>
+											{/if}
+										</div>
+										<button
+											type="button"
+											class="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/10 bg-black/20 text-white/55 transition after:absolute after:-inset-1 after:content-[''] hover:border-rose-400/30 hover:bg-rose-500/15 hover:text-rose-100 focus-visible:ring-2 focus-visible:ring-rose-400/70 focus-visible:outline-none disabled:opacity-40 sm:h-8 sm:w-8"
+											onclick={() => void removePendingProposalAction(proposal)}
+											disabled={removingProposalId !== null}
+											aria-label="Remove {proposal.title} from the queue"
+											title="Remove from queue (host moderation)"
+										>
+											{#if removingProposalId === proposal.proposal_id}
+												<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+											{:else}
+												<Trash2 class="h-3.5 w-3.5" />
+											{/if}
+										</button>
+									</li>
+								{/each}
+							{/each}
+						</ol>
+					{/if}
+				</div>
 			</aside>
 		</div>
 
 		<!-- Mobile bottom navigation: compact, safe-area aware -->
 		<nav
-			inert={expandedOpen || mobileQueueOpen}
+			inert={expandedOpen || mobileQueueOpen || collectionFoldersOpen}
 			class="shrink-0 border-t border-white/[0.07] bg-[#0a0812] px-1.5 pt-1 lg:hidden"
 			style="padding-bottom: max(0.25rem, env(safe-area-inset-bottom));"
 			aria-label="Workspaces"
 		>
-			<ul class="grid grid-cols-4 gap-1">
+			<ul class="grid grid-cols-6 gap-0.5 sm:gap-1">
 				{#each NAV_ITEMS as item (item.id)}
 					{const Icon = $derived(item.icon)}
 					<li>
@@ -6453,6 +8437,270 @@
 		</nav>
 	</div>
 </div>
+
+<!-- Music folders management dialog -->
+{#if collectionFoldersOpen}
+	<div class="fixed inset-0 z-[65] flex items-center justify-center p-3 sm:p-4">
+		<button
+			type="button"
+			class="absolute inset-0 cursor-default bg-black/75"
+			onclick={closeCollectionFoldersDialog}
+			aria-label="Close music folders"
+		></button>
+		<div
+			bind:this={collectionFoldersDialogEl}
+			role="dialog"
+			aria-modal="true"
+			aria-labelledby="collection-folders-dialog-title"
+			class="relative flex max-h-[min(88dvh,760px)] w-full max-w-2xl flex-col overflow-hidden rounded-[28px] border border-white/10 bg-[#14101f] shadow-[0_40px_90px_-30px_rgba(0,0,0,0.95)]"
+		>
+			<div
+				class="flex shrink-0 items-start justify-between gap-3 border-b border-white/[0.07] px-4 py-3.5 sm:px-5"
+			>
+				<div class="flex min-w-0 items-center gap-2.5">
+					<span class="{ICON_TILE} h-9 w-9 rounded-xl text-violet-200">
+						<FolderOpen class="h-4 w-4" />
+					</span>
+					<div class="min-w-0">
+						<h3
+							id="collection-folders-dialog-title"
+							class="flex flex-wrap items-center gap-2 text-sm font-extrabold tracking-tight text-white sm:text-base"
+						>
+							Music folders
+							<span
+								class="inline-flex h-5 min-w-5 items-center justify-center rounded-full border border-white/[0.07] bg-white/[0.04] px-1.5 font-mono text-[10px] font-semibold text-white/55 tabular-nums"
+							>
+								{collectionFolders.length}
+							</span>
+						</h3>
+						<p class="mt-0.5 text-[11px] leading-snug text-white/45">
+							Add, rescan, reanalyze or remove local music folders. Files stay on disk.
+						</p>
+					</div>
+				</div>
+				<button
+					bind:this={collectionFoldersCloseEl}
+					type="button"
+					class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.05] text-white/70 transition hover:bg-white/[0.1] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
+					onclick={closeCollectionFoldersDialog}
+					aria-label="Close music folders"
+					title="Close"
+				>
+					<X class="h-4 w-4" />
+				</button>
+			</div>
+
+			<div class="min-h-0 flex-1 space-y-3 overflow-y-auto p-3 sm:p-4">
+				<div class="flex flex-wrap items-center gap-2">
+					<button
+						type="button"
+						class={buttonClass('primary', 'md', 'h-10')}
+						onclick={() => void pickCollectionFoldersAction()}
+						disabled={collectionPickBusy}
+						title="Choose one or more music folders"
+					>
+						{#if collectionPickBusy}
+							<LoaderCircle class="h-4 w-4 animate-spin" />
+						{:else}
+							<FolderPlus class="h-4 w-4" />
+						{/if}
+						{collectionPickBusy ? 'Adding folders…' : 'Add folders'}
+					</button>
+					<button
+						type="button"
+						class={buttonClass('secondary', 'md', 'h-10')}
+						onclick={() => (collectionPathOpen = !collectionPathOpen)}
+						aria-expanded={collectionPathOpen}
+						title="Enter a folder path manually"
+					>
+						<FolderOpen class="h-4 w-4" />
+						Path
+					</button>
+					<button
+						type="button"
+						class={buttonClass('secondary', 'md', 'ml-auto h-10')}
+						onclick={() => void reanalyzeAllCollectionAction()}
+						disabled={collectionReanalyzeAllBusy || collectionFolderTrackCount === 0}
+						title="Reanalyze every available local track"
+					>
+						{#if collectionReanalyzeAllBusy}
+							<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+						{:else}
+							<RotateCw class="h-3.5 w-3.5" />
+						{/if}
+						Reanalyze all
+					</button>
+				</div>
+
+				{#if collectionPathOpen}
+					<form
+						class="rounded-2xl border border-white/[0.07] bg-black/15 p-3"
+						onsubmit={(event) => {
+							event.preventDefault();
+							void addCollectionPathAction();
+						}}
+					>
+						<label
+							for="collection-path-input"
+							class="text-[11px] font-semibold tracking-[0.16em] text-white/45 uppercase"
+						>
+							Folder path
+						</label>
+						<div class="mt-2 flex flex-col gap-2 sm:flex-row">
+							<input
+								id="collection-path-input"
+								bind:value={collectionManualPath}
+								type="text"
+								autocomplete="off"
+								autocapitalize="none"
+								spellcheck="false"
+								placeholder="Path to a music folder on this device"
+								class="h-11 min-w-0 flex-1 rounded-2xl border border-white/10 bg-black/25 px-3.5 text-sm text-white placeholder:text-white/30 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none"
+							/>
+							<button
+								type="submit"
+								class={buttonClass('primary', 'md', 'h-11')}
+								disabled={collectionAddPathBusy || !collectionManualPath.trim()}
+							>
+								{#if collectionAddPathBusy}
+									<LoaderCircle class="h-4 w-4 animate-spin" />
+								{:else}
+									<FolderPlus class="h-4 w-4" />
+								{/if}
+								Add folder
+							</button>
+						</div>
+						<p class="mt-2 text-[11px] leading-relaxed text-white/40">
+							Files stay where they are. Party Player only reads them and stores analysis in its own
+							app data.
+						</p>
+					</form>
+				{/if}
+
+				{#if collectionFolders.length === 0}
+					<div class="rounded-2xl border border-dashed border-white/10 px-4 py-8 text-center">
+						<span
+							class="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl border border-white/[0.07] bg-white/[0.04] text-white/35"
+						>
+							<FolderOpen class="h-5 w-5" />
+						</span>
+						<p class="mt-3 text-sm font-semibold text-white/80">No music folders yet</p>
+						<p class="mx-auto mt-1 max-w-sm text-xs leading-relaxed text-white/45">
+							Add folders to scan and analyze local audio files. Folder paths stay on this device.
+						</p>
+					</div>
+				{:else}
+					<ul class="space-y-2">
+						{#each collectionFolders as folder (folder.id)}
+							{const folderBusy = $derived(collectionFolderBusyId === folder.id)}
+							<li
+								class="rounded-2xl border border-white/[0.06] bg-white/[0.025] p-3"
+								aria-busy={folderBusy}
+							>
+								<div class="flex flex-wrap items-start gap-3">
+									<span
+										class="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-white/[0.07] bg-white/[0.05] {folder.available
+											? 'text-violet-200'
+											: 'text-rose-200'}"
+									>
+										{#if folder.available}
+											<FolderOpen class="h-5 w-5" />
+										{:else}
+											<TriangleExclamationPoint class="h-5 w-5" />
+										{/if}
+									</span>
+									<div class="min-w-0 flex-1">
+										<div class="flex flex-wrap items-center gap-2">
+											<p class="truncate text-sm font-bold text-white" title={folder.name}>
+												{folder.name}
+											</p>
+											{#if !folder.available}
+												<span
+													class="inline-flex shrink-0 items-center rounded-full border border-rose-400/25 bg-rose-500/10 px-2 py-0.5 text-[9.5px] font-bold tracking-wide text-rose-100 uppercase"
+												>
+													Unavailable
+												</span>
+											{/if}
+										</div>
+										<p
+											class="mt-0.5 truncate font-mono text-[10.5px] text-white/40"
+											title={folder.path}
+										>
+											{folder.path}
+										</p>
+										<div
+											class="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[10.5px] text-white/50"
+										>
+											<span>
+												{folder.track_count}
+												{folder.track_count === 1 ? 'track' : 'tracks'}
+											</span>
+											<span aria-hidden="true" class="text-white/25">·</span>
+											<span>{folder.analyzed_count} analyzed</span>
+											{#if folder.pending_count > 0}
+												<span aria-hidden="true" class="text-white/25">·</span>
+												<span class="text-fuchsia-200/80">
+													{folder.pending_count} pending
+												</span>
+											{/if}
+											{#if folder.failed_count > 0}
+												<span aria-hidden="true" class="text-white/25">·</span>
+												<span class="text-rose-200/80">
+													{folder.failed_count} failed
+												</span>
+											{/if}
+										</div>
+									</div>
+									<div class="ml-auto flex shrink-0 items-center gap-1 sm:ml-0">
+										<button
+											type="button"
+											class={buttonClass('ghost', 'iconSm', 'h-11 w-11 sm:h-9 sm:w-9')}
+											onclick={() => void rescanCollectionFolderAction(folder)}
+											disabled={folderBusy}
+											title="Rescan folder for new and removed files"
+											aria-label="Rescan {folder.name}"
+										>
+											<FolderSearch class="h-4 w-4" />
+										</button>
+										<button
+											type="button"
+											class={buttonClass('ghost', 'iconSm', 'h-11 w-11 sm:h-9 sm:w-9')}
+											onclick={() => void reanalyzeCollectionFolderAction(folder)}
+											disabled={folderBusy || folder.track_count === 0}
+											title="Reanalyze this folder"
+											aria-label="Reanalyze {folder.name}"
+										>
+											{#if folderBusy}
+												<LoaderCircle class="h-4 w-4 animate-spin" />
+											{:else}
+												<RotateCw class="h-4 w-4" />
+											{/if}
+										</button>
+										<button
+											type="button"
+											class={buttonClass('dangerGhost', 'iconSm', 'h-11 w-11 sm:h-9 sm:w-9')}
+											onclick={() => (confirmRemoveFolder = folder)}
+											disabled={folderBusy}
+											title="Remove folder from Sounds (files stay on disk)"
+											aria-label="Remove {folder.name} from Sounds"
+										>
+											<Trash2 class="h-4 w-4" />
+										</button>
+									</div>
+								</div>
+							</li>
+						{/each}
+					</ul>
+				{/if}
+			</div>
+			<p
+				class="shrink-0 border-t border-white/[0.07] px-4 py-2.5 text-[11px] leading-relaxed text-white/40"
+			>
+				Removing a folder only updates the library; your files on disk are untouched.
+			</p>
+		</div>
+	</div>
+{/if}
 
 <!-- Expanded Now Playing modal: full-screen sheet on mobile, centered dialog on desktop -->
 {#if expandedOpen && current}
@@ -6501,7 +8749,7 @@
 					<button
 						bind:this={expandedCloseEl}
 						type="button"
-						class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.06] text-white/75 transition hover:bg-white/[0.12] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none sm:h-10 sm:w-10"
+						class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.06] text-white/75 transition hover:bg-white/[0.12] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none sm:h-11 sm:w-11"
 						onclick={closeExpandedNowPlaying}
 						aria-label="Close now playing"
 						title="Close (Escape)"
@@ -6511,12 +8759,10 @@
 				</div>
 
 				<div
-					class="flex min-h-0 flex-1 flex-col gap-3 px-3.5 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:gap-4 sm:px-7 sm:pt-4 sm:pb-5"
+					class="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overscroll-contain px-3.5 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:gap-4 sm:px-7 sm:pt-4 sm:pb-5"
 				>
 					{@render playbackErrorBanner('shrink-0')}
-					<div
-						class="flex max-h-[42dvh] shrink-0 flex-col gap-3 overflow-y-auto overscroll-contain pr-0.5 sm:max-h-[46dvh] sm:flex-row sm:items-start sm:gap-5"
-					>
+					<div class="flex shrink-0 flex-col gap-3 sm:flex-row sm:items-start sm:gap-5">
 						<TrackThumb
 							baseUrl={localBaseUrl}
 							provider={current.provider}
@@ -6529,7 +8775,7 @@
 						<div class="min-w-0 flex-1">
 							<h2
 								id="expanded-now-title"
-								class="line-clamp-2 text-lg leading-[1.08] font-extrabold tracking-[-0.03em] text-balance [overflow-wrap:anywhere] text-white sm:text-2xl lg:text-3xl"
+								class="line-clamp-3 text-lg leading-[1.08] font-extrabold tracking-[-0.03em] text-balance [overflow-wrap:anywhere] text-white sm:line-clamp-2 sm:text-2xl lg:text-3xl"
 								title={current.title}
 							>
 								{current.title}
@@ -6548,7 +8794,6 @@
 							<TrackStatusBadges
 								insight={currentInsight}
 								showMetrics
-								showTransition
 								class="mt-2 sm:mt-2.5"
 								onRetryAnalysis={() => void retryAnalysis(current.provider, current.source_id)}
 								retrying={isRetryingAnalysis(current.provider, current.source_id)}
@@ -6559,7 +8804,10 @@
 								</div>
 							{/if}
 							{#if currentInsight?.transition?.reasons?.[0]}
-								<p class="mt-1.5 line-clamp-2 text-xs leading-relaxed text-white/45">
+								<p
+									class="mt-1.5 line-clamp-2 text-xs leading-relaxed text-white/60"
+									title={currentInsight.transition.reasons.join(' · ')}
+								>
 									{currentInsight.transition.reasons.join(' · ')}
 								</p>
 							{/if}
@@ -6589,234 +8837,237 @@
 									</div>
 								</details>
 							{/if}
+						</div>
+					</div>
 
-							<div class="mt-2.5 sm:mt-3">
-								{@render nowWaveform('lg')}
-								{#if nowMixMarkers}
-									<p
-										class="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10.5px] leading-relaxed text-white/45"
-									>
-										<span class="inline-block h-2 w-2 shrink-0 rounded-full {nowMixLegendTone}"
-										></span>
-										<span>
-											Mix {formatDuration(nowMixMarkers.startSecs)}–{formatDuration(
-												nowMixMarkers.endSecs
-											)} · overlap {nowMixMarkers.overlapSecs.toFixed(1)}s
-										</span>
-									</p>
-								{/if}
-								<div class="mt-1.5 flex items-center justify-between gap-3">
-									<span class="font-mono text-xs text-white/65 tabular-nums">
-										{formatDuration(displayPosition ?? 0)} / {formatDuration(durationSecs)}
+					<div class="mt-2.5 flex shrink-0 flex-col sm:mt-3">
+						<div>
+							{@render nowWaveform('lg')}
+							{#if nowMixMarkers}
+								<p
+									class="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10.5px] leading-relaxed text-white/55"
+								>
+									<span class="inline-block h-2 w-2 shrink-0 rounded-full {nowMixLegendTone}"
+									></span>
+									<span>
+										Mix {formatDuration(nowMixMarkers.startSecs)}–{formatDuration(
+											nowMixMarkers.endSecs
+										)} · overlap {nowMixMarkers.overlapSecs.toFixed(1)}s
 									</span>
-									<span
-										class="inline-flex items-center gap-1.5 text-xs font-semibold {audioState ===
-										'playing'
-											? 'text-emerald-200'
-											: audioState === 'paused'
-												? 'text-amber-200'
-												: audioState === 'loading'
-													? 'text-fuchsia-200'
-													: 'text-white/40'}"
-									>
-										{#if audioState === 'playing'}
-											<span class="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
-											Playing
-										{:else if audioState === 'paused'}
-											<span class="h-1.5 w-1.5 rounded-full bg-amber-300"></span>
-											Paused
-										{:else if audioState === 'loading'}
-											<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-											{preparingLabel}
-										{:else}
-											<span class="h-1.5 w-1.5 rounded-full bg-white/25"></span>
-											Audio idle
-										{/if}
-									</span>
+								</p>
+							{/if}
+							<div class="mt-1.5 flex items-center justify-between gap-3">
+								<span class="font-mono text-xs text-white/65 tabular-nums">
+									{formatDuration(displayPosition ?? 0)} / {formatDuration(durationSecs)}
+								</span>
+								<span
+									class="inline-flex items-center gap-1.5 text-xs font-semibold {audioState ===
+									'playing'
+										? 'text-emerald-200'
+										: audioState === 'paused'
+											? 'text-amber-200'
+											: audioState === 'loading'
+												? 'text-fuchsia-200'
+												: 'text-white/40'}"
+								>
+									{#if audioState === 'playing'}
+										<span class="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+										Playing
+									{:else if audioState === 'paused'}
+										<span class="h-1.5 w-1.5 rounded-full bg-amber-300"></span>
+										Paused
+									{:else if audioState === 'loading'}
+										<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+										{preparingLabel}
+									{:else}
+										<span class="h-1.5 w-1.5 rounded-full bg-white/25"></span>
+										Audio idle
+									{/if}
+								</span>
+							</div>
+							{#if !seekable}
+								<div class="mt-1.5 text-[11px] text-white/40">
+									<span>{seekDisabledReason}</span>
 								</div>
-								{#if !seekable}
-									<div class="mt-1.5 text-[11px] text-white/40">
-										<span>{seekDisabledReason}</span>
-									</div>
-								{:else if waveformUnavailable}
-									<p class="mt-1.5 text-[11px] text-white/40">
-										Waveform unavailable — using a linear seek bar.
-									</p>
-								{/if}
-							</div>
+							{:else if waveformUnavailable}
+								<p class="mt-1.5 text-[11px] text-white/40">
+									Waveform unavailable — using a linear seek bar.
+								</p>
+							{/if}
+						</div>
 
-							<div class="mt-3 flex flex-wrap items-center gap-2 sm:mt-4 sm:gap-2.5">
-								{#if audioState === 'playing' || audioState === 'paused'}
-									<button
-										type="button"
-										class="bg-accent-gradient flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-white shadow-[0_16px_40px_-12px_rgba(217,70,239,0.8)] transition duration-150 hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none active:scale-95 disabled:opacity-50 sm:h-12 sm:w-12"
-										onclick={() => void togglePlayback()}
-										disabled={audioBusy}
-										aria-label={audioState === 'paused' ? 'Resume playback' : 'Pause playback'}
-										title={audioState === 'paused' ? 'Resume (Space)' : 'Pause (Space)'}
-									>
-										{#if audioBusy}
-											<LoaderCircle class="h-5 w-5 animate-spin" />
-										{:else if audioState === 'paused'}
-											<Play class="h-5 w-5 translate-x-[1px] fill-current" />
-										{:else}
-											<Pause class="h-5 w-5 fill-current" />
-										{/if}
-									</button>
-								{:else if audioState === 'loading'}
-									<span
-										class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.05] text-fuchsia-200 sm:h-12 sm:w-12"
-										title="Audio starts automatically — nothing to press"
-									>
+						<div class="mt-3 flex flex-wrap items-center gap-2 sm:mt-4 sm:gap-2.5">
+							{#if audioState === 'playing' || audioState === 'paused'}
+								<button
+									type="button"
+									class="bg-accent-gradient flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-white shadow-[0_16px_40px_-12px_rgba(217,70,239,0.8)] transition duration-150 hover:brightness-110 focus-visible:ring-2 focus-visible:ring-fuchsia-300 focus-visible:outline-none active:scale-95 disabled:opacity-50 sm:h-12 sm:w-12"
+									onclick={() => void togglePlayback()}
+									disabled={audioBusy}
+									aria-label={audioState === 'paused' ? 'Resume playback' : 'Pause playback'}
+									title={audioState === 'paused' ? 'Resume (Space)' : 'Pause (Space)'}
+								>
+									{#if audioBusy}
 										<LoaderCircle class="h-5 w-5 animate-spin" />
-									</span>
-								{:else}
-									<span
-										class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/25 sm:h-12 sm:w-12"
-										title="Audio starts automatically — nothing to press"
-									>
+									{:else if audioState === 'paused'}
 										<Play class="h-5 w-5 translate-x-[1px] fill-current" />
-									</span>
-								{/if}
-
-								<button
-									type="button"
-									class={buttonClass(
-										'secondary',
-										'lg',
-										`h-10 px-3.5 text-[13px] sm:h-12 sm:px-5 sm:text-sm ${
-											currentLikedByHost
-												? 'border-rose-400/40 bg-rose-500/15 text-rose-100 hover:bg-rose-500/25'
-												: ''
-										}`
-									)}
-									onclick={() => void toggleLikeCurrent()}
-									disabled={likeBusy || !current}
-									aria-pressed={currentLikedByHost}
-									aria-label={currentLikedByHost ? 'Unlike this track' : 'Like this track'}
-									title={currentLikedByHost ? 'Unlike this track' : 'Like this track'}
-								>
-									<Heart
-										class="h-4 w-4 {currentLikedByHost ? 'fill-current' : ''} {likeBusy
-											? 'animate-pulse'
-											: ''}"
-									/>
-									{currentLikedByHost ? 'Liked' : 'Like'}
-									<span class="font-mono text-xs tabular-nums opacity-75">
-										{currentLikeCount}
-									</span>
-								</button>
-
-								<button
-									type="button"
-									class={buttonClass(
-										'primary',
-										'lg',
-										'h-10 px-3.5 text-[13px] sm:h-12 sm:px-5 sm:text-sm'
-									)}
-									onclick={() => void skipAction()}
-									disabled={skipVoteDisabled}
-									title={skipVoteActionTitle}
-								>
-									{#if skipBusy}
-										<LoaderCircle class="h-4 w-4 animate-spin" />
 									{:else}
-										<SkipForward class="h-4 w-4" />
+										<Pause class="h-5 w-5 fill-current" />
 									{/if}
-									Skip vote
 								</button>
-
-								{#if currentSkipOpen && !hostHasVoted}
-									<button
-										type="button"
-										class={buttonClass(
-											'secondary',
-											'lg',
-											'h-10 px-3.5 text-[13px] sm:h-12 sm:px-5 sm:text-sm'
-										)}
-										onclick={() => void skipAction('no')}
-										disabled={skipBusy}
-										title="Vote Keep on the open skip vote"
-									>
-										<ShieldCheck class="h-4 w-4" />
-										Keep
-									</button>
-								{/if}
-
-								<button
-									type="button"
-									class={buttonClass(
-										'danger',
-										'lg',
-										'h-10 px-3.5 text-[13px] sm:h-12 sm:px-5 sm:text-sm'
-									)}
-									onclick={requestModerateSkip}
-									disabled={moderateBusy}
-									title="Host override — remove the current track immediately without a vote (Recorded in audit log)"
+							{:else if audioState === 'loading'}
+								<span
+									class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.05] text-fuchsia-200 sm:h-12 sm:w-12"
+									title="Audio starts automatically — nothing to press"
 								>
-									{#if moderateBusy}
-										<LoaderCircle class="h-4 w-4 animate-spin" />
-									{:else}
-										<Trash2 class="h-4 w-4" />
-									{/if}
-									Remove track
-								</button>
-
-								<button
-									type="button"
-									class={buttonClass(
-										'secondary',
-										'lg',
-										`h-10 px-3.5 text-[13px] sm:h-12 sm:px-5 sm:text-sm ${
-											autoDjEnabled
-												? 'border-fuchsia-300/30 bg-fuchsia-500/10 text-fuchsia-100 hover:bg-fuchsia-500/20'
-												: ''
-										}`
-									)}
-									aria-pressed={autoDjEnabled}
-									aria-label={autoDjEnabled ? 'Turn Auto-DJ off' : 'Turn Auto-DJ on'}
-									title={autoDjEnabled
-										? 'Auto-DJ is on — turn off automatic mixes and play full tracks'
-										: 'Auto-DJ is off — turn on for automatic mixes'}
-									disabled={settingsBusy}
-									onclick={toggleAutoDj}
+									<LoaderCircle class="h-5 w-5 animate-spin" />
+								</span>
+							{:else}
+								<span
+									class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/25 sm:h-12 sm:w-12"
+									title="Audio starts automatically — nothing to press"
 								>
-									{#if settingsBusy}
-										<LoaderCircle class="h-4 w-4 animate-spin" />
-									{:else if autoDjEnabled}
-										<Sparkles class="h-4 w-4" />
-									{:else}
-										<PowerOff class="h-4 w-4" />
-									{/if}
-									Auto-DJ {autoDjEnabled ? 'On' : 'Off'}
-								</button>
+									<Play class="h-5 w-5 translate-x-[1px] fill-current" />
+								</span>
+							{/if}
 
-								<button
-									type="button"
-									class={buttonClass('secondary', 'lg', 'h-10 px-3.5 text-[13px] sm:hidden')}
-									onclick={scrollToLyrics}
-									aria-label="Show lyrics"
-									title="Jump to lyrics"
-								>
-									<Captions class="h-4 w-4" />
-									Lyrics
-								</button>
-							</div>
-
-							{@render skipVoteStatus(false)}
-
-							<div
-								class="mt-2.5 rounded-2xl border border-white/[0.06] bg-white/[0.03] p-2.5 sm:mt-3 sm:p-3"
+							<button
+								type="button"
+								class={buttonClass(
+									'secondary',
+									'lg',
+									`h-11 px-3.5 text-[13px] sm:h-12 sm:px-5 sm:text-sm ${
+										currentLikedByHost
+											? 'border-rose-400/40 bg-rose-500/15 text-rose-100 hover:bg-rose-500/25'
+											: ''
+									}`
+								)}
+								onclick={() => void toggleLikeCurrent()}
+								disabled={likeBusy || !current}
+								aria-pressed={currentLikedByHost}
+								aria-label={currentLikedByHost ? 'Unlike this track' : 'Like this track'}
+								title={currentLikedByHost ? 'Unlike this track' : 'Like this track'}
 							>
-								{@render volumeControl('Playback volume', true)}
-							</div>
+								<Heart
+									class="h-4 w-4 {currentLikedByHost ? 'fill-current' : ''} {likeBusy
+										? 'animate-pulse'
+										: ''}"
+								/>
+								{currentLikedByHost ? 'Liked' : 'Like'}
+								<span class="font-mono text-xs tabular-nums opacity-75">
+									{currentLikeCount}
+								</span>
+							</button>
+
+							<button
+								type="button"
+								class={buttonClass(
+									'secondary',
+									'lg',
+									'h-11 px-3.5 text-[13px] sm:h-12 sm:px-5 sm:text-sm'
+								)}
+								onclick={() => void skipAction()}
+								disabled={skipVoteDisabled}
+								title={skipVoteActionTitle}
+							>
+								{#if skipBusy}
+									<LoaderCircle class="h-4 w-4 animate-spin" />
+								{:else}
+									<SkipForward class="h-4 w-4" />
+								{/if}
+								Skip vote
+							</button>
+
+							{#if currentSkipOpen && !hostHasVoted}
+								<button
+									type="button"
+									class={buttonClass(
+										'secondary',
+										'lg',
+										'h-11 px-3.5 text-[13px] sm:h-12 sm:px-5 sm:text-sm'
+									)}
+									onclick={() => void skipAction('no')}
+									disabled={skipBusy}
+									title="Vote Keep on the open skip vote"
+								>
+									<ShieldCheck class="h-4 w-4" />
+									Keep
+								</button>
+							{/if}
+
+							<button
+								type="button"
+								class={buttonClass(
+									'danger',
+									'lg',
+									'h-11 px-3.5 text-[13px] sm:h-12 sm:px-5 sm:text-sm'
+								)}
+								onclick={requestModerateSkip}
+								disabled={moderateBusy}
+								title="Host override — remove the current track immediately without a vote (Recorded in audit log)"
+							>
+								{#if moderateBusy}
+									<LoaderCircle class="h-4 w-4 animate-spin" />
+								{:else}
+									<Trash2 class="h-4 w-4" />
+								{/if}
+								<span class="hidden sm:inline">Remove track</span>
+								<span class="sm:hidden">Remove</span>
+							</button>
+
+							<button
+								type="button"
+								class={buttonClass(
+									'secondary',
+									'lg',
+									`h-11 px-3.5 text-[13px] sm:h-12 sm:px-5 sm:text-sm ${
+										autoDjEnabled
+											? 'border-fuchsia-300/30 bg-fuchsia-500/10 text-fuchsia-100 hover:bg-fuchsia-500/20'
+											: ''
+									}`
+								)}
+								aria-pressed={autoDjEnabled}
+								aria-label={autoDjEnabled ? 'Turn Auto-DJ off' : 'Turn Auto-DJ on'}
+								title={autoDjEnabled
+									? 'Auto-DJ is on — turn off automatic mixes and play full tracks'
+									: 'Auto-DJ is off — turn on for automatic mixes'}
+								disabled={settingsBusy}
+								onclick={toggleAutoDj}
+							>
+								{#if settingsBusy}
+									<LoaderCircle class="h-4 w-4 animate-spin" />
+								{:else if autoDjEnabled}
+									<Sparkles class="h-4 w-4" />
+								{:else}
+									<PowerOff class="h-4 w-4" />
+								{/if}
+								Auto-DJ {autoDjEnabled ? 'On' : 'Off'}
+							</button>
+
+							<button
+								type="button"
+								class={buttonClass('secondary', 'lg', 'h-11 px-3.5 text-[13px] sm:hidden')}
+								onclick={scrollToLyrics}
+								aria-label="Show lyrics"
+								title="Jump to lyrics"
+							>
+								<Captions class="h-4 w-4" />
+								Lyrics
+							</button>
+						</div>
+
+						{@render skipVoteStatus(false)}
+
+						<div
+							class="mt-2.5 rounded-2xl border border-white/[0.06] bg-white/[0.03] p-2.5 sm:mt-3 sm:p-3"
+						>
+							{@render volumeControl('Playback volume', true)}
 						</div>
 					</div>
 
 					<section
 						bind:this={lyricsPanelEl}
 						aria-labelledby="expanded-lyrics-title"
-						class="flex min-h-0 flex-1 scroll-mt-16 flex-col rounded-2xl border border-white/[0.08] bg-white/[0.035] p-3.5 sm:p-4"
+						class="flex h-[min(44dvh,380px)] min-h-[220px] shrink-0 scroll-mt-16 flex-col rounded-2xl border border-white/[0.08] bg-white/[0.035] p-3.5 sm:h-[min(40dvh,380px)] sm:p-4"
 					>
 						<div class="flex shrink-0 flex-wrap items-center justify-between gap-3">
 							<div class="flex items-center gap-2.5">
@@ -6832,7 +9083,7 @@
 									>
 										Lyrics
 									</h3>
-									<p class="mt-0.5 text-[11px] text-white/45">
+									<p class="mt-0.5 text-[11px] text-white/60">
 										{#if lyrics?.status === 'synced'}
 											Synchronized lyrics — click a line to seek
 										{:else if lyrics?.status === 'plain'}
@@ -6846,7 +9097,7 @@
 							{#if lyrics?.status === 'synced' || lyrics?.status === 'plain'}
 								<button
 									type="button"
-									class="flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/60 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-40"
+									class="flex h-10 w-10 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/65 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-40 sm:h-8 sm:w-8"
 									onclick={() => void ensureLyrics(true)}
 									disabled={lyricsLoading}
 									aria-label="Refresh lyrics"
@@ -6903,10 +9154,10 @@
 											type="button"
 											data-lyric-index={index}
 											data-lyric-seek="true"
-											class="block w-full rounded-xl px-3 py-1.5 text-left text-sm leading-relaxed transition select-none [-webkit-touch-callout:none] [-webkit-user-select:none] {index ===
+											class="block w-full rounded-xl px-3 py-2 text-left text-sm leading-relaxed transition select-none [-webkit-touch-callout:none] [-webkit-user-select:none] sm:py-1.5 {index ===
 											lyricsActiveIndex
 												? 'bg-fuchsia-500/15 font-semibold text-white'
-												: 'text-white/45 hover:bg-white/[0.04] hover:text-white/75'} {!line.text.trim()
+												: 'text-white/55 hover:bg-white/[0.04] hover:text-white/80'} {!line.text.trim()
 												? 'opacity-40'
 												: ''} {line.time_secs != null && playbackSeekAvailable
 												? 'cursor-pointer'
@@ -6951,7 +9202,7 @@
 
 						{#if lyrics?.status === 'synced' || lyrics?.status === 'plain'}
 							<p
-								class="mt-2.5 shrink-0 border-t border-white/[0.06] pt-2.5 text-[11px] text-white/35"
+								class="mt-2.5 shrink-0 border-t border-white/[0.06] pt-2.5 text-[11px] text-white/55"
 							>
 								{#if lyrics.track_name}
 									{lyrics.track_name}{#if lyrics.artist_name}
@@ -6982,6 +9233,17 @@
 	/>
 {/if}
 
+{#if notificationCenterOpen}
+	<NotificationCenter
+		notificationState={notifications}
+		actionBusy={notificationActionBusy}
+		onclose={closeNotificationCenter}
+		onmarkread={(id) => void markNotificationReadAction(id)}
+		onmarkallread={() => void markAllNotificationsReadAction()}
+		onclear={() => void clearNotificationsAction()}
+	/>
+{/if}
+
 <Toasts />
 
 {#if confirmKick}
@@ -6993,6 +9255,19 @@
 		onconfirm={() => void confirmKickAction()}
 		oncancel={() => {
 			if (!kickBusy) confirmKick = null;
+		}}
+	/>
+{/if}
+
+{#if confirmRemoveFolder}
+	<ConfirmDialog
+		title="Remove {confirmRemoveFolder.name} from Sounds?"
+		message="Tracks from this folder leave the library. Your files on disk are not changed."
+		confirmLabel="Remove folder"
+		busy={removeFolderBusy}
+		onconfirm={() => void confirmRemoveFolderAction()}
+		oncancel={() => {
+			if (!removeFolderBusy) confirmRemoveFolder = null;
 		}}
 	/>
 {/if}
@@ -7021,6 +9296,23 @@
 		onconfirm={() => void confirmRuntimeActionNow()}
 		oncancel={() => {
 			if (!runtimeBusy) confirmRuntimeAction = null;
+		}}
+	/>
+{/if}
+
+{#if confirmHostAccessAction}
+	<ConfirmDialog
+		title={confirmHostAccessAction === 'rotate'
+			? 'Rotate invite link?'
+			: 'Revoke all guest sessions?'}
+		message={confirmHostAccessAction === 'rotate'
+			? 'Old invite links and QR codes will stop working immediately. New links and QR codes will be generated — share them with anyone who still needs to join.'
+			: 'Every guest will be signed out and disconnected immediately, and must scan the invite again to rejoin. Queued tracks stay in the party.'}
+		confirmLabel={confirmHostAccessAction === 'rotate' ? 'Rotate invite link' : 'Revoke sessions'}
+		busy={hostActionBusy === 'rotate' || hostActionBusy === 'revoke'}
+		onconfirm={() => void confirmHostAccessActionNow()}
+		oncancel={() => {
+			if (!hostActionBusy) confirmHostAccessAction = null;
 		}}
 	/>
 {/if}

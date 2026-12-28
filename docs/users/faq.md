@@ -36,6 +36,14 @@ Party Player plays the best available stream from the selected provider without 
 re-encoding. It supports Opus/WebM and AAC/M4A playback with fades and static loudness
 gain. Auto-DJ never time-stretches tracks.
 
+## Why can't a SoundCloud track be played?
+
+Some SoundCloud tracks only offer a short preview snippet instead of a full stream.
+Party Player shows a clear preview-only message rather than playing or caching the
+30-second clip as the complete track. Existing cached preview files are detected and
+cleaned up automatically; seeking on truncated audio is clamped to the real duration or
+reported as a clean error.
+
 ## How does skip voting work?
 
 A guest clicking **Skip** votes yes automatically; **Keep** votes no. A skip passes on a
@@ -79,8 +87,10 @@ directory (after closing the app) resets settings, history, likes, cache and ana
 
 ## Can I reuse my own music files?
 
-Local file and toolchain features are under development/experimental scope; the
-supported user flow is searching YouTube and SoundCloud through the Master app.
+Yes. Open **Sounds** in the Master app, add one or more music folders (or use a folder
+path manually) and queue tracks from the library. Party Player reads the files in place,
+never copies or modifies them, and stores analysis in its own app data. You can also
+re-queue cached YouTube/SoundCloud tracks offline from the same library.
 
 ## Party Player is free software — can I modify it?
 

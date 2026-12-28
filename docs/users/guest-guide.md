@@ -11,8 +11,16 @@ download required.
 3. If the host requires approval, wait until your join request is accepted. Otherwise
    you join immediately.
 
-Your nickname is remembered for the next time you join. If the connection drops, reopen
-the invite link or refresh the page; your session and queued tracks are preserved.
+Your nickname is remembered for the next time you join. If the connection drops or the
+host restarts the party, the guest page keeps what it was showing, shows
+**Reconnecting…**, and rejoins automatically with exponential backoff. Your session and
+queued tracks are preserved. Only an explicit **Leave party**, a revoked session or the
+host stopping the party ends your session; a phone waking from sleep or a brief Wi-Fi drop
+reconnects on its own.
+
+If the host restarts the party on a different port or tunnel URL, old links may stop
+working. Reopen the code or link the host shares again; your existing session usually
+still resumes without joining again.
 
 ## Search and propose music
 
@@ -67,6 +75,10 @@ Instrumental breaks are shown as `♪` markers.
   and the party screen.
 - Open the **Room** tab to see who is online, the join policy and the TV screen link.
 - If a join is pending, the host sees it in the Room panel and can approve or reject it.
+- Use **Leave party** in Room to leave deliberately and release your queue slot. If you
+  only lose connection, you stay visible as offline for 15 minutes; after that your place
+  in the current round is released, but your session remains valid so you can rejoin
+  according to the host's join policy without scanning a new code.
 
 ## Party screen (TV)
 
@@ -78,7 +90,9 @@ read-only.
 
 - Your device talks only to the host's Master app; Party Player has no cloud account
   and no telemetry.
-- The invite token stays in the URL fragment and is exchanged for a revocable session.
+- The invite token stays in the URL fragment and is exchanged for an `HttpOnly`, signed,
+  revocable session cookie. The host can rotate the invite link or revoke all guest
+  sessions at any time; revoked guests must scan a new code.
 - Use the same Wi-Fi as the host for the LAN link. If you are remote, use the OpenTunnel
   invite shown by the host.
 - If the invite does not load, confirm you are on the venue network or ask the host for

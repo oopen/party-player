@@ -13,8 +13,8 @@
     color-scheme: dark;
     --bg: #07060c;
     --text: #f6f3fc;
-    --muted: rgba(246, 243, 252, 0.62);
-    --faint: rgba(246, 243, 252, 0.38);
+    --muted: rgba(246, 243, 252, 0.68);
+    --faint: rgba(246, 243, 252, 0.50);
     --line: rgba(255, 255, 255, 0.075);
     --line-strong: rgba(255, 255, 255, 0.13);
     --surface: linear-gradient(180deg, rgba(255, 255, 255, 0.058) 0%, rgba(255, 255, 255, 0.024) 45%, rgba(255, 255, 255, 0.014) 100%);
@@ -659,37 +659,35 @@
   .round-count { font-family: var(--mono); letter-spacing: 0; opacity: 0.65; }
   .queue-item {
     display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 9px 10px;
-    border-radius: 18px;
+    align-items: flex-start;
+    gap: 9px;
+    padding: 10px;
+    border-radius: 16px;
     background: rgba(255, 255, 255, 0.035);
-    border: 1px solid transparent;
+    border: 1px solid var(--line);
   }
   .queue-item.is-mine { border-color: rgba(232, 121, 249, 0.22); background: rgba(217, 70, 239, 0.07); }
+  .queue-item.is-next { border-color: rgba(232, 121, 249, 0.22); background: rgba(217, 70, 239, 0.06); }
   .rank {
-    width: 32px;
-    height: 32px;
+    width: 24px;
+    height: auto;
     flex-shrink: 0;
-    border-radius: 11px;
-    display: flex;
+    margin-top: 2px;
+    display: inline-flex;
     align-items: center;
     justify-content: center;
-    background: rgba(255, 255, 255, 0.05);
+    background: none;
     color: var(--faint);
     font-family: var(--mono);
-    font-size: 0.74rem;
+    font-size: 0.72rem;
     font-weight: 700;
   }
-  .rank-next {
-    color: #fff;
-    background-image: var(--accent);
-    box-shadow: 0 8px 20px -8px rgba(217, 70, 239, 0.7);
-  }
+  .rank-next { color: #f5d0fe; }
   .qthumb {
-    width: 46px;
-    height: 46px;
-    border-radius: 13px;
+    width: 48px;
+    height: 48px;
+    margin-top: 1px;
+    border-radius: 12px;
     overflow: hidden;
     position: relative;
     flex-shrink: 0;
@@ -701,9 +699,9 @@
   .qthumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; z-index: 2; opacity: 0; transition: opacity 0.18s ease; }
   .qthumb img.is-loaded { opacity: 1; }
   .item-main { flex: 1; min-width: 0; }
-  .queue-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .queue-title-row { display: block; min-width: 0; }
   .queue-title {
-    font-size: 0.93rem;
+    font-size: 0.9rem;
     font-weight: 650;
     line-height: 1.3;
     overflow-wrap: anywhere;
@@ -714,32 +712,35 @@
     min-width: 0;
   }
   .q-next {
-    flex-shrink: 0;
-    padding: 2px 7px;
-    border-radius: 999px;
-    background: rgba(251, 146, 60, 0.18);
-    border: 1px solid rgba(251, 146, 60, 0.35);
-    color: #fed7aa;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-top: 4px;
+    color: #f5d0fe;
     font-size: 0.62rem;
     font-weight: 800;
-    letter-spacing: 0.04em;
+    letter-spacing: 0.1em;
     text-transform: uppercase;
   }
-  .item-meta { margin-top: 2px; color: var(--muted); font-size: 0.78rem; overflow-wrap: anywhere; }
-  .queue-badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+  .q-next::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: #e879f9; }
+  .item-meta { margin-top: 2px; color: var(--muted); font-size: 0.76rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .queue-badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
   .queue-badges:empty { display: none; }
   .qbadge {
     display: inline-flex;
     align-items: center;
+    max-width: 100%;
     height: 20px;
     padding: 0 7px;
     border-radius: 999px;
     border: 1px solid var(--line);
     background: rgba(255, 255, 255, 0.04);
     color: var(--muted);
-    font-size: 0.64rem;
+    font-size: 0.68rem;
     font-weight: 700;
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .qbadge-bpm { border-color: rgba(196, 181, 253, 0.24); background: rgba(139, 92, 246, 0.12); color: #ddd6fe; font-family: var(--mono); }
   .qbadge-style { border-color: rgba(125, 211, 252, 0.2); background: rgba(14, 165, 233, 0.09); color: #bae6fd; }
@@ -810,6 +811,20 @@
     border-top: 1px solid var(--line);
   }
   .connection-value { font-size: 0.82rem; font-weight: 650; color: var(--muted); text-align: right; overflow-wrap: anywhere; }
+  .leave-layer { align-items: center; padding: 18px; }
+  .leave-sheet {
+    position: relative;
+    width: min(100%, 440px);
+    margin: auto;
+    border-radius: 24px;
+    border: 1px solid var(--line-strong);
+    background: #0f0b18;
+    padding: 22px;
+    box-shadow: 0 28px 70px -24px rgba(0, 0, 0, 0.95);
+  }
+  .leave-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
+  .leave-actions .btn { flex: 1 1 140px; }
+  .leave-card .muted { margin-bottom: 12px; }
 
   /* ---------- Fixed bottom dock ---------- */
   .bottom-dock {
@@ -834,19 +849,20 @@
   }
   .player-bar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
+    gap: 6px 8px;
     min-height: 62px;
-    padding: 7px 8px;
+    padding: 8px 9px 7px;
     border-radius: 22px;
     border: 1px solid rgba(232, 121, 249, 0.24);
     background: rgba(24, 17, 37, 0.92);
     box-shadow: 0 16px 38px -20px rgba(0, 0, 0, 0.95), inset 0 1px 0 rgba(255, 255, 255, 0.07);
   }
   .player-open {
-    flex: 1;
+    flex: 1 1 0;
     min-width: 0;
-    min-height: 46px;
+    min-height: 44px;
     display: flex;
     align-items: center;
     gap: 10px;
@@ -877,22 +893,42 @@
   .bar-title {
     font-size: 0.88rem;
     font-weight: 750;
-    line-height: 1.25;
+    line-height: 1.2;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
   .bar-meta { color: var(--muted); font-size: 0.74rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .bar-progress-wrap { display: block; margin-top: 4px; }
-  .bar-wave { width: 100%; height: 16px; display: block; }
-  .mini-progress { display: block; height: 5px; margin-top: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.1); overflow: hidden; }
+  .bar-progress-wrap {
+    flex: 0 0 100%;
+    order: 3;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: 8px;
+    min-height: 22px;
+  }
+  .bar-wave { grid-column: 1; grid-row: 1; width: 100%; height: 22px; display: block; }
+  .mini-progress { grid-column: 1; grid-row: 1; display: block; height: 6px; margin-top: 0; border-radius: 999px; background: rgba(255, 255, 255, 0.1); overflow: hidden; }
   .mini-progress-fill { display: block; height: 100%; width: 0%; border-radius: 999px; background-image: var(--accent); transition: width 0.3s linear; }
+  .bar-times {
+    grid-column: 2;
+    grid-row: 1;
+    font-family: var(--mono);
+    font-size: 0.68rem;
+    color: var(--muted);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
   .bar-likes {
     flex-shrink: 0;
     display: inline-flex;
     align-items: center;
     gap: 3px;
-    padding: 4px 8px;
+    min-height: 36px;
+    padding: 4px 9px;
     border-radius: 999px;
     border: 1px solid rgba(251, 113, 133, 0.26);
     background: rgba(251, 113, 133, 0.12);
@@ -903,11 +939,19 @@
     line-height: 1;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
+    transition: background-color 0.16s ease, border-color 0.16s ease;
+  }
+  .bar-likes[aria-pressed="true"] {
+    border-color: rgba(251, 113, 133, 0.6);
+    background: rgba(251, 113, 133, 0.24);
+    color: #fff;
   }
   .bar-heart { color: #fb7185; }
+  .bar-likes[aria-pressed="true"] .bar-heart { fill: currentColor; }
   .bar-skip {
     flex-shrink: 0;
-    min-width: 76px;
+    min-width: 68px;
+    max-width: 96px;
     min-height: 46px;
     padding: 0 12px;
     border-radius: 16px;
@@ -917,6 +961,9 @@
     line-height: 1.1;
     background-image: var(--accent);
     box-shadow: 0 12px 26px -12px rgba(217, 70, 239, 0.75);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .bar-skip:disabled { opacity: 0.5; cursor: not-allowed; box-shadow: none; }
   .bar-skip.is-yes { background: linear-gradient(135deg, #34d399, #10b981); color: #04231a; }
@@ -977,6 +1024,7 @@
     max-height: 92vh;
     max-height: 92dvh;
     overflow-y: auto;
+    overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch;
     border-radius: 28px 28px 0 0;
     border: 1px solid var(--line-strong);
@@ -985,9 +1033,19 @@
     background-image: linear-gradient(180deg, rgba(23, 16, 33, 0.94) 0%, rgba(11, 9, 18, 0.98) 100%);
     background-size: cover;
     background-position: center;
-    padding: 10px 18px calc(24px + env(safe-area-inset-bottom));
+    padding: 0 max(18px, env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left));
     box-shadow: 0 -24px 60px -20px rgba(0, 0, 0, 0.9);
     animation: sheet-up 0.22s ease-out both;
+  }
+  .sheet-top {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    margin: 0 calc(-1 * max(18px, env(safe-area-inset-left))) 0 calc(-1 * max(18px, env(safe-area-inset-right)));
+    padding: max(10px, env(safe-area-inset-top)) max(18px, env(safe-area-inset-right)) 10px max(18px, env(safe-area-inset-left));
+    background: linear-gradient(180deg, rgba(15, 11, 24, 0.98) 0%, rgba(15, 11, 24, 0.94) 78%, rgba(15, 11, 24, 0) 100%);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
   }
   .sheet-handle { width: 42px; height: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.22); margin: 0 auto 10px; }
   .sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
@@ -1000,11 +1058,11 @@
     font-size: 0.82rem;
     font-weight: 700;
   }
-  .sheet-now { display: flex; align-items: center; gap: 14px; margin-top: 12px; min-width: 0; }
+  .sheet-now { display: flex; align-items: flex-start; gap: 14px; margin-top: 12px; min-width: 0; }
   .sheet-art {
     position: relative;
-    width: 104px;
-    height: 104px;
+    width: 96px;
+    height: 96px;
     flex-shrink: 0;
     border-radius: 24px;
     overflow: hidden;
@@ -1023,13 +1081,14 @@
   .sheet-art.is-idle { font-size: 1.9rem; background-image: linear-gradient(140deg, rgba(139, 92, 246, 0.35), rgba(26, 20, 40, 0.9)); }
   .sheet-info { min-width: 0; flex: 1; display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
   .sheet-title {
-    font-size: 1.2rem;
+    font-size: clamp(1.08rem, 4.8vw, 1.3rem);
     font-weight: 800;
     letter-spacing: -0.02em;
-    line-height: 1.2;
+    line-height: 1.16;
+    text-wrap: balance;
     overflow-wrap: anywhere;
     display: -webkit-box;
-    -webkit-line-clamp: 2;
+    -webkit-line-clamp: 3;
     -webkit-box-orient: vertical;
     overflow: hidden;
   }
@@ -1110,28 +1169,33 @@
     max-height: min(30vh, 240px);
     min-height: 64px;
     overflow-y: auto;
+    overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch;
     scrollbar-width: thin;
     padding-right: 2px;
   }
   .sheet-lyrics-message { color: var(--muted); font-size: 0.86rem; line-height: 1.45; overflow-wrap: anywhere; }
   .sheet-lyrics-message:empty { display: none; }
-  .sheet-lyrics-lines { list-style: none; margin: 0; padding: 0 0 8px; display: flex; flex-direction: column; gap: 8px; }
+  .sheet-lyrics-lines { list-style: none; margin: 0; padding: 0 0 8px; display: flex; flex-direction: column; gap: 2px; }
   .lyrics-line {
-    color: var(--muted);
+    padding: 6px 10px;
+    margin: 0 -10px;
+    border-radius: 12px;
+    color: rgba(246, 243, 252, 0.62);
     font-size: 0.92rem;
     line-height: 1.4;
-    font-weight: 650;
+    font-weight: 600;
     overflow-wrap: anywhere;
-    opacity: 0.78;
-    transition: color 0.16s ease, opacity 0.16s ease;
+    opacity: 1;
+    transition: color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
   }
-  .sheet-lyrics-lines.is-plain .lyrics-line { opacity: 1; color: rgba(246, 243, 252, 0.84); }
-  .lyrics-line.is-instrumental { opacity: 0.38; font-weight: 600; }
+  .sheet-lyrics-lines.is-plain .lyrics-line { color: rgba(246, 243, 252, 0.84); }
+  .lyrics-line.is-instrumental { color: rgba(246, 243, 252, 0.42); font-weight: 600; }
   .lyrics-line.is-active {
     color: #fff;
-    opacity: 1;
-    font-weight: 800;
+    font-weight: 750;
+    background: rgba(217, 70, 239, 0.14);
+    box-shadow: inset 0 0 0 1px rgba(232, 121, 249, 0.16);
     text-shadow: 0 0 18px rgba(232, 121, 249, 0.3);
   }
   .sheet-skip {
@@ -1160,13 +1224,26 @@
     .join-card { padding: 28px 24px 26px; }
     .center-card { padding: 44px 28px 40px; }
     .sheet { border-radius: 28px 28px 0 0; padding-left: 24px; padding-right: 24px; }
-    .sheet-art { width: 124px; height: 124px; }
+    .sheet-top { margin-left: -24px; margin-right: -24px; padding-left: 24px; padding-right: 24px; }
+    .sheet-art { width: 120px; height: 120px; }
+  }
+  @media (min-width: 720px) {
+    .sheet-layer { align-items: center; padding: 20px; }
+    .sheet {
+      max-width: 760px;
+      max-height: min(88dvh, 860px);
+      border-radius: 28px;
+      border-bottom: 1px solid var(--line-strong);
+      padding-left: 28px;
+      padding-right: 28px;
+    }
+    .sheet-top { margin-left: -28px; margin-right: -28px; padding-left: 28px; padding-right: 28px; }
   }
   @media (max-width: 390px) {
     .search-item { grid-template-columns: 58px minmax(0, 1fr) auto; gap: 9px; padding: 8px; }
     .search-thumb { width: 58px; height: 58px; border-radius: 14px; }
     .btn-search { padding: 0 14px; }
-    .sheet-art { width: 88px; height: 88px; }
+    .sheet-art { width: 84px; height: 84px; border-radius: 20px; }
   }
 
   @keyframes spin { to { transform: rotate(360deg); } }
@@ -1249,7 +1326,7 @@
         </svg>
       </span>
       <div class="brand-text">
-        <p class="brand-label">Good music, fair turns</p>
+        <p class="brand-label">Fair play. Loud.</p>
         <h1 id="party-name">Party Player</h1>
       </div>
     </div>
@@ -1388,32 +1465,39 @@
           <span id="room-connection" class="connection-value">—</span>
         </div>
       </section>
+      <section id="leave-card" class="card leave-card" aria-label="Leave party">
+        <p class="eyebrow">Membership</p>
+        <h2 class="card-title">Done for the night?</h2>
+        <p class="muted">Leave the room and release your place in the queue.</p>
+        <button id="leave-party-btn" class="btn btn-secondary btn-big" type="button">Leave party</button>
+      </section>
     </section>
   </div>
 
   <footer class="foot">
     <span class="foot-mark" aria-hidden="true"></span>
-    Party Player · Good music, fair turns
+    Party Player · Fair play. Loud.
   </footer>
 </main>
 
 <!-- Fixed bottom dock: now-playing bar + three-tab navigation -->
 <div id="bottom-dock" class="bottom-dock" hidden>
   <div class="dock-inner">
-    <div id="player-bar" class="player-bar" role="region" aria-label="Now playing">
-      <button id="player-open" class="player-open" type="button" aria-label="Open player and skip vote">
+    <div id="player-bar" class="player-bar" role="region" aria-label="Now playing" hidden>
+      <button id="player-open" class="player-open" type="button" aria-label="Open player and skip vote" aria-haspopup="dialog" aria-controls="player-sheet" aria-expanded="false">
         <span id="np-art" class="bar-art is-idle" aria-hidden="true"><img id="np-art-img" alt=""><span id="np-initial">♪</span></span>
         <span class="bar-body">
           <span id="now-playing-title" class="bar-title">Nothing playing</span>
           <span id="now-playing-meta" class="bar-meta">Waiting for the first track</span>
-          <span id="bar-progress-wrap" class="bar-progress-wrap" hidden>
-            <canvas id="bar-wave" class="bar-wave" aria-hidden="true" hidden></canvas>
-            <span id="bar-progress" class="mini-progress" hidden><span id="bar-progress-fill" class="mini-progress-fill"></span></span>
-          </span>
         </span>
       </button>
-      <span id="bar-likes" class="bar-likes" hidden aria-label="0 likes"><span class="bar-heart" aria-hidden="true">♥</span><span id="bar-like-count">0</span></span>
+      <button id="bar-likes" class="bar-likes" type="button" hidden aria-pressed="false" aria-label="Like this track" title="Like this track"><span class="bar-heart" aria-hidden="true">♥</span><span id="bar-like-count">0</span></button>
       <button id="bar-skip" class="bar-skip" type="button" disabled>Skip</button>
+      <div id="bar-progress-wrap" class="bar-progress-wrap" role="progressbar" aria-label="Playback progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden>
+        <canvas id="bar-wave" class="bar-wave" aria-hidden="true" hidden></canvas>
+        <span id="bar-progress" class="mini-progress" hidden><span id="bar-progress-fill" class="mini-progress-fill"></span></span>
+        <span class="bar-times"><span id="bar-elapsed">0:00</span><span aria-hidden="true"> / </span><span id="bar-duration">—</span></span>
+      </div>
     </div>
     <nav class="bottom-nav" aria-label="Main navigation" role="tablist">
       <button id="tab-btn-search" class="tab-btn is-active" type="button" role="tab" aria-selected="true" aria-controls="tab-search" data-tab="search">Search</button>
@@ -1427,10 +1511,12 @@
 <div id="player-sheet" class="sheet-layer" hidden>
   <div id="sheet-backdrop" class="sheet-backdrop"></div>
   <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
-    <div class="sheet-handle" aria-hidden="true"></div>
-    <div class="sheet-head">
-      <p class="eyebrow">Now playing</p>
-      <button id="sheet-close" class="sheet-close" type="button" aria-label="Close player">Close</button>
+    <div class="sheet-top">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="sheet-head">
+        <p class="eyebrow">Now playing</p>
+        <button id="sheet-close" class="sheet-close" type="button" aria-label="Close player">Close</button>
+      </div>
     </div>
     <div class="sheet-now">
       <div id="sheet-art" class="sheet-art is-idle" aria-hidden="true"><img id="sheet-art-img" alt=""><span id="sheet-initial">♪</span></div>
@@ -1447,7 +1533,7 @@
         <span id="sheet-like-count" class="like-count">0</span>
       </button>
     </div>
-    <div id="sheet-progress-wrap" class="sheet-progress-wrap" hidden>
+    <div id="sheet-progress-wrap" class="sheet-progress-wrap" role="progressbar" aria-label="Playback progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden>
       <canvas id="sheet-wave" class="sheet-wave" aria-hidden="true" hidden></canvas>
       <div id="sheet-progress" class="progress-bar" hidden><span id="sheet-progress-fill" class="progress-fill"></span></div>
       <div class="times"><span id="sheet-elapsed">0:00</span><span id="sheet-duration">—</span></div>
@@ -1457,7 +1543,7 @@
         <h3 id="sheet-lyrics-title" class="card-title">Lyrics</h3>
         <span id="sheet-lyrics-source" class="pill pill-muted sheet-lyrics-source" hidden></span>
       </div>
-      <div id="sheet-lyrics-body" class="sheet-lyrics-body" aria-live="polite">
+      <div id="sheet-lyrics-body" class="sheet-lyrics-body">
         <p id="sheet-lyrics-message" class="sheet-lyrics-message">Lyrics appear here when a track plays.</p>
         <ol id="sheet-lyrics-lines" class="sheet-lyrics-lines" hidden></ol>
       </div>
@@ -1484,6 +1570,20 @@
   </section>
 </div>
 
+<!-- Leave party confirmation dialog -->
+<div id="leave-dialog" class="sheet-layer leave-layer" hidden>
+  <div id="leave-backdrop" class="sheet-backdrop"></div>
+  <section class="leave-sheet" role="dialog" aria-modal="true" aria-labelledby="leave-title">
+    <p class="eyebrow">Leave party</p>
+    <h2 id="leave-title" class="card-title">Leave this party?</h2>
+    <p class="muted">You'll be removed from the room and will need an invite link to join again.</p>
+    <div class="leave-actions">
+      <button id="leave-cancel" class="btn btn-secondary" type="button">Cancel</button>
+      <button id="leave-confirm" class="btn btn-primary" type="button">Leave party</button>
+    </div>
+  </section>
+</div>
+
 <script>
 (function () {
   'use strict';
@@ -1494,6 +1594,11 @@
   var DEFAULT_SEARCH_DURATION_MINUTES = 8;
   var MAX_SEARCH_DURATION_MINUTES = 240;
   var FALLBACK_POLL_MS = 5000;
+  var RECONNECT_BASE_MS = 1000;
+  var RECONNECT_MAX_MS = 20000;
+  var WS_CLOSE_PARTY_STOPPED = 4001;
+  var WS_CLOSE_SESSION_ENDED = 4003;
+  var WS_CLOSE_STALE_HEARTBEAT = 4004;
   var SKIP_TIMEOUT_MS = 6000;
   var LIKE_TIMEOUT_MS = 6000;
   var LYRICS_RETRY_MS = 5000;
@@ -1515,6 +1620,7 @@
   ];
 
   var el = {
+    app: document.getElementById('app'),
     partyName: document.getElementById('party-name'),
     connection: document.getElementById('connection-status'),
     errorBanner: document.getElementById('error-banner'),
@@ -1569,6 +1675,11 @@
     roomOnlineCount: document.getElementById('room-online-count'),
     roomScreenLink: document.getElementById('room-screen-link'),
     roomConnection: document.getElementById('room-connection'),
+    leavePartyBtn: document.getElementById('leave-party-btn'),
+    leaveDialog: document.getElementById('leave-dialog'),
+    leaveBackdrop: document.getElementById('leave-backdrop'),
+    leaveCancel: document.getElementById('leave-cancel'),
+    leaveConfirm: document.getElementById('leave-confirm'),
     bottomDock: document.getElementById('bottom-dock'),
     playerBar: document.getElementById('player-bar'),
     playerOpen: document.getElementById('player-open'),
@@ -1581,6 +1692,8 @@
     barWave: document.getElementById('bar-wave'),
     barProgress: document.getElementById('bar-progress'),
     barProgressFill: document.getElementById('bar-progress-fill'),
+    barElapsed: document.getElementById('bar-elapsed'),
+    barDuration: document.getElementById('bar-duration'),
     barLikes: document.getElementById('bar-likes'),
     barLikeCount: document.getElementById('bar-like-count'),
     barSkip: document.getElementById('bar-skip'),
@@ -1622,6 +1735,7 @@
   var state = {
     snapshot: null,
     playback: null,
+    waveform: null,
     playbackAnchorPos: null,
     playbackAnchorAt: 0,
     playbackRunning: false,
@@ -1662,9 +1776,14 @@
     lyricsLineNodes: [],
     lyricsActiveIndex: -1,
     ws: null,
-    wsRetryMs: 1000,
+    wsRetryMs: RECONNECT_BASE_MS,
     reconnectTimer: null,
     fallbackTimer: null,
+    connected: false,
+    sessionEnded: false,
+    retryAfterMs: 0,
+    leaveDialogOpen: false,
+    leaveBusy: false,
     tickTimer: null,
     sessionReady: false,
     queueNodes: new Map(),
@@ -1761,6 +1880,14 @@
     return text.charAt(0).toUpperCase();
   }
 
+  function initialsFor(title) {
+    var parts = String(title || '').trim().split(/\s+/).filter(Boolean);
+    if (parts.length === 0) return '♪';
+    var first = parts[0].charAt(0);
+    var last = parts.length > 1 ? parts[parts.length - 1].charAt(0) : '';
+    return (first + last).toUpperCase();
+  }
+
   function avatarGradient(name) {
     return AVATAR_GRADIENTS[hashIndex(name || 'guest', AVATAR_GRADIENTS.length)];
   }
@@ -1789,7 +1916,8 @@
 
   function thumbUrlFor(provider, sourceId) {
     if (!sourceId) return '';
-    var safeProvider = provider || (/^\d+$/.test(sourceId) ? 'soundcloud' : 'youtube');
+    var safeProvider = String(provider || (/^\d+$/.test(sourceId) ? 'soundcloud' : 'youtube')).toLowerCase();
+    if (safeProvider !== 'youtube' && safeProvider !== 'soundcloud') return '';
     return '/api/thumbnail/' + encodeURIComponent(safeProvider) + '/' + encodeURIComponent(sourceId);
   }
 
@@ -2078,6 +2206,26 @@
     syncLyrics(false);
   }
 
+  function applyWaveform(w) {
+    var id = w && typeof w.playback_id === 'string' && w.playback_id ? w.playback_id : null;
+    var peaks = w && Array.isArray(w.peaks) ? w.peaks : [];
+    var hasPeaks = Boolean(id) && peaks.some(function (value) {
+      return typeof value === 'number' && isFinite(value) && value > 0;
+    });
+    state.waveform = hasPeaks ? { playback_id: id, peaks: peaks } : null;
+    renderProgress();
+  }
+
+  function currentWaveform() {
+    var current = state.snapshot && state.snapshot.current_playback;
+    var waveform = state.waveform;
+    if (!current || !waveform || !Array.isArray(waveform.peaks)) return null;
+    if (typeof current.playback_id === 'string' && current.playback_id && waveform.playback_id !== current.playback_id) {
+      return null;
+    }
+    return waveform;
+  }
+
   function currentPosition(duration) {
     var pos = state.playbackAnchorPos;
     if (pos != null && state.playbackRunning) {
@@ -2095,7 +2243,8 @@
     el.sheetStatePill.textContent = info.label;
     el.sheetStatePill.className = 'pill ' + (
       info.key === 'playing' ? 'pill-live' :
-        info.key === 'loading' || info.key === 'paused' ? 'pill-amber' : 'pill-muted'
+        info.key === 'loading' ? 'pill-violet' :
+          info.key === 'paused' ? 'pill-amber' : 'pill-muted'
     );
     if (!current) {
       setHidden(el.barProgressWrap, true);
@@ -2104,22 +2253,32 @@
       el.barProgress.hidden = true;
       el.sheetWave.hidden = true;
       el.sheetProgress.hidden = true;
+      el.barElapsed.textContent = '0:00';
+      el.barDuration.textContent = '—';
       el.sheetElapsed.textContent = '0:00';
       el.sheetDuration.textContent = '—';
+      el.barProgressWrap.setAttribute('aria-valuenow', '0');
+      el.barProgressWrap.setAttribute('aria-valuetext', '');
+      el.sheetProgressWrap.setAttribute('aria-valuenow', '0');
+      el.sheetProgressWrap.setAttribute('aria-valuetext', '');
       return;
     }
     var p = state.playback || {};
     var duration = typeof p.duration_secs === 'number' && p.duration_secs > 0 ? p.duration_secs : null;
     var pos = currentPosition(duration);
     var pct = pos != null && duration ? Math.max(0, Math.min(100, (pos / duration) * 100)) : 0;
-    var peaks = Array.isArray(p.peaks) ? p.peaks : [];
-    var hasPeaks = peaks.some(function (value) {
-      return typeof value === 'number' && isFinite(value) && value > 0;
-    });
+    var waveform = currentWaveform();
+    var peaks = waveform ? waveform.peaks : [];
+    var hasPeaks = Boolean(waveform);
+    var elapsedLabel = pos != null ? formatDuration(pos) : '0:00';
+    var durationLabel = duration ? formatDuration(duration) : '—';
+    var progressValueText = duration ? elapsedLabel + ' of ' + durationLabel : elapsedLabel;
 
     setHidden(el.sheetProgressWrap, false);
-    el.sheetElapsed.textContent = pos != null ? formatDuration(pos) : '0:00';
-    el.sheetDuration.textContent = duration ? formatDuration(duration) : '—';
+    el.sheetElapsed.textContent = elapsedLabel;
+    el.sheetDuration.textContent = durationLabel;
+    el.sheetProgressWrap.setAttribute('aria-valuenow', String(Math.round(pct)));
+    el.sheetProgressWrap.setAttribute('aria-valuetext', progressValueText);
     if (hasPeaks) {
       el.sheetWave.hidden = false;
       el.sheetProgress.hidden = true;
@@ -2131,6 +2290,10 @@
     }
 
     setHidden(el.barProgressWrap, false);
+    if (el.barElapsed) el.barElapsed.textContent = elapsedLabel;
+    if (el.barDuration) el.barDuration.textContent = durationLabel;
+    el.barProgressWrap.setAttribute('aria-valuenow', String(Math.round(pct)));
+    el.barProgressWrap.setAttribute('aria-valuetext', progressValueText);
     if (hasPeaks) {
       el.barWave.hidden = false;
       el.barProgress.hidden = true;
@@ -2144,7 +2307,7 @@
   }
 
   function tickPlayback() {
-    if (!state.sessionReady || state.view !== 'home') return;
+    if (!state.sessionReady || state.view !== 'home' || document.hidden) return;
     renderProgress();
   }
 
@@ -2216,21 +2379,23 @@
 
   function renderLikes(playback) {
     var info = likeStateFor(playback);
+    var busy = Boolean(state.likeBusy);
+    var label = info.liked ? 'Unlike this track' : 'Like this track';
     if (el.barLikes) {
-      el.barLikes.hidden = info.count <= 0;
-      el.barLikes.setAttribute('aria-label', info.count + (info.count === 1 ? ' like' : ' likes'));
+      el.barLikes.hidden = !playback;
+      el.barLikes.setAttribute('aria-pressed', info.liked ? 'true' : 'false');
+      el.barLikes.setAttribute('aria-label', info.liked ? 'Unlike this track' : 'Like this track');
+      el.barLikes.title = el.barLikes.getAttribute('aria-label') || label;
       if (el.barLikeCount) el.barLikeCount.textContent = String(info.count);
     }
     if (!el.sheetLike) return;
-    var busy = Boolean(state.likeBusy);
     var disabled = !playback || !state.isMember || state.isPending || busy;
-    var label = info.liked ? 'Unlike this track' : 'Like this track';
     el.sheetLike.disabled = disabled;
     el.sheetLike.setAttribute('aria-pressed', info.liked ? 'true' : 'false');
     el.sheetLike.setAttribute('aria-label', busy ? 'Updating like…' : label);
     el.sheetLike.classList.toggle('is-liked', info.liked);
     el.sheetLike.classList.toggle('is-busy', busy);
-    if (el.sheetLikeLabel) el.sheetLikeLabel.textContent = busy ? 'Updating…' : label;
+    if (el.sheetLikeLabel) el.sheetLikeLabel.textContent = busy ? 'Updating…' : (info.liked ? 'Liked' : 'Like');
     if (el.sheetLikeCount) el.sheetLikeCount.textContent = String(info.count);
   }
 
@@ -2279,10 +2444,15 @@
       ? data.current_playback
       : null;
     if (!playback) {
+      setHidden(el.playerBar, true);
       el.nowPlayingTitle.textContent = 'Nothing playing';
+      el.nowPlayingTitle.title = '';
       el.nowPlayingMeta.textContent = 'Waiting for the first track';
+      el.nowPlayingMeta.title = '';
       el.sheetTitle.textContent = 'Nothing playing';
+      el.sheetTitle.title = '';
       el.sheetMeta.textContent = 'Queue a track to start the party.';
+      el.sheetMeta.title = '';
       paintArt(el.barArt, el.barArtImg, el.barInitial, null, '');
       paintArt(el.sheetArt, el.sheetArtImg, el.sheetInitial, null, '');
       renderLikes(null);
@@ -2292,13 +2462,20 @@
     var owner = playback.display_name ? String(playback.display_name) : 'A guest';
     var title = playback.title ? String(playback.title) : 'Untitled';
     var provider = typeof playback.provider === 'string' ? playback.provider : '';
-    var providerLabel = provider === 'soundcloud' ? 'SoundCloud' : provider === 'youtube' ? 'YouTube' : (provider || 'media');
+    var providerLabel = provider === 'soundcloud' ? 'SoundCloud' : provider === 'youtube' ? 'YouTube' : provider === 'local' ? 'Local' : (provider || 'media');
     var round = typeof playback.round === 'number' ? playback.round : null;
     var roundLabel = round != null ? ' · Round ' + round : '';
+    var meta = 'Proposed by ' + owner + roundLabel;
+    var sheetMeta = 'Proposed by ' + owner + ' · ' + providerLabel + roundLabel;
+    setHidden(el.playerBar, false);
     el.nowPlayingTitle.textContent = title;
-    el.nowPlayingMeta.textContent = 'Proposed by ' + owner + roundLabel;
+    el.nowPlayingTitle.title = title;
+    el.nowPlayingMeta.textContent = meta;
+    el.nowPlayingMeta.title = meta;
     el.sheetTitle.textContent = title;
-    el.sheetMeta.textContent = 'Proposed by ' + owner + ' · ' + providerLabel + roundLabel;
+    el.sheetTitle.title = title;
+    el.sheetMeta.textContent = sheetMeta;
+    el.sheetMeta.title = sheetMeta;
     paintArt(el.barArt, el.barArtImg, el.barInitial, playback, owner);
     paintArt(el.sheetArt, el.sheetArtImg, el.sheetInitial, playback, owner);
     renderLikes(playback);
@@ -2702,6 +2879,7 @@
     var yes = skip ? Number(skip.yes_votes) || 0 : 0;
     var no = skip ? Number(skip.no_votes) || 0 : 0;
     var cast = skip ? Number(skip.votes_cast) || 0 : 0;
+    var needed = eligible > 0 ? Math.floor(eligible / 2) + 1 : 0;
     var pct = eligible > 0 ? Math.min(100, Math.round((yes / eligible) * 100)) : 0;
     var outcome = skip && typeof skip.outcome === 'string' ? skip.outcome : '';
     var myVote = currentLocalVote();
@@ -2727,7 +2905,7 @@
       title = 'Skip this track?';
       badge = 'Vote open';
       badgeClass = 'pill pill-violet';
-      outcomeText = 'Vote open: strict majority required (> 50% of eligible voters). No vote = Keep.';
+      outcomeText = 'Vote open — ' + needed + ' of ' + eligible + ' yes needed to skip. No vote = Keep.';
     } else if (outcome === 'passed') {
       title = 'Skip this track?';
       badge = 'Passed';
@@ -2764,9 +2942,9 @@
     } else if (open && myVote === 'no') {
       hint = 'You voted Keep — waiting for the other voters.';
     } else if (open) {
-      hint = 'One vote per person. Strict majority: more than 50% of eligible voters. No vote = Keep.';
+      hint = 'One vote per person. Your choice is final for this track.';
     } else if (closedMotion) {
-      hint = 'Vote closed for this track. The host can still skip manually.';
+      hint = '';
     }
 
     var cards = [
@@ -2820,6 +2998,8 @@
       applySkipControls(p, open, state.isMember, playback, myVote, closedMotion);
     });
 
+    setHidden(el.skipCard, !playback || !skip);
+
     /* Persistent bottom bar skip button */
     var barLabel = 'Skip';
     var barDisabled = false;
@@ -2846,6 +3026,9 @@
     el.barSkip.textContent = barLabel;
     el.barSkip.disabled = barDisabled;
     el.barSkip.className = barClass;
+    el.barSkip.title = open
+      ? 'Skip vote open — ' + yes + ' yes / ' + needed + ' needed'
+      : 'Open a skip vote for the current track';
   }
 
   function renderTurn(data, queue) {
@@ -2917,7 +3100,7 @@
   function updateQueueRoundNode(node, row, currentRound) {
     var pill = node._pill;
     var isCurrent = currentRound != null && row.round === currentRound;
-    node.setAttribute('aria-label', 'Round ' + row.round);
+    node.setAttribute('aria-label', 'Round ' + row.round + ', ' + row.count + (row.count === 1 ? ' track' : ' tracks'));
     pill.className = 'round-pill' + (isCurrent ? ' is-current' : '');
     clearChildren(pill);
     pill.appendChild(document.createTextNode(
@@ -2955,13 +3138,13 @@
     next.className = 'q-next';
     next.textContent = 'up next';
     titleRow.appendChild(title);
-    titleRow.appendChild(next);
     var meta = document.createElement('div');
     meta.className = 'item-meta';
     var badges = document.createElement('div');
     badges.className = 'queue-badges';
     main.appendChild(titleRow);
     main.appendChild(meta);
+    main.appendChild(next);
     main.appendChild(badges);
     item.appendChild(rank);
     item.appendChild(thumb);
@@ -2974,16 +3157,20 @@
     var proposal = row.proposal;
     var parts = node._parts;
     var isMine = Boolean(proposal.participant && proposal.participant === state.myParticipantId);
-    node.className = 'queue-item' + (isMine ? ' is-mine' : '');
     var isUpNext = row.groupIndex === 0 && row.itemIndex === 0;
+    node.className = 'queue-item' + (isMine ? ' is-mine' : '') + (isUpNext ? ' is-next' : '');
     parts.rank.className = 'rank' + (isUpNext ? ' rank-next' : '');
     parts.rank.textContent = (row.itemIndex + 1 < 10 ? '0' : '') + (row.itemIndex + 1);
-    parts.title.textContent = proposal.title ? String(proposal.title) : 'Untitled';
+    var title = proposal.title ? String(proposal.title) : 'Untitled';
+    parts.title.textContent = title;
+    parts.title.title = title;
     parts.next.hidden = !isUpNext;
     var owner = proposal.display_name ? String(proposal.display_name) : 'Guest';
     if (isMine) owner += ' (you)';
-    parts.meta.textContent = 'Proposed by ' + owner;
-    parts.fallback.textContent = initialFor(proposal.title || '♪');
+    var meta = 'Proposed by ' + owner;
+    parts.meta.textContent = meta;
+    parts.meta.title = meta;
+    parts.fallback.textContent = initialsFor(title);
     setThumbImage(parts.img, providerFor(proposal), typeof proposal.source_id === 'string' ? proposal.source_id : '');
 
     clearChildren(parts.badges);
@@ -2994,13 +3181,18 @@
       parts.badges.appendChild(bpm);
     }
     var tags = Array.isArray(proposal.style_tags) ? proposal.style_tags : [];
+    var seenTags = {};
     var shown = 0;
     for (var i = 0; i < tags.length && shown < 2; i += 1) {
       var label = String(tags[i] || '').replace(/_/g, ' ').trim();
       if (!label) continue;
+      var key = label.toLowerCase();
+      if (seenTags[key]) continue;
+      seenTags[key] = true;
       var tag = document.createElement('span');
       tag.className = 'qbadge qbadge-style';
       tag.textContent = label;
+      tag.title = label;
       parts.badges.appendChild(tag);
       shown += 1;
     }
@@ -3279,6 +3471,10 @@
         body: JSON.stringify({ query: query })
       });
       if (seq !== state.suggestSeq || !state.sessionReady) return;
+      if (response.status === 401) {
+        stopSession('Your session has ended. Scan the QR code again to rejoin.');
+        return;
+      }
       if (!response.ok) {
         if (response.status !== 503) clearSuggestions();
         return;
@@ -3738,7 +3934,7 @@
     var partyName = typeof data.party_name === 'string' && data.party_name ? data.party_name : 'Party Player';
     el.partyName.textContent = partyName;
     document.title = partyName === 'Party Player'
-      ? 'Party Player · Good music, fair turns'
+      ? 'Party Player · Fair play. Loud.'
       : partyName + ' · Party Player';
     updateRoomConnection();
 
@@ -3758,10 +3954,20 @@
 
     if (state.sessionReady) {
       refreshView();
-      if (state.view === 'home' && (!state.ws || state.ws.readyState !== WebSocket.OPEN)) {
-        fetchPresence();
-      }
     }
+  }
+
+  function applySync(data) {
+    if (!data || typeof data !== 'object') return;
+    var initialHomeView = state.view === 'home';
+    if (data.snapshot) {
+      applySnapshot(data.snapshot);
+      if (initialHomeView) flushOutbound();
+    }
+    if (data.playback) applyPlayback(data.playback);
+    if ('waveform' in data) applyWaveform(data.waveform);
+    if (data.presence) applyPresence(data.presence);
+    if ('invite' in data) state.invite = data.invite || null;
   }
 
   function recoverIdentityFromServer() {
@@ -3895,6 +4101,33 @@
     }
   }
 
+  async function fetchSync() {
+    if (!state.sessionReady) return;
+    try {
+      var response = await fetch('/api/sync', {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { 'Accept': 'application/json' },
+        cache: 'no-store'
+      });
+      if (!state.sessionReady) return;
+      if (response.status === 401) {
+        stopSession('Your session has ended. Scan the QR code again to rejoin.');
+        return;
+      }
+      if (response.status === 429) {
+        var retryAfter = retryAfterMs(response);
+        if (retryAfter > 0) scheduleReconnect(retryAfter);
+        return;
+      }
+      if (!response.ok) return;
+      var data = await response.json();
+      if (state.sessionReady) applySync(data);
+    } catch (err) {
+      /* Transient network errors are ignored; the next poll retries. */
+    }
+  }
+
   function applyPresence(list) {
     state.presence = Array.isArray(list) ? list.filter(function (entry) {
       return entry && typeof entry === 'object' && typeof entry.participant === 'string';
@@ -3903,15 +4136,19 @@
     renderMembers();
   }
 
-  function stopSession(message) {
-    state.sessionReady = false;
+  function clearLocalSession() {
+    storeParticipant(null);
     state.isMember = false;
     state.isPending = false;
+    state.myVote = null;
+    state.connected = false;
+    state.connectionLost = false;
+    state.outbound = [];
+    state.pendingJoinName = null;
     clearJoinWait();
     clearSkipBusy();
     clearLikeBusy();
     clearLyricsRetry();
-    state.myVote = null;
     state.lyricsKey = '';
     state.lyricsStatus = 'idle';
     state.lyricsData = null;
@@ -3919,9 +4156,21 @@
     state.lyricsFailedKey = '';
     state.lyricsActiveIndex = -1;
     state.lyricsRequestId += 1;
-    renderLyricsIdle();
     state.presence = [];
     state.presenceLoaded = false;
+    state.snapshot = null;
+    state.playback = null;
+    state.waveform = null;
+    state.invite = null;
+    state.inviteToken = null;
+    state.inviteHash = '';
+    updateScreenLinks();
+  }
+
+  function stopTerminalSession(title, message) {
+    if (state.sessionEnded) return;
+    state.sessionEnded = true;
+    state.sessionReady = false;
     stopFallbackPolling();
     if (state.tickTimer) {
       clearInterval(state.tickTimer);
@@ -3940,13 +4189,88 @@
         /* Ignore close errors. */
       }
     }
-    setConnection(false, 'Offline');
+    clearLocalSession();
+    renderLyricsIdle();
+    renderNowPlaying({});
+    renderTurn({}, []);
+    renderSkip();
+    renderQueue([]);
+    renderMembers();
     clearSearchResults();
     clearSuggestions();
     state.currentQuery = '';
     setSearchStatus('', false);
-    setSetup('Session ended', message || 'Scan the QR code again to rejoin.', true);
+    if (state.sheetOpen) closeSheet(false);
+    closeLeaveDialog();
+    setConnection(false, 'Offline');
+    setSetup(title || 'Session ended', message || 'Scan the QR code again to rejoin.', true);
     setView('setup');
+  }
+
+  function stopSession(message) {
+    stopTerminalSession('Session ended', message);
+  }
+
+  function handleTerminalClose(code, reason) {
+    if (code === WS_CLOSE_PARTY_STOPPED) {
+      stopTerminalSession(
+        'Party stopped',
+        'The host stopped the party. Scan a fresh QR code or invite link to join again.'
+      );
+      return;
+    }
+    if (reason === 'left') {
+      stopTerminalSession(
+        'You left the party',
+        'You left the party. Scan the QR code or invite link to join again.'
+      );
+      return;
+    }
+    if (reason === 'removed') {
+      stopTerminalSession(
+        'You were removed',
+        'The host removed you from the party.'
+      );
+      return;
+    }
+    stopTerminalSession(
+      'Session ended',
+      'Your session was revoked or expired. Scan the QR code again to join.'
+    );
+  }
+
+  function closeLeaveDialog() {
+    state.leaveDialogOpen = false;
+    state.leaveBusy = false;
+    if (el.leaveDialog) el.leaveDialog.hidden = true;
+    if (el.leavePartyBtn) el.leavePartyBtn.disabled = false;
+    if (el.leaveConfirm) {
+      el.leaveConfirm.disabled = false;
+      el.leaveConfirm.textContent = 'Leave party';
+    }
+  }
+
+  function openLeaveDialog() {
+    if (!state.sessionReady || state.sessionEnded) return;
+    state.leaveDialogOpen = true;
+    if (el.leaveDialog) el.leaveDialog.hidden = false;
+    if (el.leaveCancel) {
+      try { el.leaveCancel.focus(); } catch (err) {}
+    }
+  }
+
+  function confirmLeaveParty() {
+    if (state.leaveBusy) return;
+    state.leaveBusy = true;
+    if (!sendMessage({ type: 'leave_party' })) {
+      closeLeaveDialog();
+      return;
+    }
+    // Clear the local session and return to the setup screen immediately after confirming.
+    stopTerminalSession(
+      'You left the party',
+      'You left the party. Scan the QR code or invite link to join again.'
+    );
   }
 
   function pollState() {
@@ -3974,11 +4298,7 @@
 
   function refreshFromRest() {
     if (!state.sessionReady || document.hidden) return;
-    pollState();
-    if (state.view === 'home') {
-      fetchPlayback();
-      fetchPresence();
-    }
+    void fetchSync();
   }
 
   function startFallbackPolling() {
@@ -3994,16 +4314,62 @@
     }
   }
 
-  function scheduleReconnect() {
-    if (!state.sessionReady || state.reconnectTimer) {
+  function retryAfterMs(response) {
+    if (!response || response.status !== 429) return 0;
+    var header = response.headers && typeof response.headers.get === 'function'
+      ? response.headers.get('Retry-After')
+      : null;
+    if (!header) return 0;
+    var trimmed = String(header).trim();
+    var seconds = Number(trimmed);
+    if (isFinite(seconds) && seconds >= 0) return Math.round(seconds * 1000);
+    var date = Date.parse(trimmed);
+    if (!isNaN(date)) return Math.max(0, date - Date.now());
+    return 0;
+  }
+
+  function nextReconnectDelay() {
+    var base = Math.min(state.wsRetryMs, RECONNECT_MAX_MS);
+    var jittered = Math.round(base * (0.5 + Math.random() * 0.5));
+    state.wsRetryMs = Math.min(state.wsRetryMs * 2, RECONNECT_MAX_MS);
+    return Math.max(250, jittered);
+  }
+
+  function scheduleReconnect(overrideDelayMs) {
+    if (!state.sessionReady || state.sessionEnded) {
       return;
     }
-    var delay = state.wsRetryMs;
-    state.wsRetryMs = Math.min(state.wsRetryMs * 2, 5000);
+    var hasOverride = typeof overrideDelayMs === 'number' && overrideDelayMs > 0;
+    if (state.reconnectTimer) {
+      if (!hasOverride) return;
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = null;
+    }
+    if (hasOverride) {
+      state.retryAfterMs = overrideDelayMs;
+    }
+    var delay = state.retryAfterMs > 0 ? state.retryAfterMs : nextReconnectDelay();
+    state.retryAfterMs = 0;
     state.reconnectTimer = setTimeout(function () {
       state.reconnectTimer = null;
       connectWebSocket();
-    }, delay);
+    }, Math.max(0, delay));
+  }
+
+  function retryNow() {
+    if (!state.sessionReady || state.sessionEnded) return;
+    if (state.reconnectTimer) {
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = null;
+    }
+    state.wsRetryMs = RECONNECT_BASE_MS;
+    state.retryAfterMs = 0;
+    if (!state.ws || state.ws.readyState === WebSocket.CLOSED || state.ws.readyState === WebSocket.CLOSING) {
+      connectWebSocket();
+    }
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      refreshFromRest();
+    }
   }
 
   function friendlyServerError(message) {
@@ -4047,6 +4413,8 @@
 
   function handleServerError(message) {
     clearJoinWait();
+    state.outbound = [];
+    if (state.leaveBusy) closeLeaveDialog();
     updateJoinForm();
     resetQueuedButtons();
     clearSkipBusy();
@@ -4075,8 +4443,24 @@
     }
   }
 
+  function markConnectionLive() {
+    state.connected = true;
+    state.wsRetryMs = RECONNECT_BASE_MS;
+    state.retryAfterMs = 0;
+    if (state.reconnectTimer) {
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = null;
+    }
+    stopFallbackPolling();
+    setConnectionStatus(true);
+    if (state.connectionLost) {
+      state.connectionLost = false;
+      showBanner('Back online', 'info');
+    }
+  }
+
   function connectWebSocket() {
-    if (!state.sessionReady) {
+    if (!state.sessionReady || state.sessionEnded) {
       return;
     }
     if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) {
@@ -4087,28 +4471,23 @@
     try {
       socket = new WebSocket(scheme + '//' + location.host + '/ws');
     } catch (err) {
-      setConnectionStatus(false);
+      setConnectionStatus(false, 'Reconnecting…');
       scheduleReconnect();
       return;
     }
     state.ws = socket;
     socket.onopen = function () {
-      if (state.ws === socket) {
-        state.wsRetryMs = 1000;
-        stopFallbackPolling();
-        setConnectionStatus(true);
-        if (state.connectionLost) {
-          state.connectionLost = false;
-          showBanner('Back online', 'info');
-        }
-        // Replay queued actions (such as an early Join click). The server sends the initial
-        // snapshot, playback, presence and invite messages on every new connection.
-        flushOutbound();
-        if (state.pendingJoinName) {
-          updateJoinForm();
-        }
-        syncLyrics(true);
+      if (state.ws !== socket) return;
+      stopFallbackPolling();
+      // Resume through /api/sync as well as the WebSocket `sync` bootstrap; keep the
+      // Reconnecting… indicator until the socket delivers its sync message.
+      void fetchSync();
+      // Replay queued early-join/proposal actions only; time-sensitive actions are never queued.
+      flushOutbound();
+      if (state.pendingJoinName) {
+        updateJoinForm();
       }
+      syncLyrics(true);
     };
     socket.onmessage = function (event) {
       var message;
@@ -4120,12 +4499,17 @@
       if (!message || typeof message !== 'object') {
         return;
       }
-      if (message.type === 'snapshot' && message.data) {
+      if (message.type === 'sync' && message.data) {
+        applySync(message.data);
+        if (state.ws === socket) markConnectionLive();
+      } else if (message.type === 'snapshot' && message.data) {
         var initialHomeView = state.view === 'home';
         applySnapshot(message.data);
         if (initialHomeView) flushOutbound();
       } else if (message.type === 'playback' && message.data) {
         applyPlayback(message.data);
+      } else if (message.type === 'waveform' && message.data) {
+        applyWaveform(message.data);
       } else if (message.type === 'presence' && message.data) {
         applyPresence(message.data);
       } else if (message.type === 'invite') {
@@ -4141,19 +4525,31 @@
         handleServerError(typeof message.message === 'string' ? message.message : '');
       }
     };
-    socket.onclose = function () {
+    socket.onclose = function (event) {
+      var code = event && typeof event.code === 'number' ? event.code : 0;
+      var reason = event && event.reason ? String(event.reason) : '';
       if (state.ws === socket) {
         state.ws = null;
-        if (state.sessionReady) {
-          setConnectionStatus(false);
+        state.connected = false;
+        if (state.sessionReady && !state.sessionEnded) {
+          if (code === WS_CLOSE_PARTY_STOPPED || code === WS_CLOSE_SESSION_ENDED) {
+            handleTerminalClose(code, reason);
+            return;
+          }
+          setConnectionStatus(false, 'Reconnecting…');
           startFallbackPolling();
           if (!state.connectionLost) {
             state.connectionLost = true;
             showBanner('Connection lost — reconnecting…', 'info');
           }
         }
+      } else if (code === WS_CLOSE_PARTY_STOPPED || code === WS_CLOSE_SESSION_ENDED) {
+        if (state.sessionReady && !state.sessionEnded) handleTerminalClose(code, reason);
+        return;
       }
-      scheduleReconnect();
+      if (state.sessionReady && !state.sessionEnded && !state.ws) {
+        scheduleReconnect();
+      }
     };
     socket.onerror = function () {
       try {
@@ -4198,7 +4594,11 @@
 
   function beginSession() {
     state.sessionReady = true;
-    state.wsRetryMs = 1000;
+    state.sessionEnded = false;
+    state.connected = false;
+    state.connectionLost = false;
+    state.retryAfterMs = 0;
+    state.wsRetryMs = RECONNECT_BASE_MS;
     if (state.reconnectTimer) {
       clearTimeout(state.reconnectTimer);
       state.reconnectTimer = null;
@@ -4352,6 +4752,9 @@
     state.sheetOpen = true;
     el.playerSheet.hidden = false;
     document.body.classList.add('sheet-open');
+    if (el.playerOpen) el.playerOpen.setAttribute('aria-expanded', 'true');
+    if (el.app) el.app.inert = true;
+    if (el.bottomDock) el.bottomDock.inert = true;
     renderSkip();
     renderProgress();
     syncLyrics(true);
@@ -4367,17 +4770,51 @@
     if (!state.sheetOpen) {
       el.playerSheet.hidden = true;
       document.body.classList.remove('sheet-open');
+      if (el.playerOpen) el.playerOpen.setAttribute('aria-expanded', 'false');
+      if (el.app) el.app.inert = false;
+      if (el.bottomDock) el.bottomDock.inert = false;
       return;
     }
     state.sheetOpen = false;
     el.playerSheet.hidden = true;
     document.body.classList.remove('sheet-open');
+    if (el.playerOpen) el.playerOpen.setAttribute('aria-expanded', 'false');
+    if (el.app) el.app.inert = false;
+    if (el.bottomDock) el.bottomDock.inert = false;
     if (restoreFocus !== false) {
       try {
         el.playerOpen.focus();
       } catch (err) {
         /* Focus is best-effort. */
       }
+    }
+  }
+
+  function trapSheetFocus(event) {
+    if (!state.sheetOpen || !el.sheetPanel) return;
+    var nodes = el.sheetPanel.querySelectorAll(
+      'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], summary, [tabindex]:not([tabindex="-1"])'
+    );
+    var focusables = [];
+    for (var i = 0; i < nodes.length; i += 1) {
+      var node = nodes[i];
+      if (node.getClientRects().length > 0 && !node.closest('[hidden]')) focusables.push(node);
+    }
+    if (focusables.length === 0) {
+      event.preventDefault();
+      return;
+    }
+    var first = focusables[0];
+    var last = focusables[focusables.length - 1];
+    var active = document.activeElement;
+    if (event.shiftKey) {
+      if (active === first || !el.sheetPanel.contains(active)) {
+        event.preventDefault();
+        last.focus();
+      }
+    } else if (active === last || !el.sheetPanel.contains(active)) {
+      event.preventDefault();
+      first.focus();
     }
   }
 
@@ -4436,6 +4873,10 @@
   el.tabBtnSearch.addEventListener('click', function () { switchTab('search'); });
   el.tabBtnFile.addEventListener('click', function () { switchTab('file'); });
   el.tabBtnRoom.addEventListener('click', function () { switchTab('room'); });
+  if (el.leavePartyBtn) el.leavePartyBtn.addEventListener('click', openLeaveDialog);
+  if (el.leaveBackdrop) el.leaveBackdrop.addEventListener('click', closeLeaveDialog);
+  if (el.leaveCancel) el.leaveCancel.addEventListener('click', closeLeaveDialog);
+  if (el.leaveConfirm) el.leaveConfirm.addEventListener('click', confirmLeaveParty);
 
   el.searchForm.addEventListener('submit', runSearch);
   el.searchQuery.addEventListener('input', function () {
@@ -4476,7 +4917,9 @@
   });
   el.playerBar.addEventListener('click', function (event) {
     var target = event.target;
-    if (target && target.closest && (target.closest('#bar-skip') || target.closest('#player-open'))) {
+    if (target && target.closest && (
+      target.closest('#bar-skip') || target.closest('#player-open') || target.closest('#bar-likes')
+    )) {
       return;
     }
     openSheet();
@@ -4484,6 +4927,10 @@
   el.barSkip.addEventListener('click', function (event) {
     event.stopPropagation();
     requestSkip();
+  });
+  el.barLikes.addEventListener('click', function (event) {
+    event.stopPropagation();
+    toggleLike();
   });
   el.voteYes.addEventListener('click', function () { requestSkip(); });
   el.voteNo.addEventListener('click', function () { castVote('no'); });
@@ -4497,6 +4944,7 @@
     var sheetTouchStartX = null;
     el.sheetPanel.addEventListener('touchstart', function (event) {
       if (!event.touches || event.touches.length !== 1) return;
+      if (!event.target || !event.target.closest || !event.target.closest('.sheet-top')) return;
       sheetTouchStartY = event.touches[0].clientY;
       sheetTouchStartX = event.touches[0].clientX;
     }, { passive: true });
@@ -4512,18 +4960,30 @@
     }, { passive: true });
   }
   document.addEventListener('keydown', function (event) {
-    if (event.key === 'Escape' && state.sheetOpen) {
+    if (state.leaveDialogOpen) {
+      if (event.key === 'Escape') closeLeaveDialog();
+      return;
+    }
+    if (!state.sheetOpen) return;
+    if (event.key === 'Escape') {
       closeSheet(true);
+      return;
+    }
+    if (event.key === 'Tab') {
+      trapSheetFocus(event);
     }
   });
 
   document.addEventListener('visibilitychange', function () {
     if (!document.hidden && state.sessionReady) {
       if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
-        refreshFromRest();
+        retryNow();
       }
       renderProgress();
     }
+  });
+  window.addEventListener('online', function () {
+    if (state.sessionReady) retryNow();
   });
 
   window.addEventListener('resize', function () {

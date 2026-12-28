@@ -22,6 +22,7 @@ The same user guides are mirrored on the
 Technical documentation lives under [`developer/`](developer/):
 
 - [Setup](developer/setup.md) — prerequisites, toolchains and `just`
+- [Versions](developer/versions.md) — stable component versions and upgrade policy
 - [Spec Kit workflow](developer/spec-kit.md) — mandatory specification process
 - [Architecture](developer/architecture.md) — components, flows, storage and security
 - [Playback and Auto-DJ](developer/playback-and-autodj.md) — fair rounds, voting,

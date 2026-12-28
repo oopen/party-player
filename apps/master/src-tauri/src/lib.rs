@@ -7,6 +7,7 @@
 
 mod android_media;
 mod android_update;
+mod collection;
 #[cfg(desktop)]
 mod media_controls;
 mod update;
@@ -17,11 +18,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use collection::{
+    CollectionAnalysisSummary, CollectionJob, CollectionManager, CollectionSnapshotDto,
+    CollectionTrackDto,
+};
 use party_analysis::{AnalysisEngine, AnalysisOptions, AnalysisStage, TrackAnalysisData};
 use party_audio::{
     AudioPlayer, PlaybackStatus, SeekOrigin, SeekOutcome, StreamingInput, TransitionPhase,
 };
-use party_core::autodj::TransitionOption;
+use party_core::autodj::{CUE_QUANTIZATION_TOLERANCE_SECS, TransitionOption};
+use party_core::events::{DomainEvent, DomainEventKind, EventBus};
+use party_core::notifications::{
+    NotificationCategory, NotificationPreferences, draft_from_domain_event,
+};
 use party_core::{
     AutoDjDirector, AutoDjProfile, AutoDjSettings, BeatGrid, CuePoint, JoinPolicy, ParticipantId,
     PlaybackId, ProposalId, SkipVoteChoice, TrackAnalysis, TransitionDecision, TransitionStyle,
@@ -35,11 +44,14 @@ use party_media::{
     fetch_youtube_track_metadata, normalize_video_id, thumbnail_content_type,
     youtube_thumbnail_urls,
 };
-use party_node::{PartyService, PartySnapshot, PlaybackOutcome, PlaybackView};
+use party_node::{
+    MAX_PROPOSAL_TITLE_CHARS, PartyService, PartySnapshot, PlaybackOutcome, PlaybackView,
+};
 use party_server::{
     GuestLyrics, GuestLyricsLine, GuestLyricsProvider, GuestPlaybackView, GuestPresence,
     GuestSearchDurationFilter, GuestSearchItem, GuestSearchPage, GuestSearchProvider, GuestServer,
     GuestServerConfig, GuestServerHandle, GuestServerInfo, GuestThumbnail, GuestThumbnailProvider,
+    GuestWaveformView,
 };
 use party_tunnel::{OpenTunnelProvider, TunnelError, TunnelManager, TunnelStatus};
 use serde::{Deserialize, Serialize};
@@ -58,6 +70,9 @@ struct AppState {
     soundcloud: SoundCloudSlot,
     audio: AudioPlayer,
     guest_server: Arc<Mutex<Option<GuestServerHandle>>>,
+    guest_state_path: Arc<OnceLock<PathBuf>>,
+    notifications: Arc<Mutex<NotificationStore>>,
+    notifications_path: Arc<OnceLock<PathBuf>>,
     tunnel: Arc<TunnelManager>,
     runtime: Arc<Mutex<RuntimeState>>,
     controller: Arc<tokio::sync::Mutex<ControllerState>>,
@@ -86,6 +101,7 @@ struct AppState {
     analysis_store_dir: Arc<OnceLock<PathBuf>>,
     analysis_notify: Arc<tokio::sync::Notify>,
     heavy_cpu: Arc<tokio::sync::Semaphore>,
+    collection: Arc<CollectionManager>,
     lyrics: Arc<Mutex<LyricsClient>>,
     settings: Arc<Mutex<AppSettings>>,
     settings_path: Arc<OnceLock<PathBuf>>,
@@ -286,6 +302,8 @@ struct AppSettings {
     search_duration_filter_enabled: bool,
     #[serde(default = "default_search_duration_filter_minutes")]
     search_duration_filter_minutes: u32,
+    #[serde(default)]
+    notifications: NotificationPreferences,
 }
 
 impl Default for AppSettings {
@@ -296,8 +314,319 @@ impl Default for AppSettings {
             allow_audio_upload: false,
             search_duration_filter_enabled: true,
             search_duration_filter_minutes: default_search_duration_filter_minutes(),
+            notifications: NotificationPreferences::default(),
         }
     }
+}
+
+const MAX_NOTIFICATION_ENTRIES: usize = 100;
+const NOTIFICATION_COALESCE_WINDOW_SECS: u64 = 30;
+const NOTIFICATION_LIKE_COALESCE_WINDOW_SECS: u64 = 60;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct NotificationEntry {
+    id: String,
+    event_id: u64,
+    category: String,
+    kind: String,
+    group_key: String,
+    title: String,
+    detail: String,
+    tone: String,
+    timestamp_secs: u64,
+    read: bool,
+    count: u32,
+    muted: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct NotificationState {
+    items: Vec<NotificationEntry>,
+    unread_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct NotificationToast {
+    id: String,
+    category: String,
+    title: String,
+    detail: String,
+    tone: String,
+}
+
+struct NotificationUpdate {
+    state: NotificationState,
+    toast: Option<NotificationToast>,
+}
+
+#[derive(Default)]
+struct NotificationStore {
+    items: Vec<NotificationEntry>,
+}
+
+fn notification_category_key(category: NotificationCategory) -> &'static str {
+    match category {
+        NotificationCategory::GuestPresence => "guest_presence",
+        NotificationCategory::SkipVotes => "skip_votes",
+        NotificationCategory::Likes => "likes",
+    }
+}
+
+fn notification_category_from_key(key: &str) -> Option<NotificationCategory> {
+    match key {
+        "guest_presence" => Some(NotificationCategory::GuestPresence),
+        "skip_votes" => Some(NotificationCategory::SkipVotes),
+        "likes" => Some(NotificationCategory::Likes),
+        _ => None,
+    }
+}
+
+fn domain_event_kind_key(kind: &DomainEventKind) -> &'static str {
+    match kind {
+        DomainEventKind::GuestJoinRequested => "guest_join_requested",
+        DomainEventKind::GuestJoinApproved => "guest_join_approved",
+        DomainEventKind::GuestOffline => "guest_offline",
+        DomainEventKind::GuestQuit => "guest_quit",
+        DomainEventKind::GuestRemoved { .. } => "guest_removed",
+        DomainEventKind::SkipVoteOpened { .. } => "skip_vote_opened",
+        DomainEventKind::SkipVotePassed { .. } => "skip_vote_passed",
+        DomainEventKind::SkipVoteRejected { .. } => "skip_vote_rejected",
+        DomainEventKind::TrackLiked { .. } => "track_liked",
+        DomainEventKind::TrackUnliked { .. } => "track_unliked",
+    }
+}
+
+fn unique_notification_id(event: &DomainEvent, items: &[NotificationEntry]) -> String {
+    let base = format!("notification-{}-{}", event.timestamp_secs, event.id);
+    if !items.iter().any(|entry| entry.id == base) {
+        return base;
+    }
+    let mut suffix = 1u32;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if !items.iter().any(|entry| entry.id == candidate) {
+            return candidate;
+        }
+        suffix = suffix.saturating_add(1);
+    }
+}
+
+impl NotificationStore {
+    fn from_items(mut items: Vec<NotificationEntry>) -> Self {
+        items.truncate(MAX_NOTIFICATION_ENTRIES);
+        Self { items }
+    }
+
+    fn state(&self) -> NotificationState {
+        NotificationState {
+            items: self.items.clone(),
+            unread_count: self.items.iter().filter(|entry| !entry.read).count(),
+        }
+    }
+
+    fn record_event(
+        &mut self,
+        event: &DomainEvent,
+        preferences: &NotificationPreferences,
+    ) -> NotificationUpdate {
+        let draft = draft_from_domain_event(event);
+        let category_key = notification_category_key(draft.category);
+        let kind = domain_event_kind_key(&event.kind).to_owned();
+        let muted = !preferences.allows_toast(draft.category);
+        let window = if draft.category == NotificationCategory::Likes {
+            NOTIFICATION_LIKE_COALESCE_WINDOW_SECS
+        } else {
+            NOTIFICATION_COALESCE_WINDOW_SECS
+        };
+        let coalesce_index = self.items.iter().enumerate().find_map(|(index, entry)| {
+            if entry.group_key != draft.group_key || entry.category != category_key {
+                return None;
+            }
+            let within_window = entry.timestamp_secs.abs_diff(event.timestamp_secs) <= window;
+            let consecutive_like = draft.category == NotificationCategory::Likes && index == 0;
+            (within_window || consecutive_like).then_some(index)
+        });
+        let entry = if let Some(index) = coalesce_index {
+            let mut entry = self.items.remove(index);
+            entry.event_id = event.id;
+            entry.kind = kind;
+            entry.title = draft.title;
+            entry.detail = draft.detail;
+            entry.tone = draft.tone;
+            entry.timestamp_secs = event.timestamp_secs;
+            entry.count = entry.count.saturating_add(1);
+            entry.read = false;
+            entry.muted = muted;
+            entry
+        } else {
+            NotificationEntry {
+                id: unique_notification_id(event, &self.items),
+                event_id: event.id,
+                category: category_key.to_owned(),
+                kind,
+                group_key: draft.group_key,
+                title: draft.title,
+                detail: draft.detail,
+                tone: draft.tone,
+                timestamp_secs: event.timestamp_secs,
+                read: false,
+                count: 1,
+                muted,
+            }
+        };
+        let toast = (!muted).then(|| NotificationToast {
+            id: entry.id.clone(),
+            category: entry.category.clone(),
+            title: entry.title.clone(),
+            detail: entry.detail.clone(),
+            tone: entry.tone.clone(),
+        });
+        self.items.insert(0, entry);
+        self.items.truncate(MAX_NOTIFICATION_ENTRIES);
+        NotificationUpdate {
+            state: self.state(),
+            toast,
+        }
+    }
+
+    fn apply_preferences(&mut self, preferences: &NotificationPreferences) -> bool {
+        let mut changed = false;
+        for entry in &mut self.items {
+            let muted = match notification_category_from_key(&entry.category) {
+                Some(category) => !preferences.allows_toast(category),
+                None => preferences.master_muted,
+            };
+            if entry.muted != muted {
+                entry.muted = muted;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn mark_read(&mut self, id: &str) -> bool {
+        let Some(entry) = self.items.iter_mut().find(|entry| entry.id == id) else {
+            return false;
+        };
+        if entry.read {
+            return false;
+        }
+        entry.read = true;
+        true
+    }
+
+    fn mark_all_read(&mut self) -> bool {
+        let mut changed = false;
+        for entry in &mut self.items {
+            if !entry.read {
+                entry.read = true;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn clear(&mut self) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        self.items.clear();
+        true
+    }
+}
+
+fn load_notifications_file(path: &Path) -> Vec<NotificationEntry> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(mut entries) = serde_json::from_str::<Vec<NotificationEntry>>(&text) else {
+        return Vec::new();
+    };
+    entries.truncate(MAX_NOTIFICATION_ENTRIES);
+    entries
+}
+
+fn save_notifications_file(path: &Path, entries: &[NotificationEntry]) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|error| format!("create notifications dir: {error}"))?;
+    }
+    let capped = &entries[..entries.len().min(MAX_NOTIFICATION_ENTRIES)];
+    let bytes = serde_json::to_vec_pretty(capped)
+        .map_err(|error| format!("encode notifications: {error}"))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("notifications.json");
+    let temp_path = path.with_file_name(format!(
+        ".{file_name}-{}-{}.part",
+        std::process::id(),
+        unix_nanos_now()
+    ));
+    fs::write(&temp_path, bytes).map_err(|error| format!("write notifications: {error}"))?;
+    if let Err(error) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!("rename notifications: {error}"));
+    }
+    Ok(())
+}
+
+fn persist_notifications_file(path: &Path, entries: &[NotificationEntry]) {
+    if let Err(error) = save_notifications_file(path, entries) {
+        eprintln!(
+            "notifications save failed: {}",
+            truncate_error_detail(&error, ERROR_DETAIL_MAX_CHARS)
+        );
+    }
+}
+
+fn handle_domain_event_notification(
+    event: &DomainEvent,
+    notifications: &Arc<Mutex<NotificationStore>>,
+    notifications_path: &Arc<OnceLock<PathBuf>>,
+    settings: &Arc<Mutex<AppSettings>>,
+    app: &Arc<OnceLock<tauri::AppHandle>>,
+) {
+    let preferences = settings
+        .lock()
+        .map(|settings| settings.notifications)
+        .unwrap_or_default();
+    let update = {
+        let mut store = notifications
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let update = store.record_event(event, &preferences);
+        if let Some(path) = notifications_path.get() {
+            persist_notifications_file(path, &update.state.items);
+        }
+        update
+    };
+    let Some(app) = app.get() else {
+        return;
+    };
+    let _ = app.emit("party://notifications", &update.state);
+    if let Some(toast) = update.toast {
+        let _ = app.emit("party://notification-toast", &toast);
+    }
+}
+
+fn subscribe_notification_events(
+    event_bus: &EventBus,
+    notifications: Arc<Mutex<NotificationStore>>,
+    notifications_path: Arc<OnceLock<PathBuf>>,
+    settings: Arc<Mutex<AppSettings>>,
+    app: Arc<OnceLock<tauri::AppHandle>>,
+) {
+    event_bus.subscribe(move |event| {
+        handle_domain_event_notification(
+            event,
+            &notifications,
+            &notifications_path,
+            &settings,
+            &app,
+        );
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -359,10 +688,7 @@ struct ControllerState {
     active_playback_id: Option<String>,
 }
 
-#[cfg(target_os = "android")]
 const ANALYSIS_LANE_COUNT: usize = 1;
-#[cfg(not(target_os = "android"))]
-const ANALYSIS_LANE_COUNT: usize = 2;
 
 const ANALYSIS_LOOP_INTERVAL: Duration = Duration::from_millis(250);
 const ANALYSIS_JOB_TIMEOUT: Duration = Duration::from_secs(240);
@@ -370,6 +696,7 @@ const ANALYSIS_TIMEOUT_RETRY_DELAY: Duration = Duration::from_secs(10);
 const MAX_ANALYSIS_TIMEOUT_RETRIES: u8 = 1;
 const ANALYSIS_TIMED_OUT_ERROR: &str = "Analysis timed out";
 const ATTACH_LEAD_SECS: f64 = 8.0;
+const MIX_ATTACH_START_MARGIN_SECS: f64 = 0.05;
 const MIX_ATTACH_END_MARGIN_SECS: f64 = 0.05;
 const MIX_WINDOW_PASSED_REASON: &str =
     "The planned mix window had already passed — using a standard fade.";
@@ -429,6 +756,8 @@ struct MonitorState {
     last_history: Option<Vec<TrackHistoryEntryDto>>,
     last_playback_emit: Option<std::time::Instant>,
     last_analysis_candidates: Option<(Option<String>, Vec<String>)>,
+    last_collection: Option<CollectionSnapshotDto>,
+    last_collection_scan: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -562,6 +891,10 @@ struct RuntimeStatusDto {
     public_invite_url: Option<String>,
     public_qr_svg: Option<String>,
     error: Option<String>,
+    #[serde(default)]
+    preferred_port_fallback: bool,
+    #[serde(default)]
+    preferred_port: Option<u16>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -625,7 +958,23 @@ enum PlayOutcome {
 
 impl AppState {
     fn new() -> Self {
-        let mut service = PartyService::new("Party Player");
+        let settings = Arc::new(Mutex::new(AppSettings::default()));
+        let app = Arc::new(OnceLock::new());
+        let notifications = Arc::new(Mutex::new(NotificationStore::default()));
+        let notifications_path = Arc::new(OnceLock::new());
+        let event_bus = Arc::new(EventBus::new());
+        subscribe_notification_events(
+            &event_bus,
+            Arc::clone(&notifications),
+            Arc::clone(&notifications_path),
+            Arc::clone(&settings),
+            Arc::clone(&app),
+        );
+        let mut service = PartyService::new_with_policy_and_events(
+            "Party Player",
+            JoinPolicy::Open,
+            Arc::clone(&event_bus),
+        );
         let host_participant = service
             .ensure_host_member("Host")
             .unwrap_or_else(|_| ParticipantId::new("host"));
@@ -643,6 +992,9 @@ impl AppState {
             soundcloud: Arc::new(Mutex::new(None)),
             audio: AudioPlayer::new(),
             guest_server: Arc::new(Mutex::new(None)),
+            guest_state_path: Arc::new(OnceLock::new()),
+            notifications,
+            notifications_path,
             tunnel: Arc::new(TunnelManager::new(OpenTunnelProvider::new())),
             runtime: Arc::new(Mutex::new(RuntimeState::default())),
             controller: Arc::new(tokio::sync::Mutex::new(ControllerState::default())),
@@ -671,8 +1023,9 @@ impl AppState {
             analysis_store_dir: Arc::new(OnceLock::new()),
             analysis_notify: Arc::new(tokio::sync::Notify::new()),
             heavy_cpu: Arc::new(tokio::sync::Semaphore::new(ANALYSIS_LANE_COUNT)),
+            collection: Arc::new(CollectionManager::new()),
             lyrics: Arc::new(Mutex::new(LyricsClient::new())),
-            settings: Arc::new(Mutex::new(AppSettings::default())),
+            settings,
             settings_path: Arc::new(OnceLock::new()),
             planned_mixes: Arc::new(Mutex::new(HashMap::new())),
             transition_override: Arc::new(Mutex::new(None)),
@@ -683,7 +1036,7 @@ impl AppState {
             likes: Arc::new(Mutex::new(BTreeMap::new())),
             likes_path: Arc::new(OnceLock::new()),
             provider_health: Arc::new(Mutex::new(ProviderHealthState::default())),
-            app: Arc::new(OnceLock::new()),
+            app,
         }
     }
 
@@ -701,6 +1054,10 @@ impl AppState {
                 message: message.into(),
             },
         );
+    }
+
+    fn emit_notifications(&self, state: &NotificationState) {
+        self.emit_event("party://notifications", state);
     }
 
     fn notify_guests(&self) {
@@ -743,34 +1100,64 @@ impl AppState {
         self.emit_event("party://presence", &presence);
     }
 
+    fn guest_playback_view(&self, status: &PlaybackStatusDto) -> GuestPlaybackView {
+        GuestPlaybackView {
+            playback_id: current_playback_id(self),
+            playing: status.playing,
+            paused: status.paused,
+            preparing: status.preparing,
+            position_secs: status.position_secs,
+            duration_secs: status.duration_secs,
+            prepare_progress: status.prepare_progress,
+        }
+    }
+
     fn publish_guest_playback(&self, status: &PlaybackStatusDto) {
-        let current_id = current_playback_id(self);
-        let peaks = self
-            .waveform
-            .lock()
-            .ok()
-            .filter(|waveform| {
-                waveform.ready
-                    && waveform.playback_id.is_some()
-                    && waveform.playback_id == current_id
-                    && waveform
-                        .peaks
-                        .iter()
-                        .any(|peak| peak.is_finite() && *peak > 0.0)
-            })
-            .map(|waveform| waveform.peaks.clone())
-            .unwrap_or_default();
+        let view = self.guest_playback_view(status);
         if let Ok(guard) = self.guest_server.lock()
             && let Some(handle) = guard.as_ref()
         {
-            handle.set_playback(GuestPlaybackView {
-                playing: status.playing,
-                paused: status.paused,
-                preparing: status.preparing,
-                position_secs: status.position_secs,
-                duration_secs: status.duration_secs,
-                prepare_progress: status.prepare_progress,
-                peaks,
+            handle.set_playback(view);
+        }
+    }
+
+    /// Publishes a discrete playback jump (seek) immediately, bypassing the position resync
+    /// throttle so clients re-anchor right away.
+    fn publish_guest_playback_now(&self, status: &PlaybackStatusDto) {
+        let view = self.guest_playback_view(status);
+        if let Ok(guard) = self.guest_server.lock()
+            && let Some(handle) = guard.as_ref()
+        {
+            handle.set_playback_immediate(view);
+        }
+    }
+
+    fn publish_guest_waveform(&self) {
+        let current_id = current_playback_id(self);
+        let Some(current_id) = current_id else {
+            return;
+        };
+        let waveform = match self.waveform.lock() {
+            Ok(waveform) => {
+                if !waveform.ready
+                    || waveform.playback_id.as_deref() != Some(current_id.as_str())
+                    || !waveform
+                        .peaks
+                        .iter()
+                        .any(|peak| peak.is_finite() && *peak > 0.0)
+                {
+                    return;
+                }
+                waveform.peaks.clone()
+            }
+            Err(_) => return,
+        };
+        if let Ok(guard) = self.guest_server.lock()
+            && let Some(handle) = guard.as_ref()
+        {
+            handle.set_waveform(GuestWaveformView {
+                playback_id: Some(current_id),
+                peaks: waveform,
             });
         }
     }
@@ -812,7 +1199,20 @@ fn runtime_status(state: &AppState) -> Result<RuntimeStatusDto, String> {
         .guest_server
         .lock()
         .map_err(|_| "guest server lock is poisoned".to_owned())?;
-    let info = guard.as_ref().map(|handle| handle.info().clone());
+    let info = guard.as_ref().map(|handle| {
+        let mut info = handle.info().clone();
+        // A rotated invite token updates the handle's invite view; keep the runtime DTO in sync
+        // even if the immutable server info snapshot still carries the original URLs.
+        let invite = handle.invite();
+        if invite.lan_invite_url != info.invite_url {
+            info.invite_url = invite.lan_invite_url;
+            info.qr_svg = invite.lan_qr_svg;
+            if let Some((base, fragment)) = info.invite_url.split_once("/join#") {
+                info.screen_url = format!("{base}/screen#{fragment}");
+            }
+        }
+        info
+    });
     let guest_running = info.is_some();
     let tunnel = state.tunnel.status();
     let public_invite_url = info.as_ref().and_then(|info| {
@@ -837,6 +1237,10 @@ fn runtime_status(state: &AppState) -> Result<RuntimeStatusDto, String> {
             None
         }
     };
+    let preferred_port_fallback = info
+        .as_ref()
+        .is_some_and(|info| info.preferred_port_fallback);
+    let preferred_port = info.as_ref().and_then(|info| info.preferred_port);
     Ok(RuntimeStatusDto {
         active: runtime.active && guest_running,
         guest_running,
@@ -845,6 +1249,8 @@ fn runtime_status(state: &AppState) -> Result<RuntimeStatusDto, String> {
         public_invite_url,
         public_qr_svg,
         error: runtime.error.clone(),
+        preferred_port_fallback,
+        preferred_port,
     })
 }
 
@@ -1371,6 +1777,16 @@ fn build_track_insights(state: &AppState, snapshot: &PartySnapshot) -> Vec<Track
 // Party runtime (guest server + mDNS + QR + OpenTunnel)
 // ---------------------------------------------------------------------------------------------
 
+const DEFAULT_GUEST_SERVER_PORT: u16 = 43123;
+
+fn guest_server_config(state: &AppState) -> GuestServerConfig {
+    GuestServerConfig {
+        preferred_port: Some(DEFAULT_GUEST_SERVER_PORT),
+        state_path: state.guest_state_path.get().cloned(),
+        ..GuestServerConfig::default()
+    }
+}
+
 fn ensure_guest_server(state: &AppState) -> Result<u16, String> {
     let mut guard = state
         .guest_server
@@ -1401,14 +1817,29 @@ fn ensure_guest_server(state: &AppState) -> Result<u16, String> {
     });
     let handle = GuestServer::start_with_services(
         Arc::clone(&state.party),
-        GuestServerConfig::default(),
+        guest_server_config(state),
         Some(search),
         Some(thumbnails),
         Some(lyrics),
     )
     .map_err(|error| format!("failed to start guest server: {error}"))?;
-    let port = handle.info().port;
+    let info = handle.info();
+    let port = info.port;
+    let preferred_port_fallback = info.preferred_port_fallback;
+    let preferred_port = info.preferred_port;
     *guard = Some(handle);
+    drop(guard);
+    if preferred_port_fallback {
+        let message = match preferred_port {
+            Some(preferred) => format!(
+                "Port {preferred} is unavailable — guests must rescan the new QR code or open the new invite link on port {port}."
+            ),
+            None => format!(
+                "The preferred guest port is unavailable — guests must rescan the new QR code or open the new invite link on port {port}."
+            ),
+        };
+        state.emit_notice("warning", message);
+    }
     Ok(port)
 }
 
@@ -1526,7 +1957,7 @@ async fn stop_party_inner(state: &AppState) -> Result<RuntimeStatusDto, String> 
         guard.take()
     };
     if let Some(handle) = handle {
-        handle.shutdown();
+        handle.stop_party();
     }
     state.publish_runtime();
     runtime_status(state)
@@ -2028,6 +2459,10 @@ fn friendly_playback_failure_message(provider: &str, title: &str, error: &str) -
                 "Couldn't play \"{title}\" — YouTube couldn't play this track. Skipped to the next track; try SoundCloud or another track."
             ),
         }
+    } else if provider_key == "local" {
+        format!(
+            "Couldn't play \"{title}\" — this local file is no longer available. Skipped to the next track."
+        )
     } else {
         format!("Couldn't play \"{title}\" — skipped to the next track.")
     }
@@ -2351,6 +2786,33 @@ fn valid_waveform_peaks(peaks: &[f32]) -> bool {
         && peaks.iter().any(|peak| *peak > 0.0)
 }
 
+/// Returns a measured duration from a validated analysis or waveform sidecar next to `audio_path`.
+///
+/// Sidecars only count when their recorded `file_size` matches the current file so stale data
+/// from a previous cached download is never applied.
+fn cached_sidecar_duration(audio_path: &std::path::Path) -> Option<f64> {
+    let file_size = fs::metadata(audio_path).ok()?.len();
+    if let Some(data) = AnalysisEngine::read_valid_sidecar_file(
+        &party_analysis::sidecar_path(audio_path),
+        file_size,
+    ) && data.duration_secs.is_finite()
+        && data.duration_secs > 0.0
+    {
+        return Some(data.duration_secs);
+    }
+    let waveform_sidecar = waveform_sidecar_path(audio_path);
+    if let Ok(text) = fs::read_to_string(&waveform_sidecar)
+        && let Ok(metadata) = serde_json::from_str::<WaveformSidecar>(&text)
+        && metadata.version == WAVEFORM_SIDECAR_VERSION
+        && metadata.file_size == file_size
+        && metadata.duration_secs.is_finite()
+        && metadata.duration_secs > 0.0
+    {
+        return Some(metadata.duration_secs);
+    }
+    None
+}
+
 /// Approximate waveform from the persisted analysis energy curve (2 Hz), used when audio
 /// decoding fails or is cancelled/too slow, so the UI still gets a usable shape.
 fn waveform_from_analysis_energy_curve(
@@ -2388,12 +2850,9 @@ fn waveform_from_analysis_energy_curve(
             *slot = (value / max).clamp(0.0, 1.0).sqrt().clamp(0.08, 1.0);
         }
     }
-    let duration = duration_hint_secs
-        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-        .or_else(|| {
-            (analysis.duration_secs.is_finite() && analysis.duration_secs > 0.0)
-                .then_some(analysis.duration_secs)
-        })
+    let duration = (analysis.duration_secs.is_finite() && analysis.duration_secs > 0.0)
+        .then_some(analysis.duration_secs)
+        .or_else(|| duration_hint_secs.filter(|seconds| seconds.is_finite() && *seconds > 0.0))
         .unwrap_or(curve.len() as f64 / 2.0);
     Some(party_audio::WaveformAnalysis {
         peaks,
@@ -2405,26 +2864,29 @@ fn load_or_compute_waveform(
     audio_path: &std::path::Path,
     duration_hint_secs: Option<f64>,
     cancel: Option<&AtomicBool>,
+    write_sidecar: bool,
 ) -> Result<party_audio::WaveformAnalysis, String> {
     let sidecar = waveform_sidecar_path(audio_path);
     let file_size = fs::metadata(audio_path)
         .map_err(|error| format!("waveform metadata failed: {error}"))?
         .len();
-    if let Ok(text) = fs::read_to_string(&sidecar)
-        && let Ok(metadata) = serde_json::from_str::<WaveformSidecar>(&text)
-        && metadata.version == WAVEFORM_SIDECAR_VERSION
-        && metadata.file_size == file_size
-        && metadata.duration_secs.is_finite()
-        && metadata.duration_secs > 0.0
-        && valid_waveform_peaks(&metadata.peaks)
-    {
-        return Ok(party_audio::WaveformAnalysis {
-            peaks: metadata.peaks,
-            duration_secs: metadata.duration_secs,
-        });
-    }
-    if sidecar.exists() {
-        let _ = fs::remove_file(&sidecar);
+    if write_sidecar {
+        if let Ok(text) = fs::read_to_string(&sidecar)
+            && let Ok(metadata) = serde_json::from_str::<WaveformSidecar>(&text)
+            && metadata.version == WAVEFORM_SIDECAR_VERSION
+            && metadata.file_size == file_size
+            && metadata.duration_secs.is_finite()
+            && metadata.duration_secs > 0.0
+            && valid_waveform_peaks(&metadata.peaks)
+        {
+            return Ok(party_audio::WaveformAnalysis {
+                peaks: metadata.peaks,
+                duration_secs: metadata.duration_secs,
+            });
+        }
+        if sidecar.exists() {
+            let _ = fs::remove_file(&sidecar);
+        }
     }
     let computed = party_audio::analyze_waveform_with_duration_cancellable(
         audio_path,
@@ -2448,7 +2910,8 @@ fn load_or_compute_waveform(
                 .ok_or_else(|| error.to_string())?
         }
     };
-    if analysis.duration_secs.is_finite()
+    if write_sidecar
+        && analysis.duration_secs.is_finite()
         && analysis.duration_secs > 0.0
         && valid_waveform_peaks(&analysis.peaks)
     {
@@ -2575,6 +3038,238 @@ fn audio_cache_dir(state: &AppState) -> PathBuf {
         .get()
         .cloned()
         .unwrap_or_else(|| std::env::temp_dir().join("party-player-audio"))
+}
+
+fn cached_track_fallback_title(provider: &str, source_id: &str) -> String {
+    let short: String = source_id.chars().take(10).collect();
+    match provider {
+        "youtube" => format!("Cached YouTube track {short}"),
+        "soundcloud" => format!("Cached SoundCloud track {short}"),
+        other => format!("Cached {other} track {short}"),
+    }
+}
+
+fn build_collection_snapshot(state: &AppState) -> CollectionSnapshotDto {
+    let mut snapshot = state.collection.snapshot();
+    snapshot.tracks.extend(cached_collection_tracks(state));
+    snapshot
+}
+
+fn publish_collection_snapshot(state: &AppState) -> CollectionSnapshotDto {
+    let snapshot = build_collection_snapshot(state);
+    if let Ok(mut monitor) = state.monitor.lock() {
+        monitor.last_collection = Some(snapshot.clone());
+        monitor.last_collection_scan = Some(std::time::Instant::now());
+    }
+    state.emit_event("party://collection", &snapshot);
+    snapshot
+}
+
+/// Lists downloaded YouTube/SoundCloud audio from the app audio cache as library rows.
+///
+/// File names in the cache are provider-scoped identifiers; no filesystem path is exposed.
+fn cached_collection_tracks(state: &AppState) -> Vec<CollectionTrackDto> {
+    let cache_dir = audio_cache_dir(state);
+    let Ok(entries) = fs::read_dir(&cache_dir) else {
+        return Vec::new();
+    };
+    let mut keys: HashSet<(String, String)> = HashSet::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if name.starts_with('.')
+            || lower.ends_with(".part")
+            || lower.ends_with(".tmp")
+            || lower.ends_with(".analysis.v1")
+            || lower.contains(".waveform")
+            || lower.ends_with(".duration")
+        {
+            continue;
+        }
+        let Some((stem, extension)) = name.rsplit_once('.') else {
+            continue;
+        };
+        let extension = extension.to_ascii_lowercase();
+        if let Some(raw_id) = stem.strip_prefix("soundcloud-") {
+            if matches!(extension.as_str(), "m4a" | "mp3")
+                && !raw_id.is_empty()
+                && raw_id.len() <= 20
+                && raw_id.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                keys.insert(("soundcloud".to_owned(), raw_id.to_owned()));
+            }
+            continue;
+        }
+        if matches!(extension.as_str(), "webm" | "m4a")
+            && let Ok(video_id) = normalize_video_id(stem)
+        {
+            keys.insert(("youtube".to_owned(), video_id));
+        }
+    }
+    if keys.is_empty() {
+        return Vec::new();
+    }
+
+    let history_meta: HashMap<(String, String), (String, Option<String>)> = state
+        .history
+        .lock()
+        .map(|entries| {
+            let mut meta: HashMap<(String, String), (String, Option<String>)> = HashMap::new();
+            for entry in entries.iter() {
+                let key = (entry.provider.clone(), entry.source_id.clone());
+                match meta.get_mut(&key) {
+                    Some((_, artist)) => {
+                        if artist.is_none() && entry.artist.is_some() {
+                            *artist = entry.artist.clone();
+                        }
+                    }
+                    None => {
+                        meta.insert(key, (entry.title.clone(), entry.artist.clone()));
+                    }
+                }
+            }
+            meta
+        })
+        .unwrap_or_default();
+    let mut queued_titles: HashMap<(String, String), String> = current_party_snapshot(state)
+        .map(|snapshot| {
+            let mut titles = HashMap::new();
+            if let Some(current) = snapshot.current_playback {
+                titles.insert((current.provider, current.source_id), current.title);
+            }
+            for proposal in snapshot.pending_proposals {
+                titles.insert((proposal.provider, proposal.source_id), proposal.title);
+            }
+            titles
+        })
+        .unwrap_or_default();
+    let known_artists = state
+        .party
+        .lock()
+        .map(|party| party.track_artists_snapshot())
+        .unwrap_or_default();
+    let record_summaries: HashMap<String, CollectionAnalysisSummary> = state
+        .analysis_records
+        .lock()
+        .map(|records| {
+            records
+                .iter()
+                .map(|(key, data)| (key.clone(), CollectionAnalysisSummary::from_analysis(data)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let inflight: HashMap<String, AnalysisProgress> = state
+        .analysis_inflight
+        .lock()
+        .map(|inflight| inflight.clone())
+        .unwrap_or_default();
+    let errors: HashMap<String, String> = state
+        .analysis_errors
+        .lock()
+        .map(|errors| errors.clone())
+        .unwrap_or_default();
+
+    let mut keys: Vec<(String, String)> = keys.into_iter().collect();
+    keys.sort();
+    let mut tracks = Vec::with_capacity(keys.len());
+    for (provider, source_id) in keys {
+        let Some(path) = cached_audio_path(state, &provider, &source_id) else {
+            continue;
+        };
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
+        let file_size = metadata.len();
+        let modified_secs = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let key = track_key(&provider, &source_id);
+        let summary = if let Some(summary) = record_summaries.get(&key) {
+            Some(summary.clone())
+        } else if let Some(data) =
+            read_valid_analysis_sidecar(state, &path, file_size, &provider, &source_id)
+        {
+            store_analysis_record(state, &key, &data);
+            Some(CollectionAnalysisSummary::from_analysis(&data))
+        } else {
+            None
+        };
+        let progress = inflight.get(&key);
+        let analysis_state = if progress.is_some() {
+            "analyzing"
+        } else if summary.is_some() {
+            "done"
+        } else if errors.contains_key(&key) {
+            "failed"
+        } else {
+            "pending"
+        };
+        let track_meta_key = (provider.clone(), source_id.clone());
+        let title = history_meta
+            .get(&track_meta_key)
+            .map(|(title, _)| title.clone())
+            .or_else(|| queued_titles.remove(&track_meta_key))
+            .unwrap_or_else(|| cached_track_fallback_title(&provider, &source_id));
+        let artist = history_meta
+            .get(&track_meta_key)
+            .and_then(|(_, artist)| artist.clone())
+            .or_else(|| known_artists.get(&track_meta_key).cloned());
+        let summary = summary.as_ref();
+        tracks.push(CollectionTrackDto {
+            key: key.clone(),
+            provider: provider.clone(),
+            source_id,
+            title,
+            artist,
+            duration_secs: summary.and_then(|value| value.duration_secs),
+            cached: true,
+            origin: "cache".to_owned(),
+            folder_id: None,
+            folder_name: None,
+            file_name: None,
+            added_at_secs: Some(modified_secs),
+            file_size: Some(file_size),
+            analysis_state: analysis_state.to_owned(),
+            analysis_stage: progress.map(|value| value.stage.clone()),
+            analysis_progress: progress.map(|value| value.progress),
+            analysis_error: (analysis_state == "failed")
+                .then(|| "Analysis failed. Try reanalyzing this track.".to_owned()),
+            analysis_source: summary
+                .map(|value| value.source.clone())
+                .unwrap_or_default(),
+            bpm: summary.and_then(|value| value.bpm),
+            bpm_raw: summary.and_then(|value| value.bpm_raw),
+            bpm_confidence: summary.and_then(|value| value.bpm_confidence),
+            musical_key: summary.and_then(|value| value.musical_key.clone()),
+            key_camelot: summary.and_then(|value| value.key_camelot.clone()),
+            intro_energy: summary.and_then(|value| value.intro_energy),
+            outro_energy: summary.and_then(|value| value.outro_energy),
+            vocal_score: summary.and_then(|value| value.vocal_score),
+            rms_dbfs: summary.and_then(|value| value.rms_dbfs),
+            peak_dbfs: summary.and_then(|value| value.peak_dbfs),
+            style_tags: summary
+                .map(|value| value.style_tags.clone())
+                .unwrap_or_default(),
+            confidence: summary.map_or(0.0, |value| value.confidence),
+            analyzed_at_secs: None,
+        });
+    }
+    tracks.sort_by(|left, right| {
+        left.title
+            .to_lowercase()
+            .cmp(&right.title.to_lowercase())
+            .then_with(|| left.source_id.cmp(&right.source_id))
+    });
+    tracks
 }
 
 fn set_loading_start(state: &AppState, playback_id: &str) {
@@ -2730,6 +3425,7 @@ fn cached_audio_path(state: &AppState, provider: &str, source_id: &str) -> Optio
                 let mp3 = cache_dir.join(format!("soundcloud-{id}.mp3"));
                 cached_file_usable(&mp3).then_some(mp3)
             }),
+        "local" => state.collection.path_for_source(source_id),
         _ => None,
     }
 }
@@ -2796,6 +3492,15 @@ fn resolve_audio_path(
             )?;
             Ok((download.path, download.duration_secs))
         }
+        "local" => state
+            .collection
+            .path_for_source(source_id)
+            .map(|path| (path, state.collection.duration_for_source(source_id)))
+            .ok_or_else(|| {
+                ResolveFailure::Failed(
+                    "This local track is no longer available in Sounds.".to_owned(),
+                )
+            }),
         other => Err(ResolveFailure::Failed(format!(
             "provider '{other}' has no playable audio source yet"
         ))),
@@ -2911,15 +3616,27 @@ fn prepare_audio_download(
                 .start_download_audio(source_id, &cache_dir, MAX_AUDIO_BYTES)
                 .map_err(|error| format!("soundcloud streaming preparation failed: {error}"))?
             {
-                SoundCloudDownloadStart::Cached(download) => Ok(PreparedAudio::Complete {
-                    path: download.path,
-                    duration_hint: download.duration_secs,
-                }),
+                SoundCloudDownloadStart::Cached(download) => {
+                    let duration_hint =
+                        cached_sidecar_duration(&download.path).or(download.duration_secs);
+                    Ok(PreparedAudio::Complete {
+                        path: download.path,
+                        duration_hint,
+                    })
+                }
                 SoundCloudDownloadStart::Streaming(job) => {
                     Ok(PreparedAudio::Streaming(StreamingJob::SoundCloud(job)))
                 }
             }
         }
+        "local" => state
+            .collection
+            .path_for_source(source_id)
+            .map(|path| PreparedAudio::Complete {
+                path,
+                duration_hint: state.collection.duration_for_source(source_id),
+            })
+            .ok_or_else(|| "This local track is no longer available in Sounds.".to_owned()),
         other => Err(format!(
             "provider '{other}' has no playable audio source yet"
         )),
@@ -2993,6 +3710,7 @@ async fn try_play_stream(
     .map_err(|error| format!("playback task failed: {error}"))?
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn play_complete_file(
     state: &AppState,
     path: PathBuf,
@@ -3001,6 +3719,7 @@ async fn play_complete_file(
     playback_id: &str,
     cancel: &Arc<AtomicBool>,
     gain: f32,
+    write_waveform_sidecar: bool,
 ) -> Result<PlayOutcome, String> {
     if cancel.load(Ordering::SeqCst)
         || !runtime_active(state)
@@ -3027,6 +3746,9 @@ async fn play_complete_file(
     .await
     .map_err(|error| format!("playback task failed: {error}"))?;
     play_result.map_err(|error| format!("playback failed: {error}"))?;
+    if let Some(measured_duration) = cached_sidecar_duration(&path) {
+        state.audio.set_measured_duration(&path, measured_duration);
+    }
 
     if cancel.load(Ordering::SeqCst)
         || !runtime_active(state)
@@ -3035,7 +3757,13 @@ async fn play_complete_file(
         state.audio.stop_with_fade(0.3);
         return Ok(PlayOutcome::Aborted);
     }
-    spawn_waveform_task(state, &path, playback_id, duration_hint);
+    spawn_waveform_task(
+        state,
+        &path,
+        playback_id,
+        duration_hint,
+        write_waveform_sidecar,
+    );
     Ok(PlayOutcome::Started)
 }
 
@@ -3044,6 +3772,7 @@ fn spawn_waveform_task(
     path: &Path,
     playback_id: &str,
     duration_hint_secs: Option<f64>,
+    write_sidecar: bool,
 ) {
     if !playback_is_current(state, playback_id) {
         return;
@@ -3094,8 +3823,8 @@ fn spawn_waveform_task(
     let waveform_path = path.to_path_buf();
     let waveform_status_path = waveform_path.clone();
     let waveform_playback_id = playback_id.to_owned();
-    let fallback_duration =
-        duration_hint_secs.filter(|seconds| seconds.is_finite() && *seconds > 0.0);
+    let fallback_duration = cached_sidecar_duration(&waveform_path)
+        .or_else(|| duration_hint_secs.filter(|seconds| seconds.is_finite() && *seconds > 0.0));
     // The timeout budget covers the whole waveform task from spawn; waveform decoding never waits
     // behind analysis permits.
     let started_at = std::time::Instant::now();
@@ -3106,7 +3835,7 @@ fn spawn_waveform_task(
             return;
         }
         let block_cancel = Arc::clone(&task_cancel);
-        let mut join = Box::pin(tauri::async_runtime::spawn_blocking(move || {
+        let mut join = Box::pin(run_low_priority_task("party-waveform", move || {
             // Skip queued work for a track that was already skipped before decoding starts.
             if !waveform_generation_is_current(&compute_state, generation) {
                 return None;
@@ -3115,6 +3844,7 @@ fn spawn_waveform_task(
                 &waveform_path,
                 duration_hint_secs,
                 Some(block_cancel.as_ref()),
+                write_sidecar,
             ))
         }));
         let remaining = WAVEFORM_TASK_TIMEOUT.saturating_sub(started_at.elapsed());
@@ -3144,7 +3874,7 @@ fn spawn_waveform_task(
                 {
                     waveform_state
                         .audio
-                        .set_duration_hint_if_missing(&waveform_status_path, duration);
+                        .set_measured_duration(&waveform_status_path, duration);
                 }
             }
             Ok(Ok(Some(Err(error)))) => {
@@ -3191,8 +3921,8 @@ fn spawn_waveform_task(
         }
         if let Some(dto) = emitted_dto {
             waveform_state.emit_event("party://waveform", &dto);
+            waveform_state.publish_guest_waveform();
             let status = playback_status(&waveform_state);
-            waveform_state.publish_guest_playback(&status);
             // Let the Master refresh duration/seekable fallback immediately as well.
             waveform_state.emit_event("party://playback", &status);
         }
@@ -3278,7 +4008,10 @@ async fn fetch_and_play(
     playback: &PlaybackView,
     cancel: Arc<AtomicBool>,
 ) -> Result<PlayOutcome, String> {
-    if playback.provider != "youtube" && playback.provider != "soundcloud" {
+    if !matches!(
+        playback.provider.as_str(),
+        "youtube" | "soundcloud" | "local"
+    ) {
         return Err(format!(
             "provider '{}' has no playable audio source yet",
             playback.provider
@@ -3286,6 +4019,14 @@ async fn fetch_and_play(
     }
     if !runtime_active(state) || cancel.load(Ordering::SeqCst) {
         return Ok(PlayOutcome::Aborted);
+    }
+    if playback.provider == "local"
+        && state
+            .collection
+            .path_for_source(&playback.source_id)
+            .is_none()
+    {
+        return Err("This local track is no longer available in Sounds.".to_owned());
     }
     if playback.provider == "youtube"
         && !cached_audio_usable(state, "youtube", &playback.source_id)
@@ -3351,6 +4092,7 @@ async fn fetch_and_play(
                 &playback_id,
                 &cancel,
                 playback_gain,
+                playback.provider != "local",
             )
             .await;
         }
@@ -3414,6 +4156,7 @@ async fn fetch_and_play(
                                 &final_path,
                                 &finish_id,
                                 duration_hint,
+                                true,
                             );
                         }
                         Ok(Err(error)) => {
@@ -3481,6 +4224,7 @@ async fn fetch_and_play(
         &playback_id,
         &cancel,
         playback_gain,
+        playback.provider != "local",
     )
     .await
 }
@@ -3807,12 +4551,19 @@ fn ensure_analysis_store_mirror(
     source_id: &str,
     data: &TrackAnalysisData,
 ) {
+    // Only mirror completed local-model records. DSP/ReccoBeats-only fallbacks stay in memory
+    // so a cancelled or degraded pass can be retried instead of poisoning the persistent cache.
+    if !data.source.contains("local") {
+        return;
+    }
     let dir = analysis_store_dir(state);
     if fs::create_dir_all(&dir).is_err() {
         return;
     }
     let sidecar = analysis_store_sidecar_path(&dir, provider, source_id);
-    if AnalysisEngine::read_valid_sidecar_file(&sidecar, data.file_size).is_some() {
+    if let Some(existing) = AnalysisEngine::read_valid_sidecar_file(&sidecar, data.file_size)
+        && existing == *data
+    {
         return;
     }
     let Ok(text) = serde_json::to_string(data) else {
@@ -3965,6 +4716,32 @@ fn cancel_active_analysis(state: &AppState) {
     }
 }
 
+/// Runs CPU-heavy background work on a dedicated low-priority OS thread.
+///
+/// Analysis, waveform decoding and folder scans can run for seconds; lowering only these
+/// threads keeps playback decoding, the output callback and the UI at normal priority.
+async fn run_low_priority_task<T: Send + 'static>(
+    name: &'static str,
+    task: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            let _ = party_analysis::lower_current_thread_priority();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task))
+                .map_err(|_| format!("{name} task panicked"));
+            let _ = sender.send(outcome);
+        });
+    if let Err(error) = spawned {
+        return Err(format!("{name} task could not start: {error}"));
+    }
+    match receiver.await {
+        Ok(result) => result,
+        Err(_) => Err(format!("{name} task stopped unexpectedly")),
+    }
+}
+
 fn push_analysis_candidate(
     candidates: &mut Vec<AnalysisCandidate>,
     seen: &mut HashSet<String>,
@@ -4080,6 +4857,7 @@ fn read_valid_analysis_sidecar(
     }
     let store = analysis_store_sidecar_path(&analysis_store_dir(state), provider, source_id);
     AnalysisEngine::read_valid_sidecar_file(&store, file_size)
+        .filter(|data| data.source.contains("local"))
 }
 
 /// Applies a persisted analysis sidecar for a cached candidate without taking a worker lane.
@@ -4318,13 +5096,14 @@ fn start_local_analysis_lane(
     let task_key = key.clone();
     let task_provider = provider.clone();
     let task_source = source_id.clone();
+    let write_primary_sidecar = provider != "local";
     let finish_key = key;
     let finish_provider = provider;
     let finish_source = source_id;
     tauri::async_runtime::spawn(async move {
         let block_state = task_state.clone();
         let block_cancel = Arc::clone(&worker_cancel);
-        let join = tauri::async_runtime::spawn_blocking(move || {
+        let join = run_low_priority_task("party-analysis", move || {
             let _heavy_permit = heavy_permit;
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let reccobeats_enabled = block_state
@@ -4371,7 +5150,7 @@ fn start_local_analysis_lane(
                 let partial_callback: &mut dyn FnMut(&TrackAnalysisData) = &mut on_partial;
                 let mut engine = lock_analysis_engine(&lane_engine);
                 engine.set_reccobeats_enabled(reccobeats_enabled);
-                engine.analyze_file_with_cache_and_progress(
+                engine.analyze_file_with_options(
                     &path,
                     Some(store_sidecar.as_path()),
                     &task_title,
@@ -4379,6 +5158,8 @@ fn start_local_analysis_lane(
                     Some(block_cancel.as_ref()),
                     Some(progress_callback),
                     Some(partial_callback),
+                    false,
+                    write_primary_sidecar,
                 )
             }));
             match outcome {
@@ -4465,7 +5246,7 @@ fn start_metadata_analysis_lane(
     tauri::async_runtime::spawn(async move {
         let block_state = task_state.clone();
         let block_cancel = Arc::clone(&worker_cancel);
-        let join = tauri::async_runtime::spawn_blocking(move || {
+        let join = run_low_priority_task("party-analysis-metadata", move || {
             let _heavy_permit = heavy_permit;
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let reccobeats_enabled = block_state
@@ -4502,13 +5283,17 @@ fn start_metadata_analysis_lane(
     true
 }
 
+fn is_cancelled_analysis_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    message == party_analysis::ANALYSIS_CANCELLED_ERROR
+        || lower.contains("cancelled")
+        || lower.contains("canceled")
+}
+
 /// Maps raw internal analysis failures to short, user-friendly strings for track insights.
 fn clean_analysis_error(message: &str) -> String {
     let lower = message.to_ascii_lowercase();
-    if message == party_analysis::ANALYSIS_CANCELLED_ERROR
-        || lower.contains("cancelled")
-        || lower.contains("canceled")
-    {
+    if is_cancelled_analysis_error(message) {
         return "Analysis cancelled".to_owned();
     }
     if lower.contains("panic") {
@@ -4578,18 +5363,35 @@ fn finish_local_analysis(
             apply_analysis_features(state, provider, source_id, &data);
         }
         Err(error) => {
-            eprintln!("local analysis failed for {key}: {error}");
-            if let Ok(mut done) = state.analysis_local_done.lock() {
-                done.insert(key.to_owned());
-            }
-            let clean = clean_analysis_error(&error);
-            if let Ok(mut errors) = state.analysis_errors.lock() {
-                errors.insert(key.to_owned(), clean.clone());
-            }
-            if clean != ANALYSIS_TIMED_OUT_ERROR
-                && let Ok(mut retry) = state.analysis_retry.lock()
-            {
-                retry.remove(key);
+            if is_cancelled_analysis_error(&error) {
+                // An obsolete/cancelled job must stay retryable: do not mark it done, failed or
+                // keep the partial DSP record as if the track had been analyzed.
+                if let Ok(mut done) = state.analysis_local_done.lock() {
+                    done.remove(key);
+                }
+                if let Ok(mut errors) = state.analysis_errors.lock() {
+                    errors.remove(key);
+                }
+                if let Ok(mut retry) = state.analysis_retry.lock() {
+                    retry.remove(key);
+                }
+                if let Ok(mut records) = state.analysis_records.lock() {
+                    records.remove(key);
+                }
+            } else {
+                eprintln!("local analysis failed for {key}: {error}");
+                if let Ok(mut done) = state.analysis_local_done.lock() {
+                    done.insert(key.to_owned());
+                }
+                let clean = clean_analysis_error(&error);
+                if let Ok(mut errors) = state.analysis_errors.lock() {
+                    errors.insert(key.to_owned(), clean.clone());
+                }
+                if clean != ANALYSIS_TIMED_OUT_ERROR
+                    && let Ok(mut retry) = state.analysis_retry.lock()
+                {
+                    retry.remove(key);
+                }
             }
         }
     }
@@ -4612,7 +5414,7 @@ fn spawn_model_warmup(state: AppState) {
     let worker_cancel = Arc::clone(&cancel);
     tauri::async_runtime::spawn(async move {
         let warmup_cancel = Arc::clone(&worker_cancel);
-        let join = tauri::async_runtime::spawn_blocking(move || {
+        let join = run_low_priority_task("party-analysis-warmup", move || {
             let _heavy_permit = heavy_permit;
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut engine = lock_analysis_engine(&warm_engine);
@@ -4628,43 +5430,154 @@ fn spawn_model_warmup(state: AppState) {
     });
 }
 
+fn start_collection_analysis_lane(state: &AppState, lane_index: usize, job: CollectionJob) -> bool {
+    let Ok(heavy_permit) = state.heavy_cpu.clone().try_acquire_owned() else {
+        state.collection.requeue_job(job);
+        return false;
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    if !try_begin_analysis_lane(
+        state,
+        lane_index,
+        None,
+        ANALYSIS_JOB_TIMEOUT,
+        Arc::clone(&cancel),
+    ) {
+        state.collection.requeue_job(job);
+        return false;
+    }
+    let lane_engine = {
+        let lanes = lock_analysis_lanes(state);
+        lanes.get(lane_index).map(|lane| Arc::clone(&lane.engine))
+    };
+    let Some(lane_engine) = lane_engine else {
+        let _ = finish_analysis_lane(state, lane_index, &cancel);
+        state.collection.requeue_job(job);
+        return false;
+    };
+    let task_state = state.clone();
+    let worker_cancel = Arc::clone(&cancel);
+    tauri::async_runtime::spawn(async move {
+        let CollectionJob {
+            source_id,
+            path,
+            title,
+            artist,
+            force,
+            store_sidecar,
+        } = job;
+        let finish_source = source_id.clone();
+        let block_state = task_state.clone();
+        let block_cancel = Arc::clone(&worker_cancel);
+        let join = run_low_priority_task("party-collection-analysis", move || {
+            let _heavy_permit = heavy_permit;
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let reccobeats_enabled = block_state
+                    .settings
+                    .lock()
+                    .map(|settings| settings.reccobeats_enabled)
+                    .unwrap_or(true);
+                let progress_state = block_state.clone();
+                let progress_source = source_id.clone();
+                let mut on_progress = move |stage: AnalysisStage| {
+                    let stage_name = stage.as_str().to_owned();
+                    let progress = stage.progress().clamp(0.0, 1.0);
+                    if progress_state.collection.set_progress(
+                        &progress_source,
+                        Some(stage_name),
+                        Some(progress),
+                    ) {
+                        publish_collection_snapshot(&progress_state);
+                    }
+                };
+                let progress_callback: &mut dyn FnMut(AnalysisStage) = &mut on_progress;
+                let mut engine = lock_analysis_engine(&lane_engine);
+                engine.set_reccobeats_enabled(reccobeats_enabled);
+                engine.analyze_file_with_options(
+                    &path,
+                    Some(store_sidecar.as_path()),
+                    &title,
+                    artist.as_deref(),
+                    Some(block_cancel.as_ref()),
+                    Some(progress_callback),
+                    None,
+                    force,
+                    false,
+                )
+            }));
+            match outcome {
+                Ok(result) => result,
+                Err(_) => Err("collection analysis panicked".to_owned()),
+            }
+        });
+        let joined = join.await;
+        let timed_out = finish_analysis_lane(&task_state, lane_index, &worker_cancel);
+        let result: Result<TrackAnalysisData, String> = match joined {
+            Ok(_) if timed_out => Err(ANALYSIS_TIMED_OUT_ERROR.to_owned()),
+            Ok(result) => result,
+            Err(error) => Err(format!("collection analysis task failed: {error}")),
+        };
+        if let Ok(data) = &result {
+            let key = track_key("local", &finish_source);
+            store_analysis_record(&task_state, &key, data);
+            apply_analysis_features(&task_state, "local", &finish_source, data);
+            emit_track_insights(&task_state);
+        } else if let Err(error) = &result {
+            eprintln!(
+                "collection analysis failed for local:{finish_source}: {}",
+                truncate_error_detail(error, ERROR_DETAIL_MAX_CHARS)
+            );
+        }
+        if let Err(error) = task_state.collection.finish_job(&finish_source, result) {
+            eprintln!(
+                "collection analysis persist failed for local:{finish_source}: {}",
+                truncate_error_detail(&error, ERROR_DETAIL_MAX_CHARS)
+            );
+        }
+        publish_collection_snapshot(&task_state);
+    });
+    true
+}
+
 async fn analysis_loop(state: AppState) {
     loop {
         let _ =
             tokio::time::timeout(ANALYSIS_LOOP_INTERVAL, state.analysis_notify.notified()).await;
         // Persisted sidecars are applied immediately into features without occupying a lane.
         let _ = preload_cached_analyses(&state);
+        let runtime_is_active = runtime_active(&state);
         let Ok(snapshot) = current_party_snapshot(&state) else {
             continue;
         };
-        let candidates = analysis_candidate_order(&snapshot);
+        let candidates = if runtime_is_active {
+            analysis_candidate_order(&snapshot)
+        } else {
+            Vec::new()
+        };
         let candidate_keys: HashSet<String> = candidates
             .iter()
             .map(|candidate| track_key(&candidate.provider, &candidate.source_id))
             .collect();
-        let now = std::time::Instant::now();
-        let mut changed = check_analysis_lanes(&state, &candidate_keys, now);
-        if apply_due_analysis_retries(&state, &candidate_keys, now) {
-            changed = true;
+        let mut changed = false;
+        if runtime_is_active {
+            let now = std::time::Instant::now();
+            changed = check_analysis_lanes(&state, &candidate_keys, now);
+            if apply_due_analysis_retries(&state, &candidate_keys, now) {
+                changed = true;
+            }
         }
         if changed {
             emit_track_insights(&state);
         }
-        if !runtime_active(&state) {
-            continue;
-        }
         let lane_count = lock_analysis_lanes(&state).len();
-        // Keep one CPU lane free for audio/waveform during active playback; use both only when
-        // playback is stopped/paused so the desktop app does not saturate every core.
-        let audio_status = state.audio.status();
-        let playback_active = audio_status.playing && !audio_status.paused;
-        let max_active_lanes = if playback_active { 1 } else { lane_count };
+        // One local analysis job at a time keeps CPU pressure bounded; its ONNX pool is
+        // separately capped to at most two low-priority worker threads.
         for lane_index in 0..lane_count {
             let active_lanes = lock_analysis_lanes(&state)
                 .iter()
                 .filter(|lane| lane.worker.busy)
                 .count();
-            if active_lanes >= max_active_lanes {
+            if active_lanes >= 1 {
                 break;
             }
             let lane_free = lock_analysis_lanes(&state)
@@ -4673,75 +5586,146 @@ async fn analysis_loop(state: AppState) {
             if !lane_free {
                 continue;
             }
-            let running = analysis_running_keys(&state);
-            let local_done = state
-                .analysis_local_done
-                .lock()
-                .map(|done| done.clone())
-                .unwrap_or_default();
-            let inflight_keys: HashSet<String> = state
-                .analysis_inflight
-                .lock()
-                .map(|inflight| inflight.keys().cloned().collect())
-                .unwrap_or_default();
-            let errors = state
-                .analysis_errors
-                .lock()
-                .map(|errors| errors.clone())
-                .unwrap_or_default();
-            let meta_attempted = state
-                .analysis_meta_attempted
-                .lock()
-                .map(|attempted| attempted.clone())
-                .unwrap_or_default();
-            let mut picked_local = None;
-            for candidate in &candidates {
-                let key = track_key(&candidate.provider, &candidate.source_id);
-                if running.contains(&key)
-                    || inflight_keys.contains(&key)
-                    || local_done.contains(&key)
-                    || errors.contains_key(&key)
-                {
+            if runtime_is_active {
+                let running = analysis_running_keys(&state);
+                let local_done = state
+                    .analysis_local_done
+                    .lock()
+                    .map(|done| done.clone())
+                    .unwrap_or_default();
+                let inflight_keys: HashSet<String> = state
+                    .analysis_inflight
+                    .lock()
+                    .map(|inflight| inflight.keys().cloned().collect())
+                    .unwrap_or_default();
+                let errors = state
+                    .analysis_errors
+                    .lock()
+                    .map(|errors| errors.clone())
+                    .unwrap_or_default();
+                let meta_attempted = state
+                    .analysis_meta_attempted
+                    .lock()
+                    .map(|attempted| attempted.clone())
+                    .unwrap_or_default();
+                let mut picked_local = None;
+                for candidate in &candidates {
+                    let key = track_key(&candidate.provider, &candidate.source_id);
+                    if running.contains(&key)
+                        || inflight_keys.contains(&key)
+                        || local_done.contains(&key)
+                        || errors.contains_key(&key)
+                    {
+                        continue;
+                    }
+                    if candidate.provider == "local"
+                        && state.collection.analysis_active(&candidate.source_id)
+                    {
+                        continue;
+                    }
+                    if let Some(path) =
+                        cached_audio_path(&state, &candidate.provider, &candidate.source_id)
+                    {
+                        picked_local = Some((candidate.clone(), path));
+                        break;
+                    }
+                }
+                if let Some((candidate, path)) = picked_local {
+                    if !start_local_analysis_lane(&state, lane_index, &candidate, path) {
+                        break;
+                    }
                     continue;
                 }
-                if let Some(path) =
-                    cached_audio_path(&state, &candidate.provider, &candidate.source_id)
-                {
-                    picked_local = Some((candidate.clone(), path));
+                let mut picked_metadata = None;
+                for candidate in &candidates {
+                    let key = track_key(&candidate.provider, &candidate.source_id);
+                    if running.contains(&key)
+                        || inflight_keys.contains(&key)
+                        || meta_attempted.contains(&key)
+                        || errors.contains_key(&key)
+                    {
+                        continue;
+                    }
+                    if cached_audio_path(&state, &candidate.provider, &candidate.source_id)
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    picked_metadata = Some(candidate.clone());
                     break;
+                }
+                if let Some(candidate) = picked_metadata {
+                    if !start_metadata_analysis_lane(&state, lane_index, &candidate) {
+                        break;
+                    }
+                    continue;
                 }
             }
-            if let Some((candidate, path)) = picked_local {
-                if !start_local_analysis_lane(&state, lane_index, &candidate, path) {
-                    break;
-                }
+            if let Some(job) = state.collection.claim_next_job()
+                && start_collection_analysis_lane(&state, lane_index, job)
+            {
                 continue;
             }
-            let mut picked_metadata = None;
-            for candidate in &candidates {
-                let key = track_key(&candidate.provider, &candidate.source_id);
-                if running.contains(&key)
-                    || inflight_keys.contains(&key)
-                    || meta_attempted.contains(&key)
-                    || errors.contains_key(&key)
-                {
-                    continue;
-                }
-                if cached_audio_path(&state, &candidate.provider, &candidate.source_id).is_some() {
-                    continue;
-                }
-                picked_metadata = Some(candidate.clone());
-                break;
-            }
-            if let Some(candidate) = picked_metadata {
-                if !start_metadata_analysis_lane(&state, lane_index, &candidate) {
-                    break;
-                }
-            } else {
-                break;
-            }
+            break;
         }
     }
+}
+
+fn refined_record_cue(
+    record: &TrackAnalysisData,
+    existing: Option<f64>,
+    refined: Option<f64>,
+) -> Option<f64> {
+    let duration = record.duration_secs;
+    if !duration.is_finite() || duration <= 0.0 {
+        return None;
+    }
+    let value =
+        refined.filter(|secs| secs.is_finite() && *secs > 0.0 && *secs <= duration + 1.0e-6)?;
+    let existing_valid =
+        existing.filter(|secs| secs.is_finite() && *secs > 0.0 && *secs <= duration + 1.0e-6);
+    let was_refined = existing_valid.is_none_or(|previous| (previous - value).abs() > 1.0e-6);
+    if was_refined {
+        // Same pure logic as a fresh analysis pass: curve-refined timestamps are snapped to
+        // the downbeat grid when one exists and are otherwise unresolvable.
+        if record.downbeats.is_empty() {
+            return None;
+        }
+        let snapped = party_analysis::dsp::snap_to_grid(value, &record.downbeats);
+        (snapped.is_finite() && snapped > 0.0 && snapped <= duration + 1.0e-6).then_some(snapped)
+    } else {
+        // Persisted cue timestamps stay canonical; quantization is checked for confidence.
+        Some(value)
+    }
+}
+
+fn record_cue_confidence(record: &TrackAnalysisData, grid_present: bool, time_secs: f64) -> f64 {
+    if !grid_present || record.downbeats.len() < 2 {
+        return 0.4;
+    }
+    let quantized = record.downbeats.iter().any(|downbeat| {
+        let downbeat = f64::from(*downbeat);
+        downbeat.is_finite()
+            && (downbeat - time_secs).abs() <= CUE_QUANTIZATION_TOLERANCE_SECS + 1.0e-9
+    });
+    if !quantized {
+        return 0.4;
+    }
+    let sanitize = |value: f32| {
+        if value.is_finite() {
+            f64::from(value).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let grid_confidence = sanitize(record.bpm_confidence);
+    let analysis_confidence = sanitize(record.confidence);
+    let evidence = if analysis_confidence > 0.0 {
+        grid_confidence.min(analysis_confidence)
+    } else {
+        grid_confidence
+    };
+    (0.5 + 0.5 * evidence).clamp(0.0, 1.0)
 }
 
 fn analysis_record_to_track(record: &TrackAnalysisData) -> TrackAnalysis {
@@ -4758,21 +5742,28 @@ fn analysis_record_to_track(record: &TrackAnalysisData) -> TrackAnalysis {
         }),
         _ => None,
     };
-    let intro_cue = record
-        .intro_cue_secs
-        .filter(|secs| secs.is_finite() && *secs > 0.0)
-        .map(|time_secs| CuePoint {
-            time_secs,
-            confidence: if record.downbeats.len() >= 2 {
-                0.9
-            } else {
-                0.4
-            },
-        });
+    let grid_present = grid.is_some();
+    let (refined_intro, refined_outro) = party_analysis::dsp::refine_cue_secs(
+        &record.energy_curve,
+        record.duration_secs,
+        record.intro_cue_secs,
+        record.outro_cue_secs,
+    );
+    let intro_secs = refined_record_cue(record, record.intro_cue_secs, refined_intro);
+    let outro_secs = refined_record_cue(record, record.outro_cue_secs, refined_outro);
+    let intro_cue = intro_secs.map(|time_secs| CuePoint {
+        time_secs,
+        confidence: record_cue_confidence(record, grid_present, time_secs),
+    });
+    let outro_cue = outro_secs.map(|time_secs| CuePoint {
+        time_secs,
+        confidence: record_cue_confidence(record, grid_present, time_secs),
+    });
     TrackAnalysis {
         duration_secs: record.duration_secs,
         grid,
         intro_cue,
+        outro_cue,
         intro_energy: record
             .intro_energy
             .or(record.energy)
@@ -4816,25 +5807,9 @@ fn smart_intro_cut_secs(state: &AppState, playback: &PlaybackView) -> f64 {
     }) else {
         return 0.0;
     };
-    let Some(cue) = record.intro_cue_secs else {
-        return 0.0;
-    };
-    let max_cut = 60.0_f64.min(record.duration_secs * 0.4);
-    let quantized = record
-        .downbeats
-        .iter()
-        .any(|downbeat| (f64::from(*downbeat) - cue).abs() <= 0.05);
-    if record.duration_secs > 1.0
-        && cue.is_finite()
-        && cue > 0.0
-        && cue <= max_cut
-        && record.downbeats.len() >= 2
-        && quantized
-    {
-        cue
-    } else {
-        0.0
-    }
+    let incoming = analysis_record_to_track(&record);
+    let (_, settings) = auto_dj_settings_for(state);
+    AutoDjDirector::intro_cut_secs(&incoming, &settings)
 }
 
 fn current_auto_dj_plan(state: &AppState, playback_id: &str) -> Option<PlannedMix> {
@@ -4935,6 +5910,8 @@ fn auto_dj_settings_for(state: &AppState) -> (AutoDjProfile, AutoDjSettings) {
         .lock()
         .map(|settings| settings.auto_dj_profile)
         .unwrap_or_default();
+    // Smart-only cut limits, outro-aware selection and the minimum-play guard are resolved by
+    // the pure Director from the profile; Smooth and Off keep the legacy defaults unchanged.
     let settings = AutoDjSettings {
         profile,
         intro_cut_enabled: profile == AutoDjProfile::Smart,
@@ -5042,8 +6019,18 @@ fn transition_options_for_snapshot(
         );
     }
     let (_profile, auto_settings) = auto_dj_settings_for(state);
-    let plan =
-        AutoDjDirector::plan_with_options(&outgoing, &incoming, &auto_settings, override_for_next);
+    let position_secs = state
+        .audio
+        .status()
+        .position_secs
+        .filter(|value| value.is_finite() && *value >= 0.0);
+    let plan = AutoDjDirector::plan_with_options_at_position(
+        &outgoing,
+        &incoming,
+        &auto_settings,
+        override_for_next,
+        position_secs,
+    );
     let selected_style = plan.forced_style.unwrap_or(plan.decision.style);
     let options = plan
         .options
@@ -5087,6 +6074,20 @@ fn compute_auto_dj_plan(
     playback: &PlaybackView,
     snapshot: &PartySnapshot,
 ) -> Option<PlannedMix> {
+    let position_secs = state
+        .audio
+        .status()
+        .position_secs
+        .filter(|value| value.is_finite() && *value >= 0.0);
+    compute_auto_dj_plan_at_position(state, playback, snapshot, position_secs)
+}
+
+fn compute_auto_dj_plan_at_position(
+    state: &AppState,
+    playback: &PlaybackView,
+    snapshot: &PartySnapshot,
+    position_secs: Option<f64>,
+) -> Option<PlannedMix> {
     let Some(next) = snapshot.pending_proposals.first() else {
         clear_transition_override(state);
         return None;
@@ -5115,8 +6116,13 @@ fn compute_auto_dj_plan(
     {
         return None;
     }
-    let plan =
-        AutoDjDirector::plan_with_options(&outgoing, &incoming, &auto_settings, forced_style);
+    let plan = AutoDjDirector::plan_with_options_at_position(
+        &outgoing,
+        &incoming,
+        &auto_settings,
+        forced_style,
+        position_secs,
+    );
     Some(PlannedMix {
         next_key,
         next_path,
@@ -5153,6 +6159,7 @@ enum MixAttachDecision {
 
 /// Decides whether a planned Auto-DJ tail may attach now. Attachment waits until
 /// `ATTACH_LEAD_SECS` before the outgoing mix window so single-track playback stays seekable.
+/// A mix whose start or end has already passed is never attached mid-transition or late.
 fn mix_attach_decision(
     position_secs: f64,
     outgoing_start_secs: f64,
@@ -5166,7 +6173,13 @@ fn mix_attach_decision(
     if !outgoing_start_secs.is_finite() || !outgoing_end_secs.is_finite() {
         return MixAttachDecision::Wait;
     }
+    if outgoing_start_secs > outgoing_end_secs + 1.0e-6 {
+        return MixAttachDecision::Wait;
+    }
     if position >= outgoing_end_secs - MIX_ATTACH_END_MARGIN_SECS {
+        return MixAttachDecision::WindowPassed;
+    }
+    if position >= outgoing_start_secs - MIX_ATTACH_START_MARGIN_SECS {
         return MixAttachDecision::WindowPassed;
     }
     let attach_from = (outgoing_start_secs - ATTACH_LEAD_SECS).max(0.0);
@@ -5302,6 +6315,7 @@ async fn controller_tick(state: AppState) {
                                             &incoming_path,
                                             &next_id,
                                             duration_hint,
+                                            next.provider != "local",
                                         );
                                     } else {
                                         // Queue changed during the overlap: stop the now-stale
@@ -5348,6 +6362,11 @@ async fn controller_tick(state: AppState) {
                 // 2. Single-track playback: plan the tail early, but attach it only near the mix
                 // window so outgoing playback stays Active::Single and seekable until then.
                 if auto_dj_enabled(&state) {
+                    let position = state
+                        .audio
+                        .status()
+                        .position_secs
+                        .filter(|value| value.is_finite() && *value >= 0.0);
                     let mut plan = current_auto_dj_plan(&state, playback.playback_id.as_str());
                     if plan
                         .as_ref()
@@ -5364,7 +6383,7 @@ async fn controller_tick(state: AppState) {
                     }
                     if let Some(mut plan) = plan {
                         if !plan.attached && !plan.failed {
-                            let position = state.audio.status().position_secs.unwrap_or(0.0);
+                            let position = position.unwrap_or(0.0);
                             match mix_attach_decision(
                                 position,
                                 plan.decision.outgoing_start_secs,
@@ -5374,9 +6393,51 @@ async fn controller_tick(state: AppState) {
                                     // Keep the planned mix stored for the UI until lead time.
                                 }
                                 MixAttachDecision::WindowPassed => {
-                                    plan.failed = true;
-                                    plan.failure_reason = Some(MIX_WINDOW_PASSED_REASON.to_owned());
-                                    store_auto_dj_plan(&state, playback.playback_id.as_str(), plan);
+                                    // Never attach a passed or mid-transition window: replan from
+                                    // the current position (next valid downbeat or safe fade).
+                                    match compute_auto_dj_plan_at_position(
+                                        &state,
+                                        &playback,
+                                        &snapshot,
+                                        Some(position),
+                                    ) {
+                                        Some(mut recomputed)
+                                            if matches!(
+                                                mix_attach_decision(
+                                                    position,
+                                                    recomputed.decision.outgoing_start_secs,
+                                                    recomputed.decision.outgoing_end_secs,
+                                                ),
+                                                MixAttachDecision::WindowPassed
+                                            ) =>
+                                        {
+                                            recomputed.failed = true;
+                                            recomputed.failure_reason =
+                                                Some(MIX_WINDOW_PASSED_REASON.to_owned());
+                                            store_auto_dj_plan(
+                                                &state,
+                                                playback.playback_id.as_str(),
+                                                recomputed,
+                                            );
+                                        }
+                                        Some(recomputed) => {
+                                            store_auto_dj_plan(
+                                                &state,
+                                                playback.playback_id.as_str(),
+                                                recomputed,
+                                            );
+                                        }
+                                        None => {
+                                            plan.failed = true;
+                                            plan.failure_reason =
+                                                Some(MIX_WINDOW_PASSED_REASON.to_owned());
+                                            store_auto_dj_plan(
+                                                &state,
+                                                playback.playback_id.as_str(),
+                                                plan,
+                                            );
+                                        }
+                                    }
                                 }
                                 MixAttachDecision::Attach => {
                                     let incoming_gain = track_playback_gain_for(
@@ -5550,6 +6611,30 @@ async fn monitor_loop(state: AppState) {
             }
         }
 
+        let scan_collection = state.monitor.lock().ok().is_none_or(|monitor| {
+            monitor
+                .last_collection_scan
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(4))
+        });
+        if scan_collection {
+            let snapshot = build_collection_snapshot(&state);
+            let changed_collection = match state.monitor.lock() {
+                Ok(mut monitor) => {
+                    monitor.last_collection_scan = Some(std::time::Instant::now());
+                    if monitor.last_collection.as_ref() != Some(&snapshot) {
+                        monitor.last_collection = Some(snapshot.clone());
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Err(_) => false,
+            };
+            if changed_collection {
+                state.emit_event("party://collection", &snapshot);
+            }
+        }
+
         if let Ok(runtime) = runtime_status(&state) {
             let should_emit_runtime = match state.monitor.lock() {
                 Ok(mut monitor) => {
@@ -5592,6 +6677,124 @@ fn get_history(state: State<'_, AppState>) -> Result<Vec<TrackHistoryEntryDto>, 
     let history = sync_history_state(&state);
     publish_history_if_changed(&state, &history);
     Ok(history)
+}
+
+#[tauri::command]
+fn get_collection(state: State<'_, AppState>) -> CollectionSnapshotDto {
+    build_collection_snapshot(&state)
+}
+
+async fn add_collection_paths(
+    state: &AppState,
+    paths: Vec<String>,
+) -> Result<(CollectionSnapshotDto, Vec<String>), String> {
+    let manager = Arc::clone(&state.collection);
+    let failures = run_low_priority_task("party-collection-scan", move || {
+        let mut failures = Vec::new();
+        for path in paths {
+            let label = path.trim().to_owned();
+            if let Err(error) = manager.add_folder(&path) {
+                failures.push(format!("{label}: {error}"));
+            }
+        }
+        failures
+    })
+    .await
+    .map_err(|error| format!("folder scan task failed: {error}"))?;
+    let snapshot = publish_collection_snapshot(state);
+    Ok((snapshot, failures))
+}
+
+#[tauri::command]
+async fn add_collection_folder(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<CollectionSnapshotDto, String> {
+    let state = state.inner().clone();
+    let (snapshot, failures) = add_collection_paths(&state, vec![path]).await?;
+    if let Some(error) = failures.into_iter().next() {
+        return Err(error);
+    }
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn pick_collection_folders(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<CollectionSnapshotDto, String> {
+    let state = state.inner().clone();
+    let app_handle = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        use tauri_plugin_dialog::DialogExt;
+        app_handle
+            .dialog()
+            .file()
+            .set_title("Add music folders")
+            .blocking_pick_folders()
+    })
+    .await
+    .map_err(|error| format!("folder picker task failed: {error}"))?;
+    let Some(folders) = picked else {
+        return Ok(build_collection_snapshot(&state));
+    };
+    let paths: Vec<String> = folders
+        .into_iter()
+        .filter_map(|folder| folder.into_path().ok())
+        .map(|path| path.to_string_lossy().to_string())
+        .collect();
+    if paths.is_empty() {
+        return Err("That folder can't be read directly. Enter its path manually.".to_owned());
+    }
+    let (snapshot, failures) = add_collection_paths(&state, paths).await?;
+    if !failures.is_empty() {
+        state.emit_notice(
+            "error",
+            format!("Some folders couldn't be added: {}", failures.join("; ")),
+        );
+    }
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn rescan_collection_folder(
+    state: State<'_, AppState>,
+    folder_id: String,
+) -> Result<CollectionSnapshotDto, String> {
+    let state = state.inner().clone();
+    let manager = Arc::clone(&state.collection);
+    let folder_id = folder_id.trim().to_owned();
+    run_low_priority_task("party-collection-rescan", move || {
+        manager.rescan_folder(&folder_id)
+    })
+    .await
+    .map_err(|error| format!("folder rescan task failed: {error}"))??;
+    Ok(publish_collection_snapshot(&state))
+}
+
+#[tauri::command]
+async fn remove_collection_folder(
+    state: State<'_, AppState>,
+    folder_id: String,
+) -> Result<CollectionSnapshotDto, String> {
+    let state = state.inner().clone();
+    let manager = Arc::clone(&state.collection);
+    let folder_id = folder_id.trim().to_owned();
+    run_low_priority_task("party-collection-remove", move || {
+        manager.remove_folder(&folder_id)
+    })
+    .await
+    .map_err(|error| format!("folder removal task failed: {error}"))??;
+    Ok(publish_collection_snapshot(&state))
+}
+
+#[tauri::command]
+fn reanalyze_collection(
+    state: State<'_, AppState>,
+    source_ids: Option<Vec<String>>,
+) -> Result<CollectionSnapshotDto, String> {
+    state.collection.reanalyze(source_ids)?;
+    Ok(publish_collection_snapshot(&state))
 }
 
 #[tauri::command]
@@ -5663,6 +6866,10 @@ fn analyze_track_now(
     let source_id = source_id.trim().to_owned();
     if provider.is_empty() || source_id.is_empty() {
         return Err("invalid track identifier".to_owned());
+    }
+    if provider == "local" {
+        state.collection.reanalyze(Some(vec![source_id.clone()]))?;
+        publish_collection_snapshot(&state);
     }
     let key = track_key(&provider, &source_id);
     if let Ok(mut done) = state.analysis_local_done.lock() {
@@ -5865,7 +7072,7 @@ async fn seek_playback(
     match outcome {
         SeekOutcome::Cancelled => {
             let status = playback_status(&state);
-            state.publish_guest_playback(&status);
+            state.publish_guest_playback_now(&status);
             Ok(status)
         }
         SeekOutcome::Applied { origin, path } => {
@@ -5878,7 +7085,7 @@ async fn seek_playback(
             }
             emit_track_insights(&state);
             let status = playback_status(&state);
-            state.publish_guest_playback(&status);
+            state.publish_guest_playback_now(&status);
             Ok(status)
         }
     }
@@ -5918,7 +7125,13 @@ async fn sync_party_after_incoming_seek(
             })
             .filter(|duration| duration.is_finite() && *duration > 0.0);
         reset_waveform(state, &next_id);
-        spawn_waveform_task(state, incoming_path, &next_id, duration_hint);
+        spawn_waveform_task(
+            state,
+            incoming_path,
+            &next_id,
+            duration_hint,
+            next.provider != "local",
+        );
     } else {
         // The queue changed while seeking the promoted incoming deck: stop it and let the
         // controller start the actual next queued turn cleanly.
@@ -5967,6 +7180,61 @@ fn request_skip_vote(state: State<'_, AppState>) -> Result<PartySnapshot, String
     })
 }
 
+fn truncate_proposal_title(value: &str) -> String {
+    let clean: String = value
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    let trimmed = clean.trim();
+    let mut chars: Vec<char> = trimmed.chars().collect();
+    if chars.is_empty() {
+        return "Untitled".to_owned();
+    }
+    if chars.len() <= MAX_PROPOSAL_TITLE_CHARS {
+        return chars.into_iter().collect();
+    }
+    chars.truncate(MAX_PROPOSAL_TITLE_CHARS - 1);
+    let mut title: String = chars.into_iter().collect();
+    title.push('…');
+    title
+}
+
+fn prepare_host_track(
+    state: &AppState,
+    provider: &str,
+    source_id: &str,
+    title: String,
+    artist: Option<String>,
+) -> Result<(String, String, String, Option<String>), String> {
+    let provider = provider.trim().to_ascii_lowercase();
+    let source_id = source_id.trim().to_owned();
+    if provider.is_empty() || source_id.is_empty() {
+        return Err("invalid track identifier".to_owned());
+    }
+    let (title, artist) = if provider == "local" {
+        let info = state
+            .collection
+            .track_info(&source_id)
+            .ok_or_else(|| "This track is no longer in your Sounds collection.".to_owned())?;
+        if !info.available {
+            return Err("This local file is no longer available on disk.".to_owned());
+        }
+        (
+            truncate_proposal_title(&info.title),
+            sanitize_artist_metadata(info.artist),
+        )
+    } else {
+        (title, sanitize_artist_metadata(artist))
+    };
+    Ok((provider, source_id, title, artist))
+}
+
 #[tauri::command]
 fn host_add_track(
     state: State<'_, AppState>,
@@ -5975,8 +7243,9 @@ fn host_add_track(
     title: String,
     artist: Option<String>,
 ) -> Result<PartySnapshot, String> {
+    let (provider, source_id, title, artist) =
+        prepare_host_track(&state, &provider, &source_id, title, artist)?;
     let host = state.host_participant.clone();
-    let artist = sanitize_artist_metadata(artist);
     let snapshot = with_party(&state, |party| {
         party.submit_external_proposal_with_artist(
             &host,
@@ -6588,6 +7857,150 @@ fn set_search_duration_filter(
 }
 
 #[tauri::command]
+fn get_notifications(state: State<'_, AppState>) -> NotificationState {
+    state
+        .notifications
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state()
+}
+
+#[tauri::command]
+fn mark_notification_read(state: State<'_, AppState>, id: String) -> NotificationState {
+    let state_dto = {
+        let mut store = state
+            .notifications
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let changed = store.mark_read(&id);
+        if changed && let Some(path) = state.notifications_path.get() {
+            persist_notifications_file(path, &store.items);
+        }
+        store.state()
+    };
+    state.emit_notifications(&state_dto);
+    state_dto
+}
+
+#[tauri::command]
+fn mark_all_notifications_read(state: State<'_, AppState>) -> NotificationState {
+    let state_dto = {
+        let mut store = state
+            .notifications
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let changed = store.mark_all_read();
+        if changed && let Some(path) = state.notifications_path.get() {
+            persist_notifications_file(path, &store.items);
+        }
+        store.state()
+    };
+    state.emit_notifications(&state_dto);
+    state_dto
+}
+
+#[tauri::command]
+fn clear_notifications(state: State<'_, AppState>) -> NotificationState {
+    let state_dto = {
+        let mut store = state
+            .notifications
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let changed = store.clear();
+        if changed && let Some(path) = state.notifications_path.get() {
+            persist_notifications_file(path, &store.items);
+        }
+        store.state()
+    };
+    state.emit_notifications(&state_dto);
+    state_dto
+}
+
+#[tauri::command]
+fn set_notification_preferences(
+    state: State<'_, AppState>,
+    preferences: NotificationPreferences,
+) -> Result<AppSettings, String> {
+    let updated = {
+        let mut settings = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock is poisoned".to_owned())?;
+        settings.notifications = preferences;
+        settings.clone()
+    };
+    persist_settings(&state);
+    let state_dto = {
+        let mut store = state
+            .notifications
+            .lock()
+            .map_err(|_| "notifications lock is poisoned".to_owned())?;
+        store.apply_preferences(&preferences);
+        if let Some(path) = state.notifications_path.get() {
+            persist_notifications_file(path, &store.items);
+        }
+        store.state()
+    };
+    state.emit_notifications(&state_dto);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn rotate_invite_token(
+    state: State<'_, AppState>,
+) -> Result<party_server::GuestInviteView, String> {
+    let invite = {
+        let guard = state
+            .guest_server
+            .lock()
+            .map_err(|_| "guest server lock is poisoned".to_owned())?;
+        let handle = guard
+            .as_ref()
+            .ok_or_else(|| "Start the party to rotate the invite token.".to_owned())?;
+        handle
+            .rotate_invite_token()
+            .map_err(|error| format!("failed to rotate invite token: {error}"))?
+    };
+    state.publish_runtime();
+    state.emit_event("party://invite", &invite);
+    Ok(invite)
+}
+
+#[tauri::command]
+fn revoke_guest_sessions(state: State<'_, AppState>) -> Result<(), String> {
+    let guard = state
+        .guest_server
+        .lock()
+        .map_err(|_| "guest server lock is poisoned".to_owned())?;
+    if let Some(handle) = guard.as_ref() {
+        handle.revoke_all_sessions();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn reset_preferred_port(state: State<'_, AppState>) -> Result<(), String> {
+    let reset_running_server = {
+        let guard = state
+            .guest_server
+            .lock()
+            .map_err(|_| "guest server lock is poisoned".to_owned())?;
+        if let Some(handle) = guard.as_ref() {
+            handle
+                .reset_preferred_port()
+                .map_err(|error| format!("failed to reset preferred port: {error}"))?;
+            true
+        } else {
+            false
+        }
+    };
+    if reset_running_server {
+        state.publish_runtime();
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn set_reccobeats_enabled(
     state: State<'_, AppState>,
     enabled: bool,
@@ -6795,6 +8208,7 @@ pub fn run() {
         .plugin(android_media::plugin())
         .plugin(android_update::plugin())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(update::PendingUpdate::default())
         .manage(AppState::new())
         .setup(|app| {
@@ -6891,6 +8305,32 @@ pub fn run() {
             }
             let _ = state.history_path.set(history_path);
 
+            let notifications_path = app_data_dir.join("notifications.json");
+            let loaded_notifications = load_notifications_file(&notifications_path);
+            let notification_preferences = state
+                .settings
+                .lock()
+                .map(|settings| settings.notifications)
+                .unwrap_or_default();
+            let notifications_changed = if let Ok(mut store) = state.notifications.lock() {
+                let mut loaded = NotificationStore::from_items(loaded_notifications);
+                let changed = loaded.apply_preferences(&notification_preferences);
+                *store = loaded;
+                changed
+            } else {
+                false
+            };
+            let _ = state.notifications_path.set(notifications_path);
+            if notifications_changed
+                && let Some(path) = state.notifications_path.get()
+                && let Ok(store) = state.notifications.lock()
+            {
+                persist_notifications_file(path, &store.items);
+            }
+            let _ = state
+                .guest_state_path
+                .set(app_data_dir.join("guest-server-state.json"));
+
             let likes_path = app_data_dir.join("likes.json");
             let loaded_likes = load_likes_file(&likes_path);
             if let Ok(mut likes) = state.likes.lock() {
@@ -6914,7 +8354,16 @@ pub fn run() {
                     truncate_error_detail(&error.to_string(), ERROR_DETAIL_MAX_CHARS)
                 );
             }
-            let _ = state.analysis_store_dir.set(analysis_store_dir);
+            let _ = state.analysis_store_dir.set(analysis_store_dir.clone());
+            if let Err(error) = state
+                .collection
+                .configure(app_data_dir.join("collection.json"), analysis_store_dir)
+            {
+                eprintln!(
+                    "collection initialization failed: {}",
+                    truncate_error_detail(&error, ERROR_DETAIL_MAX_CHARS)
+                );
+            }
 
             // Apply any persisted analysis sidecars for cached queue candidates immediately.
             let _ = preload_cached_analyses(&state);
@@ -6941,6 +8390,12 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
             get_history,
+            get_collection,
+            add_collection_folder,
+            pick_collection_folders,
+            rescan_collection_folder,
+            remove_collection_folder,
+            reanalyze_collection,
             toggle_current_like,
             get_provider_health,
             check_provider_health,
@@ -6979,6 +8434,14 @@ pub fn run() {
             set_auto_dj_profile,
             set_reccobeats_enabled,
             set_search_duration_filter,
+            get_notifications,
+            mark_notification_read,
+            mark_all_notifications_read,
+            clear_notifications,
+            set_notification_preferences,
+            rotate_invite_token,
+            revoke_guest_sessions,
+            reset_preferred_port,
             update::check_for_update,
             update::install_self_update,
             update::download_and_install_android_update,
@@ -7023,6 +8486,53 @@ mod tests {
     }
 
     #[test]
+    fn cached_sidecar_duration_validates_file_size_and_overrides_metadata_hint() {
+        let dir = temp_dir("cached-sidecar-duration");
+        let audio = dir.join("soundcloud-1.mp3");
+        fs::write(&audio, b"abc").expect("write audio");
+        assert_eq!(cached_sidecar_duration(&audio), None);
+
+        let mut data = TrackAnalysisData {
+            file_size: 3,
+            duration_secs: 29.7,
+            energy_curve: vec![0.5, 0.5],
+            ..Default::default()
+        };
+        fs::write(
+            party_analysis::sidecar_path(&audio),
+            serde_json::to_string(&data).expect("serialize analysis"),
+        )
+        .expect("write analysis");
+        assert_eq!(cached_sidecar_duration(&audio), Some(29.7));
+        let waveform = waveform_from_analysis_energy_curve(&audio, 16, Some(172.0))
+            .expect("fallback waveform");
+        assert!((waveform.duration_secs - 29.7).abs() < 1e-6);
+
+        // A sidecar from a previous file size must be ignored.
+        data.file_size = 4;
+        fs::write(
+            party_analysis::sidecar_path(&audio),
+            serde_json::to_string(&data).expect("serialize analysis"),
+        )
+        .expect("write analysis");
+        assert_eq!(cached_sidecar_duration(&audio), None);
+
+        let waveform_sidecar = WaveformSidecar {
+            version: WAVEFORM_SIDECAR_VERSION,
+            file_size: 3,
+            duration_secs: 12.5,
+            peaks: vec![0.5; 16],
+        };
+        fs::write(
+            waveform_sidecar_path(&audio),
+            serde_json::to_string(&waveform_sidecar).expect("serialize waveform"),
+        )
+        .expect("write waveform");
+        assert_eq!(cached_sidecar_duration(&audio), Some(12.5));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn waveform_sidecar_v3_is_written_validated_and_regenerated() {
         let dir = temp_dir("sidecar");
         let audio = dir.join("tone.webm");
@@ -7030,7 +8540,7 @@ mod tests {
             .join("../../../crates/party-audio/tests/fixtures/opus_stereo_tone.webm");
         fs::copy(&fixture, &audio).expect("copy fixture");
 
-        let first = load_or_compute_waveform(&audio, None, None).expect("compute waveform");
+        let first = load_or_compute_waveform(&audio, None, None, true).expect("compute waveform");
         assert_eq!(first.peaks.len(), WAVEFORM_BINS);
         assert!(first.duration_secs > 0.0);
         assert!(valid_waveform_peaks(&first.peaks));
@@ -7059,7 +8569,7 @@ mod tests {
         )
         .expect("write");
         let second =
-            load_or_compute_waveform(&audio, None, None).expect("recompute stale waveform");
+            load_or_compute_waveform(&audio, None, None, true).expect("recompute stale waveform");
         assert_eq!(second.peaks, first.peaks);
         assert_ne!(second.peaks, stale.peaks);
         let refreshed: WaveformSidecar =
@@ -7081,10 +8591,148 @@ mod tests {
         )
         .expect("write");
         let third =
-            load_or_compute_waveform(&audio, None, None).expect("recompute zeroed waveform");
+            load_or_compute_waveform(&audio, None, None, true).expect("recompute zeroed waveform");
         assert_eq!(third.peaks, first.peaks);
         assert!(valid_waveform_peaks(&third.peaks));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waveform_for_user_local_files_does_not_write_sidecars() {
+        let dir = temp_dir("local-waveform");
+        let audio = dir.join("user-track.webm");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../crates/party-audio/tests/fixtures/opus_stereo_tone.webm");
+        fs::copy(&fixture, &audio).expect("copy fixture");
+
+        let waveform =
+            load_or_compute_waveform(&audio, None, None, false).expect("compute waveform");
+        assert!(valid_waveform_peaks(&waveform.peaks));
+        assert!(!waveform_sidecar_path(&audio).exists());
+        for legacy in legacy_waveform_sidecar_paths(&audio) {
+            assert!(!legacy.exists());
+        }
+        let entries = fs::read_dir(&dir)
+            .expect("read temp dir")
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, vec![std::ffi::OsString::from("user-track.webm")]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_collection_track_resolves_playback_and_stays_opaque() {
+        let state = AppState::new();
+        let dir = temp_dir("local-collection");
+        let _ = state.cache_dir.set(dir.join("cache"));
+        let folder = dir.join("Music");
+        fs::create_dir_all(&folder).expect("create folder");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../crates/party-audio/tests/fixtures/opus_stereo_tone.webm");
+        let audio_file = folder.join("Demo Artist - Tone.webm");
+        fs::copy(&fixture, &audio_file).expect("copy fixture");
+        state
+            .collection
+            .configure(dir.join("collection.json"), dir.join("analysis"))
+            .expect("configure collection");
+        state
+            .collection
+            .add_folder(folder.to_str().expect("folder path"))
+            .expect("add folder");
+        let snapshot = build_collection_snapshot(&state);
+        assert_eq!(snapshot.folders.len(), 1);
+        assert_eq!(snapshot.tracks.len(), 1);
+        let track = snapshot.tracks[0].clone();
+        assert_eq!(track.provider, "local");
+        assert_eq!(track.title, "Tone");
+        assert_eq!(track.artist.as_deref(), Some("Demo Artist"));
+        assert!(
+            track
+                .source_id
+                .chars()
+                .all(|character| character.is_ascii_hexdigit())
+        );
+        let folder_text = fs::canonicalize(&folder)
+            .expect("canonical folder path")
+            .to_string_lossy()
+            .to_string();
+        let serialized_track = serde_json::to_string(&track).expect("serialize track");
+        assert!(!serialized_track.contains(&folder_text));
+
+        let cached = cached_audio_path(&state, "local", &track.source_id).expect("local path");
+        assert_eq!(
+            cached,
+            fs::canonicalize(&audio_file).expect("canonical audio path")
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        let resolved =
+            match resolve_audio_path(&state, "local", &track.source_id, &cancel, None, false) {
+                Ok(resolved) => resolved,
+                Err(_) => panic!("local resolution failed"),
+            };
+        assert_eq!(resolved.0, cached);
+        assert!(matches!(
+            prepare_audio_download(&state, "local", &track.source_id),
+            Ok(PreparedAudio::Complete { .. })
+        ));
+
+        {
+            let mut party = state.party.lock().expect("party");
+            let host = state.host_participant.clone();
+            party
+                .submit_external_proposal_with_artist(
+                    &host,
+                    &track.title,
+                    "local",
+                    &track.source_id,
+                    track.artist.as_deref(),
+                )
+                .expect("local proposal");
+            let snapshot_json = serde_json::to_string(&party.snapshot()).expect("snapshot json");
+            assert!(!snapshot_json.contains(&folder_text));
+            assert!(snapshot_json.contains(&track.source_id));
+        }
+
+        let (provider, source_id, title, artist) = prepare_host_track(
+            &state,
+            "LOCAL",
+            &format!("  {}  ", track.source_id),
+            "Ignored client title".to_owned(),
+            None,
+        )
+        .expect("canonical local proposal metadata");
+        assert_eq!(provider, "local");
+        assert_eq!(source_id, track.source_id);
+        assert_eq!(title, "Tone");
+        assert_eq!(artist.as_deref(), Some("Demo Artist"));
+        assert!(
+            prepare_host_track(
+                &state,
+                "local",
+                "00000000000000000000000000000000",
+                "Missing".to_owned(),
+                None,
+            )
+            .is_err()
+        );
+
+        let folder_id = snapshot.folders[0].id.clone();
+        state.collection.remove_folder(&folder_id).expect("remove");
+        assert!(cached_audio_path(&state, "local", &track.source_id).is_none());
+        assert!(
+            prepare_host_track(
+                &state,
+                "local",
+                &track.source_id,
+                "Removed".to_owned(),
+                None
+            )
+            .is_err()
+        );
+        assert!(audio_file.is_file());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -7142,6 +8790,349 @@ mod tests {
         state.settings.lock().expect("settings").auto_dj_profile = AutoDjProfile::Off;
         assert!(compute_auto_dj_plan(&state, &playback, &snapshot).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn grid_times(step: f64, duration: f64) -> Vec<f32> {
+        let mut values = Vec::new();
+        let mut time = 0.0;
+        while time <= duration + 1.0e-6 {
+            values.push(time as f32);
+            time += step;
+        }
+        values
+    }
+
+    fn secrets_like_record(outro_cue_secs: Option<f64>) -> TrackAnalysisData {
+        TrackAnalysisData {
+            duration_secs: 219.0,
+            bpm: Some(120.0),
+            bpm_confidence: 0.9,
+            beats: grid_times(0.5, 219.0),
+            downbeats: grid_times(2.0, 219.0),
+            intro_cue_secs: None,
+            outro_cue_secs,
+            energy: Some(0.35),
+            intro_energy: Some(0.3),
+            outro_energy: Some(0.35),
+            low_band_energy: 0.2,
+            confidence: 0.85,
+            source: "local".to_owned(),
+            ..TrackAnalysisData::default()
+        }
+    }
+
+    fn insomnia_like_record() -> TrackAnalysisData {
+        TrackAnalysisData {
+            duration_secs: 191.0,
+            bpm: Some(128.0),
+            bpm_confidence: 0.9,
+            beats: grid_times(60.0 / 128.0, 191.0),
+            downbeats: grid_times(240.0 / 128.0, 191.0),
+            energy: Some(0.3),
+            intro_energy: Some(0.2),
+            outro_energy: Some(0.3),
+            low_band_energy: 0.2,
+            confidence: 0.85,
+            source: "local".to_owned(),
+            ..TrackAnalysisData::default()
+        }
+    }
+
+    fn energy_curve_with_quiet_edges(
+        duration_secs: f64,
+        intro_secs: f64,
+        outro_secs: f64,
+    ) -> Vec<f32> {
+        let len = (duration_secs * 2.0).round() as usize;
+        let intro_len = (intro_secs * 2.0).round() as usize;
+        let outro_len = (outro_secs * 2.0).round() as usize;
+        (0..len)
+            .map(|index| {
+                if index < intro_len || index >= len.saturating_sub(outro_len) {
+                    0.04
+                } else {
+                    0.82
+                }
+            })
+            .collect()
+    }
+
+    fn setup_auto_dj_pair(
+        tag: &str,
+        current_record: TrackAnalysisData,
+        next_record: TrackAnalysisData,
+    ) -> (AppState, PartySnapshot, PlaybackView, PathBuf) {
+        let state = AppState::new();
+        let dir = temp_dir(tag);
+        state.cache_dir.set(dir.clone()).expect("cache dir once");
+        fs::write(dir.join("aaaaaaaaaaa.webm"), b"a").expect("outgoing cache");
+        fs::write(dir.join("bbbbbbbbbbb.webm"), b"b").expect("incoming cache");
+        let (snapshot, playback) = test_snapshot_with_next(&state, "aaaaaaaaaaa", "bbbbbbbbbbb");
+        {
+            let mut records = state.analysis_records.lock().expect("records");
+            records.insert(track_key("youtube", "aaaaaaaaaaa"), current_record);
+            records.insert(track_key("youtube", "bbbbbbbbbbb"), next_record);
+        }
+        (state, snapshot, playback, dir)
+    }
+
+    #[test]
+    fn analysis_record_to_track_propagates_and_refines_outro_cues() {
+        let persisted = secrets_like_record(Some(148.0));
+        let track = analysis_record_to_track(&persisted);
+        let outro = track.outro_cue.expect("persisted outro cue");
+        assert_eq!(outro.time_secs, 148.0);
+        assert!(outro.confidence >= 0.8);
+        assert!(track.intro_cue.is_none());
+
+        let mut legacy = secrets_like_record(None);
+        legacy.energy_curve = energy_curve_with_quiet_edges(219.0, 20.0, 69.0);
+        let legacy_track = analysis_record_to_track(&legacy);
+        let intro = legacy_track.intro_cue.expect("refined intro cue");
+        assert!((intro.time_secs - 20.0).abs() < 1.0e-6);
+        assert!(intro.confidence >= 0.8);
+        let outro = legacy_track.outro_cue.expect("refined outro cue");
+        assert!((outro.time_secs - 150.0).abs() < 1.0e-6);
+        assert!(outro.confidence >= 0.8);
+
+        let plain = secrets_like_record(None);
+        let plain_track = analysis_record_to_track(&plain);
+        assert!(plain_track.intro_cue.is_none());
+        assert!(plain_track.outro_cue.is_none());
+
+        let mut low = secrets_like_record(Some(148.0));
+        low.confidence = 0.3;
+        let low_track = analysis_record_to_track(&low);
+        assert!(
+            low_track.outro_cue.expect("low cue").confidence
+                < party_core::autodj::DEFAULT_MIN_OUTRO_CUE_CONFIDENCE
+        );
+    }
+
+    #[test]
+    fn smart_outro_cue_plan_uses_echo_out_at_cue_for_secrets_like_pair() {
+        let (state, snapshot, playback, dir) = setup_auto_dj_pair(
+            "smart-secrets-cue",
+            secrets_like_record(Some(148.0)),
+            insomnia_like_record(),
+        );
+        let plan = compute_auto_dj_plan(&state, &playback, &snapshot).expect("smart plan");
+        assert_eq!(plan.decision.style, TransitionStyle::EchoOut);
+        assert!((plan.decision.outgoing_start_secs - 148.0).abs() < 1e-9);
+        assert!((plan.decision.outgoing_end_secs - 149.0).abs() < 1e-9);
+        assert!((plan.decision.incoming_play_at_secs - 148.0).abs() < 1e-9);
+        assert!(plan.decision.outgoing_start_secs < 159.0);
+        assert!(
+            plan.decision
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("outro cue target 148.00s"))
+        );
+        assert!(matches!(
+            plan.decision.effects.as_slice(),
+            [party_core::TransitionEffect::EchoOut { .. }]
+        ));
+
+        let future = compute_auto_dj_plan_at_position(&state, &playback, &snapshot, Some(147.0))
+            .expect("future plan");
+        assert!((future.decision.outgoing_start_secs - 148.0).abs() < 1e-9);
+        assert!(future.decision.outgoing_start_secs > 147.0);
+
+        let past_tolerance =
+            compute_auto_dj_plan_at_position(&state, &playback, &snapshot, Some(150.0))
+                .expect("past-tolerance plan");
+        assert!(past_tolerance.decision.outgoing_start_secs > 150.0);
+        assert!(past_tolerance.decision.outgoing_start_secs >= 219.0 - 60.0 - 1e-9);
+
+        state.settings.lock().expect("settings").auto_dj_profile = AutoDjProfile::Smooth;
+        let smooth = compute_auto_dj_plan(&state, &playback, &snapshot).expect("smooth plan");
+        assert!(smooth.decision.outgoing_start_secs > 159.0);
+        assert_eq!(smooth.decision.incoming_start_secs, 0.0);
+        assert!(smooth.decision.effects.is_empty());
+        state.settings.lock().expect("settings").auto_dj_profile = AutoDjProfile::Off;
+        assert!(compute_auto_dj_plan(&state, &playback, &snapshot).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_energy_curve_refines_cues_for_smart_auto_dj_plan() {
+        let mut record = secrets_like_record(None);
+        record.energy_curve = energy_curve_with_quiet_edges(219.0, 20.0, 69.0);
+        let (state, snapshot, playback, dir) =
+            setup_auto_dj_pair("legacy-energy-cue", record, insomnia_like_record());
+        let plan = compute_auto_dj_plan(&state, &playback, &snapshot).expect("legacy plan");
+        assert_eq!(plan.decision.style, TransitionStyle::EchoOut);
+        assert!((plan.decision.outgoing_start_secs - 150.0).abs() < 1e-9);
+        assert!(
+            plan.decision
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("outro cue target 150.00s"))
+        );
+        let stored = state
+            .analysis_records
+            .lock()
+            .expect("records")
+            .get(&track_key("youtube", "aaaaaaaaaaa"))
+            .cloned()
+            .expect("stored record");
+        assert_eq!(stored.intro_cue_secs, None);
+        assert_eq!(stored.outro_cue_secs, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smart_outro_cue_fallback_and_min_play_guard() {
+        let (state, snapshot, playback, dir) = setup_auto_dj_pair(
+            "smart-outro-fallback",
+            secrets_like_record(None),
+            insomnia_like_record(),
+        );
+        let missing = compute_auto_dj_plan(&state, &playback, &snapshot).expect("missing plan");
+        assert!(missing.decision.outgoing_start_secs > 159.0);
+        assert!(
+            missing
+                .decision
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("outro cue ignored"))
+        );
+
+        let mut low = secrets_like_record(Some(148.0));
+        low.confidence = 0.3;
+        let mut nonquantized = secrets_like_record(Some(148.3));
+        nonquantized.outro_cue_secs = Some(148.3);
+        let mut guarded_out = secrets_like_record(Some(88.0));
+        guarded_out.duration_secs = 160.0;
+        guarded_out.beats = grid_times(0.5, 160.0);
+        guarded_out.downbeats = grid_times(2.0, 160.0);
+        {
+            let mut records = state.analysis_records.lock().expect("records");
+            records.insert(track_key("youtube", "aaaaaaaaaaa"), low);
+        }
+        let low_plan = compute_auto_dj_plan(&state, &playback, &snapshot).expect("low plan");
+        assert!(low_plan.decision.outgoing_start_secs > 159.0);
+        assert!(
+            low_plan
+                .decision
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("outro cue ignored"))
+        );
+
+        {
+            let mut records = state.analysis_records.lock().expect("records");
+            records.insert(track_key("youtube", "aaaaaaaaaaa"), nonquantized);
+        }
+        let nonquantized_plan =
+            compute_auto_dj_plan(&state, &playback, &snapshot).expect("nonquantized plan");
+        assert!(nonquantized_plan.decision.outgoing_start_secs > 159.0);
+        assert!(
+            nonquantized_plan
+                .decision
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("outro cue ignored"))
+        );
+
+        {
+            let mut records = state.analysis_records.lock().expect("records");
+            records.insert(track_key("youtube", "aaaaaaaaaaa"), guarded_out);
+        }
+        let guarded = compute_auto_dj_plan(&state, &playback, &snapshot).expect("guarded plan");
+        assert_eq!(guarded.decision.style, TransitionStyle::EchoOut);
+        assert!(
+            guarded.decision.outgoing_start_secs
+                >= party_core::autodj::smart_min_played_duration(160.0) - 1e-9
+        );
+        assert!((guarded.decision.outgoing_start_secs - 90.0).abs() < 1e-9);
+        assert!(
+            guarded
+                .decision
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("min-play guard 90.00s"))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smart_intro_cut_secs_matches_director_and_refined_cues() {
+        let state = AppState::new();
+        let dir = temp_dir("smart-intro-cut");
+        state.cache_dir.set(dir.clone()).expect("cache dir once");
+        fs::write(dir.join("aaaaaaaaaaa.webm"), b"a").expect("outgoing cache");
+        fs::write(dir.join("bbbbbbbbbbb.webm"), b"b").expect("incoming cache");
+        let (snapshot, playback) = test_snapshot_with_next(&state, "aaaaaaaaaaa", "bbbbbbbbbbb");
+        let mut incoming_playback = playback.clone();
+        incoming_playback.provider = "youtube".to_owned();
+        incoming_playback.source_id = "bbbbbbbbbbb".to_owned();
+        let mut outgoing = secrets_like_record(Some(148.0));
+        outgoing.outro_cue_secs = None;
+        let mut incoming = insomnia_like_record();
+        // 30 s is quantized to the 1.875 s downbeat grid at 128 BPM and below min(60 s, 40%).
+        incoming.intro_cue_secs = Some(30.0);
+        {
+            let mut records = state.analysis_records.lock().expect("records");
+            records.insert(track_key("youtube", "aaaaaaaaaaa"), outgoing.clone());
+            records.insert(track_key("youtube", "bbbbbbbbbbb"), incoming.clone());
+        }
+        assert_eq!(smart_intro_cut_secs(&state, &incoming_playback), 30.0);
+        let plan = compute_auto_dj_plan(&state, &playback, &snapshot).expect("plan");
+        assert_eq!(plan.decision.incoming_start_secs, 30.0);
+
+        incoming.intro_cue_secs = Some(70.0);
+        {
+            let mut records = state.analysis_records.lock().expect("records");
+            records.insert(track_key("youtube", "bbbbbbbbbbb"), incoming);
+        }
+        assert_eq!(smart_intro_cut_secs(&state, &incoming_playback), 0.0);
+        let plan = compute_auto_dj_plan(&state, &playback, &snapshot).expect("plan");
+        assert_eq!(plan.decision.incoming_start_secs, 0.0);
+
+        let mut refined = insomnia_like_record();
+        refined.intro_cue_secs = None;
+        let mut curve = vec![0.04_f32; (191.0 * 2.0) as usize];
+        for sample in curve.iter_mut().skip(24) {
+            *sample = 0.82;
+        }
+        refined.energy_curve = curve;
+        let expected = analysis_record_to_track(&refined)
+            .intro_cue
+            .expect("refined intro cue")
+            .time_secs;
+        assert!(expected > 0.0 && expected <= 60.0);
+        {
+            let mut records = state.analysis_records.lock().expect("records");
+            records.insert(track_key("youtube", "bbbbbbbbbbb"), refined);
+        }
+        assert_eq!(smart_intro_cut_secs(&state, &incoming_playback), expected);
+        let plan = compute_auto_dj_plan(&state, &playback, &snapshot).expect("plan");
+        assert_eq!(plan.decision.incoming_start_secs, expected);
+
+        state.settings.lock().expect("settings").auto_dj_profile = AutoDjProfile::Smooth;
+        assert_eq!(smart_intro_cut_secs(&state, &incoming_playback), 0.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_dj_settings_enable_intro_cut_only_for_smart() {
+        let state = AppState::new();
+        let (profile, settings) = auto_dj_settings_for(&state);
+        assert_eq!(profile, AutoDjProfile::Smart);
+        assert_eq!(settings.profile, AutoDjProfile::Smart);
+        assert!(settings.intro_cut_enabled);
+        assert_eq!(
+            settings.max_early_cut_secs,
+            party_core::autodj::DEFAULT_MAX_EARLY_CUT_SECS
+        );
+        for profile in [AutoDjProfile::Smooth, AutoDjProfile::Off] {
+            state.settings.lock().expect("settings").auto_dj_profile = profile;
+            let (resolved_profile, settings) = auto_dj_settings_for(&state);
+            assert_eq!(resolved_profile, profile);
+            assert_eq!(settings.profile, profile);
+            assert!(!settings.intro_cut_enabled);
+        }
     }
 
     #[test]
@@ -7210,6 +9201,9 @@ mod tests {
             mdns_service_name: None,
             mdns_host: None,
             mdns_error: None,
+            preferred_port: Some(43123),
+            preferred_port_fallback: false,
+            server_instance_id: "server-instance-1".to_owned(),
         };
         let url = local_party_screen_url(&info).expect("screen URL");
         assert_eq!(url.as_str(), "http://127.0.0.1:43123/screen#abcdef");
@@ -7261,15 +9255,13 @@ mod tests {
             analysis_running_keys(&state),
             HashSet::from([track_key("youtube", "a")])
         );
-        if ANALYSIS_LANE_COUNT > 1 {
-            assert!(try_begin_analysis_lane(
-                &state,
-                1,
-                Some(track_key("youtube", "c")),
-                ANALYSIS_JOB_TIMEOUT,
-                Arc::clone(&second),
-            ));
-        }
+        assert!(!try_begin_analysis_lane(
+            &state,
+            1,
+            Some(track_key("youtube", "c")),
+            ANALYSIS_JOB_TIMEOUT,
+            Arc::clone(&second),
+        ));
         // Finishing a stale token must not release an active lane slot.
         assert!(!finish_analysis_lane(&state, 0, &second));
         // A job whose key is no longer current/pending gets cooperatively cancelled.
@@ -7277,10 +9269,6 @@ mod tests {
         assert!(first.load(Ordering::SeqCst));
         cancel_active_analysis(&state);
         assert!(first.load(Ordering::SeqCst));
-        if ANALYSIS_LANE_COUNT > 1 {
-            assert!(second.load(Ordering::SeqCst));
-            assert!(!finish_analysis_lane(&state, 1, &second));
-        }
         assert!(!finish_analysis_lane(&state, 0, &first));
         assert!(analysis_running_keys(&state).is_empty());
     }
@@ -7547,9 +9535,14 @@ mod tests {
             mix_attach_decision(52.0, 60.0, 62.0),
             MixAttachDecision::Attach
         );
+        // At/after the mix start the window is mid-transition and must not attach late.
+        assert_eq!(
+            mix_attach_decision(59.96, 60.0, 62.0),
+            MixAttachDecision::WindowPassed
+        );
         assert_eq!(
             mix_attach_decision(61.0, 60.0, 62.0),
-            MixAttachDecision::Attach
+            MixAttachDecision::WindowPassed
         );
         assert_eq!(
             mix_attach_decision(61.95, 60.0, 62.0),
@@ -7716,7 +9709,7 @@ mod tests {
                     .expect("analysis permit"),
             );
         }
-        spawn_waveform_task(&state, &audio, &playback_id, Some(1.0));
+        spawn_waveform_task(&state, &audio, &playback_id, Some(1.0), true);
         let status = tauri::async_runtime::block_on(async {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
             loop {
@@ -8404,6 +10397,7 @@ mod tests {
             file_size: 123,
             duration_secs: 42.0,
             rms_dbfs: Some(-18.0),
+            source: "local".to_owned(),
             ..TrackAnalysisData::default()
         };
         ensure_analysis_store_mirror(&state, "youtube", "abc", &data);
@@ -8412,6 +10406,49 @@ mod tests {
             AnalysisEngine::read_valid_sidecar_file(&path, 123).expect("mirror sidecar is valid");
         assert_eq!(parsed.duration_secs, 42.0);
         assert_eq!(parsed.rms_dbfs, Some(-18.0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn analysis_store_ignores_dsp_fallback_and_replaces_incomplete_mirror() {
+        let state = AppState::new();
+        let dir = temp_dir("analysis-mirror-fallback");
+        state
+            .analysis_store_dir
+            .set(dir.clone())
+            .expect("analysis store dir");
+        let path = analysis_store_sidecar_path(&dir, "youtube", "abc");
+        let dsp = TrackAnalysisData {
+            file_size: 123,
+            duration_secs: 42.0,
+            source: "dsp".to_owned(),
+            ..TrackAnalysisData::default()
+        };
+        fs::write(&path, serde_json::to_string(&dsp).expect("serialize dsp")).expect("write dsp");
+        assert!(
+            AnalysisEngine::read_valid_sidecar_file(&path, 123).is_some(),
+            "raw sidecar is schema-valid"
+        );
+        ensure_analysis_store_mirror(&state, "youtube", "abc", &dsp);
+        assert_eq!(
+            read_valid_analysis_sidecar(&state, &dir.join("missing.webm"), 123, "youtube", "abc"),
+            None
+        );
+        let completed = TrackAnalysisData {
+            file_size: 123,
+            duration_secs: 42.0,
+            bpm: Some(126.0),
+            source: "local".to_owned(),
+            ..TrackAnalysisData::default()
+        };
+        ensure_analysis_store_mirror(&state, "youtube", "abc", &completed);
+        let parsed =
+            read_valid_analysis_sidecar(&state, &dir.join("missing.webm"), 123, "youtube", "abc")
+                .expect("completed local mirror is readable");
+        assert_eq!(parsed.source, "local");
+        assert_eq!(parsed.bpm, Some(126.0));
+        ensure_analysis_store_mirror(&state, "youtube", "def", &dsp);
+        assert!(!analysis_store_sidecar_path(&dir, "youtube", "def").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -8692,6 +10729,49 @@ mod tests {
                 .map(String::as_str),
             Some("Couldn't decode audio for analysis")
         );
+        let cancelled_key = track_key("youtube", "obsolete");
+        state
+            .analysis_records
+            .lock()
+            .expect("records")
+            .insert(cancelled_key.clone(), TrackAnalysisData::default());
+        finish_local_analysis(
+            &state,
+            "youtube",
+            "obsolete",
+            &cancelled_key,
+            Ok::<Result<TrackAnalysisData, String>, String>(Err(
+                party_analysis::ANALYSIS_CANCELLED_ERROR.to_owned(),
+            )),
+        );
+        assert!(
+            !state
+                .analysis_local_done
+                .lock()
+                .expect("done")
+                .contains(&cancelled_key),
+            "cancelled jobs must remain retryable"
+        );
+        assert_eq!(
+            state
+                .analysis_errors
+                .lock()
+                .expect("errors")
+                .get(&cancelled_key),
+            None
+        );
+        assert!(
+            !state
+                .analysis_records
+                .lock()
+                .expect("records")
+                .contains_key(&cancelled_key),
+            "partial DSP records must not survive cancellation"
+        );
+        assert!(
+            !analysis_store_sidecar_path(&dir, "youtube", "obsolete").exists(),
+            "cancelled jobs must not persist a mirror sidecar"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
     #[test]
@@ -8706,6 +10786,23 @@ mod tests {
         .expect("legacy settings deserialize");
         assert!(legacy.search_duration_filter_enabled);
         assert_eq!(legacy.search_duration_filter_minutes, 8);
+        assert_eq!(
+            legacy.notifications,
+            NotificationPreferences::default(),
+            "legacy settings must keep all notification categories enabled and unmuted"
+        );
+        assert!(!legacy.notifications.master_muted);
+        assert!(legacy.notifications.guest_presence);
+        assert!(legacy.notifications.skip_votes);
+        assert!(legacy.notifications.likes);
+        let mut custom_settings = AppSettings::default();
+        custom_settings.notifications.master_muted = true;
+        custom_settings.notifications.likes = false;
+        let roundtrip: AppSettings = serde_json::from_str(
+            &serde_json::to_string(&custom_settings).expect("serialize settings"),
+        )
+        .expect("settings roundtrip");
+        assert_eq!(roundtrip.notifications, custom_settings.notifications);
         assert_eq!(clamp_search_duration_filter_minutes(0), 1);
         assert_eq!(clamp_search_duration_filter_minutes(8), 8);
         assert_eq!(clamp_search_duration_filter_minutes(999), 240);
@@ -8735,5 +10832,692 @@ mod tests {
                 minutes: 12,
             })
         );
+    }
+
+    fn notification_event(
+        id: u64,
+        timestamp_secs: u64,
+        kind: DomainEventKind,
+        participant: &str,
+        display_name: &str,
+    ) -> DomainEvent {
+        let mut event = DomainEvent::new(timestamp_secs, kind)
+            .with_actor(participant, Some(display_name.to_owned()));
+        event.id = id;
+        event
+    }
+
+    #[test]
+    fn notification_store_coalesces_grouped_events_within_window() {
+        let preferences = NotificationPreferences::default();
+        let mut store = NotificationStore::default();
+        let first = store.record_event(
+            &notification_event(1, 100, DomainEventKind::GuestJoinRequested, "p-1", "Alice"),
+            &preferences,
+        );
+        assert_eq!(first.state.items.len(), 1);
+        assert_eq!(first.state.unread_count, 1);
+        let entry = &first.state.items[0];
+        assert_eq!(entry.event_id, 1);
+        assert_eq!(entry.category, "guest_presence");
+        assert_eq!(entry.kind, "guest_join_requested");
+        assert_eq!(entry.group_key, "join:p-1");
+        assert_eq!(entry.title, "Join request");
+        assert_eq!(entry.detail, "Alice wants to join");
+        assert_eq!(entry.tone, "info");
+        assert_eq!(entry.timestamp_secs, 100);
+        assert_eq!(entry.count, 1);
+        assert!(!entry.read);
+        assert!(!entry.muted);
+        let toast = first.toast.as_ref().expect("toast for first event");
+        assert_eq!(toast.id, entry.id);
+        assert_eq!(toast.category, "guest_presence");
+
+        let second = store.record_event(
+            &notification_event(2, 110, DomainEventKind::GuestJoinApproved, "p-1", "Alice"),
+            &preferences,
+        );
+        assert_eq!(second.state.items.len(), 1);
+        assert_eq!(second.state.unread_count, 1);
+        let coalesced = &second.state.items[0];
+        assert_eq!(coalesced.id, entry.id);
+        assert_eq!(coalesced.event_id, 2);
+        assert_eq!(coalesced.kind, "guest_join_approved");
+        assert_eq!(coalesced.title, "Guest joined");
+        assert_eq!(coalesced.detail, "Alice joined the party");
+        assert_eq!(coalesced.tone, "success");
+        assert_eq!(coalesced.timestamp_secs, 110);
+        assert_eq!(coalesced.count, 2);
+        assert!(!coalesced.read);
+
+        // Marking a grouped entry read and then coalescing a new event marks it unread again.
+        assert!(store.mark_read(&entry.id));
+        assert_eq!(store.state().unread_count, 0);
+        assert!(!store.mark_read(&entry.id));
+        let third = store.record_event(
+            &notification_event(3, 130, DomainEventKind::GuestOffline, "p-1", "Alice"),
+            &preferences,
+        );
+        // Presence events use a different group key than join events; the read join entry stays
+        // read while the new presence entry is unread.
+        assert_eq!(third.state.items.len(), 2);
+        assert_eq!(third.state.unread_count, 1);
+
+        // A like within 60 seconds coalesces even past the generic 30 second window.
+        let like_one = store.record_event(
+            &notification_event(
+                10,
+                200,
+                DomainEventKind::TrackLiked {
+                    provider: "youtube".to_owned(),
+                    source_id: "vid-1".to_owned(),
+                    like_count: 1,
+                },
+                "p-2",
+                "Bob",
+            )
+            .with_track("youtube", "vid-1", Some("Song".to_owned())),
+            &preferences,
+        );
+        assert_eq!(like_one.state.items[0].group_key, "like:youtube:vid-1");
+        let like_two = store.record_event(
+            &notification_event(
+                11,
+                250,
+                DomainEventKind::TrackUnliked {
+                    provider: "youtube".to_owned(),
+                    source_id: "vid-1".to_owned(),
+                    like_count: 0,
+                },
+                "p-2",
+                "Bob",
+            )
+            .with_track("youtube", "vid-1", Some("Song".to_owned())),
+            &preferences,
+        );
+        let like_entry = &like_two.state.items[0];
+        assert_eq!(like_entry.group_key, "like:youtube:vid-1");
+        assert_eq!(like_entry.count, 2);
+        assert_eq!(like_entry.kind, "track_unliked");
+        assert_eq!(like_entry.title, "Track unliked");
+
+        // A consecutive like group on the same track still coalesces beyond 60 seconds at head.
+        let like_three = store.record_event(
+            &notification_event(
+                12,
+                400,
+                DomainEventKind::TrackLiked {
+                    provider: "youtube".to_owned(),
+                    source_id: "vid-1".to_owned(),
+                    like_count: 1,
+                },
+                "p-3",
+                "Carol",
+            )
+            .with_track("youtube", "vid-1", Some("Song".to_owned())),
+            &preferences,
+        );
+        assert_eq!(like_three.state.items[0].count, 3);
+
+        // Once another notification is on top and the 60 second window has passed, likes split.
+        let unrelated = store.record_event(
+            &notification_event(13, 600, DomainEventKind::GuestQuit, "p-9", "Dave"),
+            &preferences,
+        );
+        assert_eq!(unrelated.state.items[0].group_key, "presence:p-9");
+        let like_four = store.record_event(
+            &notification_event(
+                14,
+                601,
+                DomainEventKind::TrackLiked {
+                    provider: "youtube".to_owned(),
+                    source_id: "vid-1".to_owned(),
+                    like_count: 2,
+                },
+                "p-4",
+                "Erin",
+            )
+            .with_track("youtube", "vid-1", Some("Song".to_owned())),
+            &preferences,
+        );
+        let like_entries: Vec<_> = like_four
+            .state
+            .items
+            .iter()
+            .filter(|entry| entry.group_key == "like:youtube:vid-1")
+            .collect();
+        assert_eq!(like_entries.len(), 2);
+        assert_eq!(like_entries[0].count, 1);
+        assert_eq!(like_entries[1].count, 3);
+
+        // Like coalescing uses the 60 second window when the older like group is not at head.
+        let like_five = store.record_event(
+            &notification_event(
+                15,
+                630,
+                DomainEventKind::TrackUnliked {
+                    provider: "youtube".to_owned(),
+                    source_id: "vid-1".to_owned(),
+                    like_count: 1,
+                },
+                "p-4",
+                "Erin",
+            )
+            .with_track("youtube", "vid-1", Some("Song".to_owned())),
+            &preferences,
+        );
+        let head = &like_five.state.items[0];
+        assert_eq!(head.group_key, "like:youtube:vid-1");
+        assert_eq!(head.count, 2);
+    }
+
+    #[test]
+    fn notification_store_applies_preferences_mute_and_toast_rules() {
+        let muted = NotificationPreferences {
+            master_muted: true,
+            ..NotificationPreferences::default()
+        };
+        let mut store = NotificationStore::default();
+        let update = store.record_event(
+            &notification_event(1, 100, DomainEventKind::GuestJoinRequested, "p-1", "Alice"),
+            &muted,
+        );
+        assert!(update.toast.is_none());
+        assert_eq!(update.state.items.len(), 1);
+        assert!(update.state.items[0].muted);
+        assert_eq!(update.state.unread_count, 1);
+
+        let category_muted = NotificationPreferences {
+            likes: false,
+            ..NotificationPreferences::default()
+        };
+        let skipped_category = store.record_event(
+            &notification_event(
+                2,
+                101,
+                DomainEventKind::TrackLiked {
+                    provider: "youtube".to_owned(),
+                    source_id: "vid-2".to_owned(),
+                    like_count: 1,
+                },
+                "p-2",
+                "Bob",
+            )
+            .with_track("youtube", "vid-2", Some("Other".to_owned())),
+            &category_muted,
+        );
+        assert!(skipped_category.toast.is_none());
+        assert!(skipped_category.state.items[0].muted);
+        assert_eq!(skipped_category.state.items.len(), 2);
+
+        let enabled = store.record_event(
+            &notification_event(
+                3,
+                102,
+                DomainEventKind::SkipVoteOpened {
+                    playback_id: "pb-1".to_owned(),
+                    eligible_voters: 2,
+                },
+                "p-2",
+                "Bob",
+            ),
+            &category_muted,
+        );
+        let toast = enabled.toast.expect("enabled skip vote toast");
+        assert_eq!(toast.category, "skip_votes");
+        assert!(!enabled.state.items[0].muted);
+
+        // Changing preferences rewrites the muted labels of existing history entries.
+        let all_muted = NotificationPreferences {
+            master_muted: true,
+            ..NotificationPreferences::default()
+        };
+        assert!(store.apply_preferences(&all_muted));
+        assert!(store.state().items.iter().all(|entry| entry.muted));
+        assert!(!store.apply_preferences(&all_muted));
+        assert!(store.apply_preferences(&NotificationPreferences::default()));
+        assert!(store.state().items.iter().all(|entry| !entry.muted));
+    }
+
+    #[test]
+    fn notification_store_bounds_history_and_keeps_unread_accounting_consistent() {
+        let preferences = NotificationPreferences::default();
+        let mut store = NotificationStore::default();
+        for index in 0..105u64 {
+            let event = notification_event(
+                index + 1,
+                1_000 + index,
+                DomainEventKind::GuestJoinRequested,
+                &format!("guest-{index}"),
+                &format!("Guest {index}"),
+            );
+            store.record_event(&event, &preferences);
+        }
+        let state = store.state();
+        assert_eq!(state.items.len(), MAX_NOTIFICATION_ENTRIES);
+        assert_eq!(state.unread_count, MAX_NOTIFICATION_ENTRIES);
+        assert!(
+            !state
+                .items
+                .iter()
+                .any(|entry| entry.group_key == "join:guest-0")
+        );
+        assert!(
+            state
+                .items
+                .iter()
+                .any(|entry| entry.group_key == "join:guest-104")
+        );
+
+        let newest_id = state.items[0].id.clone();
+        assert!(store.mark_read(&newest_id));
+        assert_eq!(store.state().unread_count, MAX_NOTIFICATION_ENTRIES - 1);
+        assert!(store.mark_all_read());
+        assert_eq!(store.state().unread_count, 0);
+
+        // Coalescing a read entry makes it unread again without duplicating the entry.
+        let coalesced = store.record_event(
+            &notification_event(
+                500,
+                1_104,
+                DomainEventKind::GuestJoinApproved,
+                "guest-104",
+                "Guest 104",
+            ),
+            &preferences,
+        );
+        assert_eq!(coalesced.state.items.len(), MAX_NOTIFICATION_ENTRIES);
+        assert_eq!(coalesced.state.unread_count, 1);
+        assert_eq!(coalesced.state.items[0].count, 2);
+
+        // Dropping the oldest unread entry when the bound is exceeded decrements unread count.
+        store.mark_all_read();
+        assert_eq!(store.state().unread_count, 0);
+        store.items.last_mut().expect("oldest entry").read = false;
+        assert_eq!(store.state().unread_count, 1);
+        for index in 0..MAX_NOTIFICATION_ENTRIES as u64 {
+            let event = notification_event(
+                1_000 + index,
+                2_000 + index,
+                DomainEventKind::GuestQuit,
+                &format!("overflow-{index}"),
+                &format!("Overflow {index}"),
+            );
+            store.record_event(&event, &preferences);
+        }
+        let overflowed = store.state();
+        assert_eq!(overflowed.items.len(), MAX_NOTIFICATION_ENTRIES);
+        assert_eq!(overflowed.unread_count, MAX_NOTIFICATION_ENTRIES);
+        assert!(
+            !overflowed
+                .items
+                .iter()
+                .any(|entry| entry.group_key == "join:guest-104")
+        );
+        assert!(store.clear());
+        assert!(store.state().items.is_empty());
+        assert_eq!(store.state().unread_count, 0);
+        assert!(!store.clear());
+    }
+
+    #[test]
+    fn notification_history_persists_reloads_and_tolerates_corrupt_files() {
+        let dir = temp_dir("notifications-file");
+        let path = dir.join("nested").join("notifications.json");
+        assert!(load_notifications_file(&path).is_empty());
+        let preferences = NotificationPreferences::default();
+        let mut store = NotificationStore::default();
+        store.record_event(
+            &notification_event(1, 100, DomainEventKind::GuestJoinRequested, "p-1", "Alice"),
+            &preferences,
+        );
+        store.record_event(
+            &notification_event(
+                2,
+                200,
+                DomainEventKind::TrackLiked {
+                    provider: "youtube".to_owned(),
+                    source_id: "vid-1".to_owned(),
+                    like_count: 1,
+                },
+                "p-2",
+                "Bob",
+            )
+            .with_track("youtube", "vid-1", Some("Song".to_owned())),
+            &preferences,
+        );
+        let expected = store.items.clone();
+        save_notifications_file(&path, &expected).expect("save notifications");
+        assert_eq!(load_notifications_file(&path), expected);
+        let leftovers: Vec<_> = fs::read_dir(path.parent().expect("parent"))
+            .expect("read notifications dir")
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".part"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+
+        let restarted = NotificationStore::from_items(load_notifications_file(&path));
+        assert_eq!(restarted.state().items, expected);
+        assert_eq!(restarted.state().unread_count, 2);
+
+        fs::write(&path, b"{broken").expect("write corrupt notifications");
+        assert!(load_notifications_file(&path).is_empty());
+
+        let oversized: Vec<NotificationEntry> = (0..150)
+            .map(|index| NotificationEntry {
+                id: format!("id-{index}"),
+                event_id: index as u64,
+                category: "guest_presence".to_owned(),
+                kind: "guest_join_requested".to_owned(),
+                group_key: format!("join:{index}"),
+                title: "Join request".to_owned(),
+                detail: format!("Guest {index} wants to join"),
+                tone: "info".to_owned(),
+                timestamp_secs: index as u64,
+                read: index % 2 == 0,
+                count: 1,
+                muted: false,
+            })
+            .collect();
+        save_notifications_file(&path, &oversized).expect("save oversized notifications");
+        assert_eq!(
+            load_notifications_file(&path).len(),
+            MAX_NOTIFICATION_ENTRIES
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notification_pipeline_subscribes_to_party_event_bus_and_keeps_data_master_only() {
+        let state = AppState::new();
+        let dir = temp_dir("notifications-bus");
+        let path = dir.join("notifications.json");
+        state
+            .notifications_path
+            .set(path.clone())
+            .expect("notifications path");
+        let bus = {
+            let party = state.party.lock().expect("party");
+            party.event_bus()
+        };
+        let published = bus.publish(
+            DomainEvent::new(1_700_000_000, DomainEventKind::GuestJoinRequested)
+                .with_actor("p-42", Some("Alice".to_owned())),
+        );
+        assert!(published.id > 0);
+        let notifications = state.notifications.lock().expect("notifications").state();
+        assert_eq!(notifications.items.len(), 1);
+        assert_eq!(notifications.unread_count, 1);
+        assert_eq!(notifications.items[0].event_id, published.id);
+        assert_eq!(notifications.items[0].kind, "guest_join_requested");
+        assert!(path.exists(), "event subscriber should persist history");
+        let persisted = load_notifications_file(&path);
+        assert_eq!(persisted, notifications.items);
+
+        let serialized = serde_json::to_value(&notifications).expect("serialize notifications");
+        let item = &serialized["items"][0];
+        for field in [
+            "id",
+            "event_id",
+            "category",
+            "kind",
+            "group_key",
+            "title",
+            "detail",
+            "tone",
+            "timestamp_secs",
+            "read",
+            "count",
+            "muted",
+        ] {
+            assert!(item.get(field).is_some(), "missing field {field}");
+        }
+        assert_eq!(serialized["unread_count"], 1);
+        assert_eq!(item["category"], "guest_presence");
+        assert_eq!(item["tone"], "info");
+
+        let toast = NotificationToast {
+            id: "toast-1".to_owned(),
+            category: "likes".to_owned(),
+            title: "Track liked".to_owned(),
+            detail: "Alice liked Song".to_owned(),
+            tone: "success".to_owned(),
+        };
+        let toast_json = serde_json::to_value(&toast).expect("serialize toast");
+        assert_eq!(
+            toast_json.as_object().expect("toast object").len(),
+            5,
+            "toast DTO must only expose id, category, title, detail and tone"
+        );
+
+        let snapshot = state.party.lock().expect("party").snapshot();
+        let snapshot_json = serde_json::to_string(&snapshot).expect("serialize snapshot");
+        assert!(!snapshot_json.contains("Join request"));
+        assert!(!snapshot_json.contains("notifications"));
+        let sync_view = party_server::GuestSyncView {
+            server_instance_id: "server-instance-1".to_owned(),
+            snapshot: snapshot.clone(),
+            playback: party_server::GuestPlaybackView::default(),
+            waveform: None,
+            presence: Vec::new(),
+            invite: party_server::GuestInviteView {
+                lan_invite_url: "http://127.0.0.1:43123/join#token".to_owned(),
+                public_invite_url: None,
+                lan_qr_svg: "<svg/>".to_owned(),
+                public_qr_svg: None,
+            },
+        };
+        let sync_json = serde_json::to_string(&sync_view).expect("serialize sync view");
+        assert!(!sync_json.contains("Join request"));
+        assert!(!sync_json.contains("notification"));
+        let runtime = runtime_status(&state).expect("runtime status");
+        assert!(!runtime.preferred_port_fallback);
+        assert_eq!(runtime.preferred_port, None);
+        let runtime_json = serde_json::to_string(&runtime).expect("serialize runtime");
+        assert!(!runtime_json.contains("Join request"));
+        assert!(!runtime_json.contains("notifications"));
+        assert!(runtime_json.contains("preferred_port_fallback"));
+        assert!(runtime_json.contains("preferred_port"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guest_server_config_uses_preferred_port_and_app_state_path() {
+        let state = AppState::new();
+        let config = guest_server_config(&state);
+        assert_eq!(config.preferred_port, Some(43123));
+        assert_eq!(config.state_path, None);
+
+        let dir = temp_dir("guest-server-config");
+        let path = dir.join("guest-server-state.json");
+        state
+            .guest_state_path
+            .set(path.clone())
+            .expect("guest state path");
+        let configured = guest_server_config(&state);
+        assert_eq!(configured.preferred_port, Some(43123));
+        assert_eq!(configured.state_path, Some(path));
+
+        let legacy: GuestServerConfig = serde_json::from_str(
+            r#"{"bind_addr":"0.0.0.0","port":0,"enable_mdns":true,"advertised_host":null}"#,
+        )
+        .expect("legacy guest server config deserializes");
+        assert_eq!(legacy.preferred_port, None);
+        assert_eq!(legacy.state_path, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_status_dto_serializes_preferred_port_fallback_fields() {
+        let dto = RuntimeStatusDto {
+            active: true,
+            guest_running: true,
+            info: None,
+            tunnel: TunnelStatus {
+                active: false,
+                public_url: None,
+                provider: "test",
+                error: None,
+            },
+            public_invite_url: None,
+            public_qr_svg: None,
+            error: None,
+            preferred_port_fallback: true,
+            preferred_port: Some(43123),
+        };
+        let value = serde_json::to_value(&dto).expect("serialize runtime status");
+        assert_eq!(value["preferred_port_fallback"], true);
+        assert_eq!(value["preferred_port"], 43123);
+    }
+
+    #[test]
+    fn runtime_status_reflects_rotated_invite_token() {
+        let party = Arc::new(Mutex::new(PartyService::new("Rotate Test")));
+        let handle = GuestServer::start(
+            party,
+            GuestServerConfig {
+                bind_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                port: 0,
+                enable_mdns: false,
+                advertised_host: Some("127.0.0.1".to_owned()),
+                preferred_port: None,
+                state_path: None,
+            },
+        )
+        .expect("start guest server");
+        let original = handle.info().invite_url.clone();
+        let rotated = handle.rotate_invite_token().expect("rotate invite token");
+        assert_ne!(rotated.lan_invite_url, original);
+        let state = AppState::new();
+        *state.guest_server.lock().expect("guest server") = Some(handle);
+        let runtime = runtime_status(&state).expect("runtime status");
+        let info = runtime.info.expect("guest server info");
+        assert_eq!(info.invite_url, rotated.lan_invite_url);
+        assert_eq!(info.qr_svg, rotated.lan_qr_svg);
+        assert_eq!(info.preferred_port, None);
+        assert!(!runtime.preferred_port_fallback);
+        state
+            .guest_server
+            .lock()
+            .expect("guest server")
+            .take()
+            .expect("handle")
+            .shutdown();
+    }
+
+    #[test]
+    fn deliberate_party_stop_revokes_sessions_while_transient_shutdown_preserves_them() {
+        fn start_loopback_server(state_path: &Path) -> GuestServerHandle {
+            let party = Arc::new(Mutex::new(PartyService::new("Room Reliability Test")));
+            GuestServer::start(
+                party,
+                GuestServerConfig {
+                    bind_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    port: 0,
+                    enable_mdns: false,
+                    advertised_host: Some("127.0.0.1".to_owned()),
+                    preferred_port: None,
+                    state_path: Some(state_path.to_path_buf()),
+                },
+            )
+            .expect("start guest server")
+        }
+
+        fn test_agent() -> ureq::Agent {
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(10)))
+                .build()
+                .into()
+        }
+
+        fn create_session(agent: &ureq::Agent, handle: &GuestServerHandle) -> String {
+            let token = handle
+                .info()
+                .invite_url
+                .split_once('#')
+                .expect("invite token fragment")
+                .1
+                .to_owned();
+            let response = agent
+                .post(&format!("{}/api/session", handle.info().local_url))
+                .header("Content-Type", "application/json")
+                .send(format!(r#"{{"token":"{token}"}}"#))
+                .expect("POST /api/session");
+            assert_eq!(response.status(), 200);
+            let set_cookie = response
+                .headers()
+                .get("set-cookie")
+                .and_then(|value| value.to_str().ok())
+                .expect("Set-Cookie header")
+                .to_owned();
+            set_cookie
+                .split(';')
+                .next()
+                .expect("cookie pair")
+                .trim()
+                .to_owned()
+        }
+
+        fn state_status(agent: &ureq::Agent, handle: &GuestServerHandle, cookie: &str) -> u16 {
+            agent
+                .get(&format!("{}/api/state", handle.info().local_url))
+                .header("Cookie", cookie)
+                .call()
+                .expect("GET /api/state")
+                .status()
+                .as_u16()
+        }
+
+        let dir = temp_dir("guest-stop-vs-restart");
+        let state_path = dir.join("guest-server-state.json");
+        let agent = test_agent();
+
+        let handle = start_loopback_server(&state_path);
+        let cookie = create_session(&agent, &handle);
+        assert_eq!(state_status(&agent, &handle, &cookie), 200);
+
+        // App exit is a transient shutdown: sessions and state survive a restart.
+        let transient_state = AppState::new();
+        *transient_state.guest_server.lock().expect("guest server") = Some(handle);
+        cleanup_on_exit(&transient_state);
+        assert!(
+            transient_state
+                .guest_server
+                .lock()
+                .expect("guest server")
+                .is_none()
+        );
+        assert!(state_path.exists());
+        let restarted = start_loopback_server(&state_path);
+        assert_eq!(
+            state_status(&agent, &restarted, &cookie),
+            200,
+            "transient shutdown must preserve persisted guest sessions"
+        );
+
+        // Deliberately stopping the party revokes persisted sessions and closes guests with 4001.
+        let deliberate_state = AppState::new();
+        *deliberate_state.guest_server.lock().expect("guest server") = Some(restarted);
+        tauri::async_runtime::block_on(stop_party_inner(&deliberate_state)).expect("stop party");
+        assert!(
+            deliberate_state
+                .guest_server
+                .lock()
+                .expect("guest server")
+                .is_none()
+        );
+        let after_stop = start_loopback_server(&state_path);
+        assert_eq!(
+            state_status(&agent, &after_stop, &cookie),
+            401,
+            "deliberate party stop must revoke persisted guest sessions"
+        );
+        after_stop.shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

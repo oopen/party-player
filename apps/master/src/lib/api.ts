@@ -39,12 +39,52 @@ export interface PendingProposalView {
 
 export type AutoDjProfile = 'off' | 'smooth' | 'smart';
 
+export type NotificationCategory = 'guest_presence' | 'skip_votes' | 'likes';
+export type NotificationTone = 'info' | 'success' | 'warning';
+
+export interface NotificationEntry {
+	id: string;
+	event_id: number;
+	category: NotificationCategory;
+	kind: string;
+	group_key: string;
+	title: string;
+	detail: string;
+	tone: NotificationTone;
+	timestamp_secs: number;
+	read: boolean;
+	count: number;
+	muted: boolean;
+}
+
+export interface NotificationState {
+	items: NotificationEntry[];
+	unread_count: number;
+}
+
+export interface NotificationToast {
+	id: string;
+	category: NotificationCategory;
+	title: string;
+	detail: string;
+	tone: NotificationTone;
+}
+
+export interface NotificationPreferences {
+	master_muted: boolean;
+	guest_presence: boolean;
+	skip_votes: boolean;
+	likes: boolean;
+}
+
 export interface AppSettings {
 	auto_dj_profile: AutoDjProfile;
 	reccobeats_enabled: boolean;
 	allow_audio_upload: boolean;
 	search_duration_filter_enabled?: boolean;
 	search_duration_filter_minutes?: number;
+	/** Older persisted settings may omit this; callers default to all enabled. */
+	notifications?: NotificationPreferences;
 }
 
 export interface RoundView {
@@ -262,6 +302,63 @@ export interface Waveform {
 	error?: string | null;
 }
 
+export type CollectionAnalysisState = 'pending' | 'analyzing' | 'done' | 'failed';
+export type CollectionTrackOrigin = 'folder' | 'cache';
+
+export interface CollectionFolder {
+	id: string;
+	name: string;
+	path: string;
+	track_count: number;
+	analyzed_count: number;
+	pending_count: number;
+	failed_count: number;
+	available: boolean;
+	added_at_secs: number;
+	last_scanned_secs: number | null;
+}
+
+export interface CollectionTrack {
+	key: string;
+	provider: string;
+	source_id: string;
+	title: string;
+	artist: string | null;
+	duration_secs: number | null;
+	cached: boolean;
+	origin: CollectionTrackOrigin;
+	folder_id: string | null;
+	folder_name: string | null;
+	file_name: string | null;
+	added_at_secs: number | null;
+	file_size: number | null;
+	analysis_state: CollectionAnalysisState;
+	analysis_stage: string | null;
+	analysis_progress: number | null;
+	analysis_error: string | null;
+	analysis_source: string;
+	bpm: number | null;
+	bpm_raw: number | null;
+	bpm_confidence: number | null;
+	musical_key: string | null;
+	key_camelot: string | null;
+	intro_energy: number | null;
+	outro_energy: number | null;
+	vocal_score: number | null;
+	rms_dbfs: number | null;
+	peak_dbfs: number | null;
+	style_tags: string[];
+	confidence: number;
+	analyzed_at_secs: number | null;
+}
+
+export interface CollectionSnapshot {
+	folders: CollectionFolder[];
+	tracks: CollectionTrack[];
+	pending_count: number;
+	analyzing_count: number;
+}
+
 export interface GuestServerInfo {
 	base_url: string;
 	local_url: string;
@@ -272,6 +369,13 @@ export interface GuestServerInfo {
 	mdns_service_name: string | null;
 	mdns_host: string | null;
 	mdns_error: string | null;
+}
+
+export interface GuestInviteView {
+	lan_invite_url: string;
+	public_invite_url?: string | null;
+	lan_qr_svg: string;
+	public_qr_svg?: string | null;
 }
 
 export interface TunnelStatus {
@@ -289,6 +393,10 @@ export interface RuntimeStatus {
 	public_invite_url?: string | null;
 	public_qr_svg?: string | null;
 	error: string | null;
+	/** True when the persisted preferred port was busy and an ephemeral port was used. */
+	preferred_port_fallback?: boolean;
+	/** Persisted preferred guest-server port, when known. */
+	preferred_port?: number | null;
 }
 
 export interface AppInfo {
@@ -333,7 +441,7 @@ export interface GuestPresence {
 }
 
 export interface PartyNotice {
-	level: 'info' | 'error';
+	level: 'info' | 'warning' | 'error';
 	message: string;
 }
 
@@ -427,7 +535,28 @@ export const getPresence = () => invoke<GuestPresence[]>('get_presence');
 export const hostVoteSkip = (choice: 'yes' | 'no') =>
 	invoke<PartySnapshot>('host_vote_skip', { choice });
 export const getSettings = () => invoke<AppSettings>('get_settings');
+export const getNotifications = () => invoke<NotificationState>('get_notifications');
+export const markNotificationRead = (id: string) =>
+	invoke<NotificationState | null>('mark_notification_read', { id });
+export const markAllNotificationsRead = () =>
+	invoke<NotificationState | null>('mark_all_notifications_read');
+export const clearNotifications = () => invoke<NotificationState | null>('clear_notifications');
+export const setNotificationPreferences = (preferences: NotificationPreferences) =>
+	invoke<AppSettings>('set_notification_preferences', { preferences });
+export const rotateInviteToken = () => invoke<GuestInviteView>('rotate_invite_token');
+export const revokeGuestSessions = () => invoke<RuntimeStatus | null>('revoke_guest_sessions');
+export const resetPreferredPort = () => invoke<RuntimeStatus | null>('reset_preferred_port');
 export const getHistory = () => invoke<TrackHistoryEntry[]>('get_history');
+export const getCollection = () => invoke<CollectionSnapshot>('get_collection');
+export const addCollectionFolder = (path: string) =>
+	invoke<CollectionSnapshot>('add_collection_folder', { path });
+export const pickCollectionFolders = () => invoke<CollectionSnapshot>('pick_collection_folders');
+export const rescanCollectionFolder = (folderId: string) =>
+	invoke<CollectionSnapshot>('rescan_collection_folder', { folderId });
+export const removeCollectionFolder = (folderId: string) =>
+	invoke<CollectionSnapshot>('remove_collection_folder', { folderId });
+export const reanalyzeCollection = (sourceIds: string[] | null = null) =>
+	invoke<CollectionSnapshot>('reanalyze_collection', { sourceIds });
 export const getProviderHealth = () => invoke<ProviderHealth>('get_provider_health');
 export const checkProviderHealth = () => invoke<ProviderHealth>('check_provider_health');
 export const setAutoDjProfile = (profile: AutoDjProfile) =>
@@ -450,7 +579,10 @@ export const PARTY_EVENT = {
 	notice: 'party://notice',
 	waveform: 'party://waveform',
 	history: 'party://history',
-	providers: 'party://providers'
+	providers: 'party://providers',
+	collection: 'party://collection',
+	notifications: 'party://notifications',
+	notificationToast: 'party://notification-toast'
 } as const;
 
 export function onPartyState(handler: (snapshot: PartySnapshot) => void): Promise<UnlistenFn> {
@@ -495,6 +627,26 @@ export function onPartyProviderHealth(
 
 export const onPartyProviders = onPartyProviderHealth;
 
+export function onPartyCollection(
+	handler: (snapshot: CollectionSnapshot) => void
+): Promise<UnlistenFn> {
+	return listen<CollectionSnapshot>(PARTY_EVENT.collection, (event) => handler(event.payload));
+}
+
+export function onPartyNotifications(
+	handler: (state: NotificationState) => void
+): Promise<UnlistenFn> {
+	return listen<NotificationState>(PARTY_EVENT.notifications, (event) => handler(event.payload));
+}
+
+export function onPartyNotificationToast(
+	handler: (toast: NotificationToast) => void
+): Promise<UnlistenFn> {
+	return listen<NotificationToast>(PARTY_EVENT.notificationToast, (event) =>
+		handler(event.payload)
+	);
+}
+
 export interface PartyEventHandlers {
 	onState?: (snapshot: PartySnapshot) => void;
 	onPlayback?: (status: PlaybackStatus) => void;
@@ -505,6 +657,9 @@ export interface PartyEventHandlers {
 	onWaveform?: (waveform: Waveform) => void;
 	onHistory?: (history: TrackHistoryEntry[]) => void;
 	onProviderHealth?: (health: ProviderHealth) => void;
+	onCollection?: (snapshot: CollectionSnapshot) => void;
+	onNotifications?: (state: NotificationState) => void;
+	onNotificationToast?: (toast: NotificationToast) => void;
 }
 
 /**
@@ -523,6 +678,13 @@ export async function subscribePartyEvents(handlers: PartyEventHandlers): Promis
 		handlers.onHistory ? onPartyHistory(handlers.onHistory) : Promise.resolve(null),
 		handlers.onProviderHealth
 			? onPartyProviderHealth(handlers.onProviderHealth)
+			: Promise.resolve(null),
+		handlers.onCollection ? onPartyCollection(handlers.onCollection) : Promise.resolve(null),
+		handlers.onNotifications
+			? onPartyNotifications(handlers.onNotifications)
+			: Promise.resolve(null),
+		handlers.onNotificationToast
+			? onPartyNotificationToast(handlers.onNotificationToast)
 			: Promise.resolve(null)
 	]);
 	const active = unlisteners.filter((unlisten): unlisten is UnlistenFn => unlisten !== null);
