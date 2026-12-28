@@ -66,7 +66,7 @@ lines:
 | Audio/media | rodio 0.23.0, symphonia 0.6.1, opus-decoder 0.1.1 (vendored patch), biquad 0.6.0, beat-this 1.1.0, souvlaki 0.9.3, lofty 0.26.0 |
 | Analysis/scheduling | rten 0.24.0, rayon 1.12.0, rustix 1.1.7 (`process`/`thread` features for background thread priority) |
 | Providers/tunnel | innertube-rs 0.15.0, rsoundcloud 0.2.6, opentunnel 0.7.0, mdns-sd 0.23.1 |
-| Android/scripts | rquickjs 0.15.0 (bindgen feature), glib 0.22.11, rand 0.10.5, getrandom 0.4.4, chrono 0.4.46 |
+| Android/scripts | rquickjs 0.14.0 (bindgen feature for Android), glib 0.22.11, rand 0.10.5, getrandom 0.4.4, chrono 0.4.46 |
 | Toolchain/archives | zip 9.10.1, tar 0.4.47, xz2 0.1.7, tempfile 3.27.0, qrcode 0.15.0, proptest 1.12.0 |
 
 ## GitHub Actions
