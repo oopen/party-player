@@ -55,10 +55,11 @@ dev-native:
 dev-linux:
     bash scripts/dev-linux-arm64.sh
 
-# Format the Rust workspace.
+# Format the Rust workspace and Master frontend.
 [group('dev')]
 dev-fmt:
     cargo fmt --all
+    pnpm --dir apps/master format
 
 # --- Quality ---------------------------------------------------------------------
 

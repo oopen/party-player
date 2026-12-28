@@ -27,7 +27,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     && cargo --version
 
 # Pinned pnpm and persistent-cache mount points.
-RUN npm install -g pnpm@12.30.1 \
+RUN npm install -g pnpm@12.31.0 \
     && pnpm --version \
     && mkdir -p /root/.cargo/registry /root/.cargo/git \
        /root/.local/share/pnpm/store /root/.cache/sccache /workspace

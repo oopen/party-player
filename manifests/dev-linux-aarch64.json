@@ -3,15 +3,15 @@
   "components": [
     {
       "id": "yt-dlp",
-      "version": "2026.12.22.232701",
-      "channel": "nightly",
+      "version": "2026.12.12",
+      "channel": "stable",
       "license": "GPL-3.0-or-later (PyInstaller bundle; yt-dlp is Unlicense)",
-      "source_url": "https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/tag/2026.12.22.232701",
+      "source_url": "https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12",
       "artifacts": [
         {
           "target": "aarch64-unknown-linux-gnu",
-          "url": "https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/download/2026.12.22.232701/yt-dlp_linux_aarch64",
-          "sha256": "f1d318d9bfeb9ca82e78112450eaceaf8ec289d1e8d363542456332d0efe54d9",
+          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_linux_aarch64",
+          "sha256": "13bfe554bc33a4c476a57f95484ddc3003a67d57381002ce2193005b84cbb81a",
           "archive": "raw",
           "binaries": [
             {

@@ -54,9 +54,10 @@ just test-rust-live innertube_live
 
 `just env-js` installs the pnpm workspace from the frozen lockfile. `just check-js` runs
 Prettier and Svelte type checking for `apps/master`; `just test-js` runs workspace test
-scripts; `just build-web` verifies the production SvelteKit build. UI behavior changes
-should also be checked manually or with the existing Playwright mock harness when
-working on the Master interface.
+scripts; `just build-web` verifies the production SvelteKit build. There is no committed
+Playwright test suite; UI behavior changes should be checked locally with `just dev-native`
+and, when practical, ad-hoc Playwright captures at 320/390/1024/1440 px before updating
+documentation screenshots.
 
 ## CI
 

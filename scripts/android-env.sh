@@ -118,57 +118,29 @@ _party_android_env() {
   fi
   export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/build-tools/37.0.0:$PATH"
 
-  # --- NDK: keep using the owner-provided NDK r31-beta1 when present --------
+  # --- NDK: use one pinned stable AGP-compatible NDK -------------------------
+  # NDK_HOME can still be supplied explicitly by advanced users; the default
+  # path always resolves the same stable release on local hosts and CI.
+  local ndk_version="${PARTY_ANDROID_NDK_VERSION:-28.2.13676358}"
   if [[ -z "${NDK_HOME:-}" ]]; then
-    local candidate
-    for candidate in \
-      "$ANDROID_HOME/ndk/android-ndk-r31-beta1-linux-arm64/android-ndk-r31-beta1" \
-      "$ANDROID_HOME/ndk/"*/android-ndk-r31-beta1 \
-      "$ANDROID_HOME/ndk/android-ndk-r31-beta1" \
-      "$ANDROID_HOME/ndk/"*/source.properties; do
-      if [[ -f "$candidate/source.properties" ]]; then
-        NDK_HOME="$candidate"
-        break
-      fi
-      if [[ "$candidate" == *.properties && -f "$candidate" ]]; then
-        NDK_HOME="$(dirname "$candidate")"
-        break
-      fi
-    done
-    if [[ -z "${NDK_HOME:-}" ]]; then
-      for candidate in "$ANDROID_HOME/ndk/"*/; do
-        if [[ -f "${candidate}source.properties" ]]; then
-          NDK_HOME="${candidate%/}"
-          break
-        fi
-      done
-    fi
-  fi
-  if [[ -z "${NDK_HOME:-}" || ! -f "$NDK_HOME/source.properties" ]]; then
-    # Local hosts may bring their own NDK (r31-beta1); clean CI runners bootstrap
-    # the stable AGP-compatible NDK once through sdkmanager and cache it.
-    local ndk_version="${PARTY_ANDROID_NDK_VERSION:-28.2.13676358}"
-    echo "Android NDK not found; installing pinned ndk;$ndk_version ..."
-    local sdk_log="$cache_dir/ndk-install.log"
-    if ! (set +o pipefail; yes | sdkmanager --sdk_root="$ANDROID_HOME" "ndk;$ndk_version") >"$sdk_log" 2>&1; then
-      tail -40 "$sdk_log" >&2
-      echo "Android NDK installation failed (see $sdk_log)" >&2
-      return 1
-    fi
-    local candidate="$ANDROID_HOME/ndk/$ndk_version"
-    if [[ -f "$candidate/source.properties" ]]; then
-      NDK_HOME="$candidate"
+    local pinned_ndk="$ANDROID_HOME/ndk/$ndk_version"
+    if [[ -f "$pinned_ndk/source.properties" ]]; then
+      NDK_HOME="$pinned_ndk"
     else
-      for candidate in "$ANDROID_HOME/ndk/"*/; do
-        if [[ -f "${candidate}source.properties" ]]; then
-          NDK_HOME="${candidate%/}"
-          break
-        fi
-      done
+      echo "Android NDK $ndk_version not found; installing pinned ndk;$ndk_version ..."
+      local sdk_log="$cache_dir/ndk-install.log"
+      if ! (set +o pipefail; yes | sdkmanager --sdk_root="$ANDROID_HOME" "ndk;$ndk_version") >"$sdk_log" 2>&1; then
+        tail -40 "$sdk_log" >&2
+        echo "Android NDK installation failed (see $sdk_log)" >&2
+        return 1
+      fi
+      if [[ -f "$pinned_ndk/source.properties" ]]; then
+        NDK_HOME="$pinned_ndk"
+      fi
     fi
   fi
   if [[ -z "${NDK_HOME:-}" || ! -f "$NDK_HOME/source.properties" ]]; then
-    echo "Android NDK not found after bootstrap. Set NDK_HOME explicitly." >&2
+    echo "Android NDK $ndk_version not found. Set NDK_HOME explicitly or install ndk;$ndk_version with sdkmanager." >&2
     return 1
   fi
   export NDK_HOME
@@ -177,8 +149,8 @@ _party_android_env() {
   export ANDROID_NATIVE_API_LEVEL=26
 
   # Tauri's Android tooling (cargo-mobile2) looks for the host tag `linux-x86_64`
-  # even on arm64 hosts. The NDK r31-beta1 arm64 package ships `linux-arm64`;
-  # add a local compatibility symlink when needed so its arm64 clang is used.
+  # even on arm64 hosts. Some NDK packages ship `linux-arm64`; add a local
+  # compatibility symlink when needed so its arm64 clang is used.
   local ndk_prebuilt_dir="$NDK_HOME/toolchains/llvm/prebuilt"
   if [[ ! -e "$ndk_prebuilt_dir/linux-x86_64" && -d "$ndk_prebuilt_dir/linux-arm64" ]]; then
     ln -s linux-arm64 "$ndk_prebuilt_dir/linux-x86_64"
