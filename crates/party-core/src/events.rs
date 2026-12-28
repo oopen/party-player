@@ -90,6 +90,10 @@ pub enum DomainEventKind {
         reason: String,
     },
     /// A skip vote opened for a playback.
+    ///
+    /// When a guest opens the motion through `request_skip`, [`DomainEvent::actor`] carries the
+    /// requesting participant and display name so notifications and guest clients can say who
+    /// wants to skip. Host-opened motions may have no actor.
     SkipVoteOpened {
         /// Playback identifier the motion is scoped to.
         playback_id: String,

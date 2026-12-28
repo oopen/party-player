@@ -185,6 +185,69 @@
     color: #f5e8ff;
   }
 
+  /* ---------- Skip vote broadcast notice ---------- */
+  .skip-notice {
+    position: fixed;
+    top: calc(58px + env(safe-area-inset-top));
+    left: 14px;
+    right: 14px;
+    z-index: 78;
+    max-width: 620px;
+    margin: 0 auto;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 10px;
+    padding: 10px 12px;
+    border-radius: 18px;
+    border: 1px solid rgba(196, 181, 253, 0.38);
+    background: rgba(24, 15, 42, 0.97);
+    color: #f5e8ff;
+    box-shadow: 0 24px 54px -20px rgba(0, 0, 0, 0.85);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    animation: drop-in 0.24s ease-out both;
+  }
+  .skip-notice-text {
+    flex: 1 1 180px;
+    min-width: 0;
+    font-size: 0.84rem;
+    font-weight: 600;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
+  .skip-notice-actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; margin-left: auto; }
+  .skip-notice-btn {
+    min-height: 38px;
+    padding: 0 12px;
+    border-radius: 999px;
+    font-size: 0.78rem;
+    font-weight: 800;
+  }
+  .skip-notice-btn.is-yes {
+    color: #04231a;
+    background: linear-gradient(135deg, #34d399 0%, #10b981 100%);
+  }
+  .skip-notice-btn.is-no {
+    color: #ffe4e6;
+    border: 1px solid rgba(251, 113, 133, 0.36);
+    background: rgba(251, 113, 133, 0.14);
+  }
+  .skip-notice-btn:disabled { opacity: 0.5; }
+  .skip-notice-dismiss {
+    width: 38px;
+    height: 38px;
+    border-radius: 50%;
+    border: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 1.05rem;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .skip-notice-dismiss:hover { color: #fff; background: rgba(255, 255, 255, 0.08); }
+
   /* ---------- Cards & typography ---------- */
   .card {
     position: relative;
@@ -525,7 +588,40 @@
     -webkit-box-orient: vertical;
     overflow: hidden;
   }
-  .search-item-meta { color: var(--muted); font-size: 0.78rem; overflow-wrap: anywhere; }
+  .search-item-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 6px;
+    color: var(--muted);
+    font-size: 0.78rem;
+    overflow-wrap: anywhere;
+  }
+  .search-item-meta-text { min-width: 0; }
+  .search-badge {
+    display: inline-flex;
+    align-items: center;
+    height: 18px;
+    padding: 0 7px;
+    border-radius: 999px;
+    font-size: 0.62rem;
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+  .search-badge.is-cached {
+    border: 1px solid rgba(52, 211, 153, 0.4);
+    background: rgba(52, 211, 153, 0.16);
+    color: #a7f3d0;
+  }
+  .search-badge.is-local {
+    border: 1px solid rgba(251, 191, 36, 0.38);
+    background: rgba(251, 191, 36, 0.14);
+    color: #fde68a;
+  }
+  .suggestion-item .search-badge { flex-shrink: 0; }
+  .suggestion-label { min-width: 0; overflow-wrap: anywhere; }
   .queue-btn {
     flex-shrink: 0;
     min-height: 44px;
@@ -543,7 +639,22 @@
     background: rgba(52, 211, 153, 0.16);
     color: #a7f3d0;
   }
-  .search-sentinel { text-align: center; color: var(--muted); font-size: 0.82rem; padding: 14px 10px; min-height: 44px; }
+  .queue-btn.is-local-only {
+    border-style: dashed;
+    color: var(--faint);
+    background: transparent;
+  }
+  .search-sentinel {
+    display: block;
+    width: 100%;
+    text-align: center;
+    color: var(--muted);
+    font-size: 0.82rem;
+    padding: 14px 10px;
+    min-height: 44px;
+  }
+  .search-sentinel:not([hidden]):hover { color: var(--text); }
+  .search-sentinel:focus-visible { outline: 2px solid var(--fuchsia); outline-offset: -2px; }
 
   /* ---------- Turn card ---------- */
   .turn-card {
@@ -1334,6 +1445,14 @@
   </header>
 
   <div id="error-banner" class="banner" role="alert" hidden></div>
+  <div id="skip-notice" class="skip-notice" role="status" aria-live="polite" aria-atomic="true" hidden>
+    <p id="skip-notice-text" class="skip-notice-text"></p>
+    <div class="skip-notice-actions">
+      <button id="skip-notice-yes" class="skip-notice-btn is-yes" type="button" aria-label="Vote to skip this track">Skip</button>
+      <button id="skip-notice-no" class="skip-notice-btn is-no" type="button" aria-label="Vote to keep this track">Keep</button>
+      <button id="skip-notice-dismiss" class="skip-notice-dismiss" type="button" aria-label="Dismiss skip vote notification">×</button>
+    </div>
+  </div>
 
   <!-- Step 1: silent invite exchange / error states -->
   <section id="setup-card" class="card center-card" aria-live="polite">
@@ -1392,7 +1511,7 @@
       </div>
       <p id="search-status" class="search-status" role="status" aria-live="polite"></p>
       <ul id="search-results" class="list search-results" aria-label="Search results"></ul>
-      <div id="search-sentinel" class="search-sentinel" hidden>Load more…</div>
+      <div id="search-sentinel" class="search-sentinel" role="button" tabindex="0" aria-label="Load more search results" hidden>Load more…</div>
       <p id="search-hint" class="hint" hidden></p>
     </section>
 
@@ -1600,6 +1719,8 @@
   var WS_CLOSE_SESSION_ENDED = 4003;
   var WS_CLOSE_STALE_HEARTBEAT = 4004;
   var SKIP_TIMEOUT_MS = 6000;
+  var SKIP_NOTICE_TIMEOUT_MS = 12000;
+  var SKIP_NOTICE_STORAGE_KEY = 'party-player.skip-notice-playback';
   var LIKE_TIMEOUT_MS = 6000;
   var LYRICS_RETRY_MS = 5000;
   var MAX_LYRICS_CACHE = 40;
@@ -1624,6 +1745,11 @@
     partyName: document.getElementById('party-name'),
     connection: document.getElementById('connection-status'),
     errorBanner: document.getElementById('error-banner'),
+    skipNotice: document.getElementById('skip-notice'),
+    skipNoticeText: document.getElementById('skip-notice-text'),
+    skipNoticeYes: document.getElementById('skip-notice-yes'),
+    skipNoticeNo: document.getElementById('skip-notice-no'),
+    skipNoticeDismiss: document.getElementById('skip-notice-dismiss'),
     setupCard: document.getElementById('setup-card'),
     setupTitle: document.getElementById('setup-title'),
     setupMessage: document.getElementById('setup-message'),
@@ -1798,6 +1924,14 @@
     suggestions: [],
     suggestActive: -1,
     searchObserver: null,
+    searchSeq: 0,
+    searchQueue: Promise.resolve(),
+    searchSentinelCheckQueued: false,
+    searchRetryCount: 0,
+    searchRetryTimer: null,
+    seenSearchKeys: new Set(),
+    skipNoticeKey: '',
+    skipNoticeTimer: null,
     errorTimer: null,
     inviteHash: '',
     inviteToken: null,
@@ -2854,6 +2988,96 @@
     return state.myVote.choice;
   }
 
+  function skipRequesterName(skip) {
+    if (skip && typeof skip.requested_by_name === 'string' && skip.requested_by_name.trim()) {
+      return skip.requested_by_name.trim();
+    }
+    if (skip && typeof skip.requested_by === 'string' && skip.requested_by) {
+      var members = state.snapshot && Array.isArray(state.snapshot.members) ? state.snapshot.members : [];
+      var name = displayNameFor(members, skip.requested_by);
+      if (name) return name;
+    }
+    return 'A guest';
+  }
+
+  function skipNoticeKeyFor(skip) {
+    if (!skip || !skip.open || typeof skip.playback_id !== 'string') return '';
+    return (state.myParticipantId || 'guest') + '|' + skip.playback_id + '|' + (skip.requested_by || 'host');
+  }
+
+  function loadStoredSkipNotice() {
+    try {
+      return sessionStorage.getItem(SKIP_NOTICE_STORAGE_KEY) || '';
+    } catch (err) {
+      return '';
+    }
+  }
+
+  function storeSkipNotice(key) {
+    try {
+      if (key) sessionStorage.setItem(SKIP_NOTICE_STORAGE_KEY, key);
+      else sessionStorage.removeItem(SKIP_NOTICE_STORAGE_KEY);
+    } catch (err) {
+      /* Storage can be unavailable; in-memory tracking still prevents replay noise. */
+    }
+  }
+
+  function hideSkipNotice() {
+    if (state.skipNoticeTimer) {
+      clearTimeout(state.skipNoticeTimer);
+      state.skipNoticeTimer = null;
+    }
+    if (el.skipNotice) el.skipNotice.hidden = true;
+  }
+
+  function updateSkipNoticeActions(skip) {
+    if (!el.skipNoticeYes || !el.skipNoticeNo) return;
+    var myVote = currentLocalVote();
+    var blocked = !state.sessionReady || !state.isMember || state.skipBusy || Boolean(myVote) || !skip || !skip.open;
+    el.skipNoticeYes.disabled = blocked;
+    el.skipNoticeNo.disabled = blocked;
+    el.skipNoticeYes.textContent = myVote === 'yes' ? 'Voted skip' : 'Skip';
+    el.skipNoticeNo.textContent = myVote === 'no' ? 'Voted keep' : 'Keep';
+  }
+
+  function maybeNotifySkipOpened(playback, skip) {
+    if (!el.skipNotice) return;
+    var openSkip = playback && skip && skip.open && skip.playback_id === playback.playback_id ? skip : null;
+    if (!openSkip) {
+      if (state.skipNoticeKey) {
+        state.skipNoticeKey = '';
+        storeSkipNotice('');
+      }
+      hideSkipNotice();
+      return;
+    }
+    var key = skipNoticeKeyFor(openSkip);
+    if (state.skipNoticeKey !== key) {
+      var stored = loadStoredSkipNotice();
+      state.skipNoticeKey = key;
+      if (stored === key) {
+        hideSkipNotice();
+        return;
+      }
+      storeSkipNotice(key);
+      if (!currentLocalVote() && state.sessionReady) {
+        el.skipNoticeText.textContent = skipRequesterName(openSkip) +
+          ' wants to skip this track — do you want to skip too?';
+        updateSkipNoticeActions(openSkip);
+        el.skipNotice.hidden = false;
+        if (state.skipNoticeTimer) clearTimeout(state.skipNoticeTimer);
+        state.skipNoticeTimer = setTimeout(function () {
+          state.skipNoticeTimer = null;
+          if (el.skipNotice) el.skipNotice.hidden = true;
+        }, SKIP_NOTICE_TIMEOUT_MS);
+      } else {
+        hideSkipNotice();
+      }
+      return;
+    }
+    if (!el.skipNotice.hidden) updateSkipNoticeActions(openSkip);
+  }
+
   function applySkipControls(prefix, open, isMember, playback, myVote, closedMotion) {
     var yes = prefix.yes;
     var no = prefix.no;
@@ -2905,7 +3129,10 @@
       title = 'Skip this track?';
       badge = 'Vote open';
       badgeClass = 'pill pill-violet';
-      outcomeText = 'Vote open — ' + needed + ' of ' + eligible + ' yes needed to skip. No vote = Keep.';
+      var requester = skipRequesterName(skip);
+      outcomeText = ((skip && (skip.requested_by || skip.requested_by_name))
+        ? requester + ' wants to skip — '
+        : 'Vote open — ') + needed + ' of ' + eligible + ' yes needed to skip. No vote = Keep.';
     } else if (outcome === 'passed') {
       title = 'Skip this track?';
       badge = 'Passed';
@@ -3384,10 +3611,63 @@
     el.searchStatus.classList.toggle('error', Boolean(isError));
   }
 
+  function sleep(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  function enqueueSearchNetwork(work) {
+    var run = state.searchQueue.then(work, work);
+    state.searchQueue = run.then(function () {}, function () {});
+    return run;
+  }
+
+  /* Serializes /api/search and /api/suggest per guest session and retries transient busy
+     responses so rapid Enter presses stay clean. */
+  async function postSearchJson(path, payload, isStale) {
+    return enqueueSearchNetwork(async function () {
+      var delayMs = 80;
+      for (var attempt = 0; attempt < 6; attempt += 1) {
+        if (typeof isStale === 'function' && isStale()) return null;
+        var response = await fetch(path, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        if (response.status === 429 && attempt < 5) {
+          if (typeof isStale === 'function' && isStale()) return response;
+          var retryAfter = retryAfterMs(response);
+          await sleep(retryAfter > 0 ? Math.min(retryAfter, 1200) : delayMs);
+          delayMs = Math.min(delayMs * 2, 900);
+          continue;
+        }
+        return response;
+      }
+      return null;
+    });
+  }
+
+  function createSearchBadge(label, kind) {
+    var badge = document.createElement('span');
+    badge.className = 'search-badge is-' + kind;
+    badge.textContent = label;
+    return badge;
+  }
+
+  function clearSearchRetry() {
+    state.searchRetryCount = 0;
+    if (state.searchRetryTimer) {
+      clearTimeout(state.searchRetryTimer);
+      state.searchRetryTimer = null;
+    }
+  }
+
   function clearSearchResults() {
     clearChildren(el.searchResults);
     state.resultsCount = 0;
     state.nextCursor = null;
+    state.seenSearchKeys.clear();
+    clearSearchRetry();
     el.searchSentinel.hidden = true;
   }
 
@@ -3398,8 +3678,31 @@
     el.searchSuggestions.hidden = true;
   }
 
+  function normalizeSuggestion(item) {
+    if (typeof item === 'string') {
+      var text = item.trim();
+      return text ? { text: text, cached: false, provider: '' } : null;
+    }
+    if (!item || typeof item !== 'object') return null;
+    var raw = typeof item.text === 'string'
+      ? item.text
+      : (typeof item.label === 'string' ? item.label : (typeof item.query === 'string' ? item.query : ''));
+    var clean = raw.trim();
+    if (!clean) return null;
+    return {
+      text: clean,
+      cached: item.cached === true,
+      provider: typeof item.provider === 'string' ? item.provider.trim().toLowerCase() : ''
+    };
+  }
+
   function renderSuggestions(suggestions) {
-    state.suggestions = suggestions.slice(0, 8);
+    var normalized = [];
+    (suggestions || []).forEach(function (item) {
+      var entry = normalizeSuggestion(item);
+      if (entry) normalized.push(entry);
+    });
+    state.suggestions = normalized.slice(0, 8);
     state.suggestActive = -1;
     clearChildren(el.searchSuggestions);
     if (state.suggestions.length === 0) {
@@ -3417,9 +3720,16 @@
       icon.className = 'suggestion-icon';
       icon.textContent = '↗';
       var label = document.createElement('span');
-      label.textContent = suggestion;
+      label.className = 'suggestion-label';
+      label.textContent = suggestion.text;
       button.appendChild(icon);
       button.appendChild(label);
+      if (suggestion.provider === 'local') {
+        button.appendChild(createSearchBadge('Local', 'local'));
+      }
+      if (suggestion.cached) {
+        button.appendChild(createSearchBadge('Cached', 'cached'));
+      }
       button.addEventListener('pointerdown', function (event) {
         event.preventDefault();
         chooseSuggestion(index);
@@ -3439,7 +3749,8 @@
 
   function chooseSuggestion(index) {
     if (index < 0 || index >= state.suggestions.length) return;
-    el.searchQuery.value = state.suggestions[index];
+    var suggestion = state.suggestions[index];
+    el.searchQuery.value = suggestion && typeof suggestion === 'object' ? suggestion.text : suggestion;
     clearSuggestions();
     if (typeof el.searchForm.requestSubmit === 'function') {
       el.searchForm.requestSubmit();
@@ -3451,7 +3762,7 @@
   function scheduleSuggestions(query) {
     if (state.suggestTimer) clearTimeout(state.suggestTimer);
     state.suggestTimer = null;
-    if (!query || query.length < 2 || !state.sessionReady) {
+    if (!query || query.length < 2 || !state.sessionReady || state.searchBusy) {
       clearSuggestions();
       return;
     }
@@ -3464,13 +3775,10 @@
   async function fetchSuggestions(query) {
     var seq = ++state.suggestSeq;
     try {
-      var response = await fetch('/api/suggest', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-        body: JSON.stringify({ query: query })
+      var response = await postSearchJson('/api/suggest', { query: query }, function () {
+        return seq !== state.suggestSeq || !state.sessionReady || state.searchBusy;
       });
-      if (seq !== state.suggestSeq || !state.sessionReady) return;
+      if (!response || seq !== state.suggestSeq || !state.sessionReady) return;
       if (response.status === 401) {
         stopSession('Your session has ended. Scan the QR code again to rejoin.');
         return;
@@ -3480,10 +3788,8 @@
         return;
       }
       var data = await response.json().catch(function () { return null; });
-      if (seq !== state.suggestSeq) return;
-      var suggestions = data && Array.isArray(data.suggestions) ? data.suggestions.filter(function (item) {
-        return typeof item === 'string' && item.trim();
-      }) : [];
+      if (seq !== state.suggestSeq || !state.sessionReady) return;
+      var suggestions = data && Array.isArray(data.suggestions) ? data.suggestions : [];
       if (el.searchQuery.value.trim() !== query.trim()) return;
       renderSuggestions(suggestions);
     } catch (err) {
@@ -3518,6 +3824,7 @@
     }
     updateSearchSummary();
     updateSearchSentinel();
+    scheduleSentinelCheck();
   }
 
   function visibleSearchCount() {
@@ -3574,11 +3881,19 @@
         return;
       }
       var provider = providerFor(result);
-      var providerLabel = provider === 'soundcloud' ? 'SoundCloud' : 'YouTube';
+      var dedupeKey = provider + ':' + sourceId;
+      if (state.seenSearchKeys.has(dedupeKey)) {
+        return;
+      }
+      state.seenSearchKeys.add(dedupeKey);
+      var isLocal = provider === 'local';
+      var providerLabel = provider === 'soundcloud' ? 'SoundCloud' : isLocal ? 'Local' : 'YouTube';
+      var isCached = result.cached === true;
 
       var item = document.createElement('li');
       item.className = 'search-item';
       item.dataset.provider = provider;
+      item.dataset.cached = isCached ? 'true' : 'false';
       item.dataset.duration = typeof result.duration_secs === 'number' && isFinite(result.duration_secs)
         ? String(result.duration_secs)
         : '';
@@ -3614,17 +3929,35 @@
       }
       var metaNode = document.createElement('div');
       metaNode.className = 'search-item-meta';
-      metaNode.textContent = metaParts.join(' · ');
+      var metaText = document.createElement('span');
+      metaText.className = 'search-item-meta-text';
+      metaText.textContent = metaParts.join(' · ');
+      metaNode.appendChild(metaText);
+      if (isLocal) {
+        metaNode.appendChild(createSearchBadge('Local', 'local'));
+      }
+      if (isCached) {
+        metaNode.appendChild(createSearchBadge('Cached', 'cached'));
+      }
       main.appendChild(metaNode);
 
       var queueButton = document.createElement('button');
       queueButton.type = 'button';
       queueButton.className = 'queue-btn';
-      queueButton.textContent = 'Queue';
-      queueButton.setAttribute('aria-label', 'Add ' + title + ' to the queue');
-      queueButton.addEventListener('click', function () {
-        queueResult(title, sourceId, provider, queueButton, result.author);
-      });
+      if (provider === 'youtube' || provider === 'soundcloud') {
+        queueButton.textContent = 'Queue';
+        queueButton.setAttribute('aria-label', 'Add ' + title + ' to the queue');
+        queueButton.addEventListener('click', function () {
+          queueResult(title, sourceId, provider, queueButton, result.author);
+        });
+      } else {
+        queueButton.disabled = true;
+        queueButton.textContent = isLocal ? 'Local only' : 'Unavailable';
+        queueButton.title = isLocal
+          ? 'Local tracks can only be queued on the host'
+          : 'This source cannot be queued from a guest';
+        queueButton.setAttribute('aria-label', title + ' — ' + queueButton.title);
+      }
 
       item.appendChild(thumb);
       item.appendChild(main);
@@ -3636,22 +3969,60 @@
     return shown;
   }
 
-  function updateSearchSentinel() {
-    el.searchSentinel.hidden = !state.nextCursor || state.resultsCount === 0;
-    el.searchSentinel.textContent = state.searchMoreBusy ? 'Loading…' : 'Load more';
+  function sentinelIsNearViewport() {
+    if (el.searchSentinel.hidden) return false;
+    var rects = el.searchSentinel.getClientRects();
+    if (!rects.length) return false;
+    var viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
+    var rect = rects[0];
+    return rect.top <= viewportHeight + 320 && rect.bottom >= -320;
   }
 
-  async function loadSearchPage(query, cursor, append) {
-    var response = await fetch('/api/search', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-      body: JSON.stringify(cursor ? { query: query, cursor: cursor } : { query: query })
-    });
-    if (!state.sessionReady) return false;
+  function maybeLoadMoreResults() {
+    if (state.searchBusy || state.searchMoreBusy || !state.nextCursor || !state.currentQuery || !state.sessionReady) {
+      return;
+    }
+    if (!sentinelIsNearViewport()) return;
+    void loadMoreResults();
+  }
+
+  function scheduleSentinelCheck() {
+    if (state.searchSentinelCheckQueued) return;
+    state.searchSentinelCheckQueued = true;
+    var run = function () {
+      state.searchSentinelCheckQueued = false;
+      maybeLoadMoreResults();
+    };
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(run);
+    } else {
+      setTimeout(run, 16);
+    }
+  }
+
+  function updateSearchSentinel() {
+    var visible = Boolean(state.nextCursor && state.resultsCount > 0);
+    el.searchSentinel.hidden = !visible;
+    el.searchSentinel.textContent = state.searchMoreBusy ? 'Loading…' : (state.searchRetryCount > 0 ? 'Load more (retry)' : 'Load more');
+    el.searchSentinel.setAttribute('aria-busy', state.searchMoreBusy ? 'true' : 'false');
+  }
+
+  async function loadSearchPage(query, cursor, append, seq) {
+    if (seq !== state.searchSeq || !state.sessionReady) {
+      return { shown: 0, ok: false, stale: true };
+    }
+    var response = await postSearchJson(
+      '/api/search',
+      cursor ? { query: query, cursor: cursor } : { query: query },
+      function () { return seq !== state.searchSeq || !state.sessionReady; }
+    );
+    if (!response) return { shown: 0, ok: false, stale: true };
     if (response.status === 401) {
       stopSession('Your session has ended. Scan the QR code again to rejoin.');
-      return false;
+      return { shown: 0, ok: false, stale: false };
+    }
+    if (seq !== state.searchSeq || !state.sessionReady) {
+      return { shown: 0, ok: false, stale: true };
     }
     var data = null;
     try {
@@ -3659,14 +4030,26 @@
     } catch (err) {
       data = null;
     }
+    if (seq !== state.searchSeq || !state.sessionReady) {
+      return { shown: 0, ok: false, stale: true };
+    }
     if (!response.ok) {
-      if (!append) {
+      if (response.status === 429) {
+        setSearchStatus(
+          append
+            ? 'Search is busy right now — scroll or tap Load more to retry.'
+            : 'Search is busy right now. Try again in a moment.',
+          true
+        );
+      } else if (!append) {
         var message = data && typeof data.error === 'string' && data.error
           ? data.error
           : 'Search failed. Try again in a moment.';
         setSearchStatus(message, true);
+      } else {
+        setSearchStatus('Could not load more results — scroll or tap Load more to retry.', true);
       }
-      return false;
+      return { shown: 0, ok: false, stale: false };
     }
     var durationFilter = data && data.duration_filter && typeof data.duration_filter === 'object'
       ? data.duration_filter
@@ -3680,9 +4063,18 @@
       }
     }
     var results = data && Array.isArray(data.results) ? data.results : [];
-    state.nextCursor = data && typeof data.next_cursor === 'string' && data.next_cursor ? data.next_cursor : null;
+    var nextCursor = data && typeof data.next_cursor === 'string' && data.next_cursor ? data.next_cursor : null;
+    if (append && cursor && nextCursor === cursor) {
+      // Guard against a provider repeating the same cursor forever.
+      nextCursor = null;
+    }
+    state.nextCursor = nextCursor;
     var shown = appendSearchResults(results);
     state.resultsCount += shown;
+    if (shown === 0) {
+      // Stop pagination on an empty page even if the provider returned a cursor.
+      state.nextCursor = null;
+    }
     if (state.resultsCount > 0) {
       updateSearchSummary();
     } else if (!append) {
@@ -3690,33 +4082,63 @@
       setSearchStatus('No results for \"' + query + '\". Try something else.', false);
     }
     updateSearchSentinel();
-    return shown > 0;
+    return { shown: shown, ok: true, stale: false };
   }
 
   async function loadMoreResults() {
     if (state.searchBusy || state.searchMoreBusy || !state.nextCursor || !state.currentQuery || !state.sessionReady) {
-      return;
+      return false;
     }
+    if (state.searchRetryTimer) {
+      clearTimeout(state.searchRetryTimer);
+      state.searchRetryTimer = null;
+    }
+    var seq = state.searchSeq;
+    var cursor = state.nextCursor;
     state.searchMoreBusy = true;
     updateSearchSentinel();
+    var outcome = null;
     try {
-      await loadSearchPage(state.currentQuery, state.nextCursor, true);
+      outcome = await loadSearchPage(state.currentQuery, cursor, true, seq);
     } catch (err) {
-      /* Keep the sentinel so a later scroll can retry. */
+      if (seq === state.searchSeq) {
+        setSearchStatus('Could not load more results — scroll or tap Load more to retry.', true);
+      }
     } finally {
-      state.searchMoreBusy = false;
-      updateSearchSentinel();
+      if (seq === state.searchSeq) {
+        state.searchMoreBusy = false;
+        var progressed = Boolean(outcome && outcome.ok && outcome.shown > 0);
+        if (progressed) {
+          state.searchRetryCount = 0;
+        } else if (state.nextCursor && !(outcome && outcome.stale)) {
+          state.searchRetryCount += 1;
+          if (state.searchRetryCount <= 2) {
+            var retryDelay = 900 * state.searchRetryCount;
+            state.searchRetryTimer = setTimeout(function () {
+              state.searchRetryTimer = null;
+              if (seq === state.searchSeq) scheduleSentinelCheck();
+            }, retryDelay);
+          }
+        }
+        updateSearchSentinel();
+        if (progressed) scheduleSentinelCheck();
+      }
     }
+    return Boolean(outcome && outcome.ok && outcome.shown > 0);
   }
 
   function initSearchObserver() {
-    if (state.searchObserver || typeof IntersectionObserver !== 'function') return;
-    state.searchObserver = new IntersectionObserver(function (entries) {
-      if (entries.some(function (entry) { return entry.isIntersecting; })) {
-        void loadMoreResults();
-      }
-    }, { root: null, rootMargin: '320px 0px' });
-    state.searchObserver.observe(el.searchSentinel);
+    if (!state.searchObserver && typeof IntersectionObserver === 'function') {
+      state.searchObserver = new IntersectionObserver(function (entries) {
+        if (entries.some(function (entry) { return entry.isIntersecting; })) {
+          maybeLoadMoreResults();
+        }
+      }, { root: null, rootMargin: '320px 0px', threshold: 0 });
+      state.searchObserver.observe(el.searchSentinel);
+    }
+    window.addEventListener('scroll', maybeLoadMoreResults, { passive: true });
+    window.addEventListener('resize', maybeLoadMoreResults, { passive: true });
+    document.addEventListener('scroll', maybeLoadMoreResults, { passive: true, capture: true });
   }
 
   function truncateProposalTitle(value) {
@@ -3728,6 +4150,10 @@
   }
 
   function queueResult(title, sourceId, provider, button, artist) {
+    if (provider !== 'youtube' && provider !== 'soundcloud') {
+      showError('Only YouTube and SoundCloud tracks can be queued from a guest.');
+      return;
+    }
     if (!state.isMember) {
       showError("You can queue tracks once the host approves you.");
       return;
@@ -3761,10 +4187,7 @@
   }
 
   async function runSearch(event) {
-    event.preventDefault();
-    if (state.searchBusy) {
-      return;
-    }
+    if (event && typeof event.preventDefault === 'function') event.preventDefault();
     var query = el.searchQuery.value.trim();
     if (!query) {
       showError("Type what you want to hear first.");
@@ -3774,9 +4197,15 @@
       showError('Search terms must be 200 characters or fewer.');
       return;
     }
+    var seq = ++state.searchSeq;
     state.searchBusy = true;
     state.currentQuery = query;
     state.searchMoreBusy = false;
+    if (state.suggestTimer) {
+      clearTimeout(state.suggestTimer);
+      state.suggestTimer = null;
+    }
+    state.suggestSeq += 1;
     clearSuggestions();
     el.searchButton.disabled = true;
     el.searchButton.classList.add('is-busy');
@@ -3784,16 +4213,20 @@
     setSearchStatus('Searching YouTube & SoundCloud…', false);
     clearSearchResults();
     try {
-      await loadSearchPage(query, null, false);
+      await loadSearchPage(query, null, false, seq);
     } catch (err) {
-      if (state.sessionReady) {
+      if (seq === state.searchSeq && state.sessionReady) {
         setSearchStatus('Network hiccup while searching. Check your connection and try again.', true);
       }
     } finally {
-      state.searchBusy = false;
-      el.searchButton.disabled = false;
-      el.searchButton.classList.remove('is-busy');
-      el.searchButton.textContent = 'Search';
+      if (seq === state.searchSeq) {
+        state.searchBusy = false;
+        el.searchButton.disabled = false;
+        el.searchButton.classList.remove('is-busy');
+        el.searchButton.textContent = 'Search';
+        updateSearchSentinel();
+        scheduleSentinelCheck();
+      }
     }
   }
 
@@ -3930,6 +4363,7 @@
     if (state.myVote && (!skip || !skip.open || state.myVote.playbackId !== skip.playback_id)) {
       state.myVote = null;
     }
+    maybeNotifySkipOpened(currentPlayback, skip);
 
     var partyName = typeof data.party_name === 'string' && data.party_name ? data.party_name : 'Party Player';
     el.partyName.textContent = partyName;
@@ -4141,6 +4575,15 @@
     state.isMember = false;
     state.isPending = false;
     state.myVote = null;
+    state.searchSeq += 1;
+    state.searchBusy = false;
+    state.searchMoreBusy = false;
+    clearSearchRetry();
+    hideSkipNotice();
+    if (state.skipNoticeKey) {
+      state.skipNoticeKey = '';
+      storeSkipNotice('');
+    }
     state.connected = false;
     state.connectionLost = false;
     state.outbound = [];
@@ -4742,6 +5185,7 @@
     if (!sendMessage({ type: 'vote', choice: choice })) return;
     tapFeedback(12);
     state.myVote = { playbackId: skip.playback_id, choice: choice };
+    hideSkipNotice();
     renderSkip();
   }
 
@@ -4910,6 +5354,12 @@
   el.searchSentinel.addEventListener('click', function () {
     void loadMoreResults();
   });
+  el.searchSentinel.addEventListener('keydown', function (event) {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      void loadMoreResults();
+    }
+  });
   initSearchObserver();
 
   el.playerOpen.addEventListener('click', function () {
@@ -4936,6 +5386,9 @@
   el.voteNo.addEventListener('click', function () { castVote('no'); });
   el.sheetSkipYes.addEventListener('click', function () { requestSkip(); });
   el.sheetSkipNo.addEventListener('click', function () { castVote('no'); });
+  if (el.skipNoticeYes) el.skipNoticeYes.addEventListener('click', function () { castVote('yes'); hideSkipNotice(); });
+  if (el.skipNoticeNo) el.skipNoticeNo.addEventListener('click', function () { castVote('no'); hideSkipNotice(); });
+  if (el.skipNoticeDismiss) el.skipNoticeDismiss.addEventListener('click', hideSkipNotice);
   el.sheetLike.addEventListener('click', function () { toggleLike(); });
   el.sheetClose.addEventListener('click', function () { closeSheet(true); });
   el.sheetBackdrop.addEventListener('click', function () { closeSheet(true); });
