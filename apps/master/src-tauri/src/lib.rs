@@ -6625,8 +6625,172 @@ pub(crate) fn compile_target() -> &'static str {
     }
 }
 
+#[cfg(target_os = "linux")]
+const LINUX_DESKTOP_APP_ID: &str = "app.partyplayer.master";
+#[cfg(target_os = "linux")]
+const LINUX_ICON_NAME: &str = "party-player-master";
+
+#[cfg(target_os = "linux")]
+fn linux_desktop_exec(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('%', "%%");
+    if raw
+        .chars()
+        .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '\\' | '$' | '`' | ';'))
+    {
+        let escaped = raw
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('$', "\\$")
+            .replace('`', "\\`");
+        format!("\"{escaped}\"")
+    } else {
+        raw
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_desktop_entry(exec: &str) -> String {
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=Party Player\n\
+         Comment=Democratic party music player — Master console\n\
+         Exec={exec}\n\
+         Icon={LINUX_ICON_NAME}\n\
+         Terminal=false\n\
+         Categories=AudioVideo;Audio;Music;\n\
+         StartupWMClass={LINUX_DESKTOP_APP_ID}\n"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn write_linux_user_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if fs::read(path).ok().as_deref() == Some(bytes) {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, bytes)?;
+    let mut permissions = fs::metadata(path)?.permissions();
+    permissions.set_mode(0o644);
+    fs::set_permissions(path, permissions)
+}
+
+/// Register the portable binary/AppImage in the user's XDG application and icon directories.
+///
+/// Raw AppImages and standalone binaries do not install desktop files or theme icons. Without
+/// an entry whose filename matches the Wayland app id, compositors/taskbars show the generic
+/// icon. The file is refreshed on each release launch so moving or updating the AppImage keeps
+/// the launcher entry and icon valid.
+#[cfg(target_os = "linux")]
+fn register_linux_desktop_integration() {
+    if cfg!(debug_assertions) || std::env::var_os("PARTY_PLAYER_NO_DESKTOP_INTEGRATION").is_some() {
+        return;
+    }
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".local/share"));
+    let executable = std::env::var_os("APPIMAGE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok());
+    let Some(executable) = executable else {
+        return;
+    };
+
+    let desktop_entry = linux_desktop_entry(&linux_desktop_exec(&executable));
+    let icons: [(&str, &[u8]); 5] = [
+        ("32x32", include_bytes!("../icons/32x32.png")),
+        ("64x64", include_bytes!("../icons/64x64.png")),
+        ("128x128", include_bytes!("../icons/128x128.png")),
+        ("256x256", include_bytes!("../icons/256x256.png")),
+        ("512x512", include_bytes!("../icons/512x512.png")),
+    ];
+
+    let result = (|| -> std::io::Result<()> {
+        write_linux_user_file(
+            &data_home
+                .join("applications")
+                .join(format!("{LINUX_DESKTOP_APP_ID}.desktop")),
+            desktop_entry.as_bytes(),
+        )?;
+        for (size, bytes) in icons {
+            write_linux_user_file(
+                &data_home
+                    .join("icons/hicolor")
+                    .join(size)
+                    .join("apps")
+                    .join(format!("{LINUX_ICON_NAME}.png")),
+                bytes,
+            )?;
+        }
+        write_linux_user_file(
+            &data_home
+                .join("icons/hicolor/scalable/apps")
+                .join(format!("{LINUX_ICON_NAME}.svg")),
+            include_bytes!("../app-icon.svg"),
+        )
+    })();
+    if let Err(error) = result {
+        eprintln!("Linux desktop integration registration failed: {error}");
+    }
+}
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod linux_desktop_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_exec_quotes_spaces_and_escapes_field_codes() {
+        assert_eq!(
+            linux_desktop_exec(Path::new("/opt/Party Player.AppImage")),
+            "\"/opt/Party Player.AppImage\""
+        );
+        assert_eq!(
+            linux_desktop_exec(Path::new("/tmp/100%.AppImage")),
+            "/tmp/100%%.AppImage"
+        );
+    }
+
+    #[test]
+    fn desktop_entry_matches_app_id_and_icon_name() {
+        let entry = linux_desktop_entry("\"party-player-master\"");
+        assert!(entry.contains("Exec=\"party-player-master\""));
+        assert!(entry.contains("Icon=party-player-master"));
+        assert!(entry.contains("StartupWMClass=app.partyplayer.master"));
+    }
+
+    #[test]
+    fn bundled_icon_payloads_are_png() {
+        for bytes in [
+            include_bytes!("../icons/32x32.png").as_slice(),
+            include_bytes!("../icons/64x64.png").as_slice(),
+            include_bytes!("../icons/128x128.png").as_slice(),
+            include_bytes!("../icons/256x256.png").as_slice(),
+            include_bytes!("../icons/512x512.png").as_slice(),
+        ] {
+            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    {
+        // GTK 3 derives the Wayland app_id from the program name; keep it identical to the
+        // desktop entry filename/StartupWMClass written by register_linux_desktop_integration.
+        glib::set_prgname(Some(LINUX_DESKTOP_APP_ID));
+        register_linux_desktop_integration();
+    }
     let builder = tauri::Builder::default()
         .plugin(android_media::plugin())
         .plugin(android_update::plugin())

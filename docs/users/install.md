@@ -26,6 +26,14 @@ Apple builds are not part of the current release matrix.
    executable and run it. Self-update installs happen through the AppImage; raw binaries
    open the release page for a manual download.
 
+On first launch of the AppImage or standalone binary, Party Player registers a per-user
+desktop entry and icon set under `~/.local/share/applications` and
+`~/.local/share/icons` so the application menu, dock and taskbar can associate the
+running window with the Party Player icon. Some file managers still show a generic
+executable icon for raw `.AppImage` files unless an AppImage integration tool or
+thumbnailer (such as AppImageLauncher or Gear Lever) is installed; this does not affect
+the running app icon.
+
 On some distributions you may need FUSE (`libfuse2`/`libfuse2t64`) to run AppImages.
 Party Player needs audio output and network access to search for music.
 

@@ -55,6 +55,11 @@ dev-native:
 dev-linux:
     bash scripts/dev-linux-arm64.sh
 
+# Format the Rust workspace.
+[group('dev')]
+dev-fmt:
+    cargo fmt --all
+
 # --- Quality ---------------------------------------------------------------------
 
 # Check Rust formatting.

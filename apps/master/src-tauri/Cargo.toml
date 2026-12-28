@@ -38,6 +38,10 @@ party-tunnel = { path = "../../../crates/party-tunnel" }
 souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
 tauri-plugin-updater.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Keeps the GTK/Wayland application id aligned with the desktop entry for icons and grouping.
+glib = "0.22"
+
 [target.'cfg(target_os = "android")'.dependencies]
 # innertube-rs uses rquickjs; 0.14 has no checked-in Android bindings, so generate
 # them with bindgen for the Android build (the host desktop build keeps bundled ones).
