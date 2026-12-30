@@ -3549,7 +3549,7 @@ dependencies = [
 
 [[package]]
 name = "party-analysis"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "beat-this",
  "hex",
@@ -3567,7 +3567,7 @@ dependencies = [
 
 [[package]]
 name = "party-audio"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "biquad",
  "opus-decoder",
@@ -3582,7 +3582,7 @@ dependencies = [
 
 [[package]]
 name = "party-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "proptest",
  "serde",
@@ -3592,7 +3592,7 @@ dependencies = [
 
 [[package]]
 name = "party-media"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3612,7 +3612,7 @@ dependencies = [
 
 [[package]]
 name = "party-node"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "party-core",
  "serde",
@@ -3622,7 +3622,7 @@ dependencies = [
 
 [[package]]
 name = "party-player-master"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "glib",
  "hex",
@@ -3654,7 +3654,7 @@ dependencies = [
 
 [[package]]
 name = "party-server"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "axum",
  "futures-util",
@@ -3675,7 +3675,7 @@ dependencies = [
 
 [[package]]
 name = "party-toolchain"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "hex",
  "serde",
@@ -3691,7 +3691,7 @@ dependencies = [
 
 [[package]]
 name = "party-tunnel"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "opentunnel",
  "rand 0.10.5",
