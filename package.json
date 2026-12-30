@@ -9,6 +9,6 @@
     "node": ">=22.17"
   },
   "scripts": {
-    "test": "node -e \"console.log('M0: JavaScript apps/packages arrive with their own specs')\""
+    "test": "node --test scripts/funding.test.mjs"
   }
 }

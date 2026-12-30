@@ -1,0 +1,85 @@
+/*
+ * Party Player design tokens — the single source of truth for Master, Guest and Screen.
+ *
+ * Tailwind v4 @theme maps colors/fonts/radii/shadows into utilities while the plain
+ * :root block holds runtime variables used by shared components (safe areas, motion,
+ * gradients, focus ring and touch target). Dark theme only.
+ */
+@theme {
+	--font-sans:
+		ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+	--font-mono: ui-monospace, 'SFMono-Regular', 'Cascadia Mono', Menlo, Consolas, monospace;
+
+	--color-ink-950: #07060c;
+	--color-ink-900: #0b0912;
+	--color-ink-800: #120f1c;
+	--color-ink-700: #1a1528;
+	--color-ink-600: #272138;
+
+	--color-accent-violet: #8b5cf6;
+	--color-accent: #d946ef;
+	--color-accent-orange: #fb923c;
+	--color-accent-fuchsia: #e879f9;
+
+	--color-success: #34d399;
+	--color-warning: #fbbf24;
+	--color-danger: #fb7185;
+	--color-info: #38bdf8;
+
+	--color-provider-youtube: #ff0033;
+	--color-provider-soundcloud: #ff5500;
+	--color-provider-local: #34d399;
+
+	--radius-card: 28px;
+	--radius-panel: 24px;
+	--radius-control: 999px;
+	--radius-input: 16px;
+
+	--shadow-panel: 0 34px 80px -44px rgba(0, 0, 0, 0.92), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+	--shadow-accent: 0 12px 32px -12px rgba(217, 70, 239, 0.7);
+
+	--z-base: 0;
+	--z-sticky: 20;
+	--z-header: 30;
+	--z-dock: 40;
+	--z-overlay: 60;
+	--z-toast: 80;
+
+	--ease-out-soft: cubic-bezier(0.22, 1, 0.36, 1);
+	--ease-standard: cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+:root {
+	color-scheme: dark;
+	--pp-accent-gradient: linear-gradient(100deg, #8b5cf6 0%, #d946ef 46%, #fb923c 100%);
+	--pp-accent-gradient-soft: linear-gradient(
+		100deg,
+		rgba(139, 92, 246, 0.24) 0%,
+		rgba(217, 70, 239, 0.2) 46%,
+		rgba(251, 146, 60, 0.2) 100%
+	);
+	--pp-text: #f6f3fc;
+	--pp-text-muted: rgba(246, 243, 252, 0.68);
+	--pp-text-faint: rgba(246, 243, 252, 0.46);
+	--pp-border: rgba(255, 255, 255, 0.09);
+	--pp-surface: rgba(255, 255, 255, 0.045);
+	--pp-surface-strong: rgba(255, 255, 255, 0.075);
+	--pp-focus-ring: 0 0 0 2px rgba(232, 121, 249, 0.95);
+	--pp-focus-ring-offset: 2px;
+
+	--pp-duration-fast: 120ms;
+	--pp-duration-base: 160ms;
+	--pp-duration-slow: 200ms;
+	--pp-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+
+	--pp-z-header: 30;
+	--pp-z-dock: 40;
+	--pp-z-overlay: 60;
+	--pp-z-toast: 80;
+
+	--pp-touch-target: 44px;
+	--pp-safe-top: env(safe-area-inset-top, 0px);
+	--pp-safe-right: env(safe-area-inset-right, 0px);
+	--pp-safe-bottom: env(safe-area-inset-bottom, 0px);
+	--pp-safe-left: env(safe-area-inset-left, 0px);
+}
