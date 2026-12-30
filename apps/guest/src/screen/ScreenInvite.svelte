@@ -1,8 +1,8 @@
 <script lang="ts">
-	import { Copy, Share2 } from '@lucide/svelte';
-	import { Surface, useI18n } from '@party-player/ui';
+	import { Copy, Globe, Share2, Wifi } from '@lucide/svelte';
+	import { useI18n } from '@party-player/ui';
 	import type { ScreenController } from '../lib/screen-state.svelte';
-	import { formatQrDataUri } from '../lib/screen-state.svelte';
+	import { formatQrDataUri } from '../lib/qr';
 
 	let { controller }: { controller: ScreenController } = $props();
 	const i18n = useI18n();
@@ -25,6 +25,7 @@
 		activeRoute === 'tunnel' ? controller.invite?.public_qr_svg : controller.invite?.lan_qr_svg
 	);
 	const qrData = $derived(formatQrDataUri(selectedSvg));
+	const qrSrc = $derived(qrData || (controller.invite && activeRoute === 'lan' ? '/api/qr' : ''));
 	const statusLabel = $derived(
 		!controller.invite
 			? i18n.t('screen.invite.opening')
@@ -89,88 +90,78 @@
 	}
 </script>
 
-<Surface tone="panel" class="p-4" aria-label={i18n.t('screen.invite.title')}>
-	<div class="flex items-center justify-between gap-2">
-		<h2 class="text-sm font-semibold text-white">{i18n.t('screen.invite.title')}</h2>
-		<span
-			class="rounded-full border border-white/10 bg-white/[0.05] px-2.5 py-1 text-[11px] font-semibold text-white/60"
-		>
-			{statusLabel}
-		</span>
-	</div>
-	<div class="mt-3 flex flex-col items-center gap-3 sm:flex-row sm:items-start">
-		<div
-			class="flex h-40 w-40 shrink-0 items-center justify-center overflow-hidden rounded-2xl border border-white/10 bg-white p-2"
-		>
-			{#if qrData}
-				<img
-					src={qrData}
-					alt={i18n.t('screen.invite.qrAlt')}
-					width="160"
-					height="160"
-					class="h-full w-full object-contain"
-				/>
+<section class="panel invite-panel" aria-label={i18n.t('screen.invite.title')}>
+	<div class="invite-body">
+		<div class="qr-frame" id="qr-frame">
+			{#if qrSrc}
+				<img src={qrSrc} alt={i18n.t('screen.invite.qrAlt')} />
 			{:else}
-				<span class="text-center text-xs text-ink-900">
+				<span class="qr-placeholder">
 					{controller.invite
 						? i18n.t('screen.invite.unavailable')
 						: i18n.t('screen.invite.loadingQr')}
 				</span>
 			{/if}
 		</div>
-		<div class="flex min-w-0 flex-1 flex-col gap-2">
-			<div
-				class="flex flex-wrap items-center gap-1.5"
-				role="group"
-				aria-label={i18n.t('screen.invite.routeGroup')}
-			>
-				<button
-					type="button"
-					class="inline-flex min-h-10 items-center rounded-full border px-3 text-xs font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none motion-reduce:transition-none {activeRoute ===
-					'lan'
-						? 'border-fuchsia-400/40 bg-fuchsia-500/20 text-white'
-						: 'border-white/10 bg-white/[0.05] text-white/65'}"
-					aria-pressed={activeRoute === 'lan' ? 'true' : 'false'}
-					disabled={!controller.invite}
-					onclick={() => setRoute('lan')}
-				>
-					{i18n.t('screen.invite.routeLan')}
-				</button>
-				<button
-					type="button"
-					class="inline-flex min-h-10 items-center rounded-full border px-3 text-xs font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-40 motion-reduce:transition-none {activeRoute ===
-					'tunnel'
-						? 'border-fuchsia-400/40 bg-fuchsia-500/20 text-white'
-						: 'border-white/10 bg-white/[0.05] text-white/65'}"
-					aria-pressed={activeRoute === 'tunnel' ? 'true' : 'false'}
-					disabled={!controller.invite || !tunnelAvailable}
-					onclick={() => setRoute('tunnel')}
-				>
-					{i18n.t('screen.invite.routeTunnel')}
-				</button>
+		<div class="invite-copy">
+			<div class="invite-head">
+				<div>
+					<p class="eyebrow">{i18n.t('screen.invite.eyebrow')}</p>
+					<h2>{i18n.t('screen.invite.title')}</h2>
+				</div>
+				<span class="count-pill">{statusLabel}</span>
 			</div>
-			<p class="text-xs text-white/50">{routeHint}</p>
-			<div class="flex flex-wrap gap-2">
-				<button
-					type="button"
-					class="inline-flex min-h-10 items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.05] px-3 text-xs font-semibold text-white/80 transition hover:bg-white/[0.09] focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-40 motion-reduce:transition-none"
-					disabled={!selectedUrl}
-					onclick={() => void copyLink()}
-				>
-					<Copy class="h-4 w-4" aria-hidden="true" />
-					{i18n.t('screen.invite.copy')}
-				</button>
-				<button
-					type="button"
-					class="inline-flex min-h-10 items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.05] px-3 text-xs font-semibold text-white/80 transition hover:bg-white/[0.09] focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-40 motion-reduce:transition-none"
-					disabled={!selectedUrl}
-					onclick={() => void shareLink()}
-				>
-					<Share2 class="h-4 w-4" aria-hidden="true" />
-					{i18n.t('screen.invite.share')}
-				</button>
+			<p class="invite-caption">{i18n.t('screen.invite.caption')}</p>
+			<div class="invite-controls">
+				<div class="route-toggle" role="group" aria-label={i18n.t('screen.invite.routeGroup')}>
+					<button
+						id="route-lan"
+						type="button"
+						class="route-btn {activeRoute === 'lan' ? 'is-active' : ''}"
+						aria-pressed={activeRoute === 'lan' ? 'true' : 'false'}
+						disabled={!controller.invite}
+						onclick={() => setRoute('lan')}
+					>
+						<Wifi aria-hidden="true" />
+						{i18n.t('screen.invite.routeLan')}
+					</button>
+					<button
+						id="route-tunnel"
+						type="button"
+						class="route-btn {activeRoute === 'tunnel' ? 'is-active' : ''}"
+						aria-pressed={activeRoute === 'tunnel' ? 'true' : 'false'}
+						disabled={!controller.invite || !tunnelAvailable}
+						onclick={() => setRoute('tunnel')}
+					>
+						<Globe aria-hidden="true" />
+						{i18n.t('screen.invite.routeTunnel')}
+					</button>
+				</div>
+				<p class="route-hint">{routeHint}</p>
+				<div class="invite-actions">
+					<button
+						id="copy-invite-btn"
+						type="button"
+						class="action-btn is-primary"
+						disabled={!selectedUrl}
+						onclick={() => void copyLink()}
+					>
+						<Copy aria-hidden="true" />
+						{i18n.t('screen.invite.copy')}
+					</button>
+					<button
+						id="share-invite-btn"
+						type="button"
+						class="action-btn"
+						disabled={!selectedUrl}
+						onclick={() => void shareLink()}
+					>
+						<Share2 aria-hidden="true" />
+						{i18n.t('screen.invite.share')}
+					</button>
+				</div>
 			</div>
-			<p class="min-h-4 text-xs text-emerald-200" role="status" aria-live="polite">{feedback}</p>
+			<p class="invite-feedback" role="status" aria-live="polite">{feedback}</p>
 		</div>
 	</div>
-</Surface>
+</section>

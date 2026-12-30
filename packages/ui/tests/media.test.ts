@@ -105,8 +105,10 @@ describe('media components', () => {
 			}
 		});
 		expect(screen.getByText(/Bob wants to skip/)).toBeInTheDocument();
-		await user.click(screen.getByRole('button', { name: 'Keep' }));
-		expect(onVote).toHaveBeenCalledWith('no');
+		expect(screen.queryByRole('button', { name: 'Keep' })).not.toBeInTheDocument();
+		await user.click(screen.getByRole('button', { name: 'Skip' }));
+		expect(onSkip).toHaveBeenCalled();
+		expect(onVote).not.toHaveBeenCalled();
 		expect(screen.getByText(/2 of 3 yes needed/)).toBeInTheDocument();
 	});
 

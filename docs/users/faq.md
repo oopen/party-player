@@ -98,13 +98,16 @@ directory (after closing the app) resets settings, history, likes, cache and ana
 ## Can I reuse my own music files?
 
 Yes. Open **Sounds** in the Master app, add one or more music folders (or use a folder
-path manually) and queue tracks from the library. Scanning and analysis continue in the
-background, so you can close the folder dialog and add more folders while a progress bar
-at the top of the app follows the work. On Android, folders picked through system
-storage (SAF) on internal storage or an SD card are analyzed in place too. Party Player
-reads the files in place, never copies or modifies them, and stores analysis in its own
-app data. You can also re-queue cached YouTube/SoundCloud tracks offline from the same
-library.
+path manually) and queue tracks from the library. Scanning and lightweight tag reading
+continue in the background, so you can close the folder dialog and add more folders while
+a progress bar at the top of the app follows the work. Large folders (10 000+ tracks on
+an Android SD card) are supported in batches without a hard limit. On Android, folders
+picked through system storage (SAF) on internal storage or an SD card are read in place
+too. Full DJ analysis (BPM, key, style, waveform) happens on demand when a track is added
+to the playback queue or becomes the current track, so importing a huge library does not
+automatically analyze every track. Party Player reads the files in place, never copies or
+modifies them, and stores tags and analysis in its own app data. You can also re-queue
+cached YouTube/SoundCloud tracks offline from the same library.
 
 ## Party Player is free software — can I modify it?
 

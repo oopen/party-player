@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { QueueList, Surface, useI18n } from '@party-player/ui';
+	import { List } from '@lucide/svelte';
+	import { QueueList, useI18n } from '@party-player/ui';
 	import type { ScreenController } from '../lib/screen-state.svelte';
 
 	let { controller }: { controller: ScreenController } = $props();
@@ -42,34 +43,38 @@
 	const hiddenCount = $derived(Math.max(0, queue.length - visible.length));
 </script>
 
-<Surface
-	tone="panel"
-	class="flex min-h-0 flex-col p-4"
-	aria-label={i18n.t('screen.queue.listLabel')}
->
-	<div class="flex flex-wrap items-center justify-between gap-2">
-		<div>
-			<h2 class="text-sm font-semibold text-white">{i18n.t('screen.queue.title')}</h2>
-			<p class="mt-0.5 text-[11px] text-white/45">{context}</p>
+<aside class="side">
+	<section class="panel queue-panel" aria-label={i18n.t('screen.queue.listLabel')}>
+		<div class="panel-head">
+			<div class="panel-title-wrap">
+				<span class="panel-icon" aria-hidden="true">
+					<List />
+				</span>
+				<div class="min-w-0">
+					<h2>{i18n.t('screen.queue.title')}</h2>
+					<p class="panel-sub">{context}</p>
+				</div>
+			</div>
+			<span class="count-pill">{i18n.t('screen.queue.count', { count: queue.length })}</span>
 		</div>
-		<span
-			class="rounded-full border border-white/10 bg-white/[0.05] px-2.5 py-1 text-[11px] font-semibold text-white/60"
-		>
-			{i18n.t('screen.queue.count', { count: queue.length })}
-		</span>
-	</div>
-	<div class="mt-3">
-		<QueueList
-			proposals={visible}
-			{currentRound}
-			hostLabel={controller.snapshot?.host_label?.trim() || i18n.t('common.host')}
-			emptyTitle={i18n.t('screen.queue.empty')}
-			emptyDescription={i18n.t('screen.queue.empty')}
-		/>
-		{#if hiddenCount > 0}
-			<p class="mt-2 text-center text-[11px] text-white/40">
-				{i18n.t('screen.queue.more', { count: hiddenCount })}
-			</p>
-		{/if}
-	</div>
-</Surface>
+		<div class="queue-list-wrap">
+			{#if queue.length === 0}
+				<div class="queue-empty">
+					<List aria-hidden="true" />
+					<p>{i18n.t('screen.queue.emptyTitle')}</p>
+					<span>{i18n.t('screen.queue.emptyText')}</span>
+				</div>
+			{:else}
+				<QueueList
+					proposals={visible}
+					{currentRound}
+					hostLabel={controller.snapshot?.host_label?.trim() || i18n.t('common.host')}
+					showEmpty={false}
+				/>
+				{#if hiddenCount > 0}
+					<p class="queue-more">{i18n.t('screen.queue.more', { count: hiddenCount })}</p>
+				{/if}
+			{/if}
+		</div>
+	</section>
+</aside>

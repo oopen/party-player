@@ -30,10 +30,8 @@
 		eligible,
 		busy = false,
 		showSkipButton = true,
-		showKeepButton = true,
 		class: className = '',
-		onSkip,
-		onVote
+		onSkip
 	}: Props = $props();
 
 	const i18n = useI18n();
@@ -69,7 +67,6 @@
 		}
 		return Boolean(isMember);
 	});
-	const isVoteOpen = $derived(open && relevantSkip?.outcome === 'open');
 	const outcome = $derived(relevantSkip?.outcome ?? '');
 	const closedMotion = $derived(Boolean(relevantSkip && !open));
 	const canVote = $derived(isMember && eligibleForMe);
@@ -123,9 +120,6 @@
 	const skipDisabled = $derived(
 		!playback || !isMember || busy || Boolean(myVote) || closedMotion || !eligibleForMe
 	);
-	const keepDisabled = $derived(
-		!playback || !isVoteOpen || !isMember || busy || Boolean(myVote) || !eligibleForMe
-	);
 </script>
 
 <div class={cn('panel p-4', className)} role="group" aria-label={title}>
@@ -157,17 +151,6 @@
 				onclick={() => onSkip?.()}
 			>
 				{myVote === 'yes' ? i18n.t('a11y.votedSkip') : i18n.t('a11y.skip')}
-			</Button>
-		{/if}
-		{#if showKeepButton && onVote}
-			<Button
-				variant={myVote === 'no' ? 'success' : 'secondary'}
-				size="sm"
-				disabled={keepDisabled}
-				aria-pressed={myVote === 'no' ? 'true' : 'false'}
-				onclick={() => onVote?.('no')}
-			>
-				{myVote === 'no' ? i18n.t('a11y.votedKeep') : i18n.t('a11y.keep')}
 			</Button>
 		{/if}
 	</div>

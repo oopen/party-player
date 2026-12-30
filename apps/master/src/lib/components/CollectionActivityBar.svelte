@@ -12,14 +12,30 @@
 
 	const visible = $derived(!activity.idle && activity.phase !== 'idle');
 	const scanning = $derived(activity.phase === 'scanning');
-	const indeterminate = $derived(scanning && activity.scanProgress == null);
+	const metadata = $derived(activity.phase === 'metadata');
+	const metadataPercent = $derived(
+		activity.metadataTotalCount > 0
+			? Math.min(
+					100,
+					Math.max(
+						0,
+						Math.round((activity.metadataProbedCount / activity.metadataTotalCount) * 100)
+					)
+				)
+			: 0
+	);
+	const indeterminate = $derived(
+		scanning ? activity.scanProgress == null : metadata ? activity.metadataTotalCount <= 0 : false
+	);
 	const progressValue = $derived(
-		scanning ? (activity.scanProgress ?? 0) : activity.analysisPercent
+		scanning ? (activity.scanProgress ?? 0) : metadata ? metadataPercent : activity.analysisPercent
 	);
 	const progressLabel = $derived(
 		scanning
 			? t('collection.activity.scanProgressLabel')
-			: t('collection.activity.analysisProgressLabel')
+			: metadata
+				? t('collection.activity.metadataLabel')
+				: t('collection.activity.analysisProgressLabel')
 	);
 
 	const primaryText = $derived.by(() => {
@@ -40,6 +56,15 @@
 				? t('collection.activity.queuedFoldersOne')
 				: t('collection.activity.queuedFolders', { count: activity.queuedFolderCount });
 		}
+		if (metadata) {
+			if (activity.metadataTotalCount > 0) {
+				return t('collection.activity.metadataProgress', {
+					probed: activity.metadataProbedCount,
+					total: activity.metadataTotalCount
+				});
+			}
+			return t('collection.activity.metadataPending');
+		}
 		if (activity.analyzingCount > 0) {
 			return activity.analyzingCount === 1
 				? t('collection.activity.analyzingOne')
@@ -59,6 +84,7 @@
 			}
 			return null;
 		}
+		if (metadata) return null;
 		const parts = [
 			t('collection.activity.analysisProgress', {
 				analyzed: activity.analyzedCount,

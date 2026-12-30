@@ -9,7 +9,8 @@ import type {
 	CollectionTrack,
 	NotificationPreferences,
 	PartySnapshot,
-	PendingProposalView
+	PendingProposalView,
+	SearchSuggestion
 } from './api';
 
 export { formatBytes as formatByteSize } from '@party-player/shared';
@@ -120,13 +121,15 @@ export function normalizeCollectionTrack(raw: unknown): CollectionTrack | null {
 	const key = cleanString(record.key) || `${provider}:${sourceId}`;
 	const title = cleanString(record.title) || cleanString(record.file_name) || 'Untitled';
 	const origin = record.origin === 'cache' ? 'cache' : 'folder';
+	const rawAnalysisState = cleanString(record.analysis_state);
 	const analysisState =
-		record.analysis_state === 'analyzing' ||
-		record.analysis_state === 'done' ||
-		record.analysis_state === 'failed' ||
-		record.analysis_state === 'pending'
-			? record.analysis_state
-			: 'pending';
+		rawAnalysisState === 'unanalyzed' ||
+		rawAnalysisState === 'analyzing' ||
+		rawAnalysisState === 'done' ||
+		rawAnalysisState === 'failed' ||
+		rawAnalysisState === 'pending'
+			? rawAnalysisState
+			: 'unanalyzed';
 	const styleTags = Array.isArray(record.style_tags)
 		? record.style_tags.filter(
 				(tag): tag is string => typeof tag === 'string' && tag.trim().length > 0
@@ -183,7 +186,8 @@ export function normalizeCollectionTrack(raw: unknown): CollectionTrack | null {
 		format: nullableString(record.format),
 		container_format: nullableString(record.container_format),
 		codec: nullableString(record.codec),
-		waveform_available: booleanValue(record.waveform_available)
+		waveform_available: booleanValue(record.waveform_available),
+		metadata_probed: booleanValue(record.metadata_probed) ?? booleanValue(record.metadataProbed)
 	};
 }
 
@@ -269,6 +273,20 @@ export function mergeCollectionSnapshot(
 		typeof rawIncoming.analyzing_count === 'number'
 			? rawIncoming.analyzing_count
 			: base.analyzing_count;
+	for (const key of [
+		'unanalyzed_count',
+		'metadata_probed_count',
+		'metadata_pending_count'
+	] as const) {
+		const incomingCount = nonNegativeCount(rawIncoming[key]);
+		if (incomingCount != null) {
+			merged[key] = incomingCount;
+		} else {
+			const previousCount = nonNegativeCount(base[key]);
+			if (previousCount != null) merged[key] = previousCount;
+			else delete merged[key];
+		}
+	}
 	return merged;
 }
 
@@ -691,6 +709,165 @@ export function resolveHostDisplayName(
 }
 
 // ---------------------------------------------------------------------------
+// Search suggestion keyboard preview
+// ---------------------------------------------------------------------------
+
+export interface SearchSuggestionPreviewInput {
+	key: 'ArrowDown' | 'ArrowUp';
+	open: boolean;
+	activeIndex: number;
+	currentValue: string;
+	baseValue: string | null;
+	optionTexts: readonly string[];
+}
+
+export interface SearchSuggestionPreviewResult {
+	handled: boolean;
+	activeIndex: number;
+	value: string;
+	baseValue: string | null;
+}
+
+/**
+ * Computes the next highlighted suggestion and input preview value for
+ * ArrowDown/ArrowUp navigation without wrapping. The first preview captures the
+ * typed base term; ArrowUp from index 0 restores it and clears the highlight.
+ */
+export function searchSuggestionPreview(
+	input: SearchSuggestionPreviewInput
+): SearchSuggestionPreviewResult {
+	const unchanged: SearchSuggestionPreviewResult = {
+		handled: false,
+		activeIndex: input.activeIndex,
+		value: input.currentValue,
+		baseValue: input.baseValue
+	};
+	const count = input.optionTexts.length;
+	if (count === 0) return unchanged;
+	if (input.key === 'ArrowDown') {
+		const nextIndex =
+			!input.open || input.activeIndex < 0 ? 0 : Math.min(input.activeIndex + 1, count - 1);
+		const nextText = input.optionTexts[nextIndex];
+		return {
+			handled: true,
+			activeIndex: nextIndex,
+			value: typeof nextText === 'string' ? nextText : input.currentValue,
+			baseValue: input.baseValue ?? input.currentValue
+		};
+	}
+	if (!input.open) return unchanged;
+	if (input.activeIndex <= 0) {
+		if (input.activeIndex < 0 && input.baseValue === null) return unchanged;
+		return {
+			handled: true,
+			activeIndex: -1,
+			value: input.baseValue ?? input.currentValue,
+			baseValue: null
+		};
+	}
+	const nextIndex = Math.min(input.activeIndex - 1, count - 1);
+	const nextText = input.optionTexts[nextIndex];
+	return {
+		handled: true,
+		activeIndex: nextIndex,
+		value: typeof nextText === 'string' ? nextText : input.currentValue,
+		baseValue: input.baseValue ?? input.currentValue
+	};
+}
+
+// ---------------------------------------------------------------------------
+// Artist suggestion merging
+// ---------------------------------------------------------------------------
+
+function normalizeSuggestionProvider(value: unknown): string {
+	return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
+
+/** Unique lowercased provider identifiers from primary `provider` plus additive `providers`. */
+export function artistSuggestionProviders(suggestion: {
+	provider?: string | null;
+	providers?: readonly string[] | null;
+}): string[] {
+	const result: string[] = [];
+	const seen = new Set<string>();
+	const add = (value: unknown) => {
+		const clean = normalizeSuggestionProvider(value);
+		if (!clean || seen.has(clean)) return;
+		seen.add(clean);
+		result.push(clean);
+	};
+	add(suggestion.provider);
+	if (Array.isArray(suggestion.providers)) {
+		for (const provider of suggestion.providers) add(provider);
+	}
+	return result;
+}
+
+function suggestionIconUrl(value: unknown): string | null {
+	if (typeof value !== 'string') return null;
+	const clean = value.trim();
+	return clean || null;
+}
+
+/**
+ * Defensive client-side merge of artist suggestions from multiple providers.
+ * Artists are grouped by trimmed, case-insensitive name; provider lists are
+ * unioned in order, availability flags are ORed, and the first non-empty icon
+ * is preserved. Non-artist suggestions pass through unchanged.
+ */
+export function mergeArtistSuggestions(
+	suggestions: readonly SearchSuggestion[]
+): SearchSuggestion[] {
+	const merged: SearchSuggestion[] = [];
+	const artistIndex = new Map<string, number>();
+	for (const suggestion of suggestions) {
+		if (suggestion.kind !== 'artist') {
+			merged.push(suggestion);
+			continue;
+		}
+		const artist =
+			(suggestion.artist ?? suggestion.text ?? '')
+				.replace(/[\u0000-\u001f\u007f]/g, ' ')
+				.replace(/\s+/g, ' ')
+				.trim() || suggestion.text.trim();
+		const key = artist.toLowerCase();
+		const providers = artistSuggestionProviders(suggestion);
+		const primary = normalizeSuggestionProvider(suggestion.provider) || providers[0] || '';
+		const existingIndex = key ? artistIndex.get(key) : undefined;
+		if (existingIndex === undefined) {
+			if (key) artistIndex.set(key, merged.length);
+			const next: SearchSuggestion = {
+				...suggestion,
+				provider: primary || suggestion.provider,
+				providers,
+				icon_url: suggestionIconUrl(suggestion.icon_url),
+				cached: Boolean(suggestion.cached),
+				local: Boolean(suggestion.local)
+			};
+			merged.push(next);
+			continue;
+		}
+		const existing = merged[existingIndex];
+		if (!existing) continue;
+		const mergedProviders = artistSuggestionProviders(existing);
+		for (const provider of providers) {
+			if (!mergedProviders.includes(provider)) mergedProviders.push(provider);
+		}
+		const nextPrimary = normalizeSuggestionProvider(existing.provider) || mergedProviders[0];
+		const next: SearchSuggestion = {
+			...existing,
+			provider: nextPrimary || existing.provider || suggestion.provider,
+			providers: mergedProviders,
+			icon_url: suggestionIconUrl(existing.icon_url) ?? suggestionIconUrl(suggestion.icon_url),
+			cached: existing.cached || Boolean(suggestion.cached),
+			local: existing.local || Boolean(suggestion.local)
+		};
+		merged[existingIndex] = next;
+	}
+	return merged;
+}
+
+// ---------------------------------------------------------------------------
 // Auto-fill helpers
 // ---------------------------------------------------------------------------
 
@@ -816,8 +993,9 @@ export function analysisPowerStatusCode(
 // ---------------------------------------------------------------------------
 
 export type CollectionFolderScanState = 'idle' | 'queued' | 'scanning';
-export type CollectionActivityPhase = 'idle' | 'scanning' | 'analyzing';
+export type CollectionActivityPhase = 'idle' | 'scanning' | 'metadata' | 'analyzing';
 export type CollectionActivityPauseSource = 'power' | 'playback' | null;
+export type CollectionFolderStorageLabel = 'internal' | 'sd' | null;
 
 export interface CollectionActivityState {
 	idle: boolean;
@@ -829,6 +1007,10 @@ export interface CollectionActivityState {
 	queuedFolderCount: number;
 	/** Aggregate scan percentage `0..100`, or `null` when the scan is indeterminate. */
 	scanProgress: number | null;
+	metadataPendingCount: number;
+	metadataProbedCount: number;
+	metadataTotalCount: number;
+	unanalyzedCount: number;
 	analyzedCount: number;
 	folderTrackCount: number;
 	pendingCount: number;
@@ -863,9 +1045,38 @@ export function collectionFolderScanPercent(
 }
 
 /**
+ * Derives the removable storage medium from a SAF tree URI in `folder.path`.
+ * Android exposes internal storage as the `primary` volume and SD cards as a
+ * volume id such as `1A2B-3C4D`. Native and unknown volumes return `null`.
+ */
+export function collectionFolderStorageLabel(
+	folder: Pick<CollectionFolder, 'path'> | null | undefined
+): CollectionFolderStorageLabel {
+	const path = typeof folder?.path === 'string' ? folder.path.trim() : '';
+	if (!path) return null;
+	const marker = /(?:^|\/)tree\//i.exec(path);
+	if (!marker) return null;
+	const rawTree = path.slice(marker.index + marker[0].length).split(/[/?#]/)[0] ?? '';
+	if (!rawTree) return null;
+	let tree = rawTree;
+	try {
+		tree = decodeURIComponent(rawTree);
+	} catch {
+		tree = rawTree.replace(/%3a/gi, ':');
+	}
+	const lowerTree = tree.toLowerCase();
+	if (lowerTree.includes('primary') || rawTree.toLowerCase().includes('primary')) {
+		return 'internal';
+	}
+	const volume = lowerTree.split(/[:/]/)[0] ?? '';
+	if (/^[a-z0-9]{4}-[a-z0-9]{4}$/.test(volume)) return 'sd';
+	return null;
+}
+
+/**
  * Derives the global background collection activity shown below the Master
- * header. Returns an idle state when no folder is queued/scanning and no track
- * analysis is pending or running.
+ * header. Scan progress takes priority, then lightweight tag probing, then
+ * on-demand track analysis. Tracks that are only `unanalyzed` stay idle.
  */
 export function collectionActivityState(
 	collection: CollectionSnapshot | null | undefined,
@@ -904,6 +1115,13 @@ export function collectionActivityState(
 		(sum, folder) => sum + (nonNegativeCount(folder.pending_count) ?? 0),
 		0
 	);
+	const folderMetadataPending = folders.map((folder) =>
+		nonNegativeCount(folder.metadata_pending_count)
+	);
+	const folderMetadataProbed = folders.map((folder) =>
+		nonNegativeCount(folder.metadata_probed_count)
+	);
+	const folderUnanalyzed = folders.map((folder) => nonNegativeCount(folder.unanalyzed_count));
 	const folderTrackCount =
 		nonNegativeCount(collection?.folder_track_count) ??
 		(folders.length > 0
@@ -915,8 +1133,27 @@ export function collectionActivityState(
 			: (nonNegativeCount(collection?.analyzed_track_count) ??
 				tracks.filter((track) => track.origin === 'folder' && track.analysis_state === 'done')
 					.length);
+	const metadataPendingCount =
+		nonNegativeCount(collection?.metadata_pending_count) ??
+		(folderMetadataPending.some((value) => value != null)
+			? folderMetadataPending.reduce<number>((sum, value) => sum + (value ?? 0), 0)
+			: tracks.filter((track) => track.metadata_probed === false).length);
+	const metadataProbedCount =
+		nonNegativeCount(collection?.metadata_probed_count) ??
+		(folderMetadataProbed.some((value) => value != null)
+			? folderMetadataProbed.reduce<number>((sum, value) => sum + (value ?? 0), 0)
+			: tracks.filter((track) => track.metadata_probed === true).length);
+	const metadataTotalCount = folderTrackCount;
+	const unanalyzedCount =
+		nonNegativeCount(collection?.unanalyzed_count) ??
+		(folderUnanalyzed.some((value) => value != null)
+			? folderUnanalyzed.reduce<number>((sum, value) => sum + (value ?? 0), 0)
+			: tracks.filter((track) => track.analysis_state === 'unanalyzed').length);
 	const pendingCount =
-		nonNegativeCount(collection?.pending_count) ?? (folders.length > 0 ? folderPendingSum : 0);
+		nonNegativeCount(collection?.pending_count) ??
+		(folders.length > 0
+			? folderPendingSum
+			: tracks.filter((track) => track.analysis_state === 'pending').length);
 	const analyzingCount =
 		nonNegativeCount(collection?.analyzing_count) ??
 		tracks.filter((track) => track.analysis_state === 'analyzing').length;
@@ -930,13 +1167,15 @@ export function collectionActivityState(
 					knownScanPercents.reduce((sum, value) => sum + value, 0) / knownScanPercents.length
 				)
 			: null;
-	const active =
-		scanningFolders.length > 0 || queuedFolders.length > 0 || pendingCount + analyzingCount > 0;
+	const scanActive = scanningFolders.length > 0 || queuedFolders.length > 0;
+	const active = scanActive || metadataPendingCount > 0 || pendingCount + analyzingCount > 0;
 	const activePhase: Exclude<CollectionActivityPhase, 'idle'> | null = !active
 		? null
-		: scanningFolders.length > 0 || queuedFolders.length > 0
+		: scanActive
 			? 'scanning'
-			: 'analyzing';
+			: metadataPendingCount > 0
+				? 'metadata'
+				: 'analyzing';
 	const phase: CollectionActivityPhase = activePhase ?? 'idle';
 	const powerReason = typeof powerStatus?.reason === 'string' ? powerStatus.reason.trim() : '';
 	const pausedByPower =
@@ -958,6 +1197,10 @@ export function collectionActivityState(
 		scanningFolderCount: scanningFolders.length,
 		queuedFolderCount: queuedFolders.length,
 		scanProgress,
+		metadataPendingCount,
+		metadataProbedCount,
+		metadataTotalCount,
+		unanalyzedCount,
 		analyzedCount,
 		folderTrackCount,
 		pendingCount,

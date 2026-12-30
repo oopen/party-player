@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { Surface, useI18n } from '@party-player/ui';
+	import { Music } from '@lucide/svelte';
+	import { useI18n } from '@party-player/ui';
 	import type { ScreenController } from '../lib/screen-state.svelte';
 
 	let { controller }: { controller: ScreenController } = $props();
@@ -7,6 +8,7 @@
 
 	const lines = $derived(controller.lyricsData?.lines ?? []);
 	const synced = $derived(controller.lyricsStatus === 'synced');
+	const plain = $derived(controller.lyricsStatus === 'plain');
 	const activeIndex = $derived.by(() => {
 		if (!synced || lines.length === 0) return -1;
 		const position = controller.currentPosition();
@@ -39,37 +41,44 @@
 				return lines.length === 0 ? i18n.t('screen.lyrics.noLyrics') : '';
 		}
 	});
+	const isIdle = $derived(message !== '');
 </script>
 
-<Surface
-	tone="panel"
-	class="flex min-h-0 flex-col p-4"
+<section
+	id="lyrics-panel"
+	class="panel lyrics-panel {isIdle ? 'is-idle' : ''}"
 	aria-label={i18n.t('screen.lyrics.panelLabel')}
 >
-	<div class="flex items-center justify-between gap-2">
-		<h2 class="text-sm font-semibold text-white">{i18n.t('screen.lyrics.title')}</h2>
+	<div class="lyrics-head">
+		<div class="panel-title-wrap">
+			<span class="panel-icon" aria-hidden="true">
+				<Music />
+			</span>
+			<div class="min-w-0">
+				<p class="eyebrow">{i18n.t('screen.lyrics.title')}</p>
+				<h2>{i18n.t('screen.lyrics.heading')}</h2>
+			</div>
+		</div>
 		{#if controller.lyricsSource}
-			<span class="text-[11px] text-white/40">
+			<span class="count-pill lyrics-source">
 				{i18n.t('screen.lyrics.via', { source: controller.lyricsSource })}
 			</span>
 		{/if}
 	</div>
-	{#if message}
-		<p class="mt-3 text-sm text-white/50">{message}</p>
-	{:else}
-		<ol
-			class="pp-scroll mt-3 flex max-h-[36dvh] min-h-0 flex-col gap-1.5 pr-1 lg:max-h-none lg:flex-1"
-		>
-			{#each lines as line, index (index)}
-				<li
-					class={synced && index === activeIndex
-						? 'rounded-xl bg-fuchsia-500/15 px-2 py-1 text-base font-semibold text-white lg:text-lg'
-						: 'px-2 py-1 text-sm text-white/50 lg:text-base'}
-					aria-current={synced && index === activeIndex ? 'true' : undefined}
-				>
-					{line.text.trim() ? line.text : '♪'}
-				</li>
-			{/each}
-		</ol>
-	{/if}
-</Surface>
+	<div class="lyrics-body" aria-live="polite">
+		{#if message}
+			<p class="lyrics-message">{message}</p>
+		{:else}
+			<ol class="lyrics-lines {plain ? 'is-plain' : ''}">
+				{#each lines as line, index (index)}
+					<li
+						class="lyrics-line {synced && index === activeIndex ? 'is-active' : ''}"
+						aria-current={synced && index === activeIndex ? 'true' : undefined}
+					>
+						{line.text.trim() ? line.text : '♪'}
+					</li>
+				{/each}
+			</ol>
+		{/if}
+	</div>
+</section>

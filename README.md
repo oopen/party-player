@@ -1,6 +1,6 @@
 # Party Player
 
-**Fair play. Loud.**
+**Good music, fair turns.**
 
 [![CI](https://github.com/oOpen/party-player/actions/workflows/ci.yml/badge.svg)](https://github.com/oOpen/party-player/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/oOpen/party-player)](https://github.com/oOpen/party-player/releases/latest)
