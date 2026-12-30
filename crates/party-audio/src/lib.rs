@@ -7,6 +7,7 @@
 //! - [`control`] contains precomputed control-rate automation curves and the bounded curve cache.
 //! - [`render`] contains the shared sample-clocked dual-deck transition renderer.
 //! - [`loudness`] contains streaming EBU R128/true-peak measurement, gain plans and gain cache.
+//! - [`waveform`] contains the shared bounded-memory waveform accumulator and peak folding.
 //! - [`limiter`] contains the deterministic master-bus true-peak limiter.
 //! - [`preload`] contains bounded next-track preload handle/limits types.
 //! - [`playback`] (feature `rodio`) contains the cpal/rodio output backend used by the Master.
@@ -23,9 +24,12 @@ pub mod loudness;
 pub mod opus;
 pub mod preload;
 pub mod render;
+pub mod waveform;
 
 #[cfg(feature = "rodio")]
 pub mod playback;
+#[cfg(feature = "rodio")]
+mod symphonia_source;
 
 pub use automation::{
     BassSwapSchedule, Deck, DeckProcessor, DelaySchedule, EchoOutSchedule, FilterSweepSchedule,
@@ -72,13 +76,16 @@ pub use render::{
     RendererConfig, RendererError, TransitionMixRenderer, render_transition_pcm_unlimited,
     render_transition_pcm_with_config,
 };
+pub use waveform::{
+    MAX_WAVEFORM_BINS, MIN_WAVEFORM_BINS, WAVEFORM_DEFAULT_BINS, WaveformAccumulator,
+    WaveformAnalysis, clamp_waveform_bins, normalize_waveform_peaks, waveform_peaks_from_blocks,
+};
 
 #[cfg(feature = "rodio")]
 pub use playback::{
     AudioError, AudioPlayer, PlaybackStatus, ReadSeek, SeekOrigin, SeekOutcome, StreamReader,
-    StreamingInput, TransitionPhase, TransitionStatus, WaveformAnalysis,
-    analyze_waveform_from_source_with_duration, analyze_waveform_with_duration,
-    analyze_waveform_with_duration_cancellable, compute_waveform, compute_waveform_from_source,
-    compute_waveform_from_source_with_duration, compute_waveform_with_duration,
-    probe_audio_duration,
+    StreamingInput, TransitionPhase, TransitionStatus, analyze_waveform_from_source_with_duration,
+    analyze_waveform_with_duration, analyze_waveform_with_duration_cancellable, compute_waveform,
+    compute_waveform_from_source, compute_waveform_from_source_with_duration,
+    compute_waveform_with_duration, probe_audio_duration,
 };

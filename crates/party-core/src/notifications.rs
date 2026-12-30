@@ -21,6 +21,8 @@ pub enum NotificationCategory {
     SkipVotes,
     /// Track liked and unliked toggles.
     Likes,
+    /// Queue-empty and auto-fill notifications.
+    Queue,
 }
 
 impl NotificationCategory {
@@ -58,6 +60,8 @@ pub struct NotificationPreferences {
     pub skip_votes: bool,
     /// Whether track like/unlike notifications are enabled.
     pub likes: bool,
+    /// Whether queue-empty and auto-fill notifications are enabled (default enabled).
+    pub queue: bool,
 }
 
 impl Default for NotificationPreferences {
@@ -67,6 +71,7 @@ impl Default for NotificationPreferences {
             guest_presence: true,
             skip_votes: true,
             likes: true,
+            queue: true,
         }
     }
 }
@@ -88,6 +93,7 @@ impl NotificationPreferences {
             NotificationCategory::GuestPresence => self.guest_presence,
             NotificationCategory::SkipVotes => self.skip_votes,
             NotificationCategory::Likes => self.likes,
+            NotificationCategory::Queue => self.queue,
         }
     }
 
@@ -97,6 +103,7 @@ impl NotificationPreferences {
             NotificationCategory::GuestPresence => self.guest_presence = enabled,
             NotificationCategory::SkipVotes => self.skip_votes = enabled,
             NotificationCategory::Likes => self.likes = enabled,
+            NotificationCategory::Queue => self.queue = enabled,
         }
     }
 }
@@ -379,6 +386,36 @@ pub fn draft_from_domain_event(event: &DomainEvent) -> NotificationDraft {
         title,
         detail,
         tone: tone.to_owned(),
+    }
+}
+
+/// Builds a queue-empty notification draft, optionally naming the auto-filled track/artist.
+#[must_use]
+pub fn draft_queue_notification(
+    group_key: impl Into<String>,
+    auto_filled: Option<(&str, Option<&str>)>,
+) -> NotificationDraft {
+    let detail = match auto_filled {
+        Some((title, artist)) => {
+            let title = title.trim();
+            let title = if title.is_empty() {
+                "an untitled track"
+            } else {
+                title
+            };
+            match artist.map(str::trim).filter(|name| !name.is_empty()) {
+                Some(artist) => format!("Auto-filled {title} by {artist}"),
+                None => format!("Auto-filled {title}"),
+            }
+        }
+        None => "No eligible track was found to auto-fill the queue.".to_owned(),
+    };
+    NotificationDraft {
+        category: NotificationCategory::Queue,
+        group_key: group_key.into(),
+        title: "Queue empty".to_owned(),
+        detail,
+        tone: "info".to_owned(),
     }
 }
 
@@ -808,5 +845,46 @@ mod tests {
         preferences.set_category(NotificationCategory::Likes, false);
         assert!(!preferences.allows_toast(NotificationCategory::Likes));
         assert!(preferences.allows_toast(NotificationCategory::GuestPresence));
+    }
+
+    #[test]
+    fn queue_category_defaults_enabled_serializes_and_builds_drafts() {
+        assert_eq!(
+            serde_json::to_string(&NotificationCategory::Queue).expect("serialize"),
+            "\"queue\""
+        );
+        let defaults = NotificationPreferences::default();
+        assert!(defaults.queue);
+        assert!(defaults.category_enabled(NotificationCategory::Queue));
+        assert!(defaults.allows_toast(NotificationCategory::Queue));
+
+        // Legacy settings without the queue field keep the enabled default.
+        let legacy: NotificationPreferences =
+            serde_json::from_str(r#"{"guest_presence":false,"skip_votes":false,"likes":false}"#)
+                .expect("deserialize legacy preferences");
+        assert!(legacy.queue);
+        assert!(legacy.category_enabled(NotificationCategory::Queue));
+        let mut muted = legacy;
+        muted.master_muted = true;
+        assert!(muted.category_enabled(NotificationCategory::Queue));
+        assert!(!muted.allows_toast(NotificationCategory::Queue));
+        muted.set_category(NotificationCategory::Queue, false);
+        assert!(!muted.category_enabled(NotificationCategory::Queue));
+
+        let filled =
+            draft_queue_notification("queue-empty:7", Some(("Midnight City", Some("M83"))));
+        assert_eq!(filled.category, NotificationCategory::Queue);
+        assert_eq!(filled.group_key, "queue-empty:7");
+        assert_eq!(filled.title, "Queue empty");
+        assert_eq!(filled.detail, "Auto-filled Midnight City by M83");
+        assert_eq!(filled.tone, "info");
+
+        let no_artist = draft_queue_notification("queue-empty:8", Some(("Solo Track", None)));
+        assert_eq!(no_artist.detail, "Auto-filled Solo Track");
+        let no_track = draft_queue_notification("queue-empty:9", None);
+        assert_eq!(
+            no_track.detail,
+            "No eligible track was found to auto-fill the queue."
+        );
     }
 }

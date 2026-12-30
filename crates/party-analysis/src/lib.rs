@@ -7,25 +7,45 @@
 //! - Validated `.analysis.v1` JSON sidecar (schema v2) cached next to the audio file.
 
 pub mod audio;
+pub mod cache;
 pub mod dsp;
 mod key;
+mod models;
 pub mod reccobeats;
 mod scheduling;
+pub mod waveform;
 
-pub use scheduling::lower_current_thread_priority;
+pub use cache::{
+    INFERENCE_CACHE_SCHEMA_VERSION, InferenceCache, InferenceCacheKey, InferenceCacheStats,
+    InferenceStage, MEMORY_INFERENCE_CACHE_DEFAULT_BYTES, MemoryInferenceCache,
+};
+pub use models::{SharedModels, SharedModelsStats};
+pub use scheduling::{
+    ANALYSIS_PRIORITY_BACKGROUND_RANK, ANALYSIS_PRIORITY_FOREGROUND_RANK,
+    ANALYSIS_PRIORITY_MANUAL_RANK, AnalysisPriority, BACKGROUND_ANALYSIS_COOLDOWN_MS,
+    BACKGROUND_NICE, BackgroundAnalysisContext, BackgroundAnalysisDecision,
+    BackgroundAnalysisPause, PowerState, background_analysis_cooldown,
+    can_start_background_analysis, check_cancel, cooperative_yield, lower_current_thread_priority,
+    should_cancel_background_analysis, spawn_low_priority,
+};
+pub use waveform::{
+    WAVEFORM_BLOB_HEADER_BYTES, WAVEFORM_BLOB_VERSION, WAVEFORM_DEFAULT_BINS, WAVEFORM_MAX_BINS,
+    WAVEFORM_MIN_BINS, WaveformBlob, decode_waveform_blob, decode_waveform_blob_for_file_size,
+    encode_waveform_blob, valid_waveform_peaks,
+};
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
-use beat_this::{BeatThis, Model, RtenRuntime, Runtime, Tensor, calculate_bpm};
+use beat_this::{Model, Tensor, calculate_bpm};
 use party_core::TrackFeatures;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
+use crate::models::{BeatEngine, RtenModel, shared_models_for};
 use crate::reccobeats::{ReccoClient, ReccoFeatures};
 
 /// Sidecar schema version.
@@ -37,10 +57,10 @@ pub const ANALYSIS_CANCELLED_ERROR: &str = "analysis cancelled";
 /// Model/dependency version tag stored in the sidecar; bumping it invalidates local caches.
 /// Android captures fewer style windows, so its sidecars are versioned separately from desktop.
 #[cfg(target_os = "android")]
-const MODELS_VERSION: &str = "beat-this-small0+panns-mnv2-rten1+full-window-v6-android";
+pub const MODELS_VERSION: &str = "beat-this-small0+panns-mnv2-rten1+full-window-v6-android";
 /// Desktop model/dependency version tag stored in the sidecar.
 #[cfg(not(target_os = "android"))]
-const MODELS_VERSION: &str = "beat-this-small0+panns-mnv2-rten1+full-window-v6";
+pub const MODELS_VERSION: &str = "beat-this-small0+panns-mnv2-rten1+full-window-v6";
 
 /// Progress stages reported by [`AnalysisEngine::analyze_file_with_cache_and_progress`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,8 +103,6 @@ impl AnalysisStage {
 
 /// Upper bound for reading an analysis sidecar JSON cache.
 const MAX_SIDECAR_BYTES: u64 = 2 * 1024 * 1024;
-/// Upper bound for a downloaded or cached ONNX model file.
-const MAX_MODEL_BYTES: u64 = 256 * 1024 * 1024;
 /// Upper bound for cached beat/downbeat timestamps to reject corrupt sidecars.
 const MAX_CACHED_GRID_POINTS: usize = 200_000;
 /// Upper bound for Camelot/key strings in sidecars.
@@ -136,13 +154,38 @@ fn build_inference_pool() -> Option<rayon::ThreadPool> {
     }
 }
 
-fn run_in_inference_pool<R: Send>(
-    pool: Option<&rayon::ThreadPool>,
-    task: impl FnOnce() -> R + Send,
-) -> R {
-    match pool {
+static SHARED_INFERENCE_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+
+fn inference_pool() -> Option<&'static rayon::ThreadPool> {
+    SHARED_INFERENCE_POOL
+        .get_or_init(build_inference_pool)
+        .as_ref()
+}
+
+fn run_in_inference_pool<R: Send>(task: impl FnOnce() -> R + Send) -> R {
+    match inference_pool() {
         Some(pool) => pool.install(task),
         None => task(),
+    }
+}
+
+static INFERENCE_GATE: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// Serializes ONNX inference across all lanes/model registries so concurrent analysis cannot
+/// oversubscribe the shared bounded inference pool. Waiting observes cancellation.
+fn lock_inference_gate(
+    cancel: Option<&AtomicBool>,
+) -> Result<MutexGuard<'static, ()>, &'static str> {
+    let gate = INFERENCE_GATE.get_or_init(|| Mutex::new(()));
+    loop {
+        if is_cancelled(cancel) {
+            return Err(ANALYSIS_CANCELLED_ERROR);
+        }
+        match gate.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+        }
     }
 }
 
@@ -153,21 +196,6 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
 fn cancelled_error() -> String {
     ANALYSIS_CANCELLED_ERROR.to_owned()
 }
-
-const BEAT_MODEL_FILE: &str = "beat_this_small.onnx";
-const BEAT_MODEL_URL: &str =
-    "https://raw.githubusercontent.com/danigb/beat-this-rs/main/models/beat_this_small.onnx";
-const BEAT_MODEL_SHA: &str = "a5f8d39d989f31859454ba27afe61c5317ca95e4d9373e6853e5361b8937172f";
-
-const MEL_MODEL_FILE: &str = "mel_spectrogram.onnx";
-const MEL_MODEL_URL: &str =
-    "https://raw.githubusercontent.com/danigb/beat-this-rs/main/models/mel_spectrogram.onnx";
-const MEL_MODEL_SHA: &str = "fdd59e65c515331308e4c8841edf99972deca646bdf6197744c2a5b7755e3de9";
-
-const PANNS_MODEL_FILE: &str = "panns_mnv2.onnx";
-const PANNS_MODEL_URL: &str =
-    "https://huggingface.co/minhducjp/webdonhac-models/resolve/main/panns_mnv2.onnx";
-const PANNS_MODEL_SHA: &str = "1e6724b3242f247d16c8e08e3706d54ee1475220c6cc291d07132a4d284671bd";
 
 const AUIDOSET_LABELS: &str = include_str!("../assets/audioset_labels.txt");
 
@@ -260,6 +288,9 @@ pub struct TrackAnalysisData {
     /// Other plausible octave tempos (half/double/raw) used for transition matching.
     #[serde(default)]
     pub bpm_alternates: Vec<f64>,
+    /// Deterministic fingerprint of the decoded normalized PCM feed + window config.
+    #[serde(default)]
+    pub audio_fingerprint: Option<String>,
 }
 
 impl Default for TrackAnalysisData {
@@ -297,6 +328,7 @@ impl Default for TrackAnalysisData {
             vocal_score: None,
             bpm_raw: None,
             bpm_alternates: Vec::new(),
+            audio_fingerprint: None,
         }
     }
 }
@@ -325,58 +357,141 @@ impl TrackAnalysisData {
     }
 }
 
-type RtenModel = <RtenRuntime as Runtime>::Model;
-type BeatEngine = BeatThis<RtenModel>;
+/// Builds the deterministic loudness/gain cache key for an analysis record.
+///
+/// The content fingerprint prefers the explicit `fingerprint` argument (for example from the
+/// waveform/analysis row or decoded audio) and falls back to the record's stored audio
+/// fingerprint. Returns `None` when no content fingerprint is available.
+#[must_use]
+pub fn gain_cache_key_for_analysis(
+    record: &TrackAnalysisData,
+    track_key: &str,
+    fingerprint: Option<&str>,
+) -> Option<party_audio::GainCacheKey> {
+    let fingerprint = fingerprint
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            record
+                .audio_fingerprint
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        })?;
+    let loudness_version = record
+        .loudness_version
+        .unwrap_or(party_audio::LOUDNESS_ALGORITHM_VERSION);
+    Some(party_audio::GainCacheKey::new(
+        track_key,
+        fingerprint,
+        record.file_size,
+        record.version,
+        record.models_version.clone(),
+        loudness_version,
+    ))
+}
+
+/// Derives a deterministic cached loudness/gain entry from DSP analysis outputs.
+///
+/// Returns the cache key (with explicit target/ceiling parameters) and computed plan; returns
+/// `None` when the record has no usable content fingerprint.
+#[must_use]
+pub fn cached_gain_for_analysis(
+    record: &TrackAnalysisData,
+    track_key: &str,
+    fingerprint: Option<&str>,
+    params: &party_audio::GainParams,
+) -> Option<(party_audio::GainCacheKey, party_audio::CachedGain)> {
+    let key = gain_cache_key_for_analysis(record, track_key, fingerprint)?.with_parameters(params);
+    let measurement = party_audio::LoudnessMeasurement {
+        integrated_lufs: record.integrated_lufs,
+        true_peak_dbfs: record.true_peak_dbfs,
+        sample_peak_dbfs: record.peak_dbfs,
+        algorithm_version: record
+            .loudness_version
+            .unwrap_or(party_audio::LOUDNESS_ALGORITHM_VERSION),
+    };
+    let plan = party_audio::calculate_gain_plan_with(
+        &measurement,
+        record.rms_dbfs,
+        record.peak_dbfs,
+        params,
+    );
+    Some((key, party_audio::CachedGain::new(measurement, plan)))
+}
+
+/// Result of an analysis pass including the waveform produced by the same single decode.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnalysisOutcome {
+    /// Analyzed track record (sidecar schema v2).
+    pub data: TrackAnalysisData,
+    /// Waveform peaks/duration captured during the same decode pass, or `None` on sidecar hit.
+    pub waveform: Option<party_audio::WaveformAnalysis>,
+}
 
 /// Stateful local analysis engine (intended to live behind a single worker/Mutex).
 pub struct AnalysisEngine {
     options: AnalysisOptions,
-    beat_engine: Option<BeatEngine>,
-    panns_model: Option<RtenModel>,
-    models_attempted: bool,
-    models_error: Option<String>,
+    models: Arc<SharedModels>,
     recco: ReccoClient,
     labels: Vec<String>,
-    inference_pool: Option<rayon::ThreadPool>,
+    inference_cache: Option<Arc<dyn InferenceCache>>,
 }
 
 impl AnalysisEngine {
     #[must_use]
     pub fn new(options: AnalysisOptions) -> Self {
+        let models = shared_models_for(&options.models_dir, MODELS_VERSION);
         Self {
             options,
-            beat_engine: None,
-            panns_model: None,
-            models_attempted: false,
-            models_error: None,
+            models,
             recco: ReccoClient::new(),
             labels: AUIDOSET_LABELS
                 .lines()
                 .map(|line| line.trim().to_owned())
                 .filter(|line| !line.is_empty())
                 .collect(),
-            inference_pool: build_inference_pool(),
+            inference_cache: None,
         }
     }
 
-    /// Number of threads available to local ONNX inference.
+    /// Number of threads available to local ONNX inference (shared process-wide pool).
     #[must_use]
     pub fn inference_thread_count(&self) -> usize {
-        self.inference_pool
-            .as_ref()
-            .map_or(1, rayon::ThreadPool::current_num_threads)
+        inference_pool().map_or(1, rayon::ThreadPool::current_num_threads)
+    }
+
+    /// Process-shared lazy model registry backing this engine.
+    #[must_use]
+    pub fn shared_models(&self) -> Arc<SharedModels> {
+        Arc::clone(&self.models)
+    }
+
+    /// Installs or clears the fingerprint-keyed inference cache backend.
+    pub fn set_inference_cache(&mut self, cache: Option<Arc<dyn InferenceCache>>) {
+        self.inference_cache = cache;
+    }
+
+    /// Builder-style inference cache installation.
+    #[must_use]
+    pub fn with_inference_cache(mut self, cache: Arc<dyn InferenceCache>) -> Self {
+        self.inference_cache = Some(cache);
+        self
     }
 
     /// Returns the last model bootstrap error, if any.
     #[must_use]
-    pub fn models_error(&self) -> Option<&str> {
-        self.models_error.as_deref()
+    pub fn models_error(&self) -> Option<String> {
+        self.models.error()
     }
 
     /// Updates the model cache directory (used once the Tauri cache path is known).
     pub fn set_models_dir(&mut self, models_dir: impl Into<PathBuf>) {
         self.options.models_dir = models_dir.into();
-        self.reset_models();
+        self.models = shared_models_for(&self.options.models_dir, MODELS_VERSION);
+        self.models.reset();
     }
 
     /// Enables/disables ReccoBeats lookups at runtime.
@@ -386,10 +501,7 @@ impl AnalysisEngine {
 
     /// Reloads models on the next analysis attempt.
     pub fn reset_models(&mut self) {
-        self.models_attempted = false;
-        self.models_error = None;
-        self.beat_engine = None;
-        self.panns_model = None;
+        self.models.reset();
     }
 
     /// Downloads/loads local ONNX models ahead of time so the first queued track does not pay
@@ -402,7 +514,7 @@ impl AnalysisEngine {
     /// Like [`Self::warm_models`], with cooperative cancellation between download/load stages.
     pub fn warm_models_cancellable(&mut self, cancel: Option<&AtomicBool>) {
         if self.options.local_models_enabled {
-            self.ensure_models(cancel);
+            self.models.ensure_loaded(cancel);
         }
     }
 
@@ -447,6 +559,29 @@ impl AnalysisEngine {
         artist: Option<&str>,
     ) -> Result<TrackAnalysisData, String> {
         self.analyze_file_cancellable(path, title, artist, None)
+    }
+
+    /// Analyzes an audio file and returns the full single-decode outcome (including waveform).
+    pub fn analyze_file_outcome(
+        &mut self,
+        path: &Path,
+        title: &str,
+        artist: Option<&str>,
+    ) -> Result<AnalysisOutcome, String> {
+        self.analyze_file_outcome_cancellable(path, title, artist, None)
+    }
+
+    /// Like [`Self::analyze_file_outcome`], with cooperative cancellation.
+    pub fn analyze_file_outcome_cancellable(
+        &mut self,
+        path: &Path,
+        title: &str,
+        artist: Option<&str>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<AnalysisOutcome, String> {
+        self.analyze_file_with_options_and_waveform(
+            path, None, title, artist, cancel, None, None, false, true,
+        )
     }
 
     /// Validates and reads a sidecar JSON record for the expected audio file size.
@@ -517,11 +652,40 @@ impl AnalysisEngine {
         title: &str,
         artist: Option<&str>,
         cancel: Option<&AtomicBool>,
+        progress: Option<&mut dyn FnMut(AnalysisStage)>,
+        partial: Option<&mut dyn FnMut(&TrackAnalysisData)>,
+        force: bool,
+        write_primary_sidecar: bool,
+    ) -> Result<TrackAnalysisData, String> {
+        self.analyze_file_with_options_and_waveform(
+            path,
+            cache_sidecar,
+            title,
+            artist,
+            cancel,
+            progress,
+            partial,
+            force,
+            write_primary_sidecar,
+        )
+        .map(|outcome| outcome.data)
+    }
+
+    /// Like [`Self::analyze_file_with_options`], returning both analysis data and waveform peaks
+    /// from the same single streaming decode pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn analyze_file_with_options_and_waveform(
+        &mut self,
+        path: &Path,
+        cache_sidecar: Option<&Path>,
+        title: &str,
+        artist: Option<&str>,
+        cancel: Option<&AtomicBool>,
         mut progress: Option<&mut dyn FnMut(AnalysisStage)>,
         mut partial: Option<&mut dyn FnMut(&TrackAnalysisData)>,
         force: bool,
         write_primary_sidecar: bool,
-    ) -> Result<TrackAnalysisData, String> {
+    ) -> Result<AnalysisOutcome, String> {
         if is_cancelled(cancel) {
             return Err(cancelled_error());
         }
@@ -531,13 +695,19 @@ impl AnalysisEngine {
         if !force {
             if let Some(cached) = Self::read_valid_sidecar_file(&sidecar, file_size) {
                 emit_stage(&mut progress, AnalysisStage::Done);
-                return Ok(cached);
+                return Ok(AnalysisOutcome {
+                    data: cached,
+                    waveform: None,
+                });
             }
             if let Some(cache_path) = cache_sidecar
                 && let Some(cached) = Self::read_valid_sidecar_file(cache_path, file_size)
             {
                 emit_stage(&mut progress, AnalysisStage::Done);
-                return Ok(cached);
+                return Ok(AnalysisOutcome {
+                    data: cached,
+                    waveform: None,
+                });
             }
         }
         if is_cancelled(cancel) {
@@ -563,6 +733,8 @@ impl AnalysisEngine {
         if is_cancelled(cancel) {
             return Err(cancelled_error());
         }
+        let waveform = Some(audio.waveform_analysis(usize::from(waveform::WAVEFORM_DEFAULT_BINS)));
+        let fingerprint = audio.fingerprint.clone();
 
         let dsp_started = Instant::now();
         emit_stage(&mut progress, AnalysisStage::Dsp);
@@ -636,44 +808,44 @@ impl AnalysisEngine {
             key_name: key_estimate.as_ref().map(|key| key.key_name.clone()),
             key_confidence: key_estimate.as_ref().map(|key| key.confidence),
             vocal_score: None,
+            audio_fingerprint: (!fingerprint.is_empty()).then(|| fingerprint.clone()),
         };
         emit_partial(&mut partial, &data);
+        let mut pending_cache_writes: Vec<(InferenceCacheKey, Vec<u8>)> = Vec::new();
 
         if is_cancelled(cancel) {
             return Err(cancelled_error());
         }
 
-        // Rhythm stage: Beat This! on intro and outro windows.
+        // Rhythm stage: cache lookup first, then Beat This! on intro and outro windows.
         let rhythm_started = Instant::now();
         emit_stage(&mut progress, AnalysisStage::Rhythm);
         if self.options.local_models_enabled && !is_cancelled(cancel) {
-            self.ensure_models(cancel);
-            if is_cancelled(cancel) {
-                return Err(cancelled_error());
-            }
-            let beat_engine = self.beat_engine.as_mut();
-            if let Some(rhythm) = run_in_inference_pool(self.inference_pool.as_ref(), || {
-                run_rhythm_stage(
-                    beat_engine,
+            let key = InferenceCacheKey::new(fingerprint.clone(), InferenceStage::Rhythm);
+            let mut rhythm = self.cached_rhythm(&key);
+            if rhythm.is_none() {
+                self.models.ensure_loaded(cancel);
+                if is_cancelled(cancel) {
+                    return Err(cancelled_error());
+                }
+                rhythm = self.run_rhythm_inference(
                     &audio.intro_22k,
                     &audio.outro_22k,
                     audio.outro_offset_secs,
                     duration_secs,
                     cancel,
-                )
-            }) {
-                if let Some(bpm) = rhythm.bpm {
-                    data.bpm = Some(bpm);
-                    data.bpm_confidence = rhythm.bpm_confidence;
-                    data.bpm_raw = rhythm.bpm_raw;
-                    data.bpm_alternates = rhythm.bpm_alternates;
+                );
+                if is_cancelled(cancel) {
+                    return Err(cancelled_error());
                 }
-                data.beats = rhythm.beats;
-                data.downbeats = rhythm.downbeats;
-                data.confidence = data.confidence.max(rhythm.confidence);
-                if data.source == "dsp" || data.source == "none" {
-                    data.source = "local".to_owned();
+                if let Some(result) = rhythm.as_ref()
+                    && let Some(bytes) = cache::encode_cached_output(&key, result)
+                {
+                    pending_cache_writes.push((key, bytes));
                 }
+            }
+            if let Some(rhythm) = rhythm {
+                apply_rhythm_result(&mut data, &rhythm);
                 emit_partial(&mut partial, &data);
             }
             if is_cancelled(cancel) {
@@ -687,34 +859,29 @@ impl AnalysisEngine {
             );
         }
 
-        // Style stage: PANNs AudioSet averaged over distributed windows.
+        // Style stage: cache lookup first, then PANNs AudioSet averaged over distributed windows.
         let style_started = Instant::now();
         emit_stage(&mut progress, AnalysisStage::Style);
         if self.options.local_models_enabled && !is_cancelled(cancel) {
-            let labels = &self.labels;
-            let panns_model = self.panns_model.as_mut();
-            let panns = run_in_inference_pool(self.inference_pool.as_ref(), || {
-                panns_model
-                    .and_then(|model| run_panns(model, &audio.style_windows_32k, labels, cancel))
-            });
-            if let Some((probs, tags, categories, energy, vocal_score)) = panns {
+            let key = InferenceCacheKey::new(fingerprint.clone(), InferenceStage::Style);
+            let mut style = self.cached_style(&key);
+            if style.is_none() {
+                self.models.ensure_loaded(cancel);
                 if is_cancelled(cancel) {
                     return Err(cancelled_error());
                 }
-                data.style_scores = probs;
-                data.style_tags = tags;
-                for (offset, value) in categories.iter().enumerate() {
-                    if offset + 8 < data.style_vector.len() {
-                        data.style_vector[offset + 8] = *value;
-                    }
+                style = self.run_style_inference(&audio.style_windows_32k, cancel);
+                if is_cancelled(cancel) {
+                    return Err(cancelled_error());
                 }
-                data.energy = Some(energy);
-                data.style_vector[0] = energy;
-                data.vocal_score = Some(vocal_score);
-                data.confidence = data.confidence.max(0.72);
-                if data.source == "dsp" || data.source == "none" {
-                    data.source = "local".to_owned();
+                if let Some(result) = style.as_ref()
+                    && let Some(bytes) = cache::encode_cached_output(&key, result)
+                {
+                    pending_cache_writes.push((key, bytes));
                 }
+            }
+            if let Some(style) = style {
+                apply_style_result(&mut data, style);
                 emit_partial(&mut partial, &data);
             } else if !is_cancelled(cancel) {
                 eprintln!("panns analysis returned no probabilities");
@@ -775,6 +942,14 @@ impl AnalysisEngine {
             data.outro_cue_secs = None;
         }
 
+        if is_cancelled(cancel) {
+            return Err(cancelled_error());
+        }
+        if let Some(cache) = self.inference_cache.as_ref() {
+            for (key, bytes) in &pending_cache_writes {
+                cache.put(key, bytes);
+            }
+        }
         if let Ok(text) = serde_json::to_string(&data) {
             if write_primary_sidecar {
                 let _ = write_sidecar_atomic(&sidecar, &text);
@@ -786,83 +961,154 @@ impl AnalysisEngine {
             }
         }
         emit_stage(&mut progress, AnalysisStage::Done);
-        Ok(data)
+        Ok(AnalysisOutcome { data, waveform })
     }
 
-    fn ensure_models(&mut self, cancel: Option<&AtomicBool>) {
-        if self.models_attempted {
-            return;
-        }
-        if is_cancelled(cancel) {
-            return;
-        }
-        // Mark attempted once so a slow/failed bootstrap does not retry on every track;
-        // cancellation resets this below so the next analysis can retry.
-        self.models_attempted = true;
-        let result = (|| -> Result<(PathBuf, PathBuf, PathBuf), String> {
-            if is_cancelled(cancel) {
-                return Err(cancelled_error());
-            }
-            fs::create_dir_all(&self.options.models_dir)
-                .map_err(|error| format!("cannot create models dir: {error}"))?;
-            let beat = ensure_model(
-                &self.options.models_dir,
-                BEAT_MODEL_FILE,
-                BEAT_MODEL_URL,
-                BEAT_MODEL_SHA,
-                cancel,
-            )?;
-            let mel = ensure_model(
-                &self.options.models_dir,
-                MEL_MODEL_FILE,
-                MEL_MODEL_URL,
-                MEL_MODEL_SHA,
-                cancel,
-            )?;
-            let panns = ensure_model(
-                &self.options.models_dir,
-                PANNS_MODEL_FILE,
-                PANNS_MODEL_URL,
-                PANNS_MODEL_SHA,
-                cancel,
-            )?;
-            Ok((beat, mel, panns))
-        })();
-        if is_cancelled(cancel) {
-            self.reset_models();
-            self.models_error = Some(ANALYSIS_CANCELLED_ERROR.to_owned());
-            return;
-        }
-        let (beat_path, mel_path, panns_path) = match result {
-            Ok(paths) => paths,
-            Err(error) => {
-                self.models_error = Some(error);
-                return;
-            }
-        };
-        if is_cancelled(cancel) {
-            self.reset_models();
-            self.models_error = Some(ANALYSIS_CANCELLED_ERROR.to_owned());
-            return;
-        }
-        match BeatThis::<RtenModel>::new(&RtenRuntime, &mel_path, &beat_path) {
-            Ok(engine) => self.beat_engine = Some(engine),
-            Err(error) => {
-                self.models_error = Some(format!("beat-this model load failed: {error}"));
-            }
-        }
-        if is_cancelled(cancel) {
-            self.reset_models();
-            self.models_error = Some(ANALYSIS_CANCELLED_ERROR.to_owned());
-            return;
-        }
-        match RtenRuntime.load_model(&panns_path) {
-            Ok(model) => self.panns_model = Some(model),
-            Err(error) => {
-                self.models_error = Some(format!("panns model load failed: {error}"));
-            }
+    fn cached_rhythm(&self, key: &InferenceCacheKey) -> Option<RhythmResult> {
+        let bytes = self.inference_cache.as_ref()?.get(key)?;
+        cache::decode_cached_output(key, &bytes, validate_rhythm_result)
+    }
+
+    fn cached_style(&self, key: &InferenceCacheKey) -> Option<StyleInference> {
+        let bytes = self.inference_cache.as_ref()?.get(key)?;
+        cache::decode_cached_output(key, &bytes, validate_style_result)
+    }
+
+    fn run_rhythm_inference(
+        &self,
+        intro: &[f32],
+        outro: &[f32],
+        outro_offset_secs: f64,
+        duration_secs: f64,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<RhythmResult> {
+        let _gate = lock_inference_gate(cancel).ok()?;
+        let result = self
+            .models
+            .with_loaded(cancel, |beat_engine, _panns_model| {
+                run_in_inference_pool(|| {
+                    run_rhythm_stage(
+                        beat_engine.as_mut(),
+                        intro,
+                        outro,
+                        outro_offset_secs,
+                        duration_secs,
+                        cancel,
+                    )
+                })
+            });
+        result.ok().flatten()
+    }
+
+    fn run_style_inference(
+        &self,
+        windows: &[Vec<f32>],
+        cancel: Option<&AtomicBool>,
+    ) -> Option<StyleInference> {
+        let _gate = lock_inference_gate(cancel).ok()?;
+        let labels = &self.labels;
+        let result = self
+            .models
+            .with_loaded(cancel, |_beat_engine, panns_model| {
+                run_in_inference_pool(|| {
+                    panns_model
+                        .as_mut()
+                        .and_then(|model| run_panns(model, windows, labels, cancel))
+                })
+            });
+        result.ok().flatten()
+    }
+}
+
+/// Analyzes a waveform-only request through the same unified single-decode path used by analysis.
+///
+/// Returns normalized peaks for `bins` (clamped to `16..=512`) and the measured duration. The
+/// caller can persist the result with [`encode_waveform_blob`].
+pub fn analyze_waveform_file(
+    path: &Path,
+    bins: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<party_audio::WaveformAnalysis, String> {
+    let audio = audio::load_bounded_audio_cancellable(path, cancel)?;
+    Ok(audio.waveform_analysis(bins))
+}
+
+/// Alias for [`analyze_waveform_file`] matching the `*_cancellable` naming convention.
+pub fn analyze_waveform_cancellable(
+    path: &Path,
+    bins: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<party_audio::WaveformAnalysis, String> {
+    analyze_waveform_file(path, bins, cancel)
+}
+
+fn apply_rhythm_result(data: &mut TrackAnalysisData, rhythm: &RhythmResult) {
+    if let Some(bpm) = rhythm.bpm {
+        data.bpm = Some(bpm);
+        data.bpm_confidence = rhythm.bpm_confidence;
+        data.bpm_raw = rhythm.bpm_raw;
+        data.bpm_alternates = rhythm.bpm_alternates.clone();
+    }
+    data.beats = rhythm.beats.clone();
+    data.downbeats = rhythm.downbeats.clone();
+    data.confidence = data.confidence.max(rhythm.confidence);
+    if data.source == "dsp" || data.source == "none" {
+        data.source = "local".to_owned();
+    }
+}
+
+fn apply_style_result(data: &mut TrackAnalysisData, style: StyleInference) {
+    data.style_scores = style.probs;
+    data.style_tags = style.tags;
+    for (offset, value) in style.categories.iter().enumerate() {
+        if offset + 8 < data.style_vector.len() {
+            data.style_vector[offset + 8] = *value;
         }
     }
+    data.energy = Some(style.energy);
+    data.style_vector[0] = style.energy;
+    data.vocal_score = Some(style.vocal_score);
+    data.confidence = data.confidence.max(0.72);
+    if data.source == "dsp" || data.source == "none" {
+        data.source = "local".to_owned();
+    }
+}
+
+fn validate_rhythm_result(result: &RhythmResult) -> bool {
+    result
+        .bpm
+        .is_none_or(|value| value.is_finite() && value > 0.0)
+        && result
+            .bpm_raw
+            .is_none_or(|value| value.is_finite() && value > 0.0)
+        && result.bpm_confidence.is_finite()
+        && (0.0..=1.0).contains(&result.bpm_confidence)
+        && result.bpm_alternates.len() <= 4
+        && result
+            .bpm_alternates
+            .iter()
+            .all(|value| value.is_finite() && *value > 0.0)
+        && result.beats.len() <= MAX_CACHED_GRID_POINTS
+        && result.beats.iter().all(|value| value.is_finite())
+        && result.downbeats.len() <= MAX_CACHED_GRID_POINTS
+        && result.downbeats.iter().all(|value| value.is_finite())
+        && result.confidence.is_finite()
+        && (0.0..=1.0).contains(&result.confidence)
+}
+
+fn validate_style_result(result: &StyleInference) -> bool {
+    result.probs.len() <= 1024
+        && result.probs.iter().all(|value| value.is_finite())
+        && result.tags.len() <= 64
+        && result
+            .tags
+            .iter()
+            .all(|tag| !tag.is_empty() && tag.len() <= 256)
+        && result.categories.iter().all(|value| value.is_finite())
+        && result.energy.is_finite()
+        && (0.0..=1.0).contains(&result.energy)
+        && result.vocal_score.is_finite()
+        && (0.0..=1.0).contains(&result.vocal_score)
 }
 
 fn analyze_beat_stream(
@@ -893,6 +1139,7 @@ fn analyze_beat_stream(
     Ok(analysis)
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct RhythmResult {
     bpm: Option<f64>,
     bpm_raw: Option<f64>,
@@ -1179,6 +1426,13 @@ fn is_valid_record(record: &TrackAnalysisData, file_size: u64) -> bool {
             .bpm_alternates
             .iter()
             .all(|value| value.is_finite() && *value > 0.0)
+        && record.audio_fingerprint.as_ref().is_none_or(|fingerprint| {
+            !fingerprint.is_empty()
+                && fingerprint.len() <= 128
+                && fingerprint
+                    .chars()
+                    .all(|character| character.is_ascii_hexdigit())
+        })
 }
 
 fn write_sidecar_atomic(path: &Path, text: &str) -> std::io::Result<()> {
@@ -1214,14 +1468,21 @@ fn emit_partial(
     }
 }
 
-type PannsOutput = (Vec<f32>, Vec<String>, [f32; 4], f32, f32);
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct StyleInference {
+    probs: Vec<f32>,
+    tags: Vec<String>,
+    categories: [f32; 4],
+    energy: f32,
+    vocal_score: f32,
+}
 
 fn run_panns(
     model: &mut RtenModel,
     windows: &[Vec<f32>],
     labels: &[String],
     cancel: Option<&AtomicBool>,
-) -> Option<PannsOutput> {
+) -> Option<StyleInference> {
     // The PANNs model's fixed input is 160,000 samples (5 s at 32 kHz). Each distributed 5 s
     // analysis window is evaluated as one model input and averaged.
     const MODEL_WINDOW: usize = 160_000;
@@ -1295,7 +1556,13 @@ fn run_panns(
     let (tags, categories) = classify_style(&probs, labels);
     let energy = category_energy(&categories, &probs);
     let vocal_score = vocal_score_from_probs(&probs, labels);
-    Some((probs, tags, categories, energy, vocal_score))
+    Some(StyleInference {
+        probs,
+        tags,
+        categories,
+        energy,
+        vocal_score,
+    })
 }
 
 fn vocal_score_from_probs(probs: &[f32], labels: &[String]) -> f32 {
@@ -1453,94 +1720,6 @@ fn category_energy(categories: &[f32; 4], probs: &[f32]) -> f32 {
     let max = categories.iter().copied().fold(0.0_f32, f32::max);
     let music = probs.iter().copied().fold(0.0_f32, f32::max);
     (max * 0.7 + music * 0.3).clamp(0.0, 1.0)
-}
-
-fn ensure_model(
-    dir: &Path,
-    name: &str,
-    url: &str,
-    sha256: &str,
-    cancel: Option<&AtomicBool>,
-) -> Result<PathBuf, String> {
-    if is_cancelled(cancel) {
-        return Err(cancelled_error());
-    }
-    let path = dir.join(name);
-    if path.is_file() {
-        let metadata =
-            fs::metadata(&path).map_err(|error| format!("cannot read model {name}: {error}"))?;
-        if metadata.len() > MAX_MODEL_BYTES {
-            let _ = fs::remove_file(&path);
-        } else {
-            let bytes =
-                fs::read(&path).map_err(|error| format!("cannot read model {name}: {error}"))?;
-            if sha256_hex(&bytes) == sha256 {
-                return Ok(path);
-            }
-            let _ = fs::remove_file(&path);
-        }
-    }
-    if is_cancelled(cancel) {
-        return Err(cancelled_error());
-    }
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(60)))
-        .http_status_as_error(false)
-        .build();
-    let agent: ureq::Agent = config.into();
-    let mut response = agent
-        .get(url)
-        .call()
-        .map_err(|error| format!("model download failed ({name}): {error}"))?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "model download failed ({name}): HTTP {}",
-            response.status().as_u16()
-        ));
-    }
-    if is_cancelled(cancel) {
-        return Err(cancelled_error());
-    }
-    let mut bytes = Vec::new();
-    let mut reader = response.body_mut().as_reader();
-    let mut buf = [0_u8; 64 * 1024];
-    loop {
-        if is_cancelled(cancel) {
-            return Err(cancelled_error());
-        }
-        let read = reader
-            .read(&mut buf)
-            .map_err(|error| format!("model download read failed ({name}): {error}"))?;
-        if read == 0 {
-            break;
-        }
-        if (bytes.len() as u64).saturating_add(read as u64) > MAX_MODEL_BYTES {
-            return Err(format!("model download too large ({name})"));
-        }
-        bytes.extend_from_slice(&buf[..read]);
-    }
-    if is_cancelled(cancel) {
-        return Err(cancelled_error());
-    }
-    if sha256_hex(&bytes) != sha256 {
-        return Err(format!("model checksum mismatch ({name})"));
-    }
-    if is_cancelled(cancel) {
-        return Err(cancelled_error());
-    }
-    let tmp = dir.join(format!("{name}.part"));
-    fs::write(&tmp, &bytes).map_err(|error| format!("cannot write model {name}: {error}"))?;
-    if let Err(error) = fs::rename(&tmp, &path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("cannot install model {name}: {error}"));
-    }
-    Ok(path)
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
 }
 
 /// Returns the analysis sidecar path for an audio file.
@@ -1726,9 +1905,7 @@ mod tests {
         let expected = inference_thread_count();
         assert!((1..=2).contains(&expected));
         assert_eq!(engine.inference_thread_count(), expected);
-        let active = engine
-            .inference_pool
-            .as_ref()
+        let active = inference_pool()
             .expect("inference pool should be available in tests")
             .install(rayon::current_num_threads);
         assert_eq!(active, expected);
@@ -2261,5 +2438,307 @@ mod tests {
         record.true_peak_dbfs = Some(-1.0);
         record.loudness_version = Some(0);
         assert!(!is_valid_record(&record, 4096));
+    }
+
+    #[test]
+    fn engines_share_lazy_model_registry_and_reset_per_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = AnalysisOptions {
+            models_dir: dir.path().join("models"),
+            reccobeats_enabled: false,
+            local_models_enabled: false,
+            allow_audio_upload: false,
+        };
+        let mut first = AnalysisEngine::new(options.clone());
+        let second = AnalysisEngine::new(options.clone());
+        assert!(Arc::ptr_eq(&first.shared_models(), &second.shared_models()));
+        assert_eq!(first.shared_models().stats().load_attempts, 0);
+        assert_eq!(first.models_error(), None);
+        first.reset_models();
+        assert_eq!(first.shared_models().stats().resets, 1);
+        first.set_models_dir(dir.path().join("other-models"));
+        assert!(!Arc::ptr_eq(
+            &first.shared_models(),
+            &second.shared_models()
+        ));
+        assert_eq!(first.shared_models().stats().load_attempts, 0);
+        assert_eq!(first.inference_thread_count(), inference_thread_count());
+
+        let mut warm = AnalysisEngine::new(AnalysisOptions {
+            models_dir: dir.path().join("warm-models"),
+            reccobeats_enabled: false,
+            local_models_enabled: true,
+            allow_audio_upload: false,
+        });
+        let cancel = AtomicBool::new(true);
+        warm.warm_models_cancellable(Some(&cancel));
+        assert_eq!(warm.shared_models().stats().load_attempts, 0);
+        assert_eq!(warm.models_error(), None);
+    }
+
+    #[test]
+    fn single_decode_outcome_contains_waveform_and_fingerprint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../party-audio/tests/fixtures/opus_stereo_tone.webm");
+        let audio_path = dir.path().join("tone.webm");
+        fs::copy(&fixture, &audio_path).expect("copy fixture");
+        let mut engine = AnalysisEngine::new(AnalysisOptions {
+            models_dir: dir.path().join("models"),
+            reccobeats_enabled: false,
+            local_models_enabled: false,
+            allow_audio_upload: false,
+        });
+        let outcome = engine
+            .analyze_file_with_options_and_waveform(
+                &audio_path,
+                None,
+                "Tone",
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
+            .expect("analysis outcome");
+        let waveform = outcome.waveform.expect("single decode waveform");
+        assert_eq!(
+            waveform.peaks.len(),
+            usize::from(waveform::WAVEFORM_DEFAULT_BINS)
+        );
+        assert!(waveform.duration_secs > 0.4);
+        assert!(waveform.peaks.iter().any(|peak| *peak > 0.0));
+        let fingerprint = outcome.data.audio_fingerprint.clone().expect("fingerprint");
+        assert_eq!(fingerprint.len(), 64);
+        assert!(
+            fingerprint
+                .chars()
+                .all(|character| character.is_ascii_hexdigit())
+        );
+        assert!(is_valid_record(&outcome.data, outcome.data.file_size));
+        let blob = encode_waveform_blob(&waveform.peaks, waveform.duration_secs)
+            .expect("encode waveform blob");
+        assert_eq!(blob.len(), 8 + waveform.peaks.len());
+        let decoded = decode_waveform_blob(&blob).expect("decode waveform blob");
+        assert_eq!(decoded.peaks.len(), waveform.peaks.len());
+
+        // A second decode of the same bytes yields the same fingerprint.
+        let again = analyze_waveform_file(&audio_path, 32, None).expect("waveform file");
+        assert_eq!(again.peaks.len(), 32);
+        let mut engine_two = AnalysisEngine::new(AnalysisOptions {
+            models_dir: dir.path().join("models"),
+            reccobeats_enabled: false,
+            local_models_enabled: false,
+            allow_audio_upload: false,
+        });
+        let outcome_two = engine_two
+            .analyze_file_with_options_and_waveform(
+                &audio_path,
+                None,
+                "Tone",
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
+            .expect("second outcome");
+        assert_eq!(outcome_two.data.audio_fingerprint, Some(fingerprint));
+    }
+
+    #[test]
+    fn inference_cache_hit_skips_onnx_and_reproduces_analysis() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../party-audio/tests/fixtures/opus_stereo_tone.webm");
+        let audio_path = dir.path().join("tone.webm");
+        fs::copy(&fixture, &audio_path).expect("copy fixture");
+        let mut baseline = AnalysisEngine::new(AnalysisOptions {
+            models_dir: dir.path().join("baseline-models"),
+            reccobeats_enabled: false,
+            local_models_enabled: false,
+            allow_audio_upload: false,
+        });
+        let baseline_outcome = baseline
+            .analyze_file_with_options_and_waveform(
+                &audio_path,
+                None,
+                "Tone",
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
+            .expect("baseline analysis");
+        let fingerprint = baseline_outcome
+            .data
+            .audio_fingerprint
+            .clone()
+            .expect("baseline fingerprint");
+
+        let cache = Arc::new(MemoryInferenceCache::new(64 * 1024));
+        let rhythm_key = InferenceCacheKey::new(fingerprint.clone(), InferenceStage::Rhythm);
+        let rhythm = RhythmResult {
+            bpm: Some(128.0),
+            bpm_raw: Some(128.0),
+            bpm_alternates: vec![64.0],
+            bpm_confidence: 0.8,
+            beats: vec![0.5, 1.0, 1.5],
+            downbeats: vec![0.5],
+            confidence: 0.75,
+        };
+        let rhythm_bytes = cache::encode_cached_output(&rhythm_key, &rhythm).expect("rhythm bytes");
+        cache.put(&rhythm_key, &rhythm_bytes);
+        let style_key = InferenceCacheKey::new(fingerprint.clone(), InferenceStage::Style);
+        let style = StyleInference {
+            probs: vec![0.9, 0.1],
+            tags: vec!["House".to_owned()],
+            categories: [0.9, 0.0, 0.0, 0.0],
+            energy: 0.8,
+            vocal_score: 0.1,
+        };
+        let style_bytes = cache::encode_cached_output(&style_key, &style).expect("style bytes");
+        cache.put(&style_key, &style_bytes);
+
+        let mut engine = AnalysisEngine::new(AnalysisOptions {
+            models_dir: dir.path().join("cached-models"),
+            reccobeats_enabled: false,
+            local_models_enabled: true,
+            allow_audio_upload: false,
+        });
+        let cache_trait: Arc<dyn InferenceCache> = cache.clone();
+        engine.set_inference_cache(Some(cache_trait));
+        let outcome = engine
+            .analyze_file_with_options_and_waveform(
+                &audio_path,
+                None,
+                "Tone",
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
+            .expect("cached analysis");
+        assert_eq!(outcome.data.bpm, Some(128.0));
+        assert_eq!(outcome.data.beats, vec![0.5, 1.0, 1.5]);
+        assert_eq!(outcome.data.style_tags, vec!["House".to_owned()]);
+        assert_eq!(outcome.data.source, "local");
+        assert!(outcome.data.confidence >= 0.75);
+        assert!(outcome.waveform.is_some());
+        assert_eq!(engine.shared_models().stats().load_attempts, 0);
+        assert!(cache.stats().hits >= 2);
+
+        // Changing model version or stage params invalidates cached payload decoding.
+        let invalid_key = rhythm_key.clone().with_model_version("other-model");
+        assert!(engine.cached_rhythm(&invalid_key).is_none());
+    }
+
+    #[test]
+    fn cancelled_analysis_never_writes_inference_cache_entries() {
+        use std::collections::HashMap;
+
+        #[derive(Default)]
+        struct SpyCache {
+            puts: std::sync::atomic::AtomicUsize,
+            entries: Mutex<HashMap<InferenceCacheKey, Vec<u8>>>,
+        }
+        impl InferenceCache for SpyCache {
+            fn get(&self, key: &InferenceCacheKey) -> Option<Vec<u8>> {
+                self.entries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(key)
+                    .cloned()
+            }
+
+            fn put(&self, key: &InferenceCacheKey, output: &[u8]) {
+                self.puts.fetch_add(1, Ordering::SeqCst);
+                self.entries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(key.clone(), output.to_vec());
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../party-audio/tests/fixtures/opus_stereo_tone.webm");
+        let audio_path = dir.path().join("tone.webm");
+        fs::copy(&fixture, &audio_path).expect("copy fixture");
+        let cache = Arc::new(SpyCache::default());
+        let cache_trait: Arc<dyn InferenceCache> = cache.clone();
+        let mut engine = AnalysisEngine::new(AnalysisOptions {
+            models_dir: dir.path().join("models"),
+            reccobeats_enabled: false,
+            local_models_enabled: true,
+            allow_audio_upload: false,
+        });
+        engine.set_inference_cache(Some(cache_trait));
+        let cancel = AtomicBool::new(false);
+        let mut partial = |record: &TrackAnalysisData| {
+            if record.source == "dsp" {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        };
+        let partial_callback: &mut dyn FnMut(&TrackAnalysisData) = &mut partial;
+        let error = engine
+            .analyze_file_with_options_and_waveform(
+                &audio_path,
+                None,
+                "Tone",
+                None,
+                Some(&cancel),
+                None,
+                Some(partial_callback),
+                false,
+                false,
+            )
+            .expect_err("cancelled analysis");
+        assert_eq!(error, ANALYSIS_CANCELLED_ERROR);
+        assert_eq!(cache.puts.load(Ordering::SeqCst), 0);
+        assert!(cache.entries.lock().expect("entries").is_empty());
+    }
+
+    #[test]
+    fn loudness_gain_cache_helpers_derive_deterministic_entries() {
+        let mut record = TrackAnalysisData {
+            version: ANALYSIS_VERSION,
+            file_size: 4096,
+            models_version: MODELS_VERSION.to_owned(),
+            duration_secs: 180.0,
+            rms_dbfs: Some(-15.0),
+            peak_dbfs: Some(-1.0),
+            integrated_lufs: Some(-14.0),
+            true_peak_dbfs: Some(-0.8),
+            loudness_version: Some(party_audio::LOUDNESS_ALGORITHM_VERSION),
+            audio_fingerprint: Some("a".repeat(64)),
+            ..TrackAnalysisData::default()
+        };
+        let params = party_audio::GainParams::default();
+        let (key, cached) =
+            cached_gain_for_analysis(&record, "local:track-1", None, &params).expect("cached gain");
+        assert_eq!(key.track_key, "local:track-1");
+        assert_eq!(key.content_fingerprint, "a".repeat(64));
+        assert_eq!(key.file_size, 4096);
+        assert_eq!(key.analysis_version, ANALYSIS_VERSION);
+        assert_eq!(key.models_version, MODELS_VERSION);
+        assert_eq!(cached.plan.source, party_audio::GainSource::Loudness);
+        assert!(cached.plan.gain_linear.is_finite());
+        assert!(cached.plan.gain_linear > 0.0);
+        let (_, cached_again) =
+            cached_gain_for_analysis(&record, "local:track-1", None, &params).expect("cached gain");
+        assert_eq!(cached, cached_again);
+
+        let overridden = gain_cache_key_for_analysis(&record, "local:track-1", Some("external-fp"))
+            .expect("override fingerprint");
+        assert_eq!(overridden.content_fingerprint, "external-fp");
+        record.audio_fingerprint = None;
+        assert!(gain_cache_key_for_analysis(&record, "local:track-1", None).is_none());
     }
 }
