@@ -264,7 +264,7 @@ class SafPlugin(private val hostActivity: Activity) : Plugin(hostActivity) {
           val displayName = if (nameIndex >= 0) queryCursor.getString(nameIndex) ?: "" else ""
           val mimeType = if (mimeIndex >= 0) queryCursor.getString(mimeIndex) ?: "" else ""
           val flags = if (flagsIndex >= 0) queryCursor.getLong(flagsIndex) else 0L
-          if ((flags and DocumentsContract.Document.FLAG_VIRTUAL_DOCUMENT) != 0L) {
+          if ((flags and DocumentsContract.Document.FLAG_VIRTUAL_DOCUMENT.toLong()) != 0L) {
             continue
           }
           if (displayName.startsWith(".")) {
