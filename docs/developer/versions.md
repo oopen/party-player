@@ -40,7 +40,7 @@ same change as any version bump.
 | Component | Stable version |
 | --- | --- |
 | Tauri core / API / CLI | 2.13.1 / 2.13.0 / 2.13.1 |
-| Tauri plugins | opener 2.7.3, updater 2.14.1, dialog 2.9.0 |
+| Tauri plugins | opener 2.7.3, updater 2.14.1, dialog 2.9.0, fs 2.8.0 |
 | Svelte / SvelteKit | 5.63.0 / 3.7.0 |
 | Vite / `@sveltejs/vite-plugin-svelte` | 8.4.6 / 7.4.0 |
 | TypeScript | 7.1.2 (with `@sveltejs/ts-content-mapper` 0.2.2) |
@@ -63,7 +63,7 @@ lines:
 
 | Component | Stable version |
 | --- | --- |
-| Tauri / plugins | 2.13.1 / opener 2.7.3 / updater 2.14.1 / dialog 2.9.0 |
+| Tauri / plugins | 2.13.1 / opener 2.7.3 / updater 2.14.1 / dialog 2.9.0 / fs 2.8.0 |
 | HTTP/server | axum 0.8.9, ureq 3.6.1, tokio 1.55.1, tokio-tungstenite 0.30.0 |
 | Serialization/utilities | serde 1.0.230, serde_json 1.0.157, semver 1.0.28, thiserror 2.0.27, hex 0.4.3, base64 0.23.1, sha2 0.11.3 |
 | Audio/media | rodio 0.23.0, symphonia 0.6.1 (`aac`, `adpcm`, `alac`, `caf`, `flac`, `isomp4`, `mkv`, `mp3`, `ogg`, `pcm`, `vorbis`, `wav`), opus-decoder 0.1.1 (vendored patch), biquad 0.6.0, beat-this 1.1.0, souvlaki 0.9.3, lofty 0.26.0 |

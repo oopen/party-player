@@ -27,6 +27,7 @@ hex.workspace = true
 url.workspace = true
 tauri-plugin-opener.workspace = true
 tauri-plugin-dialog.workspace = true
+tauri-plugin-fs.workspace = true
 lofty.workspace = true
 # Pinned stable rusqlite with bundled SQLite compiled with FTS5 enabled (spec 022).
 rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }

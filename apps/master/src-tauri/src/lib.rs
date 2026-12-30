@@ -25,6 +25,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "android")]
+use collection::TreeDocumentEntry;
 use collection::{
     CollectionAnalysisSummary, CollectionJob, CollectionManager, CollectionPageDto,
     CollectionQueryDto, CollectionSnapshotDto, CollectionTrackDto, LocalSource,
@@ -120,6 +122,7 @@ struct AppState {
     analysis_retry: Arc<Mutex<HashMap<String, AnalysisRetryState>>>,
     analysis_store_dir: Arc<OnceLock<PathBuf>>,
     analysis_notify: Arc<tokio::sync::Notify>,
+    metadata_notify: Arc<tokio::sync::Notify>,
     heavy_cpu: Arc<tokio::sync::Semaphore>,
     collection: Arc<CollectionManager>,
     collection_scan_queue: Arc<CollectionScanQueue>,
@@ -370,6 +373,28 @@ struct AppSettings {
     notifications: NotificationPreferences,
     #[serde(default)]
     support_prompts: support::SupportPromptSettings,
+    #[serde(default)]
+    followed_artists: Vec<FollowedArtist>,
+}
+
+const FOLLOWED_ARTIST_REFRESH_INTERVAL_SECS: u64 = 24 * 60 * 60;
+const FOLLOWED_ARTIST_TRACK_LIMIT: usize = 12;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct FollowedArtist {
+    name: String,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    followed_at_secs: u64,
+    #[serde(default)]
+    last_refreshed_secs: Option<u64>,
+    #[serde(default)]
+    last_attempt_secs: Option<u64>,
+    #[serde(default)]
+    last_error: Option<String>,
+    #[serde(default)]
+    tracks: Vec<MusicSearchItemDto>,
 }
 
 impl Default for AppSettings {
@@ -387,6 +412,7 @@ impl Default for AppSettings {
             pause_analysis_on_battery: true,
             notifications: NotificationPreferences::default(),
             support_prompts: support::SupportPromptSettings::default(),
+            followed_artists: Vec::new(),
         }
     }
 }
@@ -1212,6 +1238,8 @@ struct MusicSuggestionDto {
     #[serde(default)]
     provider: Option<String>,
     #[serde(default)]
+    providers: Vec<String>,
+    #[serde(default)]
     icon_url: Option<String>,
     #[serde(default)]
     cached: bool,
@@ -1390,6 +1418,7 @@ impl AppState {
             analysis_retry: Arc::new(Mutex::new(HashMap::new())),
             analysis_store_dir: Arc::new(OnceLock::new()),
             analysis_notify: Arc::new(tokio::sync::Notify::new()),
+            metadata_notify: Arc::new(tokio::sync::Notify::new()),
             heavy_cpu: Arc::new(tokio::sync::Semaphore::new(ANALYSIS_LANE_COUNT)),
             collection,
             collection_scan_queue: Arc::new(CollectionScanQueue::default()),
@@ -3718,6 +3747,13 @@ impl DiscoveryService {
             || key.split_whitespace().any(|word| word.starts_with(prefix))
     }
 
+    fn normalize_suggestion_provider(provider: Option<&str>) -> Option<String> {
+        provider
+            .map(str::trim)
+            .filter(|provider| !provider.is_empty())
+            .map(str::to_ascii_lowercase)
+    }
+
     fn build_suggestions(
         &self,
         query: &str,
@@ -3730,17 +3766,26 @@ impl DiscoveryService {
             prefix.clone()
         };
         let max_items = limit.min(DISCOVERY_MAX_SUGGESTIONS);
+
+        struct ArtistCandidate {
+            key: String,
+            display: String,
+            provider: Option<String>,
+            cached: bool,
+            local: bool,
+        }
+
         let mut suggestions: Vec<MusicSuggestionDto> = Vec::new();
-        let mut seen_artists: HashSet<String> = HashSet::new();
-        let mut seen_texts: HashSet<String> = HashSet::new();
+        let mut artist_index: HashMap<String, usize> = HashMap::new();
+        let mut seen_queries: HashSet<String> = HashSet::new();
 
         let push_artist = |suggestions: &mut Vec<MusicSuggestionDto>,
-                           seen_artists: &mut HashSet<String>,
-                           seen_texts: &mut HashSet<String>,
+                           artist_index: &mut HashMap<String, usize>,
                            display: &str,
                            provider: Option<&str>,
                            cached: bool,
-                           local: bool| {
+                           local: bool,
+                           icon_url: Option<&str>| {
             let Some(display) = sanitize_artist_metadata(Some(display.to_owned())) else {
                 return;
             };
@@ -3748,36 +3793,100 @@ impl DiscoveryService {
                 return;
             }
             let key = normalize_artist_key(&display);
-            if key.is_empty()
-                || !seen_artists.insert(key)
-                || !seen_texts.insert(display.to_lowercase())
-            {
+            if key.is_empty() {
                 return;
             }
+            let provider = Self::normalize_suggestion_provider(provider);
+            let icon_url = icon_url
+                .map(str::trim)
+                .filter(|icon_url| !icon_url.is_empty())
+                .map(str::to_owned);
+            if let Some(&index) = artist_index.get(&key) {
+                let existing = &mut suggestions[index];
+                if existing.provider.is_none() {
+                    existing.provider = provider.clone();
+                }
+                if let Some(primary) = existing.provider.clone()
+                    && !existing.providers.contains(&primary)
+                {
+                    existing.providers.push(primary);
+                }
+                if let Some(provider) = provider
+                    && !existing.providers.contains(&provider)
+                {
+                    existing.providers.push(provider);
+                }
+                existing.cached |= cached;
+                existing.local |= local;
+                if existing.icon_url.is_none() && icon_url.is_some() {
+                    existing.icon_url = icon_url;
+                }
+                return;
+            }
+            if suggestions.len() >= max_items {
+                return;
+            }
+            let providers = provider.iter().cloned().collect::<Vec<_>>();
+            let index = suggestions.len();
             suggestions.push(MusicSuggestionDto {
                 kind: "artist".to_owned(),
                 text: display.clone(),
                 artist: Some(display),
-                provider: provider.map(str::to_owned),
-                icon_url: None,
+                provider,
+                providers,
+                icon_url,
+                cached,
+                local,
+            });
+            artist_index.insert(key, index);
+        };
+
+        let collect_candidate = |candidates: &mut Vec<ArtistCandidate>,
+                                 candidate_index: &mut HashMap<(String, Option<String>), usize>,
+                                 display: &str,
+                                 provider: Option<&str>,
+                                 cached: bool,
+                                 local: bool| {
+            let Some(display) = sanitize_artist_metadata(Some(display.to_owned())) else {
+                return;
+            };
+            if !Self::prefix_matches_artist(&prefix_key, &display) {
+                return;
+            }
+            let key = normalize_artist_key(&display);
+            if key.is_empty() {
+                return;
+            }
+            let provider = Self::normalize_suggestion_provider(provider);
+            let dedupe_key = (key.clone(), provider.clone());
+            if let Some(&index) = candidate_index.get(&dedupe_key) {
+                candidates[index].cached |= cached;
+                candidates[index].local |= local;
+                return;
+            }
+            let index = candidates.len();
+            candidate_index.insert(dedupe_key, index);
+            candidates.push(ArtistCandidate {
+                key,
+                display,
+                provider,
                 cached,
                 local,
             });
         };
 
+        let mut candidates: Vec<ArtistCandidate> = Vec::new();
+        let mut candidate_index: HashMap<(String, Option<String>), usize> = HashMap::new();
+
         let collection_snapshot = self.collection.snapshot();
         for track in &collection_snapshot.tracks {
-            if suggestions.len() >= max_items {
-                break;
-            }
             if track.provider != "local" {
                 continue;
             }
             if let Some(artist) = track.artist.as_deref() {
-                push_artist(
-                    &mut suggestions,
-                    &mut seen_artists,
-                    &mut seen_texts,
+                collect_candidate(
+                    &mut candidates,
+                    &mut candidate_index,
                     artist,
                     Some("local"),
                     false,
@@ -3788,14 +3897,10 @@ impl DiscoveryService {
 
         if let Ok(history) = self.history.lock() {
             for entry in history.iter() {
-                if suggestions.len() >= max_items {
-                    break;
-                }
                 if let Some(artist) = entry.artist.as_deref() {
-                    push_artist(
-                        &mut suggestions,
-                        &mut seen_artists,
-                        &mut seen_texts,
+                    collect_candidate(
+                        &mut candidates,
+                        &mut candidate_index,
                         artist,
                         Some(entry.provider.as_str()),
                         entry.cached,
@@ -3806,18 +3911,32 @@ impl DiscoveryService {
         }
 
         for author in lock_unpoison(&self.recent_authors).values() {
-            if suggestions.len() >= max_items {
-                break;
-            }
-            push_artist(
-                &mut suggestions,
-                &mut seen_artists,
-                &mut seen_texts,
+            collect_candidate(
+                &mut candidates,
+                &mut candidate_index,
                 &author.display_name,
                 Some(author.provider.as_str()),
                 author.cached,
                 author.local,
             );
+        }
+
+        // Limit the initial local/history/recent-author fill so provider-backed suggestions
+        // always get a chance to appear and merge before remaining local candidates fill the list.
+        let initial_artist_cap = max_items.min(3);
+        let mut processed = 0;
+        while processed < candidates.len() && suggestions.len() < initial_artist_cap {
+            let candidate = &candidates[processed];
+            push_artist(
+                &mut suggestions,
+                &mut artist_index,
+                &candidate.display,
+                candidate.provider.as_deref(),
+                candidate.cached,
+                candidate.local,
+                None,
+            );
+            processed += 1;
         }
 
         let mut had_provider_error = false;
@@ -3828,40 +3947,123 @@ impl DiscoveryService {
                     .map_err(|_| DiscoveryError::provider_failed())
             }) {
                 Ok(items) => {
+                    let mut youtube_items: Vec<(String, bool)> = Vec::new();
                     for item in items {
-                        if suggestions.len() >= max_items {
-                            break;
+                        if let Some(text) = sanitize_artist_metadata(Some(item.text)) {
+                            youtube_items.push((text, item.is_artist));
                         }
-                        let Some(text) = sanitize_artist_metadata(Some(item.text)) else {
-                            continue;
-                        };
-                        if item.is_artist {
+                    }
+                    for (text, is_artist) in &youtube_items {
+                        if *is_artist {
                             push_artist(
                                 &mut suggestions,
-                                &mut seen_artists,
-                                &mut seen_texts,
-                                &text,
+                                &mut artist_index,
+                                text,
                                 Some("youtube"),
                                 false,
                                 false,
+                                None,
                             );
-                        } else if seen_texts.insert(text.to_lowercase()) {
-                            suggestions.push(MusicSuggestionDto {
-                                kind: "query".to_owned(),
-                                text,
-                                artist: None,
-                                provider: Some("youtube".to_owned()),
-                                icon_url: None,
-                                cached: false,
-                                local: false,
-                            });
                         }
+                    }
+                    for (text, is_artist) in &youtube_items {
+                        if *is_artist {
+                            continue;
+                        }
+                        let text_key = normalize_artist_key(text);
+                        let existing_index = artist_index.get(&text_key).copied().or_else(|| {
+                            suggestions.iter().position(|suggestion| {
+                                suggestion.kind == "artist"
+                                    && (suggestion.text.eq_ignore_ascii_case(text)
+                                        || suggestion.artist.as_deref().is_some_and(|artist| {
+                                            artist.eq_ignore_ascii_case(text)
+                                        }))
+                            })
+                        });
+                        if let Some(index) = existing_index {
+                            let display = suggestions[index]
+                                .artist
+                                .clone()
+                                .unwrap_or_else(|| suggestions[index].text.clone());
+                            push_artist(
+                                &mut suggestions,
+                                &mut artist_index,
+                                &display,
+                                Some("youtube"),
+                                false,
+                                false,
+                                None,
+                            );
+                            continue;
+                        }
+                        if !text_key.is_empty()
+                            && let Some(candidate) = candidates[processed..]
+                                .iter()
+                                .find(|candidate| candidate.key == text_key)
+                        {
+                            let candidate_display = candidate.display.clone();
+                            let candidate_provider = candidate.provider.clone();
+                            let candidate_cached = candidate.cached;
+                            let candidate_local = candidate.local;
+                            push_artist(
+                                &mut suggestions,
+                                &mut artist_index,
+                                &candidate_display,
+                                candidate_provider.as_deref(),
+                                candidate_cached,
+                                candidate_local,
+                                None,
+                            );
+                            if artist_index.contains_key(&text_key) {
+                                push_artist(
+                                    &mut suggestions,
+                                    &mut artist_index,
+                                    &candidate_display,
+                                    Some("youtube"),
+                                    false,
+                                    false,
+                                    None,
+                                );
+                            }
+                            continue;
+                        }
+                        if !seen_queries.insert(text.to_lowercase()) {
+                            continue;
+                        }
+                        if suggestions.len() >= max_items {
+                            continue;
+                        }
+                        suggestions.push(MusicSuggestionDto {
+                            kind: "query".to_owned(),
+                            text: text.clone(),
+                            artist: None,
+                            provider: Some("youtube".to_owned()),
+                            providers: vec!["youtube".to_owned()],
+                            icon_url: None,
+                            cached: false,
+                            local: false,
+                        });
                     }
                 }
                 Err(_) => {
                     had_provider_error = true;
                 }
             }
+        }
+
+        for candidate in &candidates[processed..] {
+            if suggestions.len() >= max_items && !artist_index.contains_key(&candidate.key) {
+                continue;
+            }
+            push_artist(
+                &mut suggestions,
+                &mut artist_index,
+                &candidate.display,
+                candidate.provider.as_deref(),
+                candidate.cached,
+                candidate.local,
+                None,
+            );
         }
 
         suggestions.truncate(max_items);
@@ -3919,6 +4121,17 @@ impl DiscoveryService {
                             suggestion.cached,
                             suggestion.local,
                         );
+                        for provider in &suggestion.providers {
+                            if suggestion.provider.as_deref() == Some(provider.as_str()) {
+                                continue;
+                            }
+                            self.observe_artist(
+                                display,
+                                Some(provider.as_str()),
+                                suggestion.cached,
+                                suggestion.local,
+                            );
+                        }
                     }
                 }
                 if !had_provider_error {
@@ -6254,6 +6467,7 @@ async fn process_collection_scan_request(
                 Ok(Ok(())) => {
                     state.collection.set_scan_progress(&folder_id, None);
                     publish_collection_snapshot(state);
+                    state.metadata_notify.notify_one();
                 }
                 Ok(Err(error)) if error == "scan cancelled" => {
                     let _ = state.collection.finish_folder_scan_state(&folder_id, None);
@@ -6289,12 +6503,35 @@ async fn process_collection_scan_request(
             #[cfg(target_os = "android")]
             {
                 let scan_tree = tree_uri.clone();
+                let scan_cancel = Arc::clone(&cancel);
+                let progress_state = state.clone();
+                let progress_folder = folder_id.clone();
                 let scanned = run_low_priority_task("party-collection-scan", move || {
-                    android_saf::scan_tree(&scan_tree)
+                    let mut entries: Vec<TreeDocumentEntry> = Vec::new();
+                    let mut last_publish: Option<Instant> = Some(Instant::now());
+                    let total = android_saf::scan_tree_streaming(
+                        &scan_tree,
+                        Some(scan_cancel.as_ref()),
+                        &mut |batch| {
+                            entries.extend(batch);
+                            let count = entries.len() as u64;
+                            progress_state
+                                .collection
+                                .set_scan_found(&progress_folder, count);
+                            if last_publish
+                                .is_none_or(|at| at.elapsed() >= Duration::from_millis(1500))
+                            {
+                                last_publish = Some(Instant::now());
+                                publish_collection_snapshot(&progress_state);
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    Ok::<(usize, Vec<TreeDocumentEntry>), String>((total, entries))
                 })
                 .await;
                 let entries = match scanned {
-                    Ok(Ok(entries)) => entries,
+                    Ok(Ok((_, entries))) => entries,
                     Ok(Err(error)) => {
                         if cancel.load(Ordering::SeqCst) || error == "scan cancelled" {
                             let _ = state.collection.finish_folder_scan_state(&folder_id, None);
@@ -6340,7 +6577,10 @@ async fn process_collection_scan_request(
                 match added {
                     Ok(Ok(())) => {
                         state.collection.set_scan_progress(&folder_id, None);
+                        state.collection.set_scan_found(&folder_id, 0);
                         publish_collection_snapshot(state);
+                        state.metadata_notify.notify_one();
+                        state.analysis_notify.notify_one();
                     }
                     Ok(Err(error)) => {
                         if is_saf_access_error(&error) {
@@ -6605,6 +6845,7 @@ fn cached_collection_tracks(state: &AppState) -> Vec<CollectionTrackDto> {
             analysis_progress: progress.map(|value| value.progress),
             analysis_error: (analysis_state == "failed")
                 .then(|| "Analysis failed. Try reanalyzing this track.".to_owned()),
+            metadata_probed: true,
             analysis_source: summary
                 .map(|value| value.source.clone())
                 .unwrap_or_default(),
@@ -9275,6 +9516,9 @@ fn read_valid_analysis_sidecar(
 
 /// Applies a persisted analysis sidecar for a cached candidate without taking a worker lane.
 fn try_preload_cached_analysis(state: &AppState, provider: &str, source_id: &str) -> bool {
+    if provider == "local" {
+        return false;
+    }
     let key = track_key(provider, source_id);
     let done = state
         .analysis_local_done
@@ -9840,10 +10084,19 @@ fn finish_local_analysis(
                 }
             } else {
                 eprintln!("local analysis failed for {key}: {error}");
-                if let Ok(mut done) = state.analysis_local_done.lock() {
+                let clean = clean_analysis_error(&error);
+                if provider == "local" {
+                    if let Err(finish_error) =
+                        state.collection.finish_job(source_id, Err(clean.clone()))
+                    {
+                        eprintln!(
+                            "collection analysis failure persist failed for {key}: {finish_error}"
+                        );
+                    }
+                    let _ = publish_collection_snapshot(state);
+                } else if let Ok(mut done) = state.analysis_local_done.lock() {
                     done.insert(key.to_owned());
                 }
-                let clean = clean_analysis_error(&error);
                 if let Ok(mut errors) = state.analysis_errors.lock() {
                     errors.insert(key.to_owned(), clean.clone());
                 }
@@ -10221,7 +10474,12 @@ fn foreground_analysis_pending(state: &AppState, candidates: &[AnalysisCandidate
             continue;
         }
         if foreground_local_source(state, &candidate.provider, &candidate.source_id).is_some() {
-            if !local_done.contains(&key) {
+            let done = if candidate.provider == "local" {
+                state.collection.analysis_done(&candidate.source_id)
+            } else {
+                local_done.contains(&key)
+            };
+            if !done {
                 return true;
             }
         } else if !meta_attempted.contains(&key) {
@@ -10263,6 +10521,12 @@ async fn analysis_loop(state: AppState) {
             .iter()
             .map(|candidate| track_key(&candidate.provider, &candidate.source_id))
             .collect();
+        if let Ok(mut errors) = state.analysis_errors.lock() {
+            errors.retain(|key, _| !key.starts_with("local:") || candidate_keys.contains(key));
+        }
+        if let Ok(mut retry) = state.analysis_retry.lock() {
+            retry.retain(|key, _| !key.starts_with("local:") || candidate_keys.contains(key));
+        }
         let mut changed = false;
         if runtime_is_active {
             let now = std::time::Instant::now();
@@ -10337,9 +10601,15 @@ async fn analysis_loop(state: AppState) {
                     let key = track_key(&candidate.provider, &candidate.source_id);
                     if running.contains(&key)
                         || inflight_keys.contains(&key)
-                        || local_done.contains(&key)
                         || errors.contains_key(&key)
                     {
+                        continue;
+                    }
+                    if candidate.provider == "local" {
+                        if state.collection.analysis_done(&candidate.source_id) {
+                            continue;
+                        }
+                    } else if local_done.contains(&key) {
                         continue;
                     }
                     if let Some(source) =
@@ -10402,6 +10672,61 @@ async fn analysis_loop(state: AppState) {
                 continue;
             }
             break;
+        }
+    }
+}
+
+async fn metadata_loop(state: AppState) {
+    let mut last_publish: Option<Instant> = None;
+    let mut dirty = false;
+    loop {
+        let jobs = state.collection.claim_metadata_batch(4);
+        if jobs.is_empty() {
+            if dirty {
+                let _ = publish_collection_snapshot(&state);
+                last_publish = Some(Instant::now());
+                dirty = false;
+            }
+            let _ =
+                tokio::time::timeout(Duration::from_millis(750), state.metadata_notify.notified())
+                    .await;
+            continue;
+        }
+        let mut handles = Vec::with_capacity(jobs.len());
+        for (source_id, source) in jobs {
+            let handle = tauri::async_runtime::spawn_blocking(move || {
+                collection::probe_metadata_for_source(&source)
+            });
+            handles.push((source_id, handle));
+        }
+        let mut changed = false;
+        let mut release_ids = Vec::new();
+        for (source_id, handle) in handles {
+            match handle.await {
+                Ok(update) => {
+                    if state.collection.apply_metadata_update(&source_id, update) {
+                        changed = true;
+                    } else {
+                        release_ids.push(source_id);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("metadata probe task failed for {source_id}: {error}");
+                    release_ids.push(source_id);
+                }
+            }
+        }
+        if !release_ids.is_empty() {
+            state.collection.release_metadata_inflight(&release_ids);
+        }
+        if changed {
+            dirty = true;
+        }
+        let due = last_publish.is_none_or(|at| at.elapsed() >= Duration::from_millis(1500));
+        if dirty && (due || !state.collection.has_pending_metadata()) {
+            let _ = publish_collection_snapshot(&state);
+            last_publish = Some(Instant::now());
+            dirty = false;
         }
     }
 }
@@ -11984,6 +12309,7 @@ async fn clear_cache(
     publish_history_if_changed(&state, &history);
     let _ = publish_collection_snapshot(&state);
     state.analysis_notify.notify_one();
+    state.metadata_notify.notify_one();
     Ok(stats)
 }
 
@@ -12082,6 +12408,7 @@ fn reload_in_memory_from_db(state: &AppState) -> Result<(), String> {
     if let Ok(snapshot) = current_party_snapshot(state) {
         state.publish_snapshot(&snapshot);
     }
+    state.metadata_notify.notify_one();
     Ok(())
 }
 
@@ -13755,6 +14082,181 @@ fn get_power_status(state: State<'_, AppState>) -> Option<PowerStatusDto> {
     })
 }
 
+fn followed_artist_refresh_due(last_attempt_secs: Option<u64>, now_secs: u64) -> bool {
+    match last_attempt_secs {
+        None | Some(0) => true,
+        Some(last) if now_secs < last => true,
+        Some(last) => now_secs.saturating_sub(last) >= FOLLOWED_ARTIST_REFRESH_INTERVAL_SECS,
+    }
+}
+
+fn sanitize_followed_artist(
+    name: &str,
+    provider: Option<&str>,
+) -> Result<(String, Option<String>), String> {
+    let clean = name.trim();
+    if clean.is_empty() || clean.chars().any(char::is_control) {
+        return Err("Enter an artist name.".to_owned());
+    }
+    let clean = sanitize_artist_metadata(Some(clean.to_owned()))
+        .ok_or_else(|| "Enter a valid artist name.".to_owned())?;
+    let provider = provider
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            let lower = value.to_ascii_lowercase();
+            match lower.as_str() {
+                "youtube" | "soundcloud" | "local" => lower,
+                _ => "youtube".to_owned(),
+            }
+        });
+    Ok((clean, provider))
+}
+
+fn followed_artists_snapshot(state: &AppState) -> Vec<FollowedArtist> {
+    state
+        .settings
+        .lock()
+        .map(|settings| settings.followed_artists.clone())
+        .unwrap_or_default()
+}
+
+async fn refresh_followed_artists_entries(
+    state: &AppState,
+    targets: Option<Vec<String>>,
+    only_due: bool,
+) -> Result<Vec<FollowedArtist>, String> {
+    let now = unix_secs_now();
+    let selected: Vec<FollowedArtist> = {
+        let settings = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock is poisoned".to_owned())?;
+        settings
+            .followed_artists
+            .iter()
+            .filter(|artist| {
+                if let Some(targets) = targets.as_ref() {
+                    targets
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(&artist.name))
+                } else if only_due {
+                    followed_artist_refresh_due(artist.last_attempt_secs, now)
+                } else {
+                    true
+                }
+            })
+            .cloned()
+            .collect()
+    };
+    for artist in selected {
+        let discovery = Arc::clone(&state.discovery);
+        let query = artist.name.clone();
+        let artist_filter = artist.name.clone();
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            discovery.search_page_dto(
+                &query,
+                None,
+                FOLLOWED_ARTIST_TRACK_LIMIT,
+                Some(&artist_filter),
+            )
+        })
+        .await;
+        let (tracks, error) = match result {
+            Ok(Ok(page)) => (Some(page.results), None),
+            Ok(Err(error)) => (None, Some(format!("{error:?}"))),
+            Err(error) => (None, Some(format!("artist refresh task failed: {error}"))),
+        };
+        if let Ok(mut settings) = state.settings.lock()
+            && let Some(entry) = settings
+                .followed_artists
+                .iter_mut()
+                .find(|entry| entry.name.eq_ignore_ascii_case(&artist.name))
+        {
+            entry.last_attempt_secs = Some(now);
+            if let Some(tracks) = tracks {
+                entry.tracks = tracks;
+                entry.last_refreshed_secs = Some(now);
+                entry.last_error = None;
+            } else {
+                entry.last_error = error;
+            }
+        }
+    }
+    persist_settings(state);
+    let list = followed_artists_snapshot(state);
+    state.emit_event("party://followed-artists", &list);
+    Ok(list)
+}
+
+#[tauri::command]
+fn get_followed_artists(state: State<'_, AppState>) -> Result<Vec<FollowedArtist>, String> {
+    Ok(followed_artists_snapshot(state.inner()))
+}
+
+#[tauri::command]
+async fn set_followed_artist(
+    state: State<'_, AppState>,
+    name: String,
+    provider: Option<String>,
+    followed: bool,
+) -> Result<Vec<FollowedArtist>, String> {
+    let state = state.inner().clone();
+    let (name, provider) = sanitize_followed_artist(&name, provider.as_deref())?;
+    let changed = {
+        let mut settings = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock is poisoned".to_owned())?;
+        if followed {
+            if let Some(entry) = settings
+                .followed_artists
+                .iter_mut()
+                .find(|entry| entry.name.eq_ignore_ascii_case(&name))
+            {
+                if provider.is_some() {
+                    entry.provider = provider;
+                }
+                false
+            } else {
+                settings.followed_artists.push(FollowedArtist {
+                    name: name.clone(),
+                    provider,
+                    followed_at_secs: unix_secs_now(),
+                    last_refreshed_secs: None,
+                    last_attempt_secs: None,
+                    last_error: None,
+                    tracks: Vec::new(),
+                });
+                true
+            }
+        } else {
+            let before = settings.followed_artists.len();
+            settings
+                .followed_artists
+                .retain(|entry| !entry.name.eq_ignore_ascii_case(&name));
+            settings.followed_artists.len() != before
+        }
+    };
+    if followed {
+        return refresh_followed_artists_entries(&state, Some(vec![name]), false).await;
+    }
+    if changed {
+        persist_settings(&state);
+    }
+    let list = followed_artists_snapshot(&state);
+    state.emit_event("party://followed-artists", &list);
+    Ok(list)
+}
+
+#[tauri::command]
+async fn refresh_followed_artists(
+    state: State<'_, AppState>,
+) -> Result<Vec<FollowedArtist>, String> {
+    let state = state.inner().clone();
+    refresh_followed_artists_entries(&state, None, false).await
+}
+
 #[tauri::command]
 fn get_settings(state: State<'_, AppState>) -> AppSettings {
     state
@@ -13768,6 +14270,24 @@ fn get_settings(state: State<'_, AppState>) -> AppSettings {
             settings
         })
         .unwrap_or_default()
+}
+
+async fn refresh_followed_artists_due(state: AppState) {
+    let has_due = state
+        .settings
+        .lock()
+        .map(|settings| {
+            let now = unix_secs_now();
+            settings
+                .followed_artists
+                .iter()
+                .any(|artist| followed_artist_refresh_due(artist.last_attempt_secs, now))
+        })
+        .unwrap_or(false);
+    if !has_due {
+        return;
+    }
+    let _ = refresh_followed_artists_entries(&state, None, true).await;
 }
 
 fn persist_settings(state: &AppState) {
@@ -14425,6 +14945,7 @@ pub fn run() {
         .plugin(android_update::plugin())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
         .manage(update::PendingUpdate::default())
         .manage(AppState::new())
         .setup(|app| {
@@ -14733,6 +15254,8 @@ pub fn run() {
             tauri::async_runtime::spawn(monitor_loop(state.clone()));
             tauri::async_runtime::spawn(controller_loop(state.clone()));
             tauri::async_runtime::spawn(analysis_loop(state.clone()));
+            tauri::async_runtime::spawn(metadata_loop(state.clone()));
+            tauri::async_runtime::spawn(refresh_followed_artists_due(state.clone()));
             tauri::async_runtime::spawn(provider_probe_loop(state.clone()));
             tauri::async_runtime::spawn(prefetch_loop(state.clone()));
             tauri::async_runtime::spawn(db_flush_loop(state));
@@ -14799,6 +15322,9 @@ pub fn run() {
             set_host_identity,
             set_auto_fill_enabled,
             request_auto_fill,
+            get_followed_artists,
+            set_followed_artist,
+            refresh_followed_artists,
             set_pause_analysis_on_battery,
             get_power_status,
             set_auto_dj_profile,
@@ -18605,6 +19131,198 @@ mod tests {
     }
 
     #[test]
+    fn discovery_suggestions_merge_local_history_and_youtube_providers() {
+        let (state, dir) = discovery_test_state("suggestions-merge-providers");
+        let mut history_entry = sample_history_entry(1);
+        history_entry.artist = Some("ODGPROD".to_owned());
+        history_entry.provider = "soundcloud".to_owned();
+        history_entry.cached = true;
+        history_entry.origin = Some("cache".to_owned());
+        *state.history.lock().expect("history") = vec![history_entry];
+        lock_unpoison(&state.discovery.recent_authors).insert(
+            normalize_artist_key("ODGPROD"),
+            RecentAuthorInfo {
+                display_name: "ODGPROD".to_owned(),
+                provider: "local".to_owned(),
+                cached: false,
+                local: true,
+            },
+        );
+        TestBackend::new()
+            .suggestions(|_query| {
+                Ok(vec![ProviderSuggestionItem {
+                    text: "ODGPROD - Topic".to_owned(),
+                    is_artist: true,
+                }])
+            })
+            .install(&state, "youtube");
+
+        let suggestions = state
+            .discovery
+            .suggestions_structured("odg", 8)
+            .expect("suggestions");
+        let artists: Vec<_> = suggestions
+            .iter()
+            .filter(|item| item.kind == "artist")
+            .collect();
+        assert_eq!(artists.len(), 1);
+        let artist = artists[0];
+        assert_eq!(artist.text, "ODGPROD");
+        assert_eq!(artist.artist.as_deref(), Some("ODGPROD"));
+        assert_eq!(artist.provider.as_deref(), Some("soundcloud"));
+        assert_eq!(
+            artist.providers,
+            vec![
+                "soundcloud".to_owned(),
+                "local".to_owned(),
+                "youtube".to_owned()
+            ]
+        );
+        assert!(artist.cached);
+        assert!(artist.local);
+        assert!(artist.icon_url.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_suggestions_reserve_room_for_youtube_before_local_fill() {
+        let (state, dir) = discovery_test_state("suggestions-reserve-youtube");
+        let history: Vec<_> = (0..8)
+            .map(|index| {
+                let mut entry = sample_history_entry(index + 1);
+                entry.artist = Some(format!("Alpha {index}"));
+                entry.provider = "soundcloud".to_owned();
+                entry
+            })
+            .collect();
+        *state.history.lock().expect("history") = history;
+        TestBackend::new()
+            .suggestions(|_query| {
+                Ok(vec![
+                    ProviderSuggestionItem {
+                        text: "Alpha YouTube".to_owned(),
+                        is_artist: true,
+                    },
+                    ProviderSuggestionItem {
+                        text: "alpha live".to_owned(),
+                        is_artist: false,
+                    },
+                ])
+            })
+            .install(&state, "youtube");
+
+        let suggestions = state
+            .discovery
+            .suggestions_structured("alpha", 8)
+            .expect("suggestions");
+        assert_eq!(suggestions.len(), 8);
+        let youtube_artist = suggestions
+            .iter()
+            .find(|item| item.kind == "artist" && item.text == "Alpha YouTube")
+            .expect("YouTube artist suggestion");
+        assert_eq!(youtube_artist.provider.as_deref(), Some("youtube"));
+        assert!(youtube_artist.providers.contains(&"youtube".to_owned()));
+        assert!(
+            suggestions
+                .iter()
+                .any(|item| item.kind == "query" && item.text == "alpha live")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_suggestions_youtube_query_merges_known_artist_provider() {
+        let (state, dir) = discovery_test_state("suggestions-youtube-query-merge");
+        let mut history_entry = sample_history_entry(1);
+        history_entry.artist = Some("ODGPROD".to_owned());
+        history_entry.provider = "soundcloud".to_owned();
+        history_entry.cached = true;
+        *state.history.lock().expect("history") = vec![history_entry];
+        TestBackend::new()
+            .suggestions(|_query| {
+                Ok(vec![ProviderSuggestionItem {
+                    text: "odgprod".to_owned(),
+                    is_artist: false,
+                }])
+            })
+            .install(&state, "youtube");
+
+        let suggestions = state
+            .discovery
+            .suggestions_structured("odg", 8)
+            .expect("suggestions");
+        assert_eq!(suggestions.len(), 1);
+        let artist = &suggestions[0];
+        assert_eq!(artist.kind, "artist");
+        assert_eq!(artist.text, "ODGPROD");
+        assert_eq!(artist.provider.as_deref(), Some("soundcloud"));
+        assert_eq!(
+            artist.providers,
+            vec!["soundcloud".to_owned(), "youtube".to_owned()]
+        );
+        assert!(artist.cached);
+        assert!(suggestions.iter().all(|item| item.kind != "query"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_suggestions_youtube_query_merges_pending_history_artist() {
+        let (state, dir) = discovery_test_state("suggestions-youtube-query-pending-merge");
+        let mut history = Vec::new();
+        for index in 0..3 {
+            let mut entry = sample_history_entry(index + 1);
+            entry.artist = Some(format!("Other {index}"));
+            entry.provider = "soundcloud".to_owned();
+            history.push(entry);
+        }
+        let mut odg = sample_history_entry(10);
+        odg.artist = Some("ODGPROD".to_owned());
+        odg.provider = "soundcloud".to_owned();
+        odg.cached = true;
+        history.push(odg);
+        *state.history.lock().expect("history") = history;
+        lock_unpoison(&state.discovery.recent_authors).insert(
+            normalize_artist_key("ODGPROD"),
+            RecentAuthorInfo {
+                display_name: "ODGPROD".to_owned(),
+                provider: "local".to_owned(),
+                cached: false,
+                local: true,
+            },
+        );
+        TestBackend::new()
+            .suggestions(|_query| {
+                Ok(vec![ProviderSuggestionItem {
+                    text: "ODGPROD".to_owned(),
+                    is_artist: false,
+                }])
+            })
+            .install(&state, "youtube");
+
+        let suggestions = state
+            .discovery
+            .suggestions_structured("o", 8)
+            .expect("suggestions");
+        let artist = suggestions
+            .iter()
+            .find(|item| item.kind == "artist" && item.text == "ODGPROD")
+            .expect("ODGPROD artist suggestion");
+        assert_eq!(artist.provider.as_deref(), Some("soundcloud"));
+        assert_eq!(
+            artist.providers,
+            vec![
+                "soundcloud".to_owned(),
+                "youtube".to_owned(),
+                "local".to_owned()
+            ]
+        );
+        assert!(artist.cached);
+        assert!(artist.local);
+        assert!(suggestions.iter().all(|item| item.kind != "query"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn discovery_quality_batch_validates_caches_negatives_and_bounds_concurrency() {
         let (state, dir) = discovery_test_state("quality");
         let now = Arc::new(AtomicU64::new(5_000));
@@ -19363,6 +20081,53 @@ mod tests {
                 .expect("roundtrip settings");
         assert_eq!(roundtrip, custom);
         assert_eq!(roundtrip.support_prompts.first_seen_unix, Some(1));
+    }
+
+    #[test]
+    fn followed_artist_refresh_due_is_daily_with_clock_rollback_handling() {
+        let day = FOLLOWED_ARTIST_REFRESH_INTERVAL_SECS;
+        let now = 10 * day;
+        assert!(followed_artist_refresh_due(None, now));
+        assert!(followed_artist_refresh_due(Some(0), now));
+        assert!(!followed_artist_refresh_due(Some(now - day + 1), now));
+        assert!(followed_artist_refresh_due(Some(now - day), now));
+        assert!(followed_artist_refresh_due(Some(now + 1), now));
+        assert!(!followed_artist_refresh_due(Some(now), now));
+        assert!(!followed_artist_refresh_due(Some(now - 60), now));
+    }
+
+    #[test]
+    fn followed_artist_settings_default_sanitize_and_roundtrip() {
+        let legacy: AppSettings = serde_json::from_str(
+            r#"{"auto_dj_profile":"smart","reccobeats_enabled":true,"allow_audio_upload":false}"#,
+        )
+        .expect("legacy settings");
+        assert!(legacy.followed_artists.is_empty());
+
+        let (name, provider) =
+            sanitize_followed_artist("  Daft Punk  ", Some("SoundCloud")).expect("artist");
+        assert_eq!(name, "Daft Punk");
+        assert_eq!(provider.as_deref(), Some("soundcloud"));
+        assert!(sanitize_followed_artist("   ", None).is_err());
+        assert!(sanitize_followed_artist("Bad\u{0000}Name", None).is_err());
+
+        let custom = AppSettings {
+            followed_artists: vec![FollowedArtist {
+                name: name.clone(),
+                provider,
+                followed_at_secs: 10,
+                last_refreshed_secs: Some(20),
+                last_attempt_secs: Some(21),
+                last_error: None,
+                tracks: Vec::new(),
+            }],
+            ..AppSettings::default()
+        };
+        let roundtrip: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&custom).expect("serialize settings"))
+                .expect("roundtrip settings");
+        assert_eq!(roundtrip, custom);
+        assert_eq!(roundtrip.followed_artists[0].name, "Daft Punk");
     }
 
     #[test]
