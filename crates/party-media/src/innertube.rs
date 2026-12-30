@@ -27,6 +27,7 @@ use innertube_rs::{
 use sha2::{Digest, Sha256};
 use tokio::runtime::{Builder, Runtime};
 
+use crate::discovery::{QualityInfo, QualityTier, bitrate_tier, mime_to_codec_container};
 use crate::download::DownloadSummary;
 use crate::provider::{
     MediaError, MediaProvider, SearchPage, SearchRequest, SearchResult, clamp_limit,
@@ -74,6 +75,15 @@ pub struct InnertubeAudioStream {
     pub content_length: Option<u64>,
     /// Audio quality label when reported (`AUDIO_QUALITY_MEDIUM`, `HIGH`, ...).
     pub audio_quality: Option<String>,
+}
+
+/// One structured provider suggestion item with artist/channel classification when available.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderSuggestionItem {
+    /// Suggestion text.
+    pub text: String,
+    /// Whether the provider marked this as an artist/channel entity.
+    pub is_artist: bool,
 }
 
 /// A completed audio download tied to the resolved stream metadata.
@@ -418,6 +428,84 @@ impl InnertubeProvider {
             }
         }
         Ok(suggestions)
+    }
+
+    /// Returns up to 8 structured YouTube suggestions, marking channel/artist entities when the
+    /// upstream payload provides a channel id or artist handle.
+    pub fn search_suggestion_items(
+        &self,
+        raw_query: &str,
+    ) -> Result<Vec<ProviderSuggestionItem>, MediaError> {
+        let query = normalize_query(raw_query)?;
+        let result = self
+            .runtime
+            .block_on(self.client.get_search_suggestions(&query, false))
+            .map_err(|error| {
+                MediaError::Upstream(format!("innertube suggestions failed: {error}"))
+            })?;
+        let mut items: Vec<ProviderSuggestionItem> = Vec::new();
+        for item in &result.items {
+            let text = item.text.trim();
+            if text.is_empty()
+                || text.chars().count() > 200
+                || text.chars().any(char::is_control)
+                || items
+                    .iter()
+                    .any(|existing| existing.text.eq_ignore_ascii_case(text))
+            {
+                continue;
+            }
+            let is_artist = item.channel_id.is_some()
+                || item
+                    .subtitle
+                    .as_deref()
+                    .is_some_and(|subtitle| subtitle.trim_start().starts_with('@'))
+                || item.canonical_name.is_some();
+            items.push(ProviderSuggestionItem {
+                text: text.to_owned(),
+                is_artist,
+            });
+            if items.len() >= 8 {
+                break;
+            }
+        }
+        if items.is_empty() {
+            for suggestion in result.suggestions {
+                let text = suggestion.trim();
+                if text.is_empty()
+                    || text.chars().count() > 200
+                    || text.chars().any(char::is_control)
+                    || items
+                        .iter()
+                        .any(|existing| existing.text.eq_ignore_ascii_case(text))
+                {
+                    continue;
+                }
+                items.push(ProviderSuggestionItem {
+                    text: text.to_owned(),
+                    is_artist: false,
+                });
+                if items.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        Ok(items)
+    }
+
+    /// Returns a metadata-only audio quality summary for a video id.
+    ///
+    /// No signed media URL is returned, stored or logged. Resolution failures map to
+    /// [`MediaError`] and callers convert them to an unavailable quality status.
+    pub fn audio_quality_summary(&self, video_id: &str) -> Result<QualityInfo, MediaError> {
+        let video_id = normalize_video_id(video_id)?;
+        let format = self.resolve_format(&video_id, None)?;
+        let raw_bps = format
+            .audio_bitrate
+            .map(u64::from)
+            .filter(|value| *value > 0)
+            .unwrap_or(format.bitrate);
+        Ok(quality_from_format_metadata(&format.mime_type, raw_bps))
     }
 
     /// Returns the upstream MP4/WebM thumbnail URL for a video id.
@@ -1348,6 +1436,27 @@ impl MediaProvider for InnertubeProvider {
     }
 }
 
+fn quality_from_format_metadata(mime_type: &str, bitrate_bps: u64) -> QualityInfo {
+    let bitrate_kbps = if bitrate_bps == 0 {
+        None
+    } else {
+        Some(u32::try_from(bitrate_bps.div_ceil(1000)).unwrap_or(u32::MAX))
+    };
+    let (codec, container) = mime_to_codec_container(mime_type, None);
+    let tier = if mime_type.to_ascii_lowercase().contains("flac") {
+        QualityTier::Lossless
+    } else {
+        bitrate_kbps.map_or(QualityTier::Unknown, bitrate_tier)
+    };
+    QualityInfo {
+        tier,
+        codec,
+        container,
+        bitrate_kbps,
+        protocol: None,
+    }
+}
+
 fn video_item_to_result(video: &SearchVideoItem) -> Option<SearchResult> {
     let source_id = video.video_id.trim();
     let title = video.title.trim();
@@ -1360,14 +1469,21 @@ fn video_item_to_result(video: &SearchVideoItem) -> Option<SearchResult> {
         .filter(|thumbnail| !thumbnail.url.trim().is_empty())
         .max_by_key(|thumbnail| thumbnail.width)
         .map(|thumbnail| thumbnail.url.trim().to_owned());
+    let artist = trimmed_non_empty(&video.author).map(str::to_owned);
     Some(SearchResult {
         provider: PROVIDER_NAME.to_owned(),
         source_id: source_id.to_owned(),
         title: title.to_owned(),
-        author: trimmed_non_empty(&video.author).map(str::to_owned),
+        author: artist.clone(),
         duration_secs: video.duration.as_deref().and_then(parse_duration_label),
         url: Some(format!("https://www.youtube.com/watch?v={source_id}")),
         thumbnail_url,
+        artist,
+        album: None,
+        album_artist: None,
+        track_number: None,
+        year: None,
+        quality_hint: None,
     })
 }
 
@@ -1457,6 +1573,9 @@ mod tests {
         assert_eq!(result.source_id, "A2VpR8HahKc");
         assert_eq!(result.title, "Daft Punk - One More Time (Official Audio)");
         assert_eq!(result.author.as_deref(), Some("Daft Punk"));
+        assert_eq!(result.artist.as_deref(), Some("Daft Punk"));
+        assert_eq!(result.album, None);
+        assert_eq!(result.quality_hint, None);
         assert_eq!(result.duration_secs, Some(321));
         assert_eq!(
             result.url.as_deref(),
@@ -1468,6 +1587,23 @@ mod tests {
     fn skips_empty_ids_or_titles() {
         assert!(video_item_to_result(&video("", "Title", "Author", None)).is_none());
         assert!(video_item_to_result(&video("id", "   ", "Author", None)).is_none());
+    }
+
+    #[test]
+    fn maps_format_metadata_to_structured_quality_without_urls() {
+        let opus = quality_from_format_metadata("audio/webm; codecs=\"opus\"", 160_000);
+        assert_eq!(opus.tier, crate::discovery::QualityTier::High);
+        assert_eq!(opus.codec.as_deref(), Some("opus"));
+        assert_eq!(opus.container.as_deref(), Some("webm"));
+        assert_eq!(opus.bitrate_kbps, Some(160));
+        assert_eq!(opus.protocol, None);
+        let aac = quality_from_format_metadata("audio/mp4; codecs=\"mp4a.40.2\"", 128_000);
+        assert_eq!(aac.tier, crate::discovery::QualityTier::Medium);
+        assert_eq!(aac.codec.as_deref(), Some("aac"));
+        assert_eq!(aac.bitrate_kbps, Some(128));
+        let serialized = serde_json::to_string(&aac).expect("quality json");
+        assert!(!serialized.contains("http"));
+        assert!(!serialized.contains("url"));
     }
 
     #[test]

@@ -18,7 +18,9 @@
 //! The offline test suite isolates pure parsing and download logic; live provider probes are
 //! ignored and require outbound network access.
 
+pub mod discovery;
 pub mod download;
+pub mod http;
 pub mod innertube;
 pub mod invidious;
 pub mod lyrics;
@@ -29,13 +31,30 @@ pub mod streaming;
 pub mod thumbnail;
 pub mod yt_dlp;
 
+pub use discovery::{
+    ARTIST_SIMILARITY_MIN, AlbumGroup, AlbumGroupEntry, DURATION_MAX_DIFF_SECS,
+    DURATION_RELAXED_DIFF_SECS, DURATION_RELAXED_RATIO, HIGH_QUALITY_BITRATE_KBPS,
+    MEDIUM_QUALITY_BITRATE_KBPS, MergeCandidate, MergedResult, MergedSource, NormalizedTrack,
+    PROVIDER_LOOKUP_CONCURRENCY, QUALITY_BATCH_MAX, QualityInfo, QualityTier,
+    SHORT_TITLE_SIMILARITY_MIN_CHARS, TITLE_SIMILARITY_MIN, album_group_key, artist_matches,
+    best_quality, bitrate_tier, build_merged_result, durations_compatible, group_albums,
+    jaro_winkler, merge_candidate, merge_key_for, mime_to_codec_container, normalize_artist_key,
+    normalize_track, normalize_words, quality_from_extension, quality_from_mime,
+    quality_from_transcoding, quality_score, split_artists, tracks_match, variant_keys_from_phrase,
+};
+pub use http::{
+    CONTROL_TIMEOUT_SECS, DOWNLOAD_TIMEOUT_SECS, HttpProfile, MANIFEST_TIMEOUT_SECS,
+    SharedHttpClients, THUMBNAIL_TIMEOUT_SECS, shared_http_agent, shared_http_clients,
+    status_is_success,
+};
+
 pub use download::{
     DownloadSummary, MAX_AUDIO_BYTES, audio_file_extension, cleanup_partial_downloads,
-    download_to_file, validate_download_url,
+    download_to_file, download_to_file_with_agent, validate_download_url,
 };
 pub use innertube::{
     DownloadedAudio, InnertubeAudioStream, InnertubeDownloadJob, InnertubeProvider,
-    normalize_video_id, parse_duration_label,
+    ProviderSuggestionItem, normalize_video_id, parse_duration_label,
 };
 pub use invidious::{
     DEFAULT_TIMEOUT_SECS, HttpGet, HttpResponse, InvidiousConfig, InvidiousHealth,
@@ -57,10 +76,11 @@ pub use soundcloud::{
 pub use soundcloud_anon::{
     DownloadProgress, HlsPlaylist, SoundCloudAnonDownload, SoundCloudAnonProvider,
     SoundCloudAnonStream, SoundCloudDownloadJob, SoundCloudDownloadStart, TranscodingKind,
+    transcoding_quality,
 };
 pub use streaming::{GrowingFile, GrowingFileReader, GrowingFileWriter, WaitOutcome};
 pub use thumbnail::{
-    MAX_THUMBNAIL_BYTES, download_thumbnail_to_file, thumbnail_content_type,
-    validate_thumbnail_url, youtube_thumbnail_url, youtube_thumbnail_urls,
+    MAX_THUMBNAIL_BYTES, download_thumbnail_to_file, download_thumbnail_to_file_with_agent,
+    thumbnail_content_type, validate_thumbnail_url, youtube_thumbnail_url, youtube_thumbnail_urls,
 };
 pub use yt_dlp::{CommandOutput, CommandRunner, ProcessRunner, YtDlpProvider};

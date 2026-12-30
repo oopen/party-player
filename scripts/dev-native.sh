@@ -32,5 +32,9 @@ if command -v sccache >/dev/null 2>&1 && [[ -z "${RUSTC_WRAPPER:-}" ]]; then
   export RUSTC_WRAPPER=sccache
 fi
 
+# party-server embeds build/guest at compile time; keep it built before cargo compiles in dev mode.
+echo "Building embedded Guest/Screen web assets into build/guest..."
+pnpm --dir "$ROOT/apps/guest" build
+
 cd "$ROOT/apps/master"
 exec pnpm tauri dev "$@"

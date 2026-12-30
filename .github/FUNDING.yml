@@ -1,0 +1,15 @@
+# Party Player funding configuration (spec 025).
+# Accounts are pending: keep placeholders commented out until real usernames exist.
+# Keep this file in sync with apps/master/src/lib/funding/config.json.
+#
+# Primary channels:
+# github: <github-username>        # https://github.com/sponsors/<github-username>
+# ko_fi: <kofi-username>           # https://ko-fi.com/<kofi-username>
+# liberapay: <liberapay-username>  # https://liberapay.com/<liberapay-username>
+#
+# Optional channels:
+# open_collective: <opencollective-slug>  # https://opencollective.com/<opencollective-slug>
+# buy_me_a_coffee: <buymeacoffee-username>  # https://buymeacoffee.com/<buymeacoffee-username>
+#
+# custom is intentionally unsupported until a verified project-owned URL exists:
+# custom: <verified-project-url>

@@ -10,23 +10,38 @@ remotely when explicitly enabled.
 ### Application
 
 - **`apps/master`** — Tauri 2 shell with a SvelteKit 3 SPA (Svelte 5, Vite, Tailwind CSS
-  4). It contains the host console (Search, Sounds, Share, Room, Settings), mobile
-  layouts, the party-screen window, native commands and the update flows. `collection.rs`
-  owns the host-only local music index, scanning and persisted analysis summaries.
-- **Embedded guest pages** — self-contained HTML/CSS/JS served by `party-server`:
-  `index.html` is the WebSocket-first guest app (`/` and `/join`); `screen.html` is the
-  read-only party/TV screen (`/screen`).
+  4) using the shared `@party-player/ui` design system and `@party-player/shared` logic.
+  It contains the host console (Search, Sounds, Share, Room, Settings, Support,
+  Contributors & Sponsors), mobile layouts, the party-screen window, native commands and
+  the update flows. New backend modules keep `lib.rs` organized: `collection.rs` (host-only
+  local index, scanning, tags and queries), `db.rs` (SQLite WAL/FTS5 storage), `power.rs`
+  and `android_power.rs` (battery/power-saver policy) and `support.rs` (local funding
+  reminder policy); the optional `media_controls.rs` drives MPRIS/Media3.
+- **`packages/ui`** (`@party-player/ui`) — shared Svelte 5 + Tailwind v4 design tokens,
+  accessible primitives (buttons, inputs, dialogs/sheets, toasts, tabs, slider, switch,
+  virtual list) and media/domain components (`NowPlayingDeck`, `TrackArtwork`,
+  `WaveformProgress`, queue/member/search/notification components) with no Tauri imports.
+- **`packages/shared`** (`@party-player/shared`) — framework-free TypeScript for search
+  normalization/merge/pagination, formatting, queue/likes/notifications helpers, i18n and
+  guest protocol guards; unit-tested with Vitest.
+- **`apps/guest`** (`@party-player/guest-web`) — Vite + Svelte 5 multi-page Guest/Screen
+  app. `just build-web` emits deterministic hashed assets, PWA manifests, icons and a
+  generated service worker to `build/guest`; `party-server` embeds that build at compile
+  time (`build.rs` + `include_bytes!`) and serves `/`, `/join`, `/screen`, `/assets/*`,
+  manifests, `/sw.js` and `/icons/*` under a strict CSP without inline scripts/styles.
+  Guest mode is fully interactive; the TV screen is read-only with lyrics and an artist
+  discovery overlay.
 
 ### Rust workspace crates
 
 | Crate | Responsibility |
 | --- | --- |
-| `party-core` | Pure, I/O-free domain: participants, lobby, sliding fair rounds, skip motions and votes, audit trail, track ordering costs, Auto-DJ Director and transition plans. No clocks, randomness or async. |
+| `party-core` | Pure, I/O-free domain: participants, lobby, sliding fair rounds, skip motions and votes, audit trail, track ordering costs, Auto-DJ Director (10 styles, Balanced/Bold modes, plan/curve caches), auto-fill selector policy and notifications. No clocks, randomness or async. |
 | `party-node` | Stateful orchestration on top of `party-core`: `PartyService`, snapshots, joins, moderation, playback lifecycle, proposals, votes, history and presence helpers. |
-| `party-media` | Provider-agnostic search, metadata, thumbnails and downloads: `innertube-rs` YouTube, default anonymous `rsoundcloud`, optional yt-dlp/Invidious and official SoundCloud OAuth providers, progressive downloads, LRCLIB lyrics and bounded caching. |
-| `party-audio` | Decoding and playback primitives: pure fades, Opus/WebM demux/decode, Auto-DJ automation and biquad DSP; the `rodio` feature provides the cpal output backend and dual-deck engine. |
-| `party-analysis` | Local analysis pipeline: Beat This! ONNX rhythm model, PANNs MobileNetV2 style model, DSP fallback, key/Camelot detection, waveform/energy data, optional ReccoBeats enrichment and validated sidecar caches. |
-| `party-server` | Embedded axum guest server: authentication/session exchange, self-only static pages, REST bootstrap/fallback, WebSocket realtime channel, thumbnail proxy, lyrics endpoint, rate limits, mDNS and QR/invite helpers. Host/admin routes are never exposed. |
+| `party-media` | Provider-agnostic discovery, metadata, thumbnails and downloads: shared pooled HTTP agents, multi-source dedupe/merge/grouping, artist/album/quality metadata, `innertube-rs` YouTube, default anonymous `rsoundcloud`, optional yt-dlp/Invidious and official SoundCloud OAuth providers, progressive downloads, LRCLIB lyrics and bounded caching. |
+| `party-audio` | Decoding and playback primitives: pure fades, Opus/WebM demux/decode, extended Symphonia fallback decoder, Auto-DJ effects (delay/ping-pong, reverb, saturation, riser, resonant filters), EBU R128 loudness/true-peak limiter, bounded preload, deterministic offline renderer and sample-clocked automation; the `rodio` feature provides the cpal output backend and dual-deck engine. |
+| `party-analysis` | Local analysis pipeline: shared lazy checksum-verified Beat This!/PANNs ONNX registry, fingerprint-keyed inference cache, single streaming decode producing DSP/loudness/duration/waveform/fingerprint, compact waveform BLOB codec, DSP fallback, key/Camelot detection, optional ReccoBeats enrichment and validated sidecar caches. |
+| `party-server` | Embedded axum guest server: authentication/session exchange, self-only embedded Guest/TV assets with strong ETags/304, strict CSP and no-inline policy, REST bootstrap/fallback, WebSocket realtime channel, thumbnail proxy, lyrics endpoint, rate limits, mDNS and QR/invite helpers. Host/admin routes are never exposed. |
 | `party-tunnel` | Opt-in remote exposure through embedded OpenTunnel 0.7.0 behind a `TunnelProvider` abstraction; leases, teardown and status. |
 | `party-toolchain` | Experimental verified toolchain manager (yt-dlp, Deno, FFmpeg) with pinned hashes, smoke tests, atomic activation, rollback and update freeze; not used by the default Innertube/SoundCloud path. |
 
@@ -118,23 +133,45 @@ the session exchange.
   provider remains optional.
 - Search duration filtering is applied by the host and returned to guests; guests have
   no filter controls.
+- The Master shares one `DiscoveryService` across its search/suggestion/quality commands
+  and the guest server adapter. It merges duplicate provider results (normalized
+  title/artist/duration, noise/remix/accent folding), groups albums only when album
+  metadata exists, resolves artist/album metadata and lazy audio quality labels, and
+  pages beyond 120 results with cursor fingerprints, repeated-cursor guards, LRU/TTL
+  caches and in-flight request coalescing. Guests see the same merged DTOs with
+  host-verified Cached/Local badges.
 - Downloads are bounded and cache-aware; progressive playback can begin from a growing
   container (Opus/WebM, fragmented MP4/AAC, MP3) with fallback to complete-file
   playback. Prefetch runs independently in queue order. Orphaned `.part` files are
   cleaned at startup and audio cache is pruned to 2 GiB.
-- Analysis runs off the UI thread in one bounded low-priority background lane,
-  prioritized to the current track, active round and new additions, then local-library
-  jobs. A fast DSP partial is published first, then rhythm/style enrichment; local ONNX
-  inference is capped at two Rayon threads on desktop and one on Android. Cached
-  provider audio may keep sidecars next to its cache file and mirrored in app data;
-  user-folder local tracks are **never** modified, and their analysis sidecar is written
-  only to app data.
-- **Sounds / collection:** the host can register multiple music folders, scan supported
-  audio files, read embedded tags with `lofty`, and persist folder metadata plus analysis
-  summaries in `collection.json`. Local tracks use `provider = "local"` with an opaque
-  stable `source_id` (SHA-256 of the canonical path). The audio cache is also listed as
-  cached YouTube/SoundCloud rows. Filesystem paths stay in host IPC; guests receive only
-  provider/source identifiers and cannot submit local proposals.
+- Analysis runs off the UI thread in bounded low-priority lanes with persistent job
+  priority (foreground current/queue > manual reanalysis > background discovery),
+  cooperative cancellation/requeue, inter-job cooldown and retry caps. Background work
+  pauses during playback and, when `pause_analysis_on_battery` is enabled, on battery /
+  low power / power-saver (Android `PowerManager`/`BatteryManager`, Linux sysfs; unknown
+  state is normal). Models are loaded lazily once per directory/version and shared across
+  lanes; ONNX inference is serialized on a bounded Rayon pool. One streaming decode per
+  track produces analysis, loudness/DSP, duration, waveform peaks and an audio
+  fingerprint, enabling a deterministic per-stage inference cache. Waveform peaks are
+  stored as a compact versioned BLOB. Cached provider audio may keep sidecars next to its
+  cache file and mirrored in app data; user-folder local tracks are **never** modified,
+  and their analysis is written only to the app database/sidecars.
+- **Sounds / collection and storage:** the host can register multiple music folders
+  (native paths, plus Android SAF trees without copying), incrementally scan supported
+  audio formats (MP3, M4A/M4B/MP4 AAC/ALAC, AAC, FLAC, WAV PCM/ADPCM, CAF, OGG/OGA
+  Vorbis/Opus, Opus, WebM, MKV with supported codecs), read bounded `lofty` tags
+  (title, artist, album, album artist, genre, year, track/disc, container format) and
+  query with search/filter/sort/pagination through SQLite WAL + FTS5 (schema migrations,
+  legacy JSON import, batched writes, storage stats, scoped cache clearing, validated
+  merge/replace JSON export/import). Local tracks use `provider = "local"` with an opaque
+  stable `source_id` and never expose paths to guests. The audio cache is also listed as
+  cached YouTube/SoundCloud rows. When the queue becomes empty and auto-fill is enabled,
+  exactly one track is proposed from the host's most-liked artists (history fallback,
+  excluding recent/current/pending tracks); user submissions remove/suppress auto-fill
+  before playback and guests see an `auto_filled` flag. Host name/badge label are
+  configurable and propagated as `host_label` without trusting guest input. On Android,
+  SAF folder metadata/playback work while streaming audio analysis/waveform remains a
+  known limitation.
 
 ### Playback and Auto-DJ
 

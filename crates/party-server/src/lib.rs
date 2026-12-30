@@ -3,7 +3,9 @@
 //! The server is started by the Master (Tauri) for the duration of a party and exposes a small,
 //! guest-safe surface on the LAN (or any bind address chosen by the host):
 //!
-//! - `GET /` and `GET /join` serve a self-contained mobile-first guest page (no external assets).
+//! - `GET /` and `GET /join` serve the built mobile-first Guest app; `GET /screen` serves the
+//!   built read-only TV/Screen app. Both are embedded from `build/guest/asset-manifest.json` at
+//!   compile time by `build.rs` (run `just build-web` first).
 //! - `POST /api/session` exchanges the invite token for an `HttpOnly` session cookie. The token
 //!   travels in the URL fragment (`/join#<token>`) so it never reaches server access logs or a
 //!   `Referer` header, is compared in constant time and is never logged by this crate.
@@ -12,7 +14,15 @@
 //!   `peaks` for the current track.
 //! - `GET /api/presence` returns the lightweight online/last-seen list for approved members.
 //! - `POST /api/search` runs a guest query through an optional host-provided
-//!   [`GuestSearchProvider`] (or returns 503 when none is configured).
+//!   [`GuestSearchProvider`] (or returns 503 when none is configured), forwarding the optional
+//!   validated artist filter and cursor and returning merged structured metadata plus an
+//!   `artist_filter` echo. Expired/mismatched cursors surface as HTTP 409 with
+//!   `code: "cursor_expired"`.
+//! - `POST /api/suggest` returns up to 8 structured [`GuestSuggestion`] items (legacy string
+//!   providers are mapped to plain query suggestions by the trait default).
+//! - `POST /api/quality` is a session-authenticated, body-limited batch endpoint for at most 20
+//!   allowlisted `youtube`/`soundcloud`/`local` track keys returning structured quality or
+//!   `resolved`/`unavailable`/`unsupported` statuses (never signed stream URLs).
 //! - `GET /api/lyrics/current` returns lyrics for the currently playing track through an
 //!   optional host-provided [`GuestLyricsProvider`] (or returns 503 when none is configured).
 //! - `GET /ws` upgrades to a WebSocket that pushes snapshots and accepts guest actions: `join`,
@@ -45,16 +55,17 @@
 //! The guest server shares [`PartyService`] through an `Arc<std::sync::Mutex<PartyService>>`.
 //! Locks are only held for short synchronous service calls and never across `.await` points. The
 //! Master should call [`GuestServerHandle::notify_state_changed`] after host-side mutations so
-//! connected guests receive a fresh snapshot immediately (guests also poll `/api/state` every
-//! 1.5 s as a fallback).
+//! connected guests receive a fresh snapshot immediately.
 //!
 //! # Security notes
 //!
-//! - The session cookie is `HttpOnly; SameSite=Strict; Path=/` and intentionally has no `Secure`
-//!   attribute because the LAN listener is plain HTTP; a TLS-terminating tunnel sits in front of
-//!   it for remote access.
+//! - The session cookie is persistent (`Max-Age` 30 days), `HttpOnly; SameSite=Strict; Path=/`
+//!   and intentionally has no `Secure` attribute because the LAN listener is plain HTTP; a
+//!   TLS-terminating tunnel sits in front of it for remote access. Server-side revocation stays
+//!   authoritative at deliberate party stop, invite rotation and explicit revoke-all.
 //! - HTTP request bodies are limited to 16 KiB and WebSocket messages to 8 KiB.
-//! - Every response carries a self-only Content Security Policy and no CORS headers are sent.
+//! - Every response carries a strict self-only Content Security Policy (no inline scripts/styles)
+//!   and no CORS headers are sent; built static assets use strong ETags and versioned caching.
 //! - No request path logs tokens, session ids or invite URLs. [`GuestServerInfo::invite_url`] and
 //!   [`GuestServerInfo::qr_svg`] contain the token by design and should be shown, not logged.
 
@@ -87,8 +98,13 @@ pub use error::ServerError;
 pub use lyrics::{GuestLyrics, GuestLyricsLine, GuestLyricsProvider};
 pub use qr::qr_svg;
 pub use search::{
-    GuestSearchDurationFilter, GuestSearchItem, GuestSearchPage, GuestSearchProvider,
-    GuestThumbnail, GuestThumbnailProvider,
+    ERROR_CODE_CURSOR_EXPIRED, ERROR_CODE_INVALID_ARTIST, ERROR_CODE_INVALID_QUALITY_BATCH,
+    GuestQualityInfo, GuestQualityItem, GuestQualityRequest, GuestQualityResponse,
+    GuestQualityResult, GuestQualityTier, GuestSearchDurationFilter, GuestSearchItem,
+    GuestSearchPage, GuestSearchProvider, GuestSearchSource, GuestSuggestion, GuestThumbnail,
+    GuestThumbnailProvider, GuestTrackBadges, MAX_ARTIST_FILTER_CHARS, MAX_QUALITY_BATCH_ITEMS,
+    MAX_SEARCH_CURSOR_CHARS, QUALITY_PROVIDERS, validate_artist_filter, validate_cursor,
+    validate_quality_batch,
 };
 pub use state::SharedParty;
 
@@ -367,6 +383,7 @@ impl GuestServerHandle {
     pub fn notify_state_changed(&self) {
         // Detect host kicks/removals and revoke/close affected sessions with `4003 removed`.
         self.app_state.reconcile_removed_participants();
+        let _ = self.app_state.sync_party_reachability(Instant::now());
         let snapshot = match self.party.lock() {
             Ok(party) => party.snapshot(),
             Err(_) => return,
@@ -515,8 +532,9 @@ impl GuestServerHandle {
         state::collect_presence(&self.party, &self.presence)
     }
 
-    /// Regenerates the invite token, persists it, updates the invite URL/QR, broadcasts the new
-    /// invite to active clients and returns the updated invite view. Old invites stop working.
+    /// Regenerates the invite token, persists it, updates the invite URL/QR, revokes existing
+    /// guest sessions (closing affected sockets with `4003 session-revoked`) and returns the
+    /// updated invite view. Old invites and old session cookies stop working.
     ///
     /// # Errors
     ///
@@ -539,11 +557,12 @@ impl GuestServerHandle {
                 ));
             }
         };
-        if let Some(encoded) = actions::encode_server_message(&actions::ServerMessage::Invite {
-            data: updated.clone(),
-        }) {
-            let _ = self.invite_updates.send(encoded);
-        }
+        // Invite rotation is a deliberate revocation boundary (FR-014): clear sessions and close
+        // existing guest/screen sockets with the existing session-ended terminal code.
+        self.app_state.sessions.revoke_all()?;
+        self.app_state
+            .connections
+            .close_all(CLOSE_SESSION_ENDED, "session-revoked");
         Ok(updated)
     }
 
@@ -763,10 +782,16 @@ impl GuestServer {
             thumbnails,
             lyrics,
             search_gate: search::SearchGate::new(),
+            quality_gate: search::SearchGate::new(),
             timings: timings.clone(),
             connections: ConnectionRegistry::new(),
             known_approved,
         };
+        // Skip voting starts from an online-only reachable snapshot; live heartbeat WebSockets
+        // are added as they connect and the host is always locally reachable inside the service.
+        if let Ok(mut party_guard) = party.lock() {
+            party_guard.set_reachable_participants(Vec::new());
+        }
         let app = build_router(state.clone());
         let server_thread = spawn_server(
             listener,
@@ -1086,6 +1111,15 @@ mod tests {
         assert_send_sync::<GuestPlaybackView>();
         assert_send_sync::<GuestWaveformView>();
         assert_send_sync::<GuestSyncView>();
+        assert_send_sync::<GuestQualityInfo>();
+        assert_send_sync::<GuestQualityItem>();
+        assert_send_sync::<GuestQualityRequest>();
+        assert_send_sync::<GuestQualityResponse>();
+        assert_send_sync::<GuestQualityResult>();
+        assert_send_sync::<GuestSearchItem>();
+        assert_send_sync::<GuestSearchPage>();
+        assert_send_sync::<GuestSuggestion>();
+        assert_send_sync::<GuestTrackBadges>();
         assert_send_sync::<GuestLyrics>();
         assert_send_sync::<GuestLyricsLine>();
         assert_send_sync::<ServerError>();

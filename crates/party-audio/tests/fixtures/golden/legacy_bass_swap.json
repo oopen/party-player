@@ -1,0 +1,20 @@
+{
+  "style": "bass_swap_crossfade",
+  "outgoing_start_secs": 8.0,
+  "outgoing_end_secs": 10.0,
+  "incoming_play_at_secs": 8.0,
+  "incoming_start_secs": 0.0,
+  "overlap_secs": 2.0,
+  "fade_in_secs": 2.0,
+  "fade_out_secs": 2.0,
+  "crossfade_bars": 1,
+  "effects": [
+    { "type": "bass_swap", "low_shelf_hz": 200.0, "cut_db": -12.0, "swap_at_fraction": 0.5 }
+  ],
+  "score": 80,
+  "reasons": ["golden legacy bass swap"],
+  "effective_mix_mode": "balanced",
+  "mode_source": "party_setting",
+  "recipe": "balanced_bass_swap_crossfade",
+  "score_components": [{ "name": "base_score", "delta": 80 }]
+}

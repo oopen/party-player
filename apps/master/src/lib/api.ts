@@ -1,5 +1,21 @@
 import { invoke, Channel } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { formatDuration as formatSharedDuration } from '@party-player/shared';
+import { normalizeSuggestions } from './discovery';
+import {
+	extractHostIdentityResult,
+	extractToggleLikeOutcome,
+	normalizeCollectionPage,
+	normalizePowerState,
+	normalizeStorageStats,
+	normalizeTransferResult,
+	type HostIdentityResult,
+	type NormalizedCollectionPage,
+	type NormalizedPowerState,
+	type NormalizedStorageStats,
+	type NormalizedTransferResult,
+	type ToggleLikeOutcome
+} from './library';
 
 // ---------------------------------------------------------------------------
 // Contract types (nested fields snake_case, mirrored from the Tauri backend)
@@ -7,6 +23,34 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 
 export type JoinPolicy = 'open' | 'approval_required' | 'closed';
 export type VoteOutcome = 'open' | 'passed' | 'rejected' | 'expired';
+export type SearchOrigin = 'cache' | 'folder';
+export type QualityTier = 'lossless' | 'high' | 'medium' | 'low' | 'unknown';
+
+export interface QualityInfo {
+	tier: QualityTier;
+	codec?: string | null;
+	container?: string | null;
+	bitrate_kbps?: number | null;
+	protocol?: string | null;
+}
+
+export type QualityResolutionStatus = 'resolved' | 'unavailable' | 'unsupported';
+
+export interface QualityItemRequest {
+	provider: string;
+	source_id: string;
+}
+
+export interface QualityResolution {
+	provider: string;
+	source_id: string;
+	status: QualityResolutionStatus;
+	quality?: QualityInfo | null;
+}
+
+export interface QualityResolutionResponse {
+	results: QualityResolution[];
+}
 
 export interface PendingJoinView {
 	participant: string;
@@ -30,16 +74,22 @@ export interface PendingProposalView {
 	submitted_seq: number;
 	provider?: string;
 	source_id?: string;
+	artist?: string | null;
+	cached?: boolean;
+	origin?: SearchOrigin | null;
 	played_count?: number;
 	round?: number;
 	bpm?: number | null;
 	style_tags?: string[];
 	analysis_confidence?: number;
+	/** True when the Master proposed this track automatically on an empty queue (spec 022). */
+	auto_filled?: boolean;
 }
 
 export type AutoDjProfile = 'off' | 'smooth' | 'smart';
+export type AutoDjMixMode = 'balanced' | 'bold';
 
-export type NotificationCategory = 'guest_presence' | 'skip_votes' | 'likes';
+export type NotificationCategory = 'guest_presence' | 'skip_votes' | 'likes' | 'queue';
 export type NotificationTone = 'info' | 'success' | 'warning';
 
 export interface NotificationEntry {
@@ -75,16 +125,74 @@ export interface NotificationPreferences {
 	guest_presence: boolean;
 	skip_votes: boolean;
 	likes: boolean;
+	/** Queue-empty and auto-fill category (spec 022); defaults to enabled when omitted. */
+	queue?: boolean;
+}
+
+export type SupportBlockedReason =
+	| 'opted_out'
+	| 'no_configured_channel'
+	| 'snoozed'
+	| 'playback_active'
+	| 'party_running'
+	| 'first_use_grace'
+	| 'scheduled'
+	| 'rolling_cap';
+
+export interface SupportPromptState {
+	eligible: boolean;
+	opt_out: boolean;
+	snoozed_until_unix: number | null;
+	next_eligible_unix: number | null;
+	blocked_reason: SupportBlockedReason | null;
+	configured_channel_present: boolean;
+}
+
+export interface SupportPromptSettings {
+	opt_out: boolean;
+	snoozed_until_unix: number | null;
+	next_eligible_unix: number | null;
+	recent_impressions_unix: number[];
+	first_seen_unix: number | null;
 }
 
 export interface AppSettings {
 	auto_dj_profile: AutoDjProfile;
+	/** Smart Auto-DJ mix flavour (spec 023); defaults to balanced. */
+	mix_mode?: AutoDjMixMode;
 	reccobeats_enabled: boolean;
 	allow_audio_upload: boolean;
 	search_duration_filter_enabled?: boolean;
 	search_duration_filter_minutes?: number;
 	/** Older persisted settings may omit this; callers default to all enabled. */
 	notifications?: NotificationPreferences;
+	/** Custom host display name (spec 022); defaults to "Host". */
+	host_name?: string;
+	/** Short host badge label; defaults to "Host", empty resets to "Host". */
+	host_label?: string;
+	/** Queue auto-fill toggle; defaults to enabled. */
+	auto_fill_enabled?: boolean;
+	/** Pause background collection analysis on battery/low power; defaults to enabled. */
+	pause_analysis_on_battery?: boolean;
+	/** Optional live power/scheduler snapshot when the backend includes it. */
+	power_state?: PowerState | Record<string, unknown> | null;
+	analysis_paused_by_power?: boolean | null;
+	analysis_pause_reason?: string | null;
+	/** Local-only support reminder preferences (spec 025). */
+	support_prompts?: SupportPromptSettings;
+}
+
+/** Host-only platform power state exposed for the Analysis settings panel. */
+export interface PowerState {
+	on_battery?: boolean | null;
+	charging?: boolean | null;
+	low_battery?: boolean | null;
+	power_saver?: boolean | null;
+	battery_percent?: number | null;
+	background_paused?: boolean | null;
+	background_analysis_paused?: boolean | null;
+	reason?: string | null;
+	pause_reason?: string | null;
 }
 
 export interface RoundView {
@@ -100,9 +208,14 @@ export interface PlaybackView {
 	title: string;
 	provider: string;
 	source_id: string;
+	artist?: string | null;
+	cached?: boolean;
+	origin?: SearchOrigin | null;
 	played_count?: number;
 	like_count: number;
 	liked_by: string[];
+	/** True when this playback was proposed by queue auto-fill (spec 022). */
+	auto_filled?: boolean;
 }
 
 export interface HistoryEntry {
@@ -114,6 +227,8 @@ export interface HistoryEntry {
 	provider: string;
 	source_id: string;
 	artist?: string | null;
+	cached?: boolean;
+	origin?: SearchOrigin | null;
 }
 
 export type HistoryOutcome =
@@ -131,6 +246,7 @@ export interface TrackHistoryEntry {
 	source_id: string;
 	artist?: string | null;
 	cached: boolean;
+	origin?: SearchOrigin | null;
 	outcome: HistoryOutcome;
 	liked: boolean;
 	like_count: number;
@@ -181,6 +297,8 @@ export interface PartySnapshot {
 	history?: HistoryEntry[];
 	skip: SkipView | null;
 	audit: AuditEntry[];
+	/** Configured short Host badge label (serde default "Host"). */
+	host_label?: string;
 }
 
 export interface TransitionInsight {
@@ -279,20 +397,51 @@ export interface PlaybackStatus {
 	seekable?: boolean;
 }
 
+export interface SearchSource {
+	provider: string;
+	source_id: string;
+	cached: boolean;
+	origin?: SearchOrigin | null;
+	quality?: QualityInfo | null;
+}
+
 export interface MusicSearchResult {
 	provider: string;
 	source_id: string;
 	title: string;
-	author: string | null;
+	/** Canonical artist field from the host discovery contract (legacy `author` is a backend alias). */
+	artist: string | null;
 	duration_secs: number | null;
 	thumbnail_url: string | null;
-	/** Whether the result's audio is already cached on this device. */
-	cached?: boolean;
+	/** Whether the result's audio is already cached on this device (host-verified). */
+	cached: boolean;
+	origin?: SearchOrigin | null;
+	/** Whether the result comes from a local folder/library source. */
+	local: boolean;
+	album?: string | null;
+	album_artist?: string | null;
+	track_number?: number | null;
+	year?: number | null;
+	merge_key: string;
+	sources: SearchSource[];
+	quality?: QualityInfo | null;
 }
 
 export interface MusicSearchPage {
 	results: MusicSearchResult[];
 	next_cursor: string | null;
+	artist_filter?: string | null;
+	duration_filter?: { enabled: boolean; minutes: number } | null;
+}
+
+export interface SearchSuggestion {
+	kind: 'artist' | 'query';
+	text: string;
+	artist?: string | null;
+	provider?: string | null;
+	icon_url?: string | null;
+	cached: boolean;
+	local: boolean;
 }
 
 export interface Waveform {
@@ -313,6 +462,8 @@ export interface CollectionFolder {
 	id: string;
 	name: string;
 	path: string;
+	/** How the folder is stored: native path on desktop, SAF tree on Android. */
+	location_kind?: 'path' | 'tree';
 	track_count: number;
 	analyzed_count: number;
 	pending_count: number;
@@ -320,6 +471,9 @@ export interface CollectionFolder {
 	available: boolean;
 	added_at_secs: number;
 	last_scanned_secs: number | null;
+	/** Optional resumable scan metadata (spec 022). */
+	scan_state?: string | null;
+	scan_progress?: number | null;
 }
 
 export interface CollectionTrack {
@@ -354,14 +508,99 @@ export interface CollectionTrack {
 	style_tags: string[];
 	confidence: number;
 	analyzed_at_secs: number | null;
+	/** Rich tags read from local audio headers (spec 022, additive/optional). */
+	album?: string | null;
+	album_artist?: string | null;
+	genre?: string | null;
+	year?: number | null;
+	track_number?: number | null;
+	disc_number?: number | null;
+	/** Liked state/count joined from the likes store. */
+	liked?: boolean;
+	like_count?: number;
+	/** Local container/codec hint and waveform availability. */
+	format?: string | null;
+	container_format?: string | null;
+	codec?: string | null;
+	waveform_available?: boolean;
 }
 
 export interface CollectionSnapshot {
-	folders: CollectionFolder[];
-	tracks: CollectionTrack[];
+	folders?: CollectionFolder[];
+	tracks?: CollectionTrack[];
 	pending_count: number;
 	analyzing_count: number;
+	/** Optional thin summary fields when the backend omits full track arrays. */
+	revision?: number;
+	total_tracks?: number;
+	folder_track_count?: number;
+	cache_track_count?: number;
+	analyzed_track_count?: number;
+	failed_track_count?: number;
 }
+
+export type CollectionQuerySort =
+	'title' | 'artist' | 'album' | 'duration' | 'bpm' | 'year' | 'recent' | 'likes';
+
+/** Host-only collection query DTO matching `CollectionQueryDto`. */
+export interface CollectionQuery {
+	query: string;
+	origin: CollectionTrackOrigin | 'all';
+	liked_only: boolean;
+	style: string | null;
+	artist: string | null;
+	album: string | null;
+	genre: string | null;
+	year_from: number | null;
+	year_to: number | null;
+	format?: string | null;
+	sort: CollectionQuerySort;
+	limit: number;
+	offset: number;
+}
+
+export interface CollectionPage {
+	items: CollectionTrack[];
+	total: number;
+	revision?: number | null;
+	has_more?: boolean;
+	next_offset?: number | null;
+}
+
+export interface CollectionFilterOptions {
+	artists: string[];
+	albums: string[];
+	genres: string[];
+	years: number[];
+}
+
+export type CacheClearScope =
+	| 'audio'
+	| 'thumbnails'
+	| 'lyrics'
+	| 'models'
+	| 'analyses'
+	| 'waveforms'
+	| 'inference_cache'
+	| 'all_derived';
+
+/** Loose storage DTO normalized defensively by `normalizeStorageStats`. */
+export interface StorageStats {
+	categories?: Array<{
+		key?: string;
+		scope?: string;
+		label?: string;
+		bytes?: number;
+		size_bytes?: number;
+		files?: number;
+		detail?: string;
+	}>;
+	total_bytes?: number;
+	free_bytes?: number | null;
+	[key: string]: unknown;
+}
+
+export type StorageStatsNormalized = NormalizedStorageStats;
 
 export interface GuestServerInfo {
 	base_url: string;
@@ -407,6 +646,17 @@ export interface AppInfo {
 	name: string;
 	version: string;
 	target: string;
+	/** Current Git branch in development builds; absent/null in release builds. */
+	git_branch?: string | null;
+}
+
+/** Persisted update lifecycle state owned by the backend (additive contract). */
+export interface UpdateState {
+	schema_version?: number;
+	pending_target?: string | null;
+	last_notified_version?: string | null;
+	dismissed_tag?: string | null;
+	last_checked_at_secs?: number | null;
 }
 
 export type UpdateInstallMethod = 'none' | 'desktop-updater' | 'android-apk';
@@ -445,7 +695,7 @@ export interface GuestPresence {
 }
 
 export interface PartyNotice {
-	level: 'info' | 'warning' | 'error';
+	level: 'info' | 'success' | 'warning' | 'error';
 	message: string;
 }
 
@@ -498,10 +748,45 @@ export const hostAddTrack = (
 ) => invoke<PartySnapshot>('host_add_track', { provider, sourceId, title, artist });
 export const removePendingProposal = (proposalId: string) =>
 	invoke<PartySnapshot>('remove_pending_proposal', { proposalId });
-export const searchMusicPage = (query: string, cursor: string | null = null, limit = 8) =>
-	invoke<MusicSearchPage>('search_music_page', { query, cursor, limit });
-export const searchMusicSuggestions = (query: string) =>
-	invoke<string[]>('search_music_suggestions', { query });
+export const searchMusicPage = (
+	query: string,
+	cursor: string | null = null,
+	limit = 8,
+	artist: string | null = null
+) => invoke<MusicSearchPage>('search_music_page', { query, cursor, limit, artist });
+export async function searchMusicSuggestions(query: string): Promise<SearchSuggestion[]> {
+	const response = await invoke<unknown>('search_music_suggestions', { query });
+	return normalizeSuggestions(response);
+}
+export async function resolveMusicQuality(
+	items: QualityItemRequest[]
+): Promise<QualityResolution[]> {
+	const response = await invoke<QualityResolutionResponse | QualityResolution[]>(
+		'resolve_music_quality',
+		{ items }
+	);
+	const results = Array.isArray(response)
+		? response
+		: Array.isArray(response?.results)
+			? response.results
+			: [];
+	return results
+		.filter(
+			(entry): entry is QualityResolution =>
+				Boolean(entry) && typeof entry.provider === 'string' && typeof entry.source_id === 'string'
+		)
+		.map((entry) => ({
+			provider: entry.provider,
+			source_id: entry.source_id,
+			status:
+				entry.status === 'resolved' ||
+				entry.status === 'unavailable' ||
+				entry.status === 'unsupported'
+					? entry.status
+					: 'unavailable',
+			quality: entry.quality ?? null
+		}));
+}
 export const setJoinPolicy = (policy: JoinPolicy) =>
 	invoke<PartySnapshot>('set_join_policy', { policy });
 export const kickParticipant = (participant: string) =>
@@ -514,6 +799,13 @@ export const openKioskWindow = () => invoke<void>('open_kiosk_window');
 export const getAppInfo = () => invoke<AppInfo>('get_app_info');
 export const checkForUpdate = () => invoke<UpdateStatus>('check_for_update');
 export const openUpdateUrl = (url: string) => invoke<void>('open_update_url', { url });
+export const getUpdateState = () => invoke<UpdateState>('get_update_state');
+export const markUpdateInstallStarted = (version: string) =>
+	invoke<void>('mark_update_install_started', { version });
+export const takeUpdateInstalledNotification = () =>
+	invoke<string | null>('take_update_installed_notification');
+export const setUpdateBannerDismissed = (tag: string) =>
+	invoke<void>('set_update_banner_dismissed', { tag });
 export const installSelfUpdate = (onEvent: (event: UpdateEvent) => void) => {
 	const channel = new Channel<UpdateEvent>();
 	channel.onmessage = onEvent;
@@ -565,10 +857,283 @@ export const getProviderHealth = () => invoke<ProviderHealth>('get_provider_heal
 export const checkProviderHealth = () => invoke<ProviderHealth>('check_provider_health');
 export const setAutoDjProfile = (profile: AutoDjProfile) =>
 	invoke<AppSettings>('set_auto_dj_profile', { profile });
+export const setMixMode = (mode: AutoDjMixMode) => invoke<AppSettings>('set_mix_mode', { mode });
 export const setReccobeatsEnabled = (enabled: boolean) =>
 	invoke<AppSettings>('set_reccobeats_enabled', { enabled });
 export const setSearchDurationFilter = (enabled: boolean, minutes: number) =>
 	invoke<AppSettings>('set_search_duration_filter', { enabled, minutes });
+
+// ---------------------------------------------------------------------------
+// Spec 022 commands (defensive against older backend builds)
+// ---------------------------------------------------------------------------
+
+/** True when an invoke error indicates a missing command or command argument shape. */
+export function isUnsupportedCommandError(error: unknown): boolean {
+	const raw = errorMessage(error).toLowerCase();
+	return (
+		/command\s+[`'"]?[\w-]+[`'"]?\s+not found/.test(raw) ||
+		/unknown command/.test(raw) ||
+		/command\s+[`'"]?[\w-]+[`'"]?\s+not registered/.test(raw) ||
+		/not registered in invoke_handler/.test(raw) ||
+		/invalid command/.test(raw) ||
+		/unsupported command/.test(raw) ||
+		/missing required key/.test(raw) ||
+		/invalid args/.test(raw)
+	);
+}
+
+async function invokeAttempts<T>(
+	attempts: Array<{ command: string; args: Record<string, unknown> }>
+): Promise<T> {
+	let lastError: unknown;
+	for (const attempt of attempts) {
+		try {
+			return await invoke<T>(attempt.command, attempt.args);
+		} catch (error) {
+			lastError = error;
+			if (!isUnsupportedCommandError(error)) throw error;
+		}
+	}
+	throw lastError;
+}
+
+/** Host-only paginated/filtered library query. Falls back to client filtering when absent. */
+export async function queryCollection(query: CollectionQuery): Promise<NormalizedCollectionPage> {
+	const raw = await invokeAttempts<unknown>([
+		{ command: 'query_collection', args: { query } },
+		{ command: 'query_collection_page', args: { query } },
+		{ command: 'get_collection_page', args: { query } },
+		{ command: 'get_collection_query', args: { query } },
+		{ command: 'query_collection', args: { request: query } },
+		{ command: 'query_collection', args: { filter: query } },
+		{ command: 'query_collection', args: { ...query } },
+		{ command: 'get_collection_page', args: { ...query } }
+	]);
+	return normalizeCollectionPage(raw, query.offset ?? 0);
+}
+
+/** Bounded filter option lists from the backend when available (spec 022). */
+export async function getCollectionFilterOptions(): Promise<CollectionFilterOptions | null> {
+	let raw: unknown;
+	try {
+		raw = await invokeAttempts<unknown>([
+			{ command: 'get_collection_filter_options', args: {} },
+			{ command: 'collection_filter_options', args: {} },
+			{ command: 'get_collection_filters', args: {} }
+		]);
+	} catch {
+		return null;
+	}
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+	const record = raw as Record<string, unknown>;
+	const stringList = (value: unknown): string[] =>
+		Array.isArray(value)
+			? value
+					.filter((item): item is string => typeof item === 'string')
+					.map((item) => item.trim())
+					.filter(Boolean)
+			: [];
+	const yearList = Array.isArray(record.years)
+		? record.years
+				.filter((item): item is number => typeof item === 'number' && Number.isFinite(item))
+				.map((item) => Math.floor(item))
+				.filter((item) => item >= 1000 && item <= 2999)
+		: [];
+	return {
+		artists: stringList(record.artists),
+		albums: stringList(record.albums),
+		genres: stringList(record.genres),
+		years: yearList
+	};
+}
+
+export async function toggleTrackLike(
+	provider: string,
+	sourceId: string
+): Promise<ToggleLikeOutcome> {
+	const raw = await invokeAttempts<unknown>([
+		{ command: 'toggle_track_like', args: { provider, sourceId } },
+		{ command: 'toggle_track_like', args: { provider, source_id: sourceId } }
+	]);
+	return extractToggleLikeOutcome(raw);
+}
+
+export async function setHostIdentity(
+	hostName: string,
+	hostLabel: string
+): Promise<HostIdentityResult> {
+	const raw = await invokeAttempts<unknown>([
+		{ command: 'set_host_identity', args: { hostName, hostLabel } },
+		{ command: 'set_host_identity', args: { host_name: hostName, host_label: hostLabel } }
+	]);
+	return extractHostIdentityResult(raw);
+}
+
+export async function setAutoFillEnabled(enabled: boolean): Promise<AppSettings> {
+	return invokeAttempts<AppSettings>([
+		{ command: 'set_auto_fill_enabled', args: { enabled } },
+		{ command: 'set_autofill_enabled', args: { enabled } },
+		{ command: 'set_auto_fill', args: { enabled } }
+	]);
+}
+
+export async function setPauseAnalysisOnBattery(enabled: boolean): Promise<AppSettings> {
+	return invokeAttempts<AppSettings>([
+		{ command: 'set_pause_analysis_on_battery', args: { enabled } },
+		{ command: 'set_analysis_pause_on_battery', args: { enabled } }
+	]);
+}
+
+export async function getPowerStatus(): Promise<NormalizedPowerState | null> {
+	let raw: unknown;
+	try {
+		raw = await invokeAttempts<unknown>([
+			{ command: 'get_power_status', args: {} },
+			{ command: 'get_power_state', args: {} },
+			{ command: 'get_analysis_power_status', args: {} },
+			{ command: 'get_analysis_status', args: {} }
+		]);
+	} catch {
+		return null;
+	}
+	return normalizePowerState(raw);
+}
+
+/** Returns normalized storage stats, or null when the command is unsupported. */
+export async function getStorageStats(): Promise<NormalizedStorageStats | null> {
+	let raw: unknown;
+	try {
+		raw = await invokeAttempts<unknown>([
+			{ command: 'get_storage_stats', args: {} },
+			{ command: 'storage_stats', args: {} }
+		]);
+	} catch (error) {
+		if (isUnsupportedCommandError(error)) return null;
+		throw error;
+	}
+	return normalizeStorageStats(raw);
+}
+
+export async function clearCache(scope: CacheClearScope): Promise<unknown> {
+	return invokeAttempts<unknown>([
+		{ command: 'clear_cache', args: { scope } },
+		{ command: 'clear_derived_cache', args: { scope } }
+	]);
+}
+
+export async function exportLibrary(includePaths: boolean): Promise<NormalizedTransferResult> {
+	const raw = await invokeAttempts<unknown>([
+		{ command: 'export_library_data', args: { includePaths } },
+		{ command: 'export_library', args: { includePaths } },
+		{ command: 'export_data', args: { includePaths } },
+		{ command: 'export_library', args: { include_paths: includePaths } }
+	]);
+	return normalizeTransferResult(raw, 'export');
+}
+
+export async function importLibrary(mode: 'merge' | 'replace'): Promise<NormalizedTransferResult> {
+	const raw = await invokeAttempts<unknown>([
+		{ command: 'import_library_data', args: { mode } },
+		{ command: 'import_library', args: { mode } },
+		{ command: 'import_data', args: { mode } }
+	]);
+	return normalizeTransferResult(raw, 'import');
+}
+
+// ---------------------------------------------------------------------------
+// Spec 025 support reminder commands (defensive against older backend builds)
+// ---------------------------------------------------------------------------
+
+const SUPPORT_BLOCKED_REASONS: readonly SupportBlockedReason[] = [
+	'opted_out',
+	'no_configured_channel',
+	'snoozed',
+	'playback_active',
+	'party_running',
+	'first_use_grace',
+	'scheduled',
+	'rolling_cap'
+];
+
+function normalizeSupportPromptDto(raw: unknown): SupportPromptState | null {
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+	const record = raw as Record<string, unknown>;
+	const eligible = record.eligible;
+	const optOut = record.opt_out;
+	const configuredChannelPresent = record.configured_channel_present;
+	if (
+		typeof eligible !== 'boolean' ||
+		typeof optOut !== 'boolean' ||
+		typeof configuredChannelPresent !== 'boolean'
+	) {
+		return null;
+	}
+	const nullableUnix = (value: unknown): number | null | undefined => {
+		if (value === null || value === undefined) return null;
+		if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
+		return Math.floor(value);
+	};
+	const snoozed = nullableUnix(record.snoozed_until_unix);
+	const nextEligible = nullableUnix(record.next_eligible_unix);
+	if (snoozed === undefined || nextEligible === undefined) return null;
+	const blocked = record.blocked_reason ?? null;
+	if (
+		blocked !== null &&
+		(typeof blocked !== 'string' ||
+			!SUPPORT_BLOCKED_REASONS.includes(blocked as SupportBlockedReason))
+	) {
+		return null;
+	}
+	return {
+		eligible,
+		opt_out: optOut,
+		snoozed_until_unix: snoozed,
+		next_eligible_unix: nextEligible,
+		blocked_reason: blocked as SupportBlockedReason | null,
+		configured_channel_present: configuredChannelPresent
+	};
+}
+
+/** Host-only support reminder state. Returns null on older backend builds or IPC errors. */
+export async function getSupportPromptState(): Promise<SupportPromptState | null> {
+	try {
+		const raw = await invoke<unknown>('get_support_prompt_state', {});
+		return normalizeSupportPromptDto(raw);
+	} catch {
+		return null;
+	}
+}
+
+async function invokeSupportPromptMutation(
+	attempts: Array<{ command: string; args: Record<string, unknown> }>
+): Promise<SupportPromptState | null> {
+	try {
+		const raw = await invokeAttempts<unknown>(attempts);
+		return normalizeSupportPromptDto(raw);
+	} catch {
+		return null;
+	}
+}
+
+/** Records that an eligible reminder was actually shown; returns the updated state. */
+export function recordSupportPromptShown(): Promise<SupportPromptState | null> {
+	return invokeSupportPromptMutation([{ command: 'record_support_prompt_shown', args: {} }]);
+}
+
+/** Snoozes reminders for the given number of days (backend default 14 when null). */
+export function snoozeSupportPrompt(
+	days: number | null = null
+): Promise<SupportPromptState | null> {
+	return invokeSupportPromptMutation([{ command: 'snooze_support_prompt', args: { days } }]);
+}
+
+/** Persists the permanent reminder opt-out preference and returns the updated state. */
+export function setSupportPromptOptOut(optOut: boolean): Promise<SupportPromptState | null> {
+	return invokeSupportPromptMutation([
+		{ command: 'set_support_prompt_opt_out', args: { optOut } },
+		{ command: 'set_support_prompt_opt_out', args: { opt_out: optOut } }
+	]);
+}
 
 // ---------------------------------------------------------------------------
 // Events
@@ -709,23 +1274,42 @@ export async function subscribePartyEvents(handlers: PartyEventHandlers): Promis
 
 /** Formats seconds as `m:ss` or `h:mm:ss`; returns an em dash when unknown. */
 export function formatDuration(seconds: number | null | undefined): string {
-	if (seconds == null || !Number.isFinite(seconds)) return '—';
-	const total = Math.max(0, Math.floor(seconds));
-	const hours = Math.floor(total / 3600);
-	const minutes = Math.floor((total % 3600) / 60);
-	const secs = total % 60;
-	return hours > 0
-		? `${hours}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
-		: `${minutes}:${String(secs).padStart(2, '0')}`;
+	if (typeof seconds !== 'number' || !Number.isFinite(seconds)) return '—';
+	return formatSharedDuration(Math.max(0, seconds));
+}
+
+/** Maps snapshot history entries (without persisted timestamps) to history rows. */
+export function historyFromSnapshot(entries: HistoryEntry[] | undefined): TrackHistoryEntry[] {
+	return (entries ?? []).map((entry, index) => ({
+		id: `snapshot:${entry.playback_id}:${index}`,
+		played_at_secs: 0,
+		playback_id: entry.playback_id,
+		round: entry.round,
+		participant: entry.participant,
+		display_name: entry.display_name,
+		title: entry.title,
+		provider: entry.provider,
+		source_id: entry.source_id,
+		artist: entry.artist ?? null,
+		cached: Boolean(entry.cached),
+		origin: entry.origin ?? null,
+		outcome: 'completed' as const,
+		liked: false,
+		like_count: 0,
+		skip_yes: null,
+		skip_no: null,
+		skip_eligible: null
+	}));
 }
 
 /** Extracts a human-readable message from an unknown thrown value. */
 export function errorMessage(error: unknown): string {
 	if (typeof error === 'string') return error.trim() || 'Something went wrong.';
 	if (error instanceof Error) return error.message.trim() || 'Something went wrong.';
-	if (error && typeof error === 'object' && 'message' in error) {
-		const message = (error as { message?: unknown }).message;
-		if (typeof message === 'string' && message.trim()) return message.trim();
+	if (error && typeof error === 'object') {
+		const record = error as { message?: unknown; error?: unknown };
+		if (typeof record.message === 'string' && record.message.trim()) return record.message.trim();
+		if (typeof record.error === 'string' && record.error.trim()) return record.error.trim();
 	}
 	try {
 		const text = JSON.stringify(error);
@@ -804,6 +1388,26 @@ export function auditSummary(event: AuditEntry['event']): string {
 			return `Guest removed: ${text(event.participant, 'guest')}`;
 		case 'join_policy_changed':
 			return `Join policy set to ${humanize(text(event.policy, 'updated'))}`;
+		case 'auto_fill_added': {
+			const title = text(event.title, 'a track');
+			const artist = text(event.artist);
+			return `Auto-filled the empty queue with ${title}${artist ? ` by ${artist}` : ''}`;
+		}
+		case 'auto_fill_removed': {
+			const reason = text(event.reason);
+			return reason
+				? `Auto-filled track removed (${humanize(reason)})`
+				: 'Auto-filled track removed';
+		}
+		case 'host_identity_changed':
+		case 'host_renamed':
+		case 'host_label_changed': {
+			const name = text(event.host_name, text(event.display_name, 'Host'));
+			const label = text(event.host_label);
+			return label ? `Host identity updated: ${name} · ${label}` : `Host identity updated: ${name}`;
+		}
+		case 'queue_empty':
+			return 'Queue became empty';
 		default:
 			return type ? humanize(type) : 'Event';
 	}

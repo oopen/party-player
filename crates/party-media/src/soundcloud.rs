@@ -96,6 +96,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::discovery::{QualityInfo, quality_from_transcoding};
+use crate::http::{HttpProfile, shared_http_agent};
 use crate::provider::{
     MediaError, SearchRequest, SearchResult, bounded_excerpt, clamp_limit, non_empty_str,
     normalize_query, value_to_u64,
@@ -321,16 +323,21 @@ impl Default for UreqSoundCloudHttp {
 }
 
 impl UreqSoundCloudHttp {
-    /// Creates a client with a global timeout; non-2xx statuses are returned as responses.
+    /// Creates a client backed by the shared pooled control profile.
+    ///
+    /// The `timeout` argument is kept for API compatibility; production transport timeouts are
+    /// governed by [`crate::http::CONTROL_TIMEOUT_SECS`] and the process-wide pooled agent.
     #[must_use]
-    pub fn new(timeout: Duration) -> Self {
-        let config = ureq::Agent::config_builder()
-            .timeout_global(Some(timeout))
-            .http_status_as_error(false)
-            .build();
+    pub fn new(_timeout: Duration) -> Self {
         Self {
-            agent: config.into(),
+            agent: shared_http_agent(HttpProfile::Control).clone(),
         }
+    }
+
+    /// Creates a client from an injected pooled agent (used by tests).
+    #[must_use]
+    pub fn with_agent(agent: ureq::Agent) -> Self {
+        Self { agent }
     }
 }
 
@@ -637,6 +644,34 @@ impl<H: SoundCloudHttp> SoundCloudProvider<H> {
         ensure_status("streams", 200, &response)?;
         parse_streams(&response.body)
     }
+
+    /// Returns metadata-only quality information for the best documented full stream.
+    ///
+    /// The returned stream URL from the `/streams` endpoint is discarded and never exposed,
+    /// stored or logged.
+    pub fn audio_quality_summary(
+        &self,
+        token: &str,
+        track_id: &str,
+    ) -> Result<QualityInfo, MediaError> {
+        let stream = self.resolve_stream(token, track_id)?;
+        Ok(official_stream_quality(
+            stream.quality.as_deref().unwrap_or_default(),
+        ))
+    }
+}
+
+/// Maps a documented official SoundCloud stream label (`hls_aac_160`, `hls_mp3_128`) to quality.
+fn official_stream_quality(label: &str) -> QualityInfo {
+    let lowered = label.trim().to_ascii_lowercase();
+    let mime = if lowered.contains("aac") {
+        "audio/mp4; codecs=\"mp4a.40.2\""
+    } else if lowered.contains("mp3") {
+        "audio/mpeg"
+    } else {
+        "application/vnd.apple.mpegurl"
+    };
+    quality_from_transcoding("hls", mime, &lowered, &lowered)
 }
 
 /// Validates and normalizes a configuration.
@@ -963,10 +998,16 @@ fn parse_search(body: &str, limit: usize) -> Result<Vec<SearchResult>, MediaErro
             provider: PROVIDER_NAME.to_owned(),
             source_id,
             title: title.to_owned(),
+            artist: author.clone(),
             author,
             duration_secs,
             url,
             thumbnail_url: None,
+            album: None,
+            album_artist: None,
+            track_number: None,
+            year: None,
+            quality_hint: None,
         });
     }
     Ok(results)
@@ -1708,6 +1749,23 @@ mod tests {
     }
 
     #[test]
+    fn maps_documented_stream_labels_to_metadata_only_quality() {
+        let aac = official_stream_quality("hls_aac_160");
+        assert_eq!(aac.tier, crate::discovery::QualityTier::High);
+        assert_eq!(aac.codec.as_deref(), Some("aac"));
+        assert_eq!(aac.container.as_deref(), Some("m4a"));
+        assert_eq!(aac.bitrate_kbps, Some(160));
+        assert_eq!(aac.protocol.as_deref(), Some("hls"));
+        let mp3 = official_stream_quality("hls_mp3_128");
+        assert_eq!(mp3.tier, crate::discovery::QualityTier::Medium);
+        assert_eq!(mp3.codec.as_deref(), Some("mp3"));
+        assert_eq!(mp3.bitrate_kbps, Some(128));
+        let serialized = serde_json::to_string(&aac).expect("quality json");
+        assert!(!serialized.contains("http"));
+        assert!(!serialized.contains("url"));
+    }
+
+    #[test]
     fn search_uses_official_tracks_endpoint_and_parses_collection() {
         let body = r#"{
             "collection": [
@@ -1756,9 +1814,15 @@ mod tests {
                 source_id: "soundcloud:tracks:1001".to_owned(),
                 title: "Modern Track".to_owned(),
                 author: Some("Artist One".to_owned()),
+                artist: Some("Artist One".to_owned()),
                 duration_secs: Some(40),
                 url: Some("https://soundcloud.com/artist-one/modern-track".to_owned()),
                 thumbnail_url: None,
+                album: None,
+                album_artist: None,
+                track_number: None,
+                year: None,
+                quality_hint: None,
             }
         );
         assert_eq!(results[1].source_id, "1002");

@@ -1,11 +1,12 @@
 //! Axum router, HTTP handlers and the WebSocket session loop.
 
+use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Extension, Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::SplitSink;
@@ -13,6 +14,7 @@ use futures_util::{SinkExt, StreamExt};
 use party_core::ParticipantId;
 use party_core::events::{DomainEvent, DomainEventKind, EventBus};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -23,16 +25,19 @@ use crate::GUEST_PROTOCOL_VERSION;
 use crate::GuestServerTimings;
 use crate::actions::{ActionOutcome, ServerMessage, encode_server_message, handle_guest_message};
 use crate::search::{
-    GuestSearchDurationFilter, GuestSearchItem, SEARCH_RESULT_LIMIT, sanitize_provider_error,
-    validate_query, validate_source_id,
+    ERROR_CODE_CURSOR_EXPIRED, ERROR_CODE_INVALID_ARTIST, ERROR_CODE_INVALID_QUALITY_BATCH,
+    GuestQualityRequest, GuestQualityResponse, GuestQualityResult, GuestSearchDurationFilter,
+    GuestSearchItem, GuestSuggestion, SEARCH_RESULT_LIMIT, provider_error_code,
+    sanitize_provider_error, sanitize_quality_result, sanitize_search_item, sanitize_suggestion,
+    validate_artist_filter, validate_cursor, validate_quality_batch, validate_query,
+    validate_source_id,
 };
-use crate::session::{SessionId, session_id_from_headers};
+use crate::session::{SessionId, hex_encode, session_id_from_headers};
 use crate::state::{AppState, CLOSE_STALE_HEARTBEAT, collect_presence};
 
-/// Embedded self-contained guest page (HTML + CSS + JavaScript, no external assets).
-const GUEST_PAGE: &str = include_str!("guest/index.html");
-/// Embedded self-contained read-only TV/party screen page.
-const SCREEN_PAGE: &str = include_str!("guest/screen.html");
+mod embedded_assets {
+    include!(concat!(env!("OUT_DIR"), "/guest_assets.rs"));
+}
 
 /// Maximum accepted HTTP request body size (16 KiB).
 pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -41,13 +46,10 @@ pub(crate) const MAX_WS_MESSAGE_BYTES: usize = 8 * 1024;
 /// How long a rapid repeated search/suggest request waits for the session's in-flight slot.
 const SEARCH_GATE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Self-only Content Security Policy for the embedded guest page.
+/// Strict self-only Content Security Policy for the built Guest/Screen, API and error responses.
 ///
-/// Inline script and style are required because the page is a single self-contained document;
-/// network access is restricted to the same origin (`'self'` covers `fetch` and WebSocket).
-const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'unsafe-inline'; \
-style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; \
-form-action 'none'; frame-ancestors 'none'";
+/// No inline script/style execution is allowed; all assets are same-origin generated files.
+const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ws: wss:; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 #[derive(Debug, Serialize)]
 struct OkResponse {
@@ -58,6 +60,8 @@ struct OkResponse {
 struct ErrorResponse {
     ok: bool,
     error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -75,12 +79,15 @@ struct SearchRequest {
     query: String,
     #[serde(default)]
     cursor: Option<String>,
+    #[serde(default)]
+    artist: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 struct SearchResponse {
     results: Vec<GuestSearchItem>,
     next_cursor: Option<String>,
+    artist_filter: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     duration_filter: Option<GuestSearchDurationFilter>,
 }
@@ -92,18 +99,51 @@ struct SuggestRequest {
 
 #[derive(Debug, Serialize)]
 struct SuggestResponse {
-    suggestions: Vec<String>,
+    suggestions: Vec<GuestSuggestion>,
 }
 
 fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
+    error_response_with_code(status, None, message)
+}
+
+fn error_response_with_code(
+    status: StatusCode,
+    code: Option<&str>,
+    message: impl Into<String>,
+) -> Response {
     (
         status,
         Json(ErrorResponse {
             ok: false,
             error: message.into(),
+            code: code.map(str::to_owned),
         }),
     )
         .into_response()
+}
+
+fn provider_failure_response(message: &str, query: &str) -> Response {
+    match provider_error_code(message) {
+        Some(code) if code == ERROR_CODE_CURSOR_EXPIRED => error_response_with_code(
+            StatusCode::CONFLICT,
+            Some(ERROR_CODE_CURSOR_EXPIRED),
+            "search results expired — please search again",
+        ),
+        Some(code) if code == ERROR_CODE_INVALID_ARTIST => error_response_with_code(
+            StatusCode::BAD_REQUEST,
+            Some(ERROR_CODE_INVALID_ARTIST),
+            "invalid artist filter",
+        ),
+        Some(code) if code == ERROR_CODE_INVALID_QUALITY_BATCH => error_response_with_code(
+            StatusCode::BAD_REQUEST,
+            Some(ERROR_CODE_INVALID_QUALITY_BATCH),
+            "invalid quality request",
+        ),
+        _ => error_response(
+            StatusCode::BAD_GATEWAY,
+            sanitize_provider_error(message, query),
+        ),
+    }
 }
 
 fn unauthorized() -> Response {
@@ -124,6 +164,7 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .route("/api/qr", get(api_qr))
         .route("/api/search", post(api_search))
         .route("/api/suggest", post(api_suggest))
+        .route("/api/quality", post(api_quality))
         .route("/ws", get(ws_handler))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -131,9 +172,14 @@ pub(crate) fn build_router(state: AppState) -> Router {
         ));
 
     Router::new()
-        .route("/", get(guest_page))
-        .route("/join", get(guest_page))
-        .route("/screen", get(screen_page))
+        .route("/", get(serve_embedded))
+        .route("/join", get(serve_embedded))
+        .route("/screen", get(serve_embedded))
+        .route("/assets/{*path}", get(serve_embedded))
+        .route("/manifest.webmanifest", get(serve_embedded))
+        .route("/screen.webmanifest", get(serve_embedded))
+        .route("/sw.js", get(serve_embedded))
+        .route("/icons/{*path}", get(serve_embedded))
         .route("/api/thumbnail/{provider}/{source_id}", get(api_thumbnail))
         .route("/api/session", post(create_session))
         .merge(protected)
@@ -144,19 +190,15 @@ pub(crate) fn build_router(state: AppState) -> Router {
 
 /// Adds defence-in-depth headers to every response (page, API and errors alike).
 ///
-/// Thumbnail responses are intentionally embeddable cross-origin so the Tauri Master WebView
-/// (`tauri://localhost`) can display artwork served by the loopback guest server; other
-/// responses keep the restrictive same-origin policy.
+/// Static handlers set their own content type, ETag and cache policy; the middleware keeps
+/// those values and defaults API/error responses to `no-store`. Thumbnail responses are
+/// intentionally embeddable cross-origin so the Tauri Master WebView (`tauri://localhost`) can
+/// display artwork served by the loopback guest server; other responses keep the restrictive
+/// same-origin policy.
 async fn security_headers(request: Request, next: Next) -> Response {
     let thumbnail_route = request.uri().path().starts_with("/api/thumbnail/");
     let mut response = next.run(request).await;
-    let cache_control = if thumbnail_route && response.status() == StatusCode::OK {
-        // Thumbnail URLs are immutable for a given provider/source id; caching them avoids
-        // re-downloading artwork on every WebSocket-driven list update.
-        HeaderValue::from_static("public, max-age=86400")
-    } else {
-        HeaderValue::from_static("no-store")
-    };
+    let status = response.status();
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
@@ -171,7 +213,19 @@ async fn security_headers(request: Request, next: Next) -> Response {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    headers.insert(header::CACHE_CONTROL, cache_control);
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        let cache_control = if thumbnail_route
+            && (status == StatusCode::OK || status == StatusCode::NOT_MODIFIED)
+        {
+            "public, max-age=86400"
+        } else {
+            "no-store"
+        };
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(cache_control),
+        );
+    }
     headers.insert(
         header::HeaderName::from_static("cross-origin-resource-policy"),
         HeaderValue::from_static(if thumbnail_route {
@@ -200,14 +254,56 @@ async fn require_session(
     next.run(request).await
 }
 
-/// Serves the embedded guest page at `/` and `/join`.
-async fn guest_page() -> Html<&'static str> {
-    Html(GUEST_PAGE)
+fn etag_matches(if_none_match: &HeaderValue, current_etag: &str) -> bool {
+    let Ok(value) = if_none_match.to_str() else {
+        return false;
+    };
+    let current_trimmed = current_etag.trim().trim_matches('"');
+    value.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        if candidate == "*" {
+            return true;
+        }
+        let candidate = candidate.strip_prefix("W/").unwrap_or(candidate).trim();
+        candidate == current_etag || candidate.trim_matches('"') == current_trimmed
+    })
 }
 
-/// Serves the embedded read-only TV/party screen page at `/screen`.
-async fn screen_page() -> Html<&'static str> {
-    Html(SCREEN_PAGE)
+fn if_none_match_matches(headers: &HeaderMap, current_etag: &str) -> bool {
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .any(|value| etag_matches(value, current_etag))
+}
+
+/// Serves one exact embedded Guest/Screen build asset, supporting strong ETags and `304`.
+async fn serve_embedded(request: Request) -> Response {
+    let path = request.uri().path();
+    let Some(asset) = embedded_assets::lookup(path) else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    if if_none_match_matches(request.headers(), asset.etag) {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        let headers = response.headers_mut();
+        headers.insert(header::ETAG, HeaderValue::from_static(asset.etag));
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(asset.cache_control),
+        );
+        return response;
+    }
+    let mut response = Response::new(Body::from(asset.bytes));
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(asset.content_type),
+    );
+    headers.insert(header::ETAG, HeaderValue::from_static(asset.etag));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(asset.cache_control),
+    );
+    response
 }
 
 /// Exchanges a valid invite token for an `HttpOnly` session cookie.
@@ -235,11 +331,22 @@ async fn create_session(
 
     // Reopening an invite link (or re-exchanging a token) in a browser that already has a valid
     // signed session cookie must keep that session and its participant mapping instead of
-    // overwriting the cookie with a fresh session.
+    // overwriting the cookie with a fresh session. Reissue the same signed cookie to refresh
+    // its persistent `Max-Age` for the party lifetime.
     if let Some(existing_cookie) = session_id_from_headers(&headers)
-        && state.sessions.validate_cookie(&existing_cookie).is_some()
+        && let Some(session_id) = state.sessions.validate_cookie(&existing_cookie)
     {
-        return (StatusCode::OK, Json(OkResponse { ok: true })).into_response();
+        return match HeaderValue::from_str(&state.sessions.cookie_value(&session_id)) {
+            Ok(cookie) => {
+                let mut response = (StatusCode::OK, Json(OkResponse { ok: true })).into_response();
+                response.headers_mut().insert(header::SET_COOKIE, cookie);
+                response
+            }
+            Err(_) => error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not refresh session",
+            ),
+        };
     }
 
     let session_id = match state.sessions.create() {
@@ -386,15 +493,32 @@ async fn api_search(
     };
     let query = match validate_query(&request.query) {
         Ok(query) => query,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+        Err(message) => {
+            return error_response_with_code(
+                StatusCode::BAD_REQUEST,
+                Some("invalid_query"),
+                message,
+            );
+        }
     };
-    let cursor = match request.cursor.as_deref().map(str::trim) {
-        Some("") | None => None,
-        Some(cursor) => {
-            if cursor.len() > 1024 || cursor.chars().any(char::is_control) {
-                return error_response(StatusCode::BAD_REQUEST, "invalid search cursor");
-            }
-            Some(cursor.to_owned())
+    let artist = match validate_artist_filter(request.artist.as_deref()) {
+        Ok(artist) => artist,
+        Err(message) => {
+            return error_response_with_code(
+                StatusCode::BAD_REQUEST,
+                Some(ERROR_CODE_INVALID_ARTIST),
+                message,
+            );
+        }
+    };
+    let cursor = match validate_cursor(request.cursor.as_deref()) {
+        Ok(cursor) => cursor,
+        Err(message) => {
+            return error_response_with_code(
+                StatusCode::BAD_REQUEST,
+                Some("invalid_cursor"),
+                message,
+            );
         }
     };
     let Some(provider) = state.search.clone() else {
@@ -412,24 +536,38 @@ async fn api_search(
         );
     };
     let provider_query = query.clone();
+    let provider_artist = artist.clone();
+    let provider_cursor = cursor.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        provider.search_page(&provider_query, cursor.as_deref(), SEARCH_RESULT_LIMIT)
+        provider.search_page_with_artist(
+            &provider_query,
+            provider_artist.as_deref(),
+            provider_cursor.as_deref(),
+            SEARCH_RESULT_LIMIT,
+        )
     })
     .await;
     match outcome {
         Ok(Ok(mut page)) => {
-            page.results.truncate(SEARCH_RESULT_LIMIT);
+            // Guards against a provider echoing the exact same cursor forever.
+            if cursor.is_some() && page.next_cursor.as_deref() == cursor.as_deref() {
+                page.next_cursor = None;
+            }
+            let results = page
+                .results
+                .into_iter()
+                .take(SEARCH_RESULT_LIMIT)
+                .filter_map(sanitize_search_item)
+                .collect();
             Json(SearchResponse {
-                results: page.results,
+                results,
                 next_cursor: page.next_cursor,
+                artist_filter: artist,
                 duration_filter,
             })
             .into_response()
         }
-        Ok(Err(message)) => error_response(
-            StatusCode::BAD_GATEWAY,
-            sanitize_provider_error(&message, &query),
-        ),
+        Ok(Err(message)) => provider_failure_response(&message, &query),
         Err(_) => error_response(StatusCode::BAD_GATEWAY, "search provider failed"),
     }
 }
@@ -468,23 +606,92 @@ async fn api_suggest(
     };
     let provider_query = query.clone();
     let outcome =
-        tokio::task::spawn_blocking(move || provider.suggestions(&provider_query, 8)).await;
+        tokio::task::spawn_blocking(move || provider.suggest_structured(&provider_query, 8)).await;
     match outcome {
-        Ok(Ok(mut suggestions)) => {
-            suggestions.truncate(8);
+        Ok(Ok(suggestions)) => {
+            let suggestions = suggestions
+                .into_iter()
+                .filter_map(sanitize_suggestion)
+                .take(8)
+                .collect();
             Json(SuggestResponse { suggestions }).into_response()
         }
-        Ok(Err(message)) => error_response(
-            StatusCode::BAD_GATEWAY,
-            sanitize_provider_error(&message, &query),
-        ),
+        Ok(Err(message)) => provider_failure_response(&message, &query),
         Err(_) => error_response(StatusCode::BAD_GATEWAY, "suggestion provider failed"),
+    }
+}
+
+/// Resolves structured quality metadata for a validated batch of at most 20 guest items.
+async fn api_quality(
+    Extension(session_id): Extension<SessionId>,
+    State(state): State<AppState>,
+    payload: Result<Json<GuestQualityRequest>, JsonRejection>,
+) -> Response {
+    let Json(request) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => {
+            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+            }
+            return error_response_with_code(
+                StatusCode::BAD_REQUEST,
+                Some(ERROR_CODE_INVALID_QUALITY_BATCH),
+                "invalid request body",
+            );
+        }
+    };
+    let items = match validate_quality_batch(&request.items) {
+        Ok(items) => items,
+        Err(message) => {
+            return error_response_with_code(
+                StatusCode::BAD_REQUEST,
+                Some(ERROR_CODE_INVALID_QUALITY_BATCH),
+                message,
+            );
+        }
+    };
+    let Some(provider) = state.search.clone() else {
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, "quality is not configured");
+    };
+    let Some(_permit) = state
+        .quality_gate
+        .acquire(&session_id.0, SEARCH_GATE_WAIT_TIMEOUT)
+        .await
+    else {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "quality is busy right now — try again",
+        );
+    };
+    let batch = items.clone();
+    let outcome = tokio::task::spawn_blocking(move || provider.quality_batch(&batch)).await;
+    match outcome {
+        Ok(Ok(results)) => {
+            let mut lookup: HashMap<(String, String), GuestQualityResult> = HashMap::new();
+            for result in results {
+                let provider_key = result.provider.trim().to_ascii_lowercase();
+                let source_key = result.source_id.trim().to_owned();
+                lookup.insert((provider_key, source_key), result);
+            }
+            let resolved = items
+                .iter()
+                .map(|item| {
+                    let key = (item.provider.clone(), item.source_id.clone());
+                    let result = lookup.get(&key).cloned();
+                    sanitize_quality_result(item, result)
+                })
+                .collect();
+            Json(GuestQualityResponse { results: resolved }).into_response()
+        }
+        Ok(Err(message)) => provider_failure_response(&message, ""),
+        Err(_) => error_response(StatusCode::BAD_GATEWAY, "quality provider failed"),
     }
 }
 
 /// Proxies and caches a provider thumbnail against an allowlisted media host.
 async fn api_thumbnail(
     AxumPath((provider, source_id)): AxumPath<(String, String)>,
+    request_headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Response {
     let provider = provider.trim().to_ascii_lowercase();
@@ -507,10 +714,29 @@ async fn api_thumbnail(
             let Ok(content_type) = HeaderValue::from_str(&thumbnail.content_type) else {
                 return error_response(StatusCode::BAD_GATEWAY, "invalid thumbnail type");
             };
+            let digest = Sha256::digest(thumbnail.bytes.as_slice());
+            let etag = format!("\"{}\"", hex_encode(&digest));
+            let Ok(etag_header) = HeaderValue::from_str(&etag) else {
+                return error_response(StatusCode::BAD_GATEWAY, "invalid thumbnail etag");
+            };
+            if if_none_match_matches(&request_headers, &etag) {
+                let mut response = StatusCode::NOT_MODIFIED.into_response();
+                let headers = response.headers_mut();
+                headers.insert(header::ETAG, etag_header);
+                headers.insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=86400"),
+                );
+                return response;
+            }
             let mut response = thumbnail.bytes.into_response();
-            response
-                .headers_mut()
-                .insert(header::CONTENT_TYPE, content_type);
+            let headers = response.headers_mut();
+            headers.insert(header::CONTENT_TYPE, content_type);
+            headers.insert(header::ETAG, etag_header);
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=86400"),
+            );
             response
         }
         Ok(Ok(None)) => error_response(StatusCode::NOT_FOUND, "thumbnail not found"),
@@ -594,10 +820,11 @@ impl WsPresence {
 impl Drop for WsPresence {
     fn drop(&mut self) {
         if !self.is_screen {
-            let went_offline = self
-                .state
-                .presence
-                .disconnect(self.connection_id, Instant::now());
+            let now = Instant::now();
+            let went_offline = self.state.presence.disconnect(self.connection_id, now);
+            if self.state.sync_party_reachability(now) {
+                self.state.broadcast_current_snapshot();
+            }
             if went_offline {
                 self.state.broadcast_presence();
             }
@@ -736,6 +963,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId
     if ws_presence.sync(now) {
         state.broadcast_presence();
     }
+    if state.sync_party_reachability(now) {
+        state.broadcast_current_snapshot();
+    }
 
     if send_current_sync(&mut sink, &state).await.is_err() {
         return;
@@ -842,6 +1072,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId
             _ = ticker.tick() => {
                 let now = Instant::now();
                 if now.saturating_duration_since(last_pong_at) > state.timings.stale_timeout {
+                    if state.sync_party_reachability(now) {
+                        state.broadcast_current_snapshot();
+                    }
                     send_close_frame(&mut sink, CLOSE_STALE_HEARTBEAT, "stale-heartbeat").await;
                     break;
                 }
@@ -866,6 +1099,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId
                         let changed = ws_presence.sync(now);
                         if changed {
                             state.broadcast_presence();
+                        }
+                        if state.sync_party_reachability(now) {
+                            state.broadcast_current_snapshot();
                         }
                         match outcome {
                             ActionOutcome::Broadcast(snapshot) => {
@@ -940,6 +1176,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId
                         last_pong_at = now;
                         if !is_screen {
                             state.presence.pong(connection_id, now);
+                            if state.sync_party_reachability(now) {
+                                state.broadcast_current_snapshot();
+                            }
                         }
                     }
                     Message::Ping(_) => {
@@ -996,11 +1235,8 @@ fn publish_offline_events(state: &AppState, participants: &[String]) {
 
 fn expire_offline_participant(state: &AppState, participant: &str) {
     state.forget_known_member(participant);
-    // Preserve the session and cookie, but clear the stale participant mapping so a return
-    // re-enters under the current join policy.
-    state
-        .sessions
-        .clear_participant_for_participant(participant);
+    // Preserve both the session and its participant mapping so `/api/me` and idempotent join
+    // restore the same identity under the current join policy without a new QR/invite.
     state.presence.forget_participant(participant);
     let removed_snapshot = {
         let mut party = match state.party.lock() {
@@ -1025,6 +1261,9 @@ fn expire_offline_participant(state: &AppState, participant: &str) {
 fn housekeeping_tick(state: &AppState) {
     state.reconcile_removed_participants();
     let now = Instant::now();
+    if state.sync_party_reachability(now) {
+        state.broadcast_current_snapshot();
+    }
     let due = state.presence.take_due_offline_notifications(now);
     if !due.is_empty() {
         publish_offline_events(state, &due);
@@ -1064,5 +1303,72 @@ pub(crate) async fn housekeeping_loop(
                 housekeeping_tick(&state);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_security_policy_is_strict_and_self_only() {
+        let expected = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ws: wss:; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+        assert_eq!(CONTENT_SECURITY_POLICY, expected);
+        assert!(!CONTENT_SECURITY_POLICY.contains("unsafe-inline"));
+        assert!(!CONTENT_SECURITY_POLICY.contains("unsafe-eval"));
+        assert!(!CONTENT_SECURITY_POLICY.contains("http:"));
+        assert!(!CONTENT_SECURITY_POLICY.contains("https:"));
+        for directive in [
+            "default-src 'none'",
+            "script-src 'self'",
+            "style-src 'self'",
+            "img-src 'self' data: blob:",
+            "font-src 'self'",
+            "connect-src 'self' ws: wss:",
+            "manifest-src 'self'",
+            "worker-src 'self'",
+            "object-src 'none'",
+            "base-uri 'self'",
+            "form-action 'self'",
+            "frame-ancestors 'none'",
+        ] {
+            assert!(
+                CONTENT_SECURITY_POLICY.contains(directive),
+                "missing directive: {directive}"
+            );
+        }
+    }
+
+    #[test]
+    fn etag_matching_handles_strong_weak_lists_and_star() {
+        let etag = "\"abc123\"";
+        assert!(etag_matches(&HeaderValue::from_static("\"abc123\""), etag));
+        assert!(etag_matches(
+            &HeaderValue::from_static("W/\"abc123\""),
+            etag
+        ));
+        assert!(etag_matches(
+            &HeaderValue::from_static("\"other\", \"abc123\""),
+            etag
+        ));
+        assert!(etag_matches(&HeaderValue::from_static("*"), etag));
+        assert!(!etag_matches(&HeaderValue::from_static("\"other\""), etag));
+    }
+
+    #[test]
+    fn embedded_lookup_serves_exact_routes_and_rejects_traversal() {
+        assert!(embedded_assets::lookup("/").is_some());
+        assert!(embedded_assets::lookup("/join").is_some());
+        assert!(embedded_assets::lookup("/screen").is_some());
+        assert!(embedded_assets::lookup("/manifest.webmanifest").is_some());
+        assert!(embedded_assets::lookup("/screen.webmanifest").is_some());
+        assert!(embedded_assets::lookup("/sw.js").is_some());
+        assert!(embedded_assets::lookup("/index.html").is_none());
+        assert!(embedded_assets::lookup("/assets/../index.html").is_none());
+        assert!(embedded_assets::lookup("/assets/%2e%2e/index.html").is_none());
+        assert!(embedded_assets::lookup("/icons/../sw.js").is_none());
+        assert!(embedded_assets::lookup("/unknown").is_none());
+        assert!(!embedded_assets::BUILD_ID.is_empty());
+        assert!(!embedded_assets::VERSION.is_empty());
     }
 }

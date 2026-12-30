@@ -57,6 +57,11 @@ class MediaPlugin(private val hostActivity: Activity) : Plugin(hostActivity) {
     var artist: String? = null
     var artworkPath: String? = null
     var hasNext: Boolean = false
+    var canNext: Boolean = false
+    var positionMs: Long = 0L
+    var durationMs: Long? = null
+    var skipVoteOpen: Boolean = false
+    var hostVoted: Boolean = false
   }
 
   @Command
@@ -80,7 +85,11 @@ class MediaPlugin(private val hostActivity: Activity) : Plugin(hostActivity) {
       paused = paused,
       title = args.title ?: "",
       artist = args.artist ?: "",
-      hasNext = args.hasNext,
+      canNext = args.canNext || args.hasNext,
+      positionMs = args.positionMs,
+      durationMs = args.durationMs,
+      skipVoteOpen = args.skipVoteOpen,
+      hostVoted = args.hostVoted,
       artworkPath = args.artworkPath?.takeIf { it.isNotBlank() }
     )
     invoke.resolve()
@@ -100,29 +109,31 @@ class MediaPlugin(private val hostActivity: Activity) : Plugin(hostActivity) {
   }
 
   private fun requestNotificationPermissionIfNeeded() {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-      return
-    }
-    if (hostActivity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
-      PackageManager.PERMISSION_GRANTED
-    ) {
-      return
-    }
-    if (notificationPermissionRequested) {
-      return
-    }
-    val activity = hostActivity as? WryActivity ?: return
-    if (activity.isFinishing || activity.isDestroyed) {
-      return
-    }
-    if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-      return
-    }
-    notificationPermissionRequested = true
-    try {
-      activity.requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS)) { _ -> }
-    } catch (_: Throwable) {
-      notificationPermissionRequested = false
+    hostActivity.runOnUiThread {
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+        return@runOnUiThread
+      }
+      if (hostActivity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+        PackageManager.PERMISSION_GRANTED
+      ) {
+        return@runOnUiThread
+      }
+      if (notificationPermissionRequested) {
+        return@runOnUiThread
+      }
+      val activity = hostActivity as? WryActivity ?: return@runOnUiThread
+      if (activity.isFinishing || activity.isDestroyed) {
+        return@runOnUiThread
+      }
+      if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+        return@runOnUiThread
+      }
+      notificationPermissionRequested = true
+      try {
+        activity.requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS)) { _ -> }
+      } catch (_: Throwable) {
+        notificationPermissionRequested = false
+      }
     }
   }
 }

@@ -19,13 +19,26 @@
 //! the same schedule can be rendered offline, driven by a desktop backend or driven by a future
 //! Android renderer. No audio hardware, threads or clocks are touched here.
 
+use std::sync::Arc;
+
 use biquad::{Biquad, Coefficients, DirectForm1, Hertz, Q_BUTTERWORTH_F32, Type};
 use party_core::autodj::{
-    BASS_SWAP_AT_FRACTION, BASS_SWAP_CUT_DB, BASS_SWAP_LOW_SHELF_HZ, FILTER_SWEEP_END_HZ,
-    FILTER_SWEEP_START_HZ,
+    BASS_SWAP_AT_FRACTION, BASS_SWAP_CUT_DB, BASS_SWAP_LOW_SHELF_HZ, DELAY_DEFAULT_DAMPING_HZ,
+    DELAY_DEFAULT_FEEDBACK, DELAY_DEFAULT_SECS, DELAY_DEFAULT_WET_MIX, DELAY_MAX_DAMPING_HZ,
+    DELAY_MAX_FEEDBACK, DELAY_MAX_SECS, DELAY_MIN_DAMPING_HZ, DELAY_MIN_SECS, FILTER_DEFAULT_Q,
+    FILTER_MAX_Q, FILTER_MIN_Q, FILTER_SWEEP_END_HZ, FILTER_SWEEP_START_HZ, REVERB_DEFAULT_DAMPING,
+    REVERB_DEFAULT_ROOM_SIZE, REVERB_DEFAULT_TAIL_SECS, REVERB_DEFAULT_WET_MIX,
+    REVERB_MAX_TAIL_SECS, REVERB_MIN_TAIL_SECS, RISER_DEFAULT_DURATION_SECS, RISER_DEFAULT_END_HZ,
+    RISER_DEFAULT_GAIN_DB, RISER_DEFAULT_SEED, RISER_DEFAULT_START_HZ, RISER_MAX_DURATION_SECS,
+    RISER_MAX_GAIN_DB, RISER_MAX_HZ, RISER_MIN_DURATION_SECS, RISER_MIN_GAIN_DB, RISER_MIN_HZ,
+    SATURATION_DEFAULT_DRIVE_DB, SATURATION_DEFAULT_MIX, SATURATION_MAX_DRIVE_DB,
 };
 use party_core::{TransitionDecision, TransitionEffect, TransitionStyle};
 
+use crate::control::ControlCurves;
+use crate::effects::{
+    DelayEffect, EFFECT_WET_FADE_OUT_SECS, ReverbEffect, RiserEffect, SaturationEffect,
+};
 use crate::fade::FadeCurve;
 
 /// Safety fade used when a hand-crafted decision supplies a zero/negative fade duration, so the
@@ -84,6 +97,8 @@ pub struct FilterSweepSchedule {
     pub low_pass_start_hz: f32,
     /// Low-pass cutoff at the end of the overlap in Hz.
     pub low_pass_end_hz: f32,
+    /// Filter resonance Q (`0.5..=8.0`; Butterworth default preserves legacy behavior).
+    pub resonance_q: f32,
     /// Start of the overlap window on the outgoing timeline (seconds).
     pub overlap_start_secs: f64,
     /// Length of the overlap window in seconds.
@@ -97,10 +112,82 @@ pub struct HighPassInSchedule {
     pub high_pass_start_hz: f32,
     /// High-pass cutoff at the end of the overlap in Hz.
     pub high_pass_end_hz: f32,
+    /// Filter resonance Q (`0.5..=8.0`; Butterworth default preserves legacy behavior).
+    pub resonance_q: f32,
     /// Start of the overlap window on the outgoing timeline (seconds).
     pub overlap_start_secs: f64,
     /// Length of the overlap window in seconds.
     pub overlap_secs: f64,
+}
+
+/// Sanitized feedback delay schedule (general delay/ping-pong effect).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DelaySchedule {
+    /// Delay time in seconds (`0.05..=2.0`).
+    pub delay_secs: f32,
+    /// Feedback amount (`0.0..=0.9`).
+    pub feedback: f32,
+    /// Wet mix (`0.0..=1.0`).
+    pub wet_mix: f32,
+    /// Stereo ping-pong cross-feed.
+    pub ping_pong: bool,
+    /// Damping cutoff in Hz.
+    pub damping_hz: f32,
+    /// Effect window start (outgoing timeline seconds).
+    pub window_start_secs: f64,
+    /// Effect window end (outgoing timeline seconds).
+    pub window_end_secs: f64,
+}
+
+/// Sanitized reverb send schedule.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReverbSchedule {
+    /// Room size (`0.0..=1.0`).
+    pub room_size: f32,
+    /// Damping (`0.0..=1.0`).
+    pub damping: f32,
+    /// Wet mix (`0.0..=1.0`).
+    pub wet_mix: f32,
+    /// Bounded tail in seconds.
+    pub tail_secs: f32,
+    /// Effect window start (outgoing timeline seconds).
+    pub window_start_secs: f64,
+    /// Effect window end (outgoing timeline seconds).
+    pub window_end_secs: f64,
+}
+
+/// Sanitized saturation schedule.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SaturationSchedule {
+    /// Drive in dB (`0.0..=18.0`).
+    pub drive_db: f32,
+    /// Dry/wet mix (`0.0..=1.0`).
+    pub mix: f32,
+    /// Fixed 2x oversampling.
+    pub oversample: bool,
+    /// Effect window start (outgoing timeline seconds).
+    pub window_start_secs: f64,
+    /// Effect window end (outgoing timeline seconds).
+    pub window_end_secs: f64,
+}
+
+/// Sanitized riser schedule.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RiserSchedule {
+    /// Bounded duration in seconds.
+    pub duration_secs: f32,
+    /// Start sweep frequency in Hz.
+    pub start_hz: f32,
+    /// End sweep frequency in Hz.
+    pub end_hz: f32,
+    /// Gain in dB.
+    pub gain_db: f32,
+    /// Deterministic seed.
+    pub seed: u32,
+    /// Effect window start (outgoing timeline seconds).
+    pub window_start_secs: f64,
+    /// Effect window end (outgoing timeline seconds).
+    pub window_end_secs: f64,
 }
 
 /// Sanitized echo-out schedule derived from [`TransitionEffect::EchoOut`].
@@ -133,6 +220,10 @@ pub struct TransitionAutomation {
     filter_sweep: Option<FilterSweepSchedule>,
     high_pass_in: Option<HighPassInSchedule>,
     echo_out: Option<EchoOutSchedule>,
+    delay: Option<DelaySchedule>,
+    reverb: Option<ReverbSchedule>,
+    saturation: Option<SaturationSchedule>,
+    riser: Option<RiserSchedule>,
     curve: FadeCurve,
 }
 
@@ -199,33 +290,61 @@ impl TransitionAutomation {
             None
         };
         let filter_sweep = if overlap_secs > 0.0 {
-            decision.effects.iter().find_map(|effect| match effect {
+            let resonant = decision.effects.iter().find_map(|effect| match effect {
+                TransitionEffect::ResonantFilterSweep {
+                    low_pass_start_hz,
+                    low_pass_end_hz,
+                    resonance_q,
+                } => Some((
+                    *low_pass_start_hz as f32,
+                    *low_pass_end_hz as f32,
+                    *resonance_q,
+                )),
+                _ => None,
+            });
+            let legacy = decision.effects.iter().find_map(|effect| match effect {
                 TransitionEffect::FilterSweep {
                     low_pass_start_hz,
                     low_pass_end_hz,
-                } => Some(sanitize_filter_sweep(
+                } => Some((
                     *low_pass_start_hz as f32,
                     *low_pass_end_hz as f32,
-                    incoming_play_at_secs,
-                    overlap_secs,
+                    FILTER_DEFAULT_Q,
                 )),
                 _ => None,
+            });
+            resonant.or(legacy).map(|(start, end, q)| {
+                sanitize_filter_sweep(start, end, q, incoming_play_at_secs, overlap_secs)
             })
         } else {
             None
         };
         let high_pass_in = if overlap_secs > 0.0 {
-            decision.effects.iter().find_map(|effect| match effect {
+            let resonant = decision.effects.iter().find_map(|effect| match effect {
+                TransitionEffect::ResonantHighPassIn {
+                    high_pass_start_hz,
+                    high_pass_end_hz,
+                    resonance_q,
+                } => Some((
+                    *high_pass_start_hz as f32,
+                    *high_pass_end_hz as f32,
+                    *resonance_q,
+                )),
+                _ => None,
+            });
+            let legacy = decision.effects.iter().find_map(|effect| match effect {
                 TransitionEffect::HighPassIn {
                     high_pass_start_hz,
                     high_pass_end_hz,
-                } => Some(sanitize_high_pass_in(
+                } => Some((
                     *high_pass_start_hz as f32,
                     *high_pass_end_hz as f32,
-                    incoming_play_at_secs,
-                    overlap_secs,
+                    FILTER_DEFAULT_Q,
                 )),
                 _ => None,
+            });
+            resonant.or(legacy).map(|(start, end, q)| {
+                sanitize_high_pass_in(start, end, q, incoming_play_at_secs, overlap_secs)
             })
         } else {
             None
@@ -249,6 +368,84 @@ impl TransitionAutomation {
             None
         };
 
+        let effect_window_start = if overlap_secs > 0.0 {
+            incoming_play_at_secs
+        } else {
+            outgoing_start_secs
+        };
+        let outgoing_effect_end = outgoing_end_secs.max(effect_window_start);
+        let saturation_window_end = if overlap_secs > 0.0 {
+            outgoing_end_secs
+        } else {
+            outgoing_end_secs + fade_in_secs
+        };
+        let delay = decision.effects.iter().find_map(|effect| match effect {
+            TransitionEffect::Delay {
+                delay_secs,
+                feedback,
+                wet_mix,
+                ping_pong,
+                damping_hz,
+            } => Some(sanitize_delay(
+                *delay_secs,
+                *feedback,
+                *wet_mix,
+                *ping_pong,
+                *damping_hz,
+                effect_window_start,
+                outgoing_effect_end,
+            )),
+            _ => None,
+        });
+        let reverb = decision.effects.iter().find_map(|effect| match effect {
+            TransitionEffect::Reverb {
+                room_size,
+                damping,
+                wet_mix,
+                tail_secs,
+            } => Some(sanitize_reverb(
+                *room_size,
+                *damping,
+                *wet_mix,
+                *tail_secs,
+                effect_window_start,
+                outgoing_effect_end,
+            )),
+            _ => None,
+        });
+        let saturation = decision.effects.iter().find_map(|effect| match effect {
+            TransitionEffect::Saturation {
+                drive_db,
+                mix,
+                oversample,
+            } => Some(sanitize_saturation(
+                *drive_db,
+                *mix,
+                *oversample,
+                effect_window_start,
+                saturation_window_end,
+            )),
+            _ => None,
+        });
+        let riser = decision.effects.iter().find_map(|effect| match effect {
+            TransitionEffect::Riser {
+                duration_secs,
+                start_hz,
+                end_hz,
+                gain_db,
+                seed,
+            } => Some(sanitize_riser(
+                *duration_secs,
+                *start_hz,
+                *end_hz,
+                *gain_db,
+                *seed,
+                effect_window_start,
+                outgoing_effect_end,
+            )),
+            _ => None,
+        });
+
         let curve = if overlapping_style {
             FadeCurve::EqualPower
         } else {
@@ -268,6 +465,10 @@ impl TransitionAutomation {
             filter_sweep,
             high_pass_in,
             echo_out,
+            delay,
+            reverb,
+            saturation,
+            riser,
             curve,
         }
     }
@@ -368,6 +569,42 @@ impl TransitionAutomation {
     pub fn echo_out_params(&self) -> Option<(f32, f32, f32)> {
         self.echo_out
             .map(|echo| (echo.delay_secs, echo.feedback, echo.wet_mix))
+    }
+
+    /// Feedback delay schedule, if a `Delay` effect is scheduled.
+    #[must_use]
+    pub fn delay(&self) -> Option<DelaySchedule> {
+        self.delay
+    }
+
+    /// Reverb schedule, if a `Reverb` effect is scheduled.
+    #[must_use]
+    pub fn reverb(&self) -> Option<ReverbSchedule> {
+        self.reverb
+    }
+
+    /// Saturation schedule, if a `Saturation` effect is scheduled.
+    #[must_use]
+    pub fn saturation(&self) -> Option<SaturationSchedule> {
+        self.saturation
+    }
+
+    /// Riser schedule, if a `Riser` effect is scheduled.
+    #[must_use]
+    pub fn riser(&self) -> Option<RiserSchedule> {
+        self.riser
+    }
+
+    /// Resonance Q used by the outgoing low-pass sweep (Butterworth by default).
+    #[must_use]
+    pub fn filter_sweep_resonance_q(&self) -> Option<f32> {
+        self.filter_sweep.map(|sweep| sweep.resonance_q)
+    }
+
+    /// Resonance Q used by the incoming high-pass sweep (Butterworth by default).
+    #[must_use]
+    pub fn high_pass_resonance_q(&self) -> Option<f32> {
+        self.high_pass_in.map(|sweep| sweep.resonance_q)
     }
 
     /// Gain (`0.0..=1.0`) of `deck` at `timeline_secs` on the outgoing timeline.
@@ -485,6 +722,8 @@ pub fn is_overlapping_style(style: TransitionStyle) -> bool {
             | TransitionStyle::FilterSweepCrossfade
             | TransitionStyle::LongBlend
             | TransitionStyle::EchoOut
+            | TransitionStyle::ReverbBlend
+            | TransitionStyle::RiserBuild
     )
 }
 
@@ -535,6 +774,13 @@ impl EchoOutDelay {
             index + 1
         };
     }
+
+    fn memory_bytes(&self) -> usize {
+        self.buffers
+            .iter()
+            .map(|buffer| buffer.len() * std::mem::size_of::<f32>())
+            .sum()
+    }
 }
 
 /// Stateful per-deck automation processor for offline rendering and streaming playback.
@@ -559,6 +805,11 @@ pub struct DeckProcessor {
     high_pass_filters: Vec<DirectForm1<f32>>,
     high_pass_hz: f32,
     echo_delay: Option<EchoOutDelay>,
+    delay: Option<DelayEffect>,
+    reverb: Option<ReverbEffect>,
+    saturation: Option<SaturationEffect>,
+    riser: Option<RiserEffect>,
+    curves: Option<Arc<ControlCurves>>,
     filter_update_countdown: u32,
 }
 
@@ -596,7 +847,7 @@ impl DeckProcessor {
         timeline_origin_secs: f64,
     ) -> Self {
         let sample_rate = sample_rate.max(1);
-        let channel_count = usize::from(channels.max(1));
+        let channel_count = usize::from(channels.max(1)).min(crate::effects::MAX_EFFECT_CHANNELS);
         let timeline_origin_secs =
             if timeline_origin_secs.is_finite() && timeline_origin_secs >= 0.0 {
                 timeline_origin_secs
@@ -616,10 +867,13 @@ impl DeckProcessor {
             Vec::new()
         };
 
+        let pass_q = automation
+            .filter_sweep
+            .map_or(Q_BUTTERWORTH_F32, |sweep| sweep.resonance_q);
         let initial_pass_hz = automation
             .filter_sweep_cutoff_hz(timeline_origin_secs)
             .unwrap_or(20_000.0);
-        let pass_coefficients = low_pass_coefficients(sample_rate, initial_pass_hz);
+        let pass_coefficients = low_pass_coefficients(sample_rate, initial_pass_hz, pass_q);
         let low_pass_filters = if automation.filter_sweep.is_some() && deck == Deck::Outgoing {
             (0..channel_count)
                 .map(|_| DirectForm1::new(pass_coefficients))
@@ -628,10 +882,14 @@ impl DeckProcessor {
             Vec::new()
         };
 
+        let high_pass_q = automation
+            .high_pass_in
+            .map_or(Q_BUTTERWORTH_F32, |sweep| sweep.resonance_q);
         let initial_high_pass_hz = automation
             .high_pass_cutoff_hz(timeline_origin_secs)
             .unwrap_or(MAX_CUTOFF_HZ);
-        let high_pass_coefficients = high_pass_coefficients(sample_rate, initial_high_pass_hz);
+        let high_pass_coefficients =
+            high_pass_coefficients(sample_rate, initial_high_pass_hz, high_pass_q);
         let high_pass_filters = if automation.high_pass_in.is_some() && deck == Deck::Incoming {
             (0..channel_count)
                 .map(|_| DirectForm1::new(high_pass_coefficients))
@@ -643,6 +901,51 @@ impl DeckProcessor {
             automation
                 .echo_out
                 .map(|schedule| EchoOutDelay::new(schedule, sample_rate, channel_count))
+        } else {
+            None
+        };
+        let delay = automation.delay.map(|schedule| {
+            DelayEffect::new(
+                sample_rate,
+                channel_count as u16,
+                schedule.delay_secs,
+                schedule.feedback,
+                schedule.wet_mix,
+                schedule.ping_pong,
+                schedule.damping_hz,
+            )
+        });
+        let reverb = automation.reverb.map(|schedule| {
+            ReverbEffect::new(
+                sample_rate,
+                channel_count as u16,
+                schedule.room_size,
+                schedule.damping,
+                schedule.wet_mix,
+                schedule.tail_secs,
+            )
+        });
+        let saturation = automation.saturation.map(|schedule| {
+            SaturationEffect::new(
+                sample_rate,
+                channel_count as u16,
+                schedule.drive_db,
+                schedule.mix,
+                schedule.oversample,
+            )
+        });
+        let riser = if deck == Deck::Outgoing {
+            automation.riser.map(|schedule| {
+                RiserEffect::new(
+                    sample_rate,
+                    channel_count as u16,
+                    schedule.duration_secs,
+                    schedule.start_hz,
+                    schedule.end_hz,
+                    schedule.gain_db,
+                    schedule.seed,
+                )
+            })
         } else {
             None
         };
@@ -661,8 +964,83 @@ impl DeckProcessor {
             high_pass_filters,
             high_pass_hz: initial_high_pass_hz,
             echo_delay,
+            delay,
+            reverb,
+            saturation,
+            riser,
+            curves: None,
             filter_update_countdown: 0,
         }
+    }
+
+    /// Creates a processor that consumes shared precomputed control curves instead of
+    /// evaluating automation curves per frame. Used by the shared offline/live renderer.
+    #[must_use]
+    pub fn new_with_curves(
+        automation: &TransitionAutomation,
+        curves: Arc<ControlCurves>,
+        deck: Deck,
+        sample_rate: u32,
+        channels: u16,
+    ) -> Self {
+        let timeline_origin_secs = match deck {
+            Deck::Outgoing => 0.0,
+            Deck::Incoming => automation.incoming_play_at_secs(),
+        };
+        Self::new_with_curves_at_timeline(
+            automation,
+            curves,
+            deck,
+            sample_rate,
+            channels,
+            timeline_origin_secs,
+        )
+    }
+
+    /// Creates a curve-consuming processor with an explicit timeline origin.
+    #[must_use]
+    pub fn new_with_curves_at_timeline(
+        automation: &TransitionAutomation,
+        curves: Arc<ControlCurves>,
+        deck: Deck,
+        sample_rate: u32,
+        channels: u16,
+        timeline_origin_secs: f64,
+    ) -> Self {
+        let mut processor = Self::new_at_timeline(
+            automation,
+            deck,
+            sample_rate,
+            channels,
+            timeline_origin_secs,
+        );
+        processor.curves = Some(curves);
+        processor
+    }
+
+    /// Priming/setup allocations only: total state bytes of filters/effects (for tests/budgets).
+    #[must_use]
+    pub fn state_memory_bytes(&self) -> usize {
+        let mut bytes = 0;
+        if let Some(echo) = &self.echo_delay {
+            bytes += echo.memory_bytes();
+        }
+        if let Some(delay) = &self.delay {
+            bytes += delay.memory_bytes();
+        }
+        if let Some(reverb) = &self.reverb {
+            bytes += reverb.memory_bytes();
+        }
+        if let Some(saturation) = &self.saturation {
+            bytes += saturation.memory_bytes();
+        }
+        if let Some(riser) = &self.riser {
+            bytes += riser.memory_bytes();
+        }
+        if let Some(curves) = &self.curves {
+            bytes += curves.memory_bytes;
+        }
+        bytes
     }
 
     /// Number of channels this processor expects per frame.
@@ -703,9 +1081,30 @@ impl DeckProcessor {
         if self.deck == Deck::Outgoing && timeline >= self.automation.outgoing_end_secs {
             return false;
         }
+        let timeline_frame = (timeline.max(0.0) * f64::from(self.sample_rate)).round() as u64;
+        let curve_values = self.curves.as_deref().map(|curves| {
+            (
+                curves.outgoing_gain_at_frame(timeline_frame),
+                curves.incoming_gain_at_frame(timeline_frame),
+                curves.sample_at(&curves.bass_swap_out_db, timeline_frame),
+                curves.sample_at(&curves.bass_swap_in_db, timeline_frame),
+                curves.sample_at(&curves.low_pass_hz, timeline_frame),
+                curves.sample_at(&curves.high_pass_hz, timeline_frame),
+                curves.sample_at(&curves.saturation_fade, timeline_frame),
+                curves.sample_at(&curves.delay_fade, timeline_frame),
+                curves.sample_at(&curves.reverb_fade, timeline_frame),
+                curves.sample_at(&curves.riser_fade, timeline_frame),
+            )
+        });
 
         if !self.low_shelf_filters.is_empty() {
-            let target_db = self.automation.bass_swap_db(self.deck, timeline);
+            let target_db = curve_values.map_or_else(
+                || self.automation.bass_swap_db(self.deck, timeline),
+                |values| match self.deck {
+                    Deck::Outgoing => values.2,
+                    Deck::Incoming => values.3,
+                },
+            );
             if (target_db - self.low_shelf_db).abs() > 1e-4 {
                 self.low_shelf_db = target_db;
                 let shelf_hz = self
@@ -724,26 +1123,42 @@ impl DeckProcessor {
         if has_sweeping_filters {
             if self.filter_update_countdown == 0 {
                 if !self.low_pass_filters.is_empty() {
-                    let target_hz = self
-                        .automation
-                        .filter_sweep_cutoff_hz(timeline)
-                        .unwrap_or(self.low_pass_hz);
+                    let target_hz = curve_values.map_or_else(
+                        || {
+                            self.automation
+                                .filter_sweep_cutoff_hz(timeline)
+                                .unwrap_or(self.low_pass_hz)
+                        },
+                        |values| values.4,
+                    );
                     if (target_hz - self.low_pass_hz).abs() > f32::EPSILON {
                         self.low_pass_hz = target_hz;
-                        let coefficients = low_pass_coefficients(self.sample_rate, target_hz);
+                        let q = self
+                            .automation
+                            .filter_sweep
+                            .map_or(Q_BUTTERWORTH_F32, |sweep| sweep.resonance_q);
+                        let coefficients = low_pass_coefficients(self.sample_rate, target_hz, q);
                         for filter in &mut self.low_pass_filters {
                             filter.update_coefficients(coefficients);
                         }
                     }
                 }
                 if !self.high_pass_filters.is_empty() {
-                    let target_hz = self
-                        .automation
-                        .high_pass_cutoff_hz(timeline)
-                        .unwrap_or(self.high_pass_hz);
+                    let target_hz = curve_values.map_or_else(
+                        || {
+                            self.automation
+                                .high_pass_cutoff_hz(timeline)
+                                .unwrap_or(self.high_pass_hz)
+                        },
+                        |values| values.5,
+                    );
                     if (target_hz - self.high_pass_hz).abs() > f32::EPSILON {
                         self.high_pass_hz = target_hz;
-                        let coefficients = high_pass_coefficients(self.sample_rate, target_hz);
+                        let q = self
+                            .automation
+                            .high_pass_in
+                            .map_or(Q_BUTTERWORTH_F32, |sweep| sweep.resonance_q);
+                        let coefficients = high_pass_coefficients(self.sample_rate, target_hz, q);
                         for filter in &mut self.high_pass_filters {
                             filter.update_coefficients(coefficients);
                         }
@@ -755,7 +1170,8 @@ impl DeckProcessor {
             }
         }
 
-        let gain = self.automation.deck_gain(self.deck, timeline);
+        // Fixed documented per-deck order: input filters -> saturation -> gain envelope ->
+        // echo/delay/reverb/riser sends. Legacy paths have no saturation and are unchanged.
         for (index, sample) in frame.iter_mut().take(self.channels).enumerate() {
             let mut value = *sample;
             if let Some(filter) = self.low_shelf_filters.get_mut(index) {
@@ -767,7 +1183,39 @@ impl DeckProcessor {
             if let Some(filter) = self.high_pass_filters.get_mut(index) {
                 value = filter.run(value);
             }
-            *sample = value * gain;
+            *sample = value;
+        }
+        let saturation_window = self
+            .automation
+            .saturation
+            .map(|schedule| (schedule.window_start_secs, schedule.window_end_secs));
+        if let Some(saturation) = self.saturation.as_mut()
+            && let Some((start, end)) = saturation_window
+            && let Some(wet_fade) =
+                resolve_effect_fade(curve_values.map(|values| values.6), timeline, start, end)
+        {
+            saturation.process_frame(frame, wet_fade);
+        }
+        let gain = curve_values.map_or_else(
+            || self.automation.deck_gain(self.deck, timeline),
+            |values| match self.deck {
+                Deck::Outgoing => values.0,
+                Deck::Incoming => values.1,
+            },
+        );
+        for sample in frame.iter_mut().take(self.channels) {
+            *sample *= gain;
+        }
+        let riser_window = self
+            .automation
+            .riser
+            .map(|schedule| (schedule.window_start_secs, schedule.window_end_secs));
+        if let Some(riser) = self.riser.as_mut()
+            && let Some((start, end)) = riser_window
+            && let Some(wet_fade) =
+                resolve_effect_fade(curve_values.map(|values| values.9), timeline, start, end)
+        {
+            riser.process_frame(frame, wet_fade);
         }
         let echo_window = self.automation.echo_out.map(|schedule| {
             (
@@ -783,9 +1231,62 @@ impl DeckProcessor {
             let wet_fade = (remaining / ECHO_WET_FADE_OUT_SECS).clamp(0.0, 1.0) as f32;
             echo.process_frame(frame, self.channels, wet_fade);
         }
+        let delay_window = self
+            .automation
+            .delay
+            .map(|schedule| (schedule.window_start_secs, schedule.window_end_secs));
+        if let Some(delay) = self.delay.as_mut()
+            && let Some((start, end)) = delay_window
+            && let Some(wet_fade) =
+                resolve_effect_fade(curve_values.map(|values| values.7), timeline, start, end)
+        {
+            delay.process_frame(frame, wet_fade);
+        }
+        let reverb_window = self
+            .automation
+            .reverb
+            .map(|schedule| (schedule.window_start_secs, schedule.window_end_secs));
+        if let Some(reverb) = self.reverb.as_mut()
+            && let Some((start, end)) = reverb_window
+            && let Some(wet_fade) =
+                resolve_effect_fade(curve_values.map(|values| values.8), timeline, start, end)
+        {
+            reverb.process_frame(frame, wet_fade);
+        }
         self.frame_cursor = self.frame_cursor.saturating_add(1);
         true
     }
+}
+
+fn resolve_effect_fade(
+    curve_fade: Option<f32>,
+    timeline_secs: f64,
+    start_secs: f64,
+    end_secs: f64,
+) -> Option<f32> {
+    let window_fade = effect_window_fade(timeline_secs, start_secs, end_secs)?;
+    Some(match curve_fade {
+        Some(value) if value.is_finite() => value.clamp(0.0, 1.0),
+        _ => window_fade,
+    })
+}
+
+fn effect_window_fade(timeline_secs: f64, start_secs: f64, end_secs: f64) -> Option<f32> {
+    if !timeline_secs.is_finite()
+        || !start_secs.is_finite()
+        || !end_secs.is_finite()
+        || timeline_secs < start_secs
+        || timeline_secs >= end_secs
+    {
+        return None;
+    }
+    let remaining = end_secs - timeline_secs;
+    let fade = if EFFECT_WET_FADE_OUT_SECS > 0.0 {
+        (remaining / EFFECT_WET_FADE_OUT_SECS).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    Some(fade as f32)
 }
 
 /// Renders a complete Auto-DJ transition offline from two interleaved PCM buffers.
@@ -794,10 +1295,10 @@ impl DeckProcessor {
 /// beginning of the incoming file (samples before `incoming_start_secs` are skipped). Both buffers
 /// use the same `sample_rate` and `channels`. The returned buffer starts at the outgoing track
 /// start; the outgoing deck stops at `outgoing_end_secs`, while the incoming deck continues to the
-/// end of its buffer. Each deck runs through its full automation processor (gain envelopes,
-/// bass swap, low-pass sweep, incoming high-pass sweep and outgoing echo); the processed deck
-/// outputs are then summed without any limiter (equal-power crossfades or wet echo of correlated
-/// full-scale material may exceed 1.0, just like the real mixer).
+/// end of its buffer. This is a thin wrapper over the shared
+/// [`crate::render::TransitionMixRenderer`] with the master true-peak limiter enabled; use
+/// [`crate::render::render_transition_pcm_with_config`] with
+/// [`crate::render::RendererConfig::unlimited`] for legacy un-limited equivalence checks.
 #[must_use]
 pub fn render_transition_pcm(
     outgoing: &[f32],
@@ -806,61 +1307,14 @@ pub fn render_transition_pcm(
     channels: u16,
     automation: &TransitionAutomation,
 ) -> Vec<f32> {
-    if sample_rate == 0 || channels == 0 {
-        return Vec::new();
-    }
-    let channel_count = usize::from(channels);
-    let rate = f64::from(sample_rate);
-
-    let outgoing_frames = outgoing.len() / channel_count;
-    let incoming_frames = incoming.len() / channel_count;
-    let outgoing_end_frame =
-        ((automation.outgoing_end_secs * rate).round() as usize).min(outgoing_frames);
-    // Cap the incoming start to the outgoing buffer so malformed decisions cannot request an
-    // unbounded allocation.
-    let incoming_play_frame =
-        ((automation.incoming_play_at_secs * rate).round() as usize).min(outgoing_frames);
-    let incoming_skip_frame =
-        ((automation.incoming_start_secs * rate).round() as usize).min(incoming_frames);
-    let incoming_available = incoming_frames - incoming_skip_frame;
-    let total_frames = outgoing_end_frame.max(
-        incoming_play_frame
-            .saturating_add(incoming_available)
-            .min(usize::MAX / channel_count.max(1)),
-    );
-    let mut output = vec![0.0_f32; total_frames.saturating_mul(channel_count)];
-    let mut frame = vec![0.0_f32; channel_count];
-
-    let mut outgoing_processor =
-        DeckProcessor::new(automation, Deck::Outgoing, sample_rate, channels);
-    for frame_index in 0..outgoing_end_frame {
-        let start = frame_index * channel_count;
-        frame.copy_from_slice(&outgoing[start..start + channel_count]);
-        if !outgoing_processor.process_frame(&mut frame) {
-            break;
-        }
-        for (channel, value) in frame.iter().enumerate() {
-            output[start + channel] += *value;
-        }
-    }
-
-    let mut incoming_processor =
-        DeckProcessor::new(automation, Deck::Incoming, sample_rate, channels);
-    for offset in 0..incoming_available {
-        let source_start = (incoming_skip_frame + offset) * channel_count;
-        frame.copy_from_slice(&incoming[source_start..source_start + channel_count]);
-        if !incoming_processor.process_frame(&mut frame) {
-            break;
-        }
-        let destination_start = (incoming_play_frame + offset) * channel_count;
-        if destination_start + channel_count <= output.len() {
-            for (channel, value) in frame.iter().enumerate() {
-                output[destination_start + channel] += *value;
-            }
-        }
-    }
-
-    output
+    crate::render::render_transition_pcm_with_config(
+        outgoing,
+        incoming,
+        sample_rate,
+        channels,
+        automation,
+        crate::render::RendererConfig::default(),
+    )
 }
 
 fn sanitize_secs(value: f64) -> f64 {
@@ -902,6 +1356,7 @@ fn sanitize_bass_swap(
 fn sanitize_filter_sweep(
     low_pass_start_hz: f32,
     low_pass_end_hz: f32,
+    resonance_q: f32,
     overlap_start_secs: f64,
     overlap_secs: f64,
 ) -> FilterSweepSchedule {
@@ -915,9 +1370,15 @@ fn sanitize_filter_sweep(
     } else {
         FILTER_SWEEP_END_HZ as f32
     };
+    let resonance_q = if resonance_q.is_finite() {
+        resonance_q.clamp(FILTER_MIN_Q, FILTER_MAX_Q)
+    } else {
+        FILTER_DEFAULT_Q
+    };
     FilterSweepSchedule {
         low_pass_start_hz: start,
         low_pass_end_hz: end,
+        resonance_q,
         overlap_start_secs,
         overlap_secs,
     }
@@ -926,6 +1387,7 @@ fn sanitize_filter_sweep(
 fn sanitize_high_pass_in(
     high_pass_start_hz: f32,
     high_pass_end_hz: f32,
+    resonance_q: f32,
     overlap_start_secs: f64,
     overlap_secs: f64,
 ) -> HighPassInSchedule {
@@ -939,11 +1401,196 @@ fn sanitize_high_pass_in(
     } else {
         HIGH_PASS_DEFAULT_END_HZ
     };
+    let resonance_q = if resonance_q.is_finite() {
+        resonance_q.clamp(FILTER_MIN_Q, FILTER_MAX_Q)
+    } else {
+        FILTER_DEFAULT_Q
+    };
     HighPassInSchedule {
         high_pass_start_hz: start,
         high_pass_end_hz: end,
+        resonance_q,
         overlap_start_secs,
         overlap_secs,
+    }
+}
+
+fn sanitize_delay(
+    delay_secs: f32,
+    feedback: f32,
+    wet_mix: f32,
+    ping_pong: bool,
+    damping_hz: f32,
+    window_start_secs: f64,
+    window_end_secs: f64,
+) -> DelaySchedule {
+    let clamp = |value: f32, min: f32, max: f32, fallback: f32| {
+        if value.is_finite() {
+            value.clamp(min, max)
+        } else {
+            fallback
+        }
+    };
+    let start = if window_start_secs.is_finite() && window_start_secs >= 0.0 {
+        window_start_secs
+    } else {
+        0.0
+    };
+    let end = if window_end_secs.is_finite() && window_end_secs >= start {
+        window_end_secs
+    } else {
+        start
+    };
+    DelaySchedule {
+        delay_secs: clamp(
+            delay_secs,
+            DELAY_MIN_SECS,
+            DELAY_MAX_SECS,
+            DELAY_DEFAULT_SECS,
+        ),
+        feedback: clamp(feedback, 0.0, DELAY_MAX_FEEDBACK, DELAY_DEFAULT_FEEDBACK),
+        wet_mix: clamp(wet_mix, 0.0, 1.0, DELAY_DEFAULT_WET_MIX),
+        ping_pong,
+        damping_hz: clamp(
+            damping_hz,
+            DELAY_MIN_DAMPING_HZ,
+            DELAY_MAX_DAMPING_HZ,
+            DELAY_DEFAULT_DAMPING_HZ,
+        ),
+        window_start_secs: start,
+        window_end_secs: end,
+    }
+}
+
+fn sanitize_reverb(
+    room_size: f32,
+    damping: f32,
+    wet_mix: f32,
+    tail_secs: f32,
+    window_start_secs: f64,
+    window_end_secs: f64,
+) -> ReverbSchedule {
+    let clamp = |value: f32, min: f32, max: f32, fallback: f32| {
+        if value.is_finite() {
+            value.clamp(min, max)
+        } else {
+            fallback
+        }
+    };
+    let start = if window_start_secs.is_finite() && window_start_secs >= 0.0 {
+        window_start_secs
+    } else {
+        0.0
+    };
+    let end = if window_end_secs.is_finite() && window_end_secs >= start {
+        window_end_secs
+    } else {
+        start
+    };
+    ReverbSchedule {
+        room_size: clamp(room_size, 0.0, 1.0, REVERB_DEFAULT_ROOM_SIZE),
+        damping: clamp(damping, 0.0, 1.0, REVERB_DEFAULT_DAMPING),
+        wet_mix: clamp(wet_mix, 0.0, 1.0, REVERB_DEFAULT_WET_MIX),
+        tail_secs: clamp(
+            tail_secs,
+            REVERB_MIN_TAIL_SECS,
+            REVERB_MAX_TAIL_SECS,
+            REVERB_DEFAULT_TAIL_SECS,
+        ),
+        window_start_secs: start,
+        window_end_secs: end,
+    }
+}
+
+fn sanitize_saturation(
+    drive_db: f32,
+    mix: f32,
+    oversample: bool,
+    window_start_secs: f64,
+    window_end_secs: f64,
+) -> SaturationSchedule {
+    let clamp = |value: f32, min: f32, max: f32, fallback: f32| {
+        if value.is_finite() {
+            value.clamp(min, max)
+        } else {
+            fallback
+        }
+    };
+    let start = if window_start_secs.is_finite() && window_start_secs >= 0.0 {
+        window_start_secs
+    } else {
+        0.0
+    };
+    let end = if window_end_secs.is_finite() && window_end_secs >= start {
+        window_end_secs
+    } else {
+        start
+    };
+    SaturationSchedule {
+        drive_db: clamp(
+            drive_db,
+            0.0,
+            SATURATION_MAX_DRIVE_DB,
+            SATURATION_DEFAULT_DRIVE_DB,
+        ),
+        mix: clamp(mix, 0.0, 1.0, SATURATION_DEFAULT_MIX),
+        oversample,
+        window_start_secs: start,
+        window_end_secs: end,
+    }
+}
+
+fn sanitize_riser(
+    duration_secs: f32,
+    start_hz: f32,
+    end_hz: f32,
+    gain_db: f32,
+    seed: u32,
+    window_start_secs: f64,
+    window_end_secs: f64,
+) -> RiserSchedule {
+    let clamp = |value: f32, min: f32, max: f32, fallback: f32| {
+        if value.is_finite() {
+            value.clamp(min, max)
+        } else {
+            fallback
+        }
+    };
+    let start = if window_start_secs.is_finite() && window_start_secs >= 0.0 {
+        window_start_secs
+    } else {
+        0.0
+    };
+    let end = if window_end_secs.is_finite() && window_end_secs >= start {
+        window_end_secs
+    } else {
+        start
+    };
+    let window_secs = (end - start).max(0.0) as f32;
+    let duration_secs = clamp(
+        duration_secs,
+        RISER_MIN_DURATION_SECS,
+        RISER_MAX_DURATION_SECS,
+        RISER_DEFAULT_DURATION_SECS,
+    );
+    let duration_secs = if window_secs > 0.0 {
+        duration_secs.min(window_secs)
+    } else {
+        duration_secs
+    };
+    RiserSchedule {
+        duration_secs,
+        start_hz: clamp(start_hz, RISER_MIN_HZ, RISER_MAX_HZ, RISER_DEFAULT_START_HZ),
+        end_hz: clamp(end_hz, RISER_MIN_HZ, RISER_MAX_HZ, RISER_DEFAULT_END_HZ),
+        gain_db: clamp(
+            gain_db,
+            RISER_MIN_GAIN_DB,
+            RISER_MAX_GAIN_DB,
+            RISER_DEFAULT_GAIN_DB,
+        ),
+        seed: if seed == 0 { RISER_DEFAULT_SEED } else { seed },
+        window_start_secs: start,
+        window_end_secs: end,
     }
 }
 
@@ -1005,37 +1652,47 @@ fn low_shelf_coefficients(sample_rate: u32, frequency_hz: f32, gain_db: f32) -> 
         .unwrap_or_else(|_| identity_coefficients())
 }
 
-fn low_pass_coefficients(sample_rate: u32, cutoff_hz: f32) -> Coefficients<f32> {
+fn low_pass_coefficients(sample_rate: u32, cutoff_hz: f32, q: f32) -> Coefficients<f32> {
     if sample_rate < 100 {
         return identity_coefficients();
     }
     let fs_hz = sample_rate as f32;
     let max_hz = fs_hz * 0.49;
     let f0_hz = cutoff_hz.clamp(MIN_CUTOFF_HZ.min(max_hz * 0.5), max_hz);
+    let q = if q.is_finite() {
+        q.clamp(FILTER_MIN_Q, FILTER_MAX_Q)
+    } else {
+        Q_BUTTERWORTH_F32
+    };
     let Ok(fs) = Hertz::<f32>::from_hz(fs_hz) else {
         return identity_coefficients();
     };
     let Ok(f0) = Hertz::<f32>::from_hz(f0_hz) else {
         return identity_coefficients();
     };
-    Coefficients::<f32>::from_params(Type::LowPass, fs, f0, Q_BUTTERWORTH_F32)
+    Coefficients::<f32>::from_params(Type::LowPass, fs, f0, q)
         .unwrap_or_else(|_| identity_coefficients())
 }
 
-fn high_pass_coefficients(sample_rate: u32, cutoff_hz: f32) -> Coefficients<f32> {
+fn high_pass_coefficients(sample_rate: u32, cutoff_hz: f32, q: f32) -> Coefficients<f32> {
     if sample_rate < 100 {
         return identity_coefficients();
     }
     let fs_hz = sample_rate as f32;
     let max_hz = fs_hz * 0.49;
     let f0_hz = cutoff_hz.clamp(MIN_CUTOFF_HZ.min(max_hz * 0.5), max_hz);
+    let q = if q.is_finite() {
+        q.clamp(FILTER_MIN_Q, FILTER_MAX_Q)
+    } else {
+        Q_BUTTERWORTH_F32
+    };
     let Ok(fs) = Hertz::<f32>::from_hz(fs_hz) else {
         return identity_coefficients();
     };
     let Ok(f0) = Hertz::<f32>::from_hz(f0_hz) else {
         return identity_coefficients();
     };
-    Coefficients::<f32>::from_params(Type::HighPass, fs, f0, Q_BUTTERWORTH_F32)
+    Coefficients::<f32>::from_params(Type::HighPass, fs, f0, q)
         .unwrap_or_else(|_| identity_coefficients())
 }
 
@@ -1172,6 +1829,10 @@ mod tests {
             effects,
             score: 0,
             reasons: vec!["manual test decision".to_owned()],
+            effective_mix_mode: party_core::AutoDjMixMode::Balanced,
+            mode_source: party_core::MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         }
     }
 
@@ -1841,8 +2502,13 @@ mod tests {
                 wet_mix: 0.5,
             }],
         ));
-        let echo_output =
-            render_transition_pcm(&outgoing_impulse, &incoming_silence, sample_rate, 1, &echo);
+        let echo_output = crate::render::render_transition_pcm_unlimited(
+            &outgoing_impulse,
+            &incoming_silence,
+            sample_rate,
+            1,
+            &echo,
+        );
         assert_eq!(echo_output.len(), frames);
         assert!(echo_output.iter().all(|sample| sample.is_finite()));
         assert!((echo_output[100] - 0.5).abs() < 1e-4);
@@ -1856,8 +2522,13 @@ mod tests {
             1.0,
             Vec::new(),
         ));
-        let dry_output =
-            render_transition_pcm(&outgoing_impulse, &incoming_silence, sample_rate, 1, &dry);
+        let dry_output = crate::render::render_transition_pcm_unlimited(
+            &outgoing_impulse,
+            &incoming_silence,
+            sample_rate,
+            1,
+            &dry,
+        );
         assert_eq!(dry_output.len(), frames);
         assert!(dry_output[100].abs() < 1e-6);
     }
@@ -1896,6 +2567,10 @@ mod tests {
             ],
             score: 0,
             reasons: Vec::new(),
+            effective_mix_mode: party_core::AutoDjMixMode::Balanced,
+            mode_source: party_core::MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         };
         let automation = TransitionAutomation::new(&decision);
         for value in [
@@ -2034,8 +2709,10 @@ mod tests {
             Vec::new(),
         ));
         let sample_rate = 1_000_u32;
-        let outgoing_pcm = vec![1.0_f32; 11 * sample_rate as usize];
-        let incoming_pcm = vec![1.0_f32; (sample_rate as usize) * 3];
+        // Keep the DC input below the limiter ceiling so the limiter stays transparent.
+        let input_level = 0.4_f32;
+        let outgoing_pcm = vec![input_level; 11 * sample_rate as usize];
+        let incoming_pcm = vec![input_level; (sample_rate as usize) * 3];
         let output =
             render_transition_pcm(&outgoing_pcm, &incoming_pcm, sample_rate, 1, &sequential);
 
@@ -2043,6 +2720,7 @@ mod tests {
             let t = frame as f64 / f64::from(sample_rate);
             let expected = f64::from(sequential.outgoing_gain_at(t))
                 + f64::from(sequential.incoming_gain_at(t));
+            let expected = expected * f64::from(input_level);
             assert!(
                 (f64::from(*value) - expected).abs() < 1e-4,
                 "frame {frame} t={t}: {value} vs {expected}"
@@ -2053,10 +2731,10 @@ mod tests {
         assert!(output[handoff].abs() < 1e-6);
         // Outgoing is silent before handoff once the fade has run; check the fade midpoint.
         let mid_fade_out = output[9 * sample_rate as usize];
-        assert!((mid_fade_out - 0.5).abs() < 1e-3);
+        assert!((mid_fade_out - 0.5 * input_level).abs() < 1e-3);
         // Incoming reaches full level after its fade-in.
         let after_fade_in = output[(10 * sample_rate + sample_rate) as usize];
-        assert!((after_fade_in - 1.0).abs() < 1e-3);
+        assert!((after_fade_in - input_level).abs() < 1e-3);
 
         // Equal-power crossfade with DC inputs.
         let crossfade = TransitionAutomation::new(&manual_decision(
@@ -2071,12 +2749,13 @@ mod tests {
             render_transition_pcm(&outgoing_pcm, &incoming_pcm, sample_rate, 1, &crossfade);
         for (frame, value) in output.iter().enumerate() {
             let t = frame as f64 / f64::from(sample_rate);
-            let expected =
-                f64::from(crossfade.outgoing_gain_at(t)) + f64::from(crossfade.incoming_gain_at(t));
+            let expected = (f64::from(crossfade.outgoing_gain_at(t))
+                + f64::from(crossfade.incoming_gain_at(t)))
+                * f64::from(input_level);
             assert!((f64::from(*value) - expected).abs() < 1e-4);
         }
         let midpoint = output[9 * sample_rate as usize];
-        assert!((midpoint - std::f32::consts::SQRT_2).abs() < 1e-3);
+        assert!((midpoint - input_level * std::f32::consts::SQRT_2).abs() < 1e-3);
     }
 
     #[test]
@@ -2105,5 +2784,97 @@ mod tests {
         let mut first = [1.0_f32];
         assert!(start_processor.process_frame(&mut first));
         assert!(first[0].abs() < 1e-6);
+    }
+
+    #[test]
+    fn new_effect_schedules_are_sanitized_and_processed_without_panics() {
+        let decision = manual_decision(
+            TransitionStyle::BassSwapCrossfade,
+            0.0,
+            2.0,
+            0.0,
+            2.0,
+            vec![
+                TransitionEffect::ResonantFilterSweep {
+                    low_pass_start_hz: 0,
+                    low_pass_end_hz: u32::MAX,
+                    resonance_q: f32::NAN,
+                },
+                TransitionEffect::ResonantHighPassIn {
+                    high_pass_start_hz: 0,
+                    high_pass_end_hz: u32::MAX,
+                    resonance_q: 99.0,
+                },
+                TransitionEffect::Delay {
+                    delay_secs: f32::NAN,
+                    feedback: f32::INFINITY,
+                    wet_mix: f32::NAN,
+                    ping_pong: true,
+                    damping_hz: -1.0,
+                },
+                TransitionEffect::Reverb {
+                    room_size: f32::NAN,
+                    damping: f32::INFINITY,
+                    wet_mix: f32::NAN,
+                    tail_secs: 99.0,
+                },
+                TransitionEffect::Saturation {
+                    drive_db: f32::NAN,
+                    mix: 99.0,
+                    oversample: true,
+                },
+                TransitionEffect::Riser {
+                    duration_secs: f32::NAN,
+                    start_hz: -1.0,
+                    end_hz: 1_000_000.0,
+                    gain_db: f32::NAN,
+                    seed: 0,
+                },
+            ],
+        );
+        let automation = TransitionAutomation::new(&decision);
+        assert!(automation.filter_sweep().is_some());
+        assert!(automation.high_pass_in().is_some());
+        let sweep_q = automation.filter_sweep().expect("sweep").resonance_q;
+        assert!((FILTER_MIN_Q..=FILTER_MAX_Q).contains(&sweep_q));
+        let delay = automation.delay().expect("delay schedule");
+        assert!((DELAY_MIN_SECS..=DELAY_MAX_SECS).contains(&delay.delay_secs));
+        assert!((0.0..=1.0).contains(&delay.wet_mix));
+        let reverb = automation.reverb().expect("reverb schedule");
+        assert!((0.0..=1.0).contains(&reverb.room_size));
+        assert!((REVERB_MIN_TAIL_SECS..=REVERB_MAX_TAIL_SECS).contains(&reverb.tail_secs));
+        let saturation = automation.saturation().expect("saturation schedule");
+        assert!((0.0..=SATURATION_MAX_DRIVE_DB).contains(&saturation.drive_db));
+        assert!((0.0..=1.0).contains(&saturation.mix));
+        let riser = automation.riser().expect("riser schedule");
+        assert!(riser.duration_secs >= RISER_MIN_DURATION_SECS);
+        assert!((RISER_MIN_GAIN_DB..=RISER_MAX_GAIN_DB).contains(&riser.gain_db));
+
+        let sample_rate = 8_000_u32;
+        for deck in [Deck::Outgoing, Deck::Incoming] {
+            let mut processor = DeckProcessor::new(&automation, deck, sample_rate, 2);
+            assert!(processor.state_memory_bytes() > 0);
+            let mut frame = [0.2_f32, -0.2_f32];
+            let mut processed = 0_u32;
+            while processor.process_frame(&mut frame) {
+                processed += 1;
+                assert!(frame.iter().all(|sample| sample.is_finite()));
+                assert!(frame.iter().all(|sample| sample.abs() < 4.0));
+                if processed > sample_rate * 4 {
+                    break;
+                }
+            }
+            assert!(processed > 0);
+        }
+
+        // Curves built from the same automation are consumed identically by the renderer path.
+        let curves =
+            std::sync::Arc::new(ControlCurves::from_automation(&automation, sample_rate, 2));
+        let mut curved =
+            DeckProcessor::new_with_curves(&automation, curves, Deck::Outgoing, sample_rate, 2);
+        let mut frame = [0.2_f32, -0.2_f32];
+        assert!(curved.process_frame(&mut frame));
+        assert!(frame.iter().all(|sample| sample.is_finite()));
+        assert!(curved.state_memory_bytes() > 0);
     }
 }

@@ -1,0 +1,18 @@
+{
+  "style": "fade_out_in",
+  "outgoing_start_secs": 6.0,
+  "outgoing_end_secs": 8.0,
+  "incoming_play_at_secs": 8.0,
+  "incoming_start_secs": 0.0,
+  "overlap_secs": 0.0,
+  "fade_in_secs": 1.5,
+  "fade_out_secs": 2.0,
+  "crossfade_bars": null,
+  "effects": [],
+  "score": 0,
+  "reasons": ["golden legacy fade"],
+  "effective_mix_mode": "balanced",
+  "mode_source": "default",
+  "recipe": null,
+  "score_components": []
+}

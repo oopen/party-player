@@ -8,5 +8,7 @@
     <string name="media_action_play">"Play"</string>
     <string name="media_action_pause">"Pause"</string>
     <string name="media_action_next">"Next"</string>
+    <string name="media_action_skip_vote">"Skip vote"</string>
+    <string name="media_action_keep">"Keep"</string>
     <string name="media_action_stop">"Stop"</string>
 </resources>

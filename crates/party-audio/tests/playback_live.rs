@@ -12,7 +12,8 @@ use std::thread;
 use std::time::Duration;
 
 use party_audio::{
-    AudioPlayer, TransitionDecision, TransitionEffect, TransitionPhase, TransitionStyle,
+    AudioPlayer, AutoDjMixMode, MixModeSource, TransitionDecision, TransitionEffect,
+    TransitionPhase, TransitionStyle,
 };
 
 fn fixture(name: &str) -> PathBuf {
@@ -61,6 +62,10 @@ fn live_playback_webm_opus_and_transition() {
         }],
         score: 0,
         reasons: vec!["manual smoke test".to_owned()],
+        effective_mix_mode: AutoDjMixMode::Balanced,
+        mode_source: MixModeSource::Default,
+        recipe: None,
+        score_components: Vec::new(),
     };
     player
         .play_transition(&webm, &webm, &decision)

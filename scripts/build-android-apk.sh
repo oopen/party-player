@@ -83,6 +83,18 @@ if [[ ! -d "$ROOT/node_modules" || ! -d "$ROOT/apps/master/node_modules" ]]; the
   pnpm --dir "$ROOT" install --frozen-lockfile
 fi
 
+if [[ "${PARTY_PREBUILT_WEB:-0}" == "1" ]]; then
+  if [[ ! -f "$ROOT/apps/master/build/index.html" ]]; then
+    echo "PARTY_PREBUILT_WEB=1 requires apps/master/build/index.html; run 'just build-web' or download the master-frontend artifact first." >&2
+    exit 1
+  fi
+  if [[ ! -f "$ROOT/build/guest/asset-manifest.json" || ! -f "$ROOT/build/guest/index.html" || ! -f "$ROOT/build/guest/screen.html" ]]; then
+    echo "PARTY_PREBUILT_WEB=1 requires build/guest/asset-manifest.json, index.html and screen.html; run 'just build-web' or download the guest-web artifact first." >&2
+    exit 1
+  fi
+  export TAURI_CONFIG='{"build":{"beforeBuildCommand":""}}'
+fi
+
 VERSION="$(node -p "require('$ROOT/apps/master/package.json').version")"
 STAMP="$(date +%s)"
 TAURI_ARGS=(android build)

@@ -1,0 +1,21 @@
+{
+  "style": "filter_sweep_crossfade",
+  "outgoing_start_secs": 8.0,
+  "outgoing_end_secs": 10.0,
+  "incoming_play_at_secs": 8.0,
+  "incoming_start_secs": 0.0,
+  "overlap_secs": 2.0,
+  "fade_in_secs": 2.0,
+  "fade_out_secs": 2.0,
+  "crossfade_bars": 1,
+  "effects": [
+    { "type": "filter_sweep", "low_pass_start_hz": 20000, "low_pass_end_hz": 1000 },
+    { "type": "high_pass_in", "high_pass_start_hz": 1200, "high_pass_end_hz": 20 }
+  ],
+  "score": 80,
+  "reasons": ["golden legacy filter sweep"],
+  "effective_mix_mode": "balanced",
+  "mode_source": "party_setting",
+  "recipe": "balanced_filter_sweep_crossfade",
+  "score_components": [{ "name": "base_score", "delta": 80 }]
+}

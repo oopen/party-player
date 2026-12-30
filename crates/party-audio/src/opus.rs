@@ -276,43 +276,65 @@ pub fn probe_opus_duration_secs(path: &Path) -> Result<Option<f64>, OpusDecodeEr
         return Ok(Some(duration.as_secs_f64()));
     }
     let track_id = decoder.track_id;
-    let time_base = decoder
-        .format
-        .media_info()
-        .time_base
-        .or_else(|| {
-            decoder
-                .format
-                .tracks()
-                .iter()
-                .find(|track| track.id == track_id)
-                .and_then(|track| track.time_base)
-        })
-        .ok_or_else(|| OpusDecodeError::Corrupt("container has no time base".to_owned()))?;
-    let mut end_secs = 0.0_f64;
+    let time_base = decoder.format.media_info().time_base.or_else(|| {
+        decoder
+            .format
+            .tracks()
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.time_base)
+    });
+    if let Some(time_base) = time_base {
+        let mut end_secs = 0.0_f64;
+        loop {
+            match decoder.format.next_packet() {
+                Ok(Some(packet)) => {
+                    if packet.track_id != track_id {
+                        continue;
+                    }
+                    let start = time_base
+                        .calc_time(packet.pts)
+                        .map(|time| time.as_secs_f64())
+                        .unwrap_or(0.0);
+                    let duration = time_base
+                        .calc_duration(packet.dur)
+                        .map(|time| time.as_secs_f64())
+                        .unwrap_or(0.0);
+                    if start + duration > end_secs {
+                        end_secs = start + duration;
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => return Err(map_packet_error(error)),
+            }
+        }
+        if end_secs.is_finite() && end_secs > 0.0 {
+            return Ok(Some(end_secs));
+        }
+    }
+    // Containers without a time base still expose per-packet Opus TOC durations; sum them
+    // without invoking the audio decoder so analysis can plan windows without a second pass.
+    let mut total_frames = 0_u64;
     loop {
         match decoder.format.next_packet() {
             Ok(Some(packet)) => {
                 if packet.track_id != track_id {
                     continue;
                 }
-                let start = time_base
-                    .calc_time(packet.pts)
-                    .map(|time| time.as_secs_f64())
-                    .unwrap_or(0.0);
-                let duration = time_base
-                    .calc_duration(packet.dur)
-                    .map(|time| time.as_secs_f64())
-                    .unwrap_or(0.0);
-                if start + duration > end_secs {
-                    end_secs = start + duration;
+                if let Some(frames) = opus_packet_duration_frames(packet.data.as_ref()) {
+                    total_frames = total_frames.saturating_add(frames);
                 }
             }
             Ok(None) => break,
             Err(error) => return Err(map_packet_error(error)),
         }
     }
-    Ok((end_secs.is_finite() && end_secs > 0.0).then_some(end_secs))
+    let frames = total_frames.saturating_sub(decoder.initial_pre_skip);
+    if frames == 0 {
+        return Ok(None);
+    }
+    let seconds = frames as f64 / f64::from(OPUS_SAMPLE_RATE_HZ);
+    Ok((seconds.is_finite() && seconds > 0.0).then_some(seconds))
 }
 
 /// Decodes only the given time ranges (`[start_secs, end_secs)`) of an Opus stream, emitting mono

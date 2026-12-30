@@ -1,0 +1,63 @@
+name: Setup Linux Tauri build environment
+description: Compose Node/pnpm/just, Rust and Linux apt setup for Linux Tauri jobs.
+
+inputs:
+  node-version:
+    description: Node.js version to install
+    required: true
+  pnpm-version:
+    description: pnpm version to install
+    required: true
+  rust-toolchain:
+    description: Rust toolchain version
+    required: true
+  rust-components:
+    description: Comma-separated rustup components
+    required: false
+    default: ""
+  rust-targets:
+    description: Comma-separated rustup targets
+    required: false
+    default: ""
+  rust-cache-key:
+    description: Cache key prefix for Swatinem/rust-cache
+    required: true
+  rust-cache-shared-key:
+    description: Optional shared key for Swatinem/rust-cache
+    required: false
+    default: "v0"
+  rust-cache-save-if:
+    description: Expression controlling when Rust caches are saved
+    required: false
+    default: "false"
+  cache-schema:
+    description: Cache schema/version prefix
+    required: true
+  install-js-deps:
+    description: Run `just env-js` once before the build
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Node.js, pnpm and just
+      uses: ./.github/actions/setup-node-pnpm
+      with:
+        node-version: ${{ inputs.node-version }}
+        pnpm-version: ${{ inputs.pnpm-version }}
+        cache-schema: ${{ inputs.cache-schema }}
+        install: ${{ inputs.install-js-deps }}
+    - name: Setup Rust toolchain and cache
+      uses: ./.github/actions/setup-rust
+      with:
+        toolchain: ${{ inputs.rust-toolchain }}
+        components: ${{ inputs.rust-components }}
+        targets: ${{ inputs.rust-targets }}
+        cache-key: ${{ inputs.rust-cache-key }}
+        shared-key: ${{ inputs.rust-cache-shared-key }}
+        save-if: ${{ inputs.rust-cache-save-if }}
+    - name: Setup Linux dependencies
+      uses: ./.github/actions/setup-linux-deps
+      with:
+        cache-schema: ${{ inputs.cache-schema }}

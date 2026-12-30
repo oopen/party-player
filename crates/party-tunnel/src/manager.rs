@@ -1,5 +1,6 @@
 //! Single-lease tunnel lifecycle manager.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::{
@@ -41,6 +42,14 @@ impl TunnelManager {
                 starting: false,
             }),
         }
+    }
+
+    /// Configures the provider's persisted storage directory before the tunnel starts.
+    ///
+    /// Used on Android to keep OpenTunnel identity files inside the app data directory instead
+    /// of the unwritable XDG fallback.
+    pub fn set_storage_dir(&self, dir: &Path) {
+        self.provider.set_storage_dir(dir);
     }
 
     /// Provider name reported in status snapshots.

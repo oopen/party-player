@@ -12,9 +12,9 @@ can find technical references quickly.
   contribution policies.
 - `AGENTS.md` — concise operational contract for coding agents.
 - `docs/README.md` — documentation index split into users and developers.
-- `docs/users/` — installation, host guide, guest guide, updates, FAQ.
+- `docs/users/` — installation, host guide, guest guide, updates, FAQ, support.
 - `docs/developer/` — setup, Spec Kit, architecture, playback/Auto-DJ, build, testing,
-  updates, release/CI, troubleshooting and this guide.
+  updates, funding, release/CI, troubleshooting and this guide.
 - `docs/wiki/Home.md` — template for the GitHub Wiki home page.
 - `docs/assets/screenshots/` — lightweight tracked screenshots used in README/Wiki.
 
@@ -37,7 +37,8 @@ website repository session. Do not commit it or use it as a documentation source
 
 The Wiki is generated from:
 
-- `docs/users/*.md` -> `Installation`, `Host-Guide`, `Guest-Guide`, `Updates`, `FAQ`;
+- `docs/users/*.md` -> `Installation`, `Host-Guide`, `Guest-Guide`, `Updates`, `FAQ`,
+  `Support`;
 - `CONTRIBUTING.md` -> `Contributing`;
 - `docs/wiki/Home.md` -> `Home`;
 - plus generated `_Sidebar.md` and `_Footer.md`.

@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { avatarGradient, initials } from '../ui';
+	import { avatarGradientClass, cn } from '@party-player/ui';
+	import { initials } from '../ui';
 
 	type AvatarSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl';
 
@@ -20,14 +21,16 @@
 	};
 
 	const label = $derived(initials(name));
-	const tint = $derived(avatarGradient(name || 'guest'));
+	const tint = $derived(avatarGradientClass(name || 'guest'));
 </script>
 
 <span
-	class="inline-flex shrink-0 items-center justify-center rounded-full font-bold tracking-wide text-white uppercase shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_6px_16px_-8px_rgba(0,0,0,0.7)] {SIZES[
-		size
-	]} {className}"
-	style="background-image: {tint}"
+	class={cn(
+		'inline-flex shrink-0 items-center justify-center rounded-full font-bold tracking-wide text-white uppercase shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_6px_16px_-8px_rgba(0,0,0,0.7)]',
+		SIZES[size],
+		tint,
+		className
+	)}
 	aria-hidden="true"
 >
 	{label}

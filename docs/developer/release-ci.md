@@ -24,14 +24,25 @@ explicit maintainer decision.
 
 ## CI workflow
 
-`.github/workflows/ci.yml` runs on pushes to `main`, `develop` and feature/release/
-hotfix branches and on pull requests to `main`/`develop`. It has three jobs using `just`
-recipes:
+`.github/workflows/ci.yml` runs on pushes to `main` and `develop` (feature branches are
+validated through pull requests to `develop`, avoiding duplicate push+PR runs) and on pull
+requests to `main`/`develop`. A conservative `changes` job skips heavy work only for
+docs/spec-only PRs; the `web` job runs `just build-web` once and uploads `master-frontend`
+(`apps/master/build`) and `guest-web` (`build/guest`). Downstream jobs download both
+artifacts:
 
-- **rust:** Linux dependencies, frontend build, `just check-rust`, `just test-rust`;
-- **js:** `just check-js`, `just test-js`, `just build-web`, `just check-scripts`,
-  `just check-versions`, `just check-docs`;
-- **tauri:** Linux dependencies and `just build-tauri-debug`.
+- **rust:** Linux dependencies, `just check-rust`, `just test-rust` (party-server embeds
+  `build/guest` at compile time);
+- **js:** `just check-js`, `just test-js`, `just check-web-build`, `just check-scripts`,
+  `just check-funding`, `just check-versions`, `just check-docs`, `just check-workflows`;
+- **tauri:** Linux dependencies and `just build-tauri-debug` with `PARTY_PREBUILT_WEB=1`.
+
+Composite actions under `.github/actions/` cache apt/Rust/Node/pnpm/Gradle dependencies;
+`just check-workflows` runs pinned `actionlint` 1.7.7. The release workflow likewise has a
+single frontend job that builds both web artifacts (`master-frontend-release` and
+`guest-web-release`) and downloads them into every desktop/Android matrix job with
+`PARTY_PREBUILT_WEB=1`, so no matrix job rebuilds the frontend. Tag publishing reuses the
+verified `main` matrix artifacts after verifying provenance/ancestry instead of rebuilding.
 
 CI has read-only repository permissions and cancels superseded runs on the same ref.
 Workflow actions are pinned to commit SHAs with version comments and kept current by

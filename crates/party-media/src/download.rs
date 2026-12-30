@@ -7,10 +7,10 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
+use crate::http::{HttpProfile, shared_http_agent, status_is_success};
 use crate::provider::MediaError;
 
 /// Default maximum size of a single downloaded audio file (256 MiB).
@@ -115,6 +115,21 @@ pub fn download_to_file(
     dest: &Path,
     max_bytes: u64,
 ) -> Result<DownloadSummary, MediaError> {
+    download_to_file_with_agent(
+        url,
+        dest,
+        max_bytes,
+        shared_http_agent(HttpProfile::Download),
+    )
+}
+
+/// Downloads `url` into `dest` using an injected/shared pooled agent.
+pub fn download_to_file_with_agent(
+    url: &str,
+    dest: &Path,
+    max_bytes: u64,
+    agent: &ureq::Agent,
+) -> Result<DownloadSummary, MediaError> {
     validate_download_url(url)?;
     if dest.as_os_str().is_empty() {
         return Err(MediaError::InvalidConfig(
@@ -135,7 +150,7 @@ pub fn download_to_file(
         .unwrap_or(0);
     let temp_path = parent.join(format!(".download-{}-{nonce}.part", std::process::id()));
 
-    let result = stream_to_temp(url, &temp_path, max_bytes);
+    let result = stream_to_temp(url, &temp_path, max_bytes, agent);
     match result {
         Ok(summary) => {
             if let Err(error) = fs::rename(&temp_path, dest) {
@@ -155,15 +170,18 @@ fn stream_to_temp(
     url: &str,
     temp_path: &Path,
     max_bytes: u64,
+    agent: &ureq::Agent,
 ) -> Result<DownloadSummary, MediaError> {
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(300)))
-        .build();
-    let agent: ureq::Agent = config.into();
     let mut response = agent
         .get(url)
         .call()
         .map_err(|error| MediaError::Transport(format!("download failed: {error}")))?;
+    let status = response.status().as_u16();
+    if !status_is_success(status) {
+        return Err(MediaError::Transport(format!(
+            "download failed: http status: {status}"
+        )));
+    }
     let mut reader = response.body_mut().as_reader();
     let mut file = File::create(temp_path).map_err(io_error)?;
     let mut hasher = Sha256::new();
@@ -233,6 +251,22 @@ mod tests {
             }
         });
         format!("http://{address}/audio")
+    }
+
+    #[test]
+    fn downloads_with_injected_shared_pooled_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("track.webm");
+        let url = serve_once(b"pooled-agent-bytes", None);
+        let clients = crate::http::SharedHttpClients::new();
+        let summary = download_to_file_with_agent(&url, &dest, 1024, clients.download())
+            .expect("download with shared agent");
+        assert_eq!(summary.bytes, 18);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"pooled-agent-bytes");
+        assert!(std::ptr::eq(
+            clients.download(),
+            clients.agent(crate::http::HttpProfile::Download)
+        ));
     }
 
     #[test]

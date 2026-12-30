@@ -1,0 +1,21 @@
+{
+  "style": "bass_swap_crossfade",
+  "outgoing_start_secs": 8.0,
+  "outgoing_end_secs": 10.0,
+  "incoming_play_at_secs": 8.0,
+  "incoming_start_secs": 0.0,
+  "overlap_secs": 2.0,
+  "fade_in_secs": 2.0,
+  "fade_out_secs": 2.0,
+  "crossfade_bars": 1,
+  "effects": [
+    { "type": "bass_swap", "low_shelf_hz": 200.0, "cut_db": -12.0, "swap_at_fraction": 0.5 },
+    { "type": "saturation", "drive_db": 4.5, "mix": 0.25, "oversample": true }
+  ],
+  "score": 93,
+  "reasons": ["golden bold bass swap saturation"],
+  "effective_mix_mode": "bold",
+  "mode_source": "party_setting",
+  "recipe": "bold_bass_swap_saturation",
+  "score_components": [{ "name": "base_score", "delta": 93 }]
+}

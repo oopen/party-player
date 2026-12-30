@@ -1,0 +1,53 @@
+name: Setup Node.js, pnpm and just
+description: Install just, pnpm and Node.js with a lockfile-keyed pnpm store cache.
+
+inputs:
+  node-version:
+    description: Node.js version to install
+    required: true
+  pnpm-version:
+    description: pnpm version to install
+    required: true
+  cache-schema:
+    description: Cache schema/version prefix
+    required: false
+    default: "v1"
+  install:
+    description: Run `just env-js` once and mark JavaScript dependencies ready
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Setup just
+      uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+    - name: Setup pnpm
+      uses: pnpm/action-setup@9bbca1e9dc2902adb87e8780fe5c98796985a62d # v6.1.1
+      with:
+        version: ${{ inputs.pnpm-version }}
+    - name: Setup Node.js
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: ${{ inputs.node-version }}
+    - name: Resolve pnpm store path
+      id: pnpm-store
+      shell: bash
+      run: |
+        set -euo pipefail
+        store_path="$(pnpm store path)"
+        echo "path=${store_path}" >> "${GITHUB_OUTPUT}"
+    - name: Restore pnpm store cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.pnpm-store.outputs.path }}
+        key: pnpm-store-${{ inputs.cache-schema }}-${{ runner.os }}-node-${{ inputs.node-version }}-pnpm-${{ inputs.pnpm-version }}-${{ hashFiles('pnpm-lock.yaml') }}
+        restore-keys: |
+          pnpm-store-${{ inputs.cache-schema }}-${{ runner.os }}-node-${{ inputs.node-version }}-pnpm-${{ inputs.pnpm-version }}-
+    - name: Install JavaScript workspace dependencies
+      if: inputs.install == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        just env-js
+        echo "PARTY_DEPS_READY=1" >> "${GITHUB_ENV}"

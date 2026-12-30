@@ -12,6 +12,8 @@ QR code — no app installation and no account required.
 - [Host Guide](../users/host-guide.md) — start a party, manage the queue and Auto-DJ
 - [Guest Guide](../users/guest-guide.md) — join, search, queue and vote from a phone
 - [Updates](../users/updates.md) — keep the Master app up to date
+- [Support and contributors](../users/support.md) — funding channels, contributor
+  recognition, reminders and privacy
 - [FAQ](../users/faq.md) — networking, privacy and troubleshooting
 
 ## Get involved

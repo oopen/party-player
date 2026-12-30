@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { artworkGradient } from '../ui';
+	import { artworkGradientClass, cn } from '@party-player/ui';
 
 	interface Props {
 		baseUrl?: string;
@@ -26,11 +26,11 @@
 	const loaded = $derived(Boolean(src) && loadedSrc === src);
 </script>
 
-<div class="pointer-events-none absolute inset-0 overflow-hidden {className}" aria-hidden="true">
-	<div
-		class="absolute inset-0"
-		style="background-image: {artworkGradient(label || sourceId || 'track')};"
-	></div>
+<div
+	class={cn('pointer-events-none absolute inset-0 overflow-hidden', className)}
+	aria-hidden="true"
+>
+	<div class={cn('absolute inset-0', artworkGradientClass(label || sourceId || 'track'))}></div>
 	{#if src}
 		{#key src}
 			<img

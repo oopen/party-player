@@ -9,7 +9,9 @@
 mod service;
 
 pub use service::{
-    HOST_PARTICIPANT_ID, JoinResult, MAX_PLAYBACK_HISTORY_ENTRIES, MAX_PROPOSAL_TITLE_CHARS,
-    MemberView, PartyService, PartySnapshot, PendingJoinView, PendingProposalView,
-    PlaybackHistoryEntry, PlaybackOutcome, PlaybackView, ServiceError, SkipView,
+    AutoFillProposal, DEFAULT_HOST_LABEL, HOST_PARTICIPANT_ID, JoinResult, MAX_HOST_LABEL_CHARS,
+    MAX_PLAYBACK_HISTORY_ENTRIES, MAX_PROPOSAL_TITLE_CHARS, MAX_TRACK_ARTIST_CHARS,
+    MAX_TRACK_METADATA_ENTRIES, MemberView, PartyService, PartySnapshot, PendingJoinView,
+    PendingProposalView, PlaybackHistoryEntry, PlaybackOutcome, PlaybackView, ServiceError,
+    SkipView, TrackMetadata,
 };

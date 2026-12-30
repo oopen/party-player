@@ -1,0 +1,33 @@
+name: Setup Android JDK, SDK and Gradle caches
+description: Install Temurin JDK 21 and cache the shared Android SDK/NDK and Gradle dependencies.
+
+inputs:
+  java-version:
+    description: Temurin JDK version
+    required: true
+  cache-schema:
+    description: Cache schema/version prefix
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Java
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      with:
+        distribution: temurin
+        java-version: ${{ inputs.java-version }}
+    - name: Restore Android SDK and NDK
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/Android/Sdk
+        key: android-sdk-${{ inputs.cache-schema }}-${{ runner.os }}-${{ hashFiles('scripts/android-env.sh', 'apps/master/src-tauri/gen/android/app/build.gradle.kts') }}
+        restore-keys: |
+          android-sdk-${{ inputs.cache-schema }}-${{ runner.os }}-
+    - name: Restore shared Gradle dependency cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/party-player/gradle
+        key: android-gradle-${{ inputs.cache-schema }}-${{ runner.os }}-${{ hashFiles('scripts/android-env.sh', 'apps/master/src-tauri/gen/android/**/*.gradle*', 'apps/master/src-tauri/gen/android/gradle.properties', 'apps/master/src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties') }}
+        restore-keys: |
+          android-gradle-${{ inputs.cache-schema }}-${{ runner.os }}-

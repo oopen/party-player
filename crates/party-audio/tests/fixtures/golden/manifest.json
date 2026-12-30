@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "dsp_algorithm_version": 2,
+  "effects_version": 2,
+  "loudness_algorithm_version": 1,
+  "policy": {
+    "same_platform": "bit_identical",
+    "cross_platform_tolerance_lufs": 0.1,
+    "cross_platform_tolerance_db": 0.1,
+    "cross_platform_tolerance_peak": 0.001
+  },
+  "cases": [
+    { "name": "legacy_fade_out_in_48k_stereo", "fixture": "legacy_fade_out_in.json" },
+    { "name": "legacy_bass_swap_48k_stereo", "fixture": "legacy_bass_swap.json" },
+    { "name": "legacy_filter_sweep_48k_stereo", "fixture": "legacy_filter_sweep.json" },
+    { "name": "legacy_echo_out_48k_stereo", "fixture": "legacy_echo_out.json" },
+    { "name": "new_delay_ping_pong_damped", "fixture": "new_delay_reverb.json" },
+    { "name": "new_reverb_blend", "fixture": "new_reverb_blend.json" },
+    { "name": "new_saturation_bass_swap", "fixture": "new_saturation_bass_swap.json" },
+    { "name": "new_resonant_filter_riser", "fixture": "new_resonant_filter_riser.json" },
+    { "name": "limiter_correlated_full_scale", "fixture": "limiter_correlated.json" },
+    { "name": "silence_impulse_sine_bursts", "fixture": "signals.json" }
+  ],
+  "notes": "Golden fixtures are compact synthetic decisions plus numeric invariants/metrics tied to the algorithm version constants. Regenerate reference metrics with the documented offline generator procedure; do not regenerate automatically inside normal test runs."
+}

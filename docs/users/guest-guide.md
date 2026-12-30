@@ -52,17 +52,25 @@ Each participant can have one pending track per round; you can add more for late
 rounds. A late newcomer joins the active round first, and the host can moderate the
 queue.
 
-## Now playing and lyrics
+## Now playing
 
 The fixed player bar shows the current track, artwork, progress and skip controls.
-Tap the artwork or player to open the full-screen player with:
+Tap the artwork or player to open the full-screen guest player sheet (shared with the
+Master Now Playing deck) with:
 
-- large artwork and waveform/progress;
-- playback and volume information;
-- synchronized lyrics when available, with highlighting and tap-to-seek;
-- a clear fallback when lyrics are plain, unavailable or still loading.
+- large artwork/backdrop and read-only waveform/progress;
+- track metadata, like button and skip-vote controls;
+- Escape / Android back closes the sheet and restores focus.
 
-Instrumental breaks are shown as `♪` markers.
+Guests do not fetch or display lyrics; the read-only TV screen shows synchronized lyrics
+when available, with highlighting and a plain/fallback state. Instrumental breaks are
+shown as `♪` markers on the TV screen.
+
+The Guest/TV web apps are built Svelte bundles served by the host. On HTTPS (including
+OpenTunnel) the guest shell installs as a PWA with a generated service worker that
+precaches the app shell/assets and bounds thumbnail caching; API/session/WebSocket data is
+never cached. On plain LAN HTTP the app still works normally but service-worker
+installation is skipped by browsers.
 
 ## Skip voting
 

@@ -103,6 +103,12 @@ pub struct DspStreamSummary {
     pub brightness: f32,
     pub rms_dbfs: Option<f32>,
     pub peak_dbfs: Option<f32>,
+    /// EBU R128 integrated loudness in LUFS (mono downmix analysis pass).
+    pub integrated_lufs: Option<f32>,
+    /// 4x oversampled true peak in dBTP.
+    pub true_peak_dbfs: Option<f32>,
+    /// Loudness algorithm version used for the measurement.
+    pub loudness_version: Option<u32>,
     pub energy_curve: Vec<f32>,
     pub bpm: Option<f64>,
     pub bpm_confidence: f32,
@@ -127,6 +133,7 @@ pub struct DspAccumulator {
     envelope_energy: f64,
     envelope_count: usize,
     envelope: Vec<f32>,
+    loudness: party_audio::LoudnessMeter,
 }
 
 impl DspAccumulator {
@@ -155,11 +162,13 @@ impl DspAccumulator {
             envelope_energy: 0.0,
             envelope_count: 0,
             envelope: Vec::new(),
+            loudness: party_audio::LoudnessMeter::new(sample_rate, 1),
         }
     }
 
     /// Feeds one mono chunk of decoded audio.
     pub fn push(&mut self, samples: &[f32]) {
+        self.loudness.push_mono(samples);
         for &sample in samples {
             let value = if sample.is_finite() {
                 f64::from(sample)
@@ -233,6 +242,7 @@ impl DspAccumulator {
         } else {
             (None, None)
         };
+        let loudness = self.loudness.finish();
         Some(DspStreamSummary {
             duration_secs: count / self.sample_rate,
             energy,
@@ -240,6 +250,9 @@ impl DspAccumulator {
             brightness,
             rms_dbfs,
             peak_dbfs,
+            integrated_lufs: loudness.integrated_lufs,
+            true_peak_dbfs: loudness.true_peak_dbfs,
+            loudness_version: Some(loudness.algorithm_version),
             energy_curve: self.curve,
             bpm,
             bpm_confidence,

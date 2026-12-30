@@ -9,15 +9,35 @@ else
   SUDO=(sudo)
 fi
 
+export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_MODE=a
+export NEEDRESTART_SUSPEND=1
+APT_ENV=(env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1)
+
 if command -v apt-get >/dev/null 2>&1; then
-  "${SUDO[@]}" apt-get update
-  "${SUDO[@]}" apt-get install -y --no-install-recommends \
+  APT_OPTS=(
+    -o Dpkg::Options::=--force-confdef
+    -o Dpkg::Options::=--force-confold
+  )
+  # CI may point apt at a runner-writable cache directory so actions/cache can
+  # persist downloaded archives and package lists without touching system dirs.
+  if [[ -n "${PARTY_APT_CACHE_DIR:-}" ]]; then
+    apt_cache_dir="$PARTY_APT_CACHE_DIR"
+    mkdir -p "$apt_cache_dir/archives/partial" "$apt_cache_dir/lists/partial"
+    APT_OPTS+=(
+      -o "Dir::Cache::archives=$apt_cache_dir/archives"
+      -o "Dir::State::lists=$apt_cache_dir/lists"
+      -o "APT::Sandbox::User=root"
+    )
+  fi
+  "${SUDO[@]}" "${APT_ENV[@]}" apt-get "${APT_OPTS[@]}" update
+  "${SUDO[@]}" "${APT_ENV[@]}" apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
     build-essential curl wget file pkg-config patchelf desktop-file-utils \
     libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev \
     libjavascriptcoregtk-4.1-dev librsvg2-dev libasound2-dev \
     libxdo-dev libayatana-appindicator3-dev
-  "${SUDO[@]}" apt-get install -y --no-install-recommends libfuse2t64 || \
-    "${SUDO[@]}" apt-get install -y --no-install-recommends libfuse2
+  "${SUDO[@]}" "${APT_ENV[@]}" apt-get "${APT_OPTS[@]}" install -y --no-install-recommends libfuse2t64 || \
+    "${SUDO[@]}" "${APT_ENV[@]}" apt-get "${APT_OPTS[@]}" install -y --no-install-recommends libfuse2
 elif command -v dnf >/dev/null 2>&1; then
   "${SUDO[@]}" dnf install -y \
     gcc gcc-c++ make cmake pkgconf-pkg-config \
