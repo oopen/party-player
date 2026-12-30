@@ -182,3 +182,8 @@ opt-level = 3
 
 [profile.dev.package.rayon-core]
 opt-level = 3
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1

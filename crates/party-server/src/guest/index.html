@@ -1935,7 +1935,9 @@
     errorTimer: null,
     inviteHash: '',
     inviteToken: null,
-    sheetOpen: false
+    queuedTracks: new Map(),
+    sheetOpen: false,
+    sheetHistoryPushed: false
   };
 
   /* ---------- Small helpers ---------- */
@@ -2235,13 +2237,86 @@
     }
   }
 
-  function resetQueuedButtons() {
-    var buttons = el.searchResults.querySelectorAll('.queue-btn.is-queued');
-    for (var i = 0; i < buttons.length; i += 1) {
-      buttons[i].disabled = false;
-      buttons[i].classList.remove('is-queued');
-      buttons[i].textContent = 'Queue';
+  function queueTrackKey(provider, sourceId) {
+    return String(provider || '').trim().toLowerCase() + ':' + String(sourceId || '').trim();
+  }
+
+  function authoritativeQueuedStatuses(data) {
+    var statuses = {};
+    if (!data || !state.myParticipantId) return statuses;
+    var pending = Array.isArray(data.pending_proposals) ? data.pending_proposals : [];
+    pending.forEach(function (proposal) {
+      if (!proposal || proposal.participant !== state.myParticipantId) return;
+      var provider = providerFor(proposal);
+      var sourceId = typeof proposal.source_id === 'string' ? proposal.source_id : '';
+      if (!sourceId) return;
+      statuses[queueTrackKey(provider, sourceId)] = 'queued';
+    });
+    var current = data.current_playback;
+    if (current && current.participant === state.myParticipantId) {
+      var provider = providerFor(current);
+      var sourceId = typeof current.source_id === 'string' ? current.source_id : '';
+      if (sourceId) statuses[queueTrackKey(provider, sourceId)] = 'playing';
     }
+    return statuses;
+  }
+
+  function reconcileQueuedTracks(data) {
+    var statuses = authoritativeQueuedStatuses(data);
+    var next = new Map();
+    Object.keys(statuses).forEach(function (key) {
+      next.set(key, statuses[key]);
+    });
+    state.queuedTracks.forEach(function (status, key) {
+      if (next.has(key)) return;
+      // Optimistic submissions stay locked until the server acknowledges them with an error;
+      // confirmed queued/playing entries unlock only once absent from the authoritative state.
+      if (status === 'pending') next.set(key, 'pending');
+    });
+    state.queuedTracks = next;
+  }
+
+  function queueButtonLabelFor(status) {
+    if (status === 'pending') return 'Adding…';
+    if (status === 'queued') return 'Queued';
+    if (status === 'playing') return 'Playing';
+    return 'Queue';
+  }
+
+  function syncQueueButton(button) {
+    if (!button || button.dataset.queueable !== 'true') return;
+    var status = state.queuedTracks.get(button.dataset.queueKey || '') || '';
+    var queued = Boolean(status);
+    button.disabled = queued;
+    button.classList.toggle('is-queued', queued);
+    button.textContent = queueButtonLabelFor(status);
+    if (queued) button.setAttribute('aria-disabled', 'true');
+    else button.removeAttribute('aria-disabled');
+    if (button.dataset.baseAriaLabel) {
+      button.setAttribute(
+        'aria-label',
+        queued
+          ? button.dataset.baseAriaLabel + ' — ' + queueButtonLabelFor(status)
+          : button.dataset.baseAriaLabel
+      );
+    }
+  }
+
+  function syncQueueButtons() {
+    if (!el.searchResults) return;
+    var buttons = el.searchResults.querySelectorAll('.queue-btn');
+    for (var i = 0; i < buttons.length; i += 1) {
+      syncQueueButton(buttons[i]);
+    }
+  }
+
+  function clearPendingQueueSubmissions() {
+    var next = new Map();
+    state.queuedTracks.forEach(function (status, key) {
+      if (status !== 'pending') next.set(key, status);
+    });
+    state.queuedTracks = next;
+    syncQueueButtons();
   }
 
   function screenHref() {
@@ -3007,7 +3082,7 @@
 
   function loadStoredSkipNotice() {
     try {
-      return sessionStorage.getItem(SKIP_NOTICE_STORAGE_KEY) || '';
+      return localStorage.getItem(SKIP_NOTICE_STORAGE_KEY) || '';
     } catch (err) {
       return '';
     }
@@ -3015,11 +3090,20 @@
 
   function storeSkipNotice(key) {
     try {
-      if (key) sessionStorage.setItem(SKIP_NOTICE_STORAGE_KEY, key);
-      else sessionStorage.removeItem(SKIP_NOTICE_STORAGE_KEY);
+      if (key) localStorage.setItem(SKIP_NOTICE_STORAGE_KEY, key);
+      else localStorage.removeItem(SKIP_NOTICE_STORAGE_KEY);
     } catch (err) {
       /* Storage can be unavailable; in-memory tracking still prevents replay noise. */
     }
+  }
+
+  function isEligibleForSkip(skip) {
+    if (!skip) return false;
+    if (!state.myParticipantId) return false;
+    if (Array.isArray(skip.eligible_participants)) {
+      return skip.eligible_participants.indexOf(state.myParticipantId) >= 0;
+    }
+    return Boolean(state.isMember);
   }
 
   function hideSkipNotice() {
@@ -3033,7 +3117,8 @@
   function updateSkipNoticeActions(skip) {
     if (!el.skipNoticeYes || !el.skipNoticeNo) return;
     var myVote = currentLocalVote();
-    var blocked = !state.sessionReady || !state.isMember || state.skipBusy || Boolean(myVote) || !skip || !skip.open;
+    var blocked = !state.sessionReady || !state.isMember || !isEligibleForSkip(skip) ||
+      state.skipBusy || Boolean(myVote) || !skip || !skip.open;
     el.skipNoticeYes.disabled = blocked;
     el.skipNoticeNo.disabled = blocked;
     el.skipNoticeYes.textContent = myVote === 'yes' ? 'Voted skip' : 'Skip';
@@ -3055,14 +3140,16 @@
     if (state.skipNoticeKey !== key) {
       var stored = loadStoredSkipNotice();
       state.skipNoticeKey = key;
-      if (stored === key) {
+      var ownRequest = Boolean(openSkip.requested_by && openSkip.requested_by === state.myParticipantId);
+      var eligible = isEligibleForSkip(openSkip);
+      if (stored === key || ownRequest || !eligible) {
+        storeSkipNotice(key);
         hideSkipNotice();
         return;
       }
       storeSkipNotice(key);
       if (!currentLocalVote() && state.sessionReady) {
-        el.skipNoticeText.textContent = skipRequesterName(openSkip) +
-          ' wants to skip this track — do you want to skip too?';
+        el.skipNoticeText.textContent = skipRequesterName(openSkip) + ' wants to skip';
         updateSkipNoticeActions(openSkip);
         el.skipNotice.hidden = false;
         if (state.skipNoticeTimer) clearTimeout(state.skipNoticeTimer);
@@ -3108,6 +3195,8 @@
     var outcome = skip && typeof skip.outcome === 'string' ? skip.outcome : '';
     var myVote = currentLocalVote();
     var closedMotion = Boolean(skip && !open);
+    var eligibleForMe = !skip || isEligibleForSkip(skip);
+    var canVote = state.isMember && eligibleForMe;
 
     var title;
     var badge;
@@ -3164,6 +3253,8 @@
       hint = '';
     } else if (!state.isMember) {
       hint = 'Only approved members can vote.';
+    } else if (open && skip && !eligibleForMe) {
+      hint = "You're not eligible to vote on this skip vote.";
     } else if (open && myVote === 'yes') {
       hint = 'You voted Skip — waiting for the other voters.';
     } else if (open && myVote === 'no') {
@@ -3222,7 +3313,7 @@
         p.hint.textContent = hint;
       }
       setHidden(card.prefix.row, false);
-      applySkipControls(p, open, state.isMember, playback, myVote, closedMotion);
+      applySkipControls(p, open, canVote, playback, myVote, closedMotion);
     });
 
     setHidden(el.skipCard, !playback || !skip);
@@ -3241,6 +3332,9 @@
       barClass += ' is-no';
     } else if (!playback || !state.isMember) {
       barLabel = 'Skip';
+      barDisabled = true;
+    } else if (open && skip && !eligibleForMe) {
+      barLabel = 'Not eligible';
       barDisabled = true;
     } else if (state.skipBusy) {
       barLabel = '…';
@@ -3945,8 +4039,12 @@
       queueButton.type = 'button';
       queueButton.className = 'queue-btn';
       if (provider === 'youtube' || provider === 'soundcloud') {
+        queueButton.dataset.queueable = 'true';
+        queueButton.dataset.queueKey = queueTrackKey(provider, sourceId);
+        queueButton.dataset.baseAriaLabel = 'Add ' + title + ' to the queue';
         queueButton.textContent = 'Queue';
         queueButton.setAttribute('aria-label', 'Add ' + title + ' to the queue');
+        syncQueueButton(queueButton);
         queueButton.addEventListener('click', function () {
           queueResult(title, sourceId, provider, queueButton, result.author);
         });
@@ -4163,6 +4261,17 @@
       showError("This track has no usable title.");
       return;
     }
+    var trackKey = queueTrackKey(provider, sourceId);
+    if (state.queuedTracks.has(trackKey)) {
+      syncQueueButtons();
+      return;
+    }
+    var authoritative = authoritativeQueuedStatuses(state.snapshot);
+    if (authoritative[trackKey]) {
+      state.queuedTracks.set(trackKey, authoritative[trackKey]);
+      syncQueueButtons();
+      return;
+    }
     var artistValue = typeof artist === 'string' ? artist.trim() : '';
     var payload = { type: 'submit_proposal', title: proposalTitle, source_id: sourceId, provider: provider };
     if (artistValue && Array.from(artistValue).length <= 200) {
@@ -4170,19 +4279,11 @@
     }
     if (sendMessage(payload)) {
       tapFeedback(10);
-      button.disabled = true;
-      button.classList.add('is-queued');
-      button.textContent = 'Added';
-      var resetButton = function () {
-        button.disabled = false;
-        button.classList.remove('is-queued');
-        button.textContent = 'Queue';
-      };
-      setTimeout(function () {
-        if (button.isConnected) {
-          resetButton();
-        }
-      }, 2600);
+      // Stay locked based on authoritative snapshot state until the track is played or removed;
+      // there is intentionally no timed unlock timer.
+      state.queuedTracks.set(trackKey, 'pending');
+      syncQueueButtons();
+      if (button) syncQueueButton(button);
     }
   }
 
@@ -4329,6 +4430,7 @@
       }
     }
     state.snapshot = data;
+    reconcileQueuedTracks(data);
 
     var isMember = Boolean(state.myParticipantId) && members.some(function (m) {
       return m && m.participant === state.myParticipantId;
@@ -4384,6 +4486,7 @@
     renderTurn(data, queue);
     renderSkip();
     renderQueue(queue);
+    syncQueueButtons();
     renderMembers();
 
     if (state.sessionReady) {
@@ -4607,6 +4710,7 @@
     state.invite = null;
     state.inviteToken = null;
     state.inviteHash = '';
+    state.queuedTracks = new Map();
     updateScreenLinks();
   }
 
@@ -4830,6 +4934,12 @@
     if (lower.indexOf('already joined') >= 0) {
       return "You're already in the party.";
     }
+    if (isNameConflictMessage(text)) {
+      return 'That name is already in use. Try another one.';
+    }
+    if (lower.indexOf('not eligible') >= 0) {
+      return "You're not eligible to vote on this skip vote.";
+    }
     if (lower.indexOf('not joined') >= 0) {
       return "Join the party first, then try again.";
     }
@@ -4854,12 +4964,33 @@
     return text;
   }
 
+  function isNameConflictMessage(message) {
+    var lower = String(message || '').toLowerCase();
+    return lower.indexOf('display name is already in use') >= 0 ||
+      lower.indexOf('display name is taken') >= 0 ||
+      lower.indexOf('name is already') >= 0;
+  }
+
   function handleServerError(message) {
+    if (isNameConflictMessage(message)) {
+      // Revalidate the authoritative session identity before surfacing a name error; a valid
+      // cookie may already map to the existing participant (reload/reconnect race).
+      recoverIdentityFromServer().then(function (recovered) {
+        if (recovered) {
+          updateJoinForm();
+          return;
+        }
+        clearJoinWait();
+        updateJoinForm();
+        showError('That name is already in use. Try another one.');
+      });
+      return;
+    }
     clearJoinWait();
     state.outbound = [];
     if (state.leaveBusy) closeLeaveDialog();
     updateJoinForm();
-    resetQueuedButtons();
+    clearPendingQueueSubmissions();
     clearSkipBusy();
     clearLikeBusy();
     if (state.myVote) {
@@ -4896,10 +5027,7 @@
     }
     stopFallbackPolling();
     setConnectionStatus(true);
-    if (state.connectionLost) {
-      state.connectionLost = false;
-      showBanner('Back online', 'info');
-    }
+    state.connectionLost = false;
   }
 
   function connectWebSocket() {
@@ -4981,10 +5109,7 @@
           }
           setConnectionStatus(false, 'Reconnecting…');
           startFallbackPolling();
-          if (!state.connectionLost) {
-            state.connectionLost = true;
-            showBanner('Connection lost — reconnecting…', 'info');
-          }
+          state.connectionLost = true;
         }
       } else if (code === WS_CLOSE_PARTY_STOPPED || code === WS_CLOSE_SESSION_ENDED) {
         if (state.sessionReady && !state.sessionEnded) handleTerminalClose(code, reason);
@@ -5165,6 +5290,10 @@
       showError('The vote is already closed for this track.');
       return;
     }
+    if (skip && !isEligibleForSkip(skip)) {
+      showError("You're not eligible to vote on this skip vote.");
+      return;
+    }
     if (!sendMessage({ type: 'request_skip' })) return;
     tapFeedback(18);
     state.skipBusy = true;
@@ -5191,9 +5320,37 @@
 
   /* ---------- Player sheet ---------- */
 
+  function sheetHistoryStateIsOurs() {
+    return Boolean(history.state && history.state.ppOverlay === 'now-playing');
+  }
+
+  function pushSheetHistorySentinel() {
+    if (state.sheetHistoryPushed) return;
+    try {
+      history.pushState({ ppOverlay: 'now-playing' }, '', location.href);
+      state.sheetHistoryPushed = true;
+    } catch (err) {
+      state.sheetHistoryPushed = false;
+    }
+  }
+
+  function consumeSheetHistorySentinel() {
+    if (!state.sheetHistoryPushed) return;
+    state.sheetHistoryPushed = false;
+    try {
+      if (sheetHistoryStateIsOurs()) {
+        history.back();
+      }
+    } catch (err) {
+      /* History can be restricted in embedded WebViews; closing still works. */
+    }
+  }
+
   function openSheet() {
     if (state.view !== 'home') return;
+    var wasOpen = state.sheetOpen;
     state.sheetOpen = true;
+    if (!wasOpen) pushSheetHistorySentinel();
     el.playerSheet.hidden = false;
     document.body.classList.add('sheet-open');
     if (el.playerOpen) el.playerOpen.setAttribute('aria-expanded', 'true');
@@ -5210,22 +5367,20 @@
     }
   }
 
-  function closeSheet(restoreFocus) {
-    if (!state.sheetOpen) {
-      el.playerSheet.hidden = true;
-      document.body.classList.remove('sheet-open');
-      if (el.playerOpen) el.playerOpen.setAttribute('aria-expanded', 'false');
-      if (el.app) el.app.inert = false;
-      if (el.bottomDock) el.bottomDock.inert = false;
-      return;
-    }
+  function closeSheet(restoreFocus, fromHistory) {
+    var wasOpen = state.sheetOpen;
     state.sheetOpen = false;
     el.playerSheet.hidden = true;
     document.body.classList.remove('sheet-open');
     if (el.playerOpen) el.playerOpen.setAttribute('aria-expanded', 'false');
     if (el.app) el.app.inert = false;
     if (el.bottomDock) el.bottomDock.inert = false;
-    if (restoreFocus !== false) {
+    if (fromHistory) {
+      state.sheetHistoryPushed = false;
+    } else {
+      consumeSheetHistorySentinel();
+    }
+    if (wasOpen && restoreFocus !== false) {
       try {
         el.playerOpen.focus();
       } catch (err) {
@@ -5437,6 +5592,13 @@
   });
   window.addEventListener('online', function () {
     if (state.sessionReady) retryNow();
+  });
+  window.addEventListener('popstate', function () {
+    if (state.sheetOpen) {
+      closeSheet(true, true);
+    } else {
+      state.sheetHistoryPushed = false;
+    }
   });
 
   window.addEventListener('resize', function () {

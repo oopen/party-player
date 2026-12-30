@@ -235,11 +235,22 @@ async fn create_session(
 
     // Reopening an invite link (or re-exchanging a token) in a browser that already has a valid
     // signed session cookie must keep that session and its participant mapping instead of
-    // overwriting the cookie with a fresh session.
+    // overwriting the cookie with a fresh session. Reissue the same signed cookie to refresh
+    // its persistent `Max-Age` for the party lifetime.
     if let Some(existing_cookie) = session_id_from_headers(&headers)
-        && state.sessions.validate_cookie(&existing_cookie).is_some()
+        && let Some(session_id) = state.sessions.validate_cookie(&existing_cookie)
     {
-        return (StatusCode::OK, Json(OkResponse { ok: true })).into_response();
+        return match HeaderValue::from_str(&state.sessions.cookie_value(&session_id)) {
+            Ok(cookie) => {
+                let mut response = (StatusCode::OK, Json(OkResponse { ok: true })).into_response();
+                response.headers_mut().insert(header::SET_COOKIE, cookie);
+                response
+            }
+            Err(_) => error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not refresh session",
+            ),
+        };
     }
 
     let session_id = match state.sessions.create() {
@@ -594,10 +605,11 @@ impl WsPresence {
 impl Drop for WsPresence {
     fn drop(&mut self) {
         if !self.is_screen {
-            let went_offline = self
-                .state
-                .presence
-                .disconnect(self.connection_id, Instant::now());
+            let now = Instant::now();
+            let went_offline = self.state.presence.disconnect(self.connection_id, now);
+            if self.state.sync_party_reachability(now) {
+                self.state.broadcast_current_snapshot();
+            }
             if went_offline {
                 self.state.broadcast_presence();
             }
@@ -736,6 +748,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId
     if ws_presence.sync(now) {
         state.broadcast_presence();
     }
+    if state.sync_party_reachability(now) {
+        state.broadcast_current_snapshot();
+    }
 
     if send_current_sync(&mut sink, &state).await.is_err() {
         return;
@@ -842,6 +857,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId
             _ = ticker.tick() => {
                 let now = Instant::now();
                 if now.saturating_duration_since(last_pong_at) > state.timings.stale_timeout {
+                    if state.sync_party_reachability(now) {
+                        state.broadcast_current_snapshot();
+                    }
                     send_close_frame(&mut sink, CLOSE_STALE_HEARTBEAT, "stale-heartbeat").await;
                     break;
                 }
@@ -866,6 +884,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId
                         let changed = ws_presence.sync(now);
                         if changed {
                             state.broadcast_presence();
+                        }
+                        if state.sync_party_reachability(now) {
+                            state.broadcast_current_snapshot();
                         }
                         match outcome {
                             ActionOutcome::Broadcast(snapshot) => {
@@ -940,6 +961,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, session_id: SessionId
                         last_pong_at = now;
                         if !is_screen {
                             state.presence.pong(connection_id, now);
+                            if state.sync_party_reachability(now) {
+                                state.broadcast_current_snapshot();
+                            }
                         }
                     }
                     Message::Ping(_) => {
@@ -996,11 +1020,8 @@ fn publish_offline_events(state: &AppState, participants: &[String]) {
 
 fn expire_offline_participant(state: &AppState, participant: &str) {
     state.forget_known_member(participant);
-    // Preserve the session and cookie, but clear the stale participant mapping so a return
-    // re-enters under the current join policy.
-    state
-        .sessions
-        .clear_participant_for_participant(participant);
+    // Preserve both the session and its participant mapping so `/api/me` and idempotent join
+    // restore the same identity under the current join policy without a new QR/invite.
     state.presence.forget_participant(participant);
     let removed_snapshot = {
         let mut party = match state.party.lock() {
@@ -1025,6 +1046,9 @@ fn expire_offline_participant(state: &AppState, participant: &str) {
 fn housekeeping_tick(state: &AppState) {
     state.reconcile_removed_participants();
     let now = Instant::now();
+    if state.sync_party_reachability(now) {
+        state.broadcast_current_snapshot();
+    }
     let due = state.presence.take_due_offline_notifications(now);
     if !due.is_empty() {
         publish_offline_events(state, &due);

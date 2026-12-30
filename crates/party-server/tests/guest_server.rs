@@ -828,11 +828,32 @@ fn guest_page_is_embedded_self_contained_and_hardened() {
         assert!(body.contains("role=\"status\" aria-live=\"polite\" aria-atomic=\"true\""));
         assert!(body.contains("maybeNotifySkipOpened"));
         assert!(body.contains("skipRequesterName"));
-        assert!(body.contains("wants to skip this track — do you want to skip too?"));
+        assert!(body.contains("skipRequesterName(openSkip) + ' wants to skip'"));
+        assert!(body.contains("isEligibleForSkip"));
+        assert!(body.contains("eligible_participants"));
         assert!(body.contains("skip.requested_by_name"));
         assert!(body.contains("SKIP_NOTICE_STORAGE_KEY"));
         assert!(body.contains("skipNoticeYes.addEventListener"));
         assert!(body.contains("skipNoticeNo.addEventListener"));
+        // Guest Queue anti-double-add is driven by authoritative snapshot state, not a timed
+        // unlock, and the Now Playing sheet has a history sentinel for Android Back.
+        assert!(body.contains("queuedTracks"));
+        assert!(body.contains("queueTrackKey"));
+        assert!(body.contains("authoritativeQueuedStatuses"));
+        assert!(body.contains("reconcileQueuedTracks"));
+        assert!(body.contains("syncQueueButton"));
+        assert!(body.contains("queueButtonLabelFor"));
+        assert!(!body.contains("}, 2600);"));
+        assert!(!body.contains("button.textContent = 'Added'"));
+        assert!(body.contains("sheetHistoryPushed"));
+        assert!(body.contains("ppOverlay: 'now-playing'"));
+        assert!(
+            body.contains("history.pushState({ ppOverlay: 'now-playing' }, '', location.href)")
+        );
+        assert!(body.contains("window.addEventListener('popstate'"));
+        assert!(body.contains("isNameConflictMessage"));
+        assert!(!body.contains("Back online"));
+        assert!(!body.contains("Connection lost — reconnecting…"));
         assert!(body.contains("up next"));
         assert!(body.contains("peaks"));
         assert!(!body.contains("The host pinged you"));
@@ -900,6 +921,10 @@ fn session_exchange_sets_cookie_and_state_requires_it() {
     assert!(set_cookie.contains("HttpOnly"));
     assert!(set_cookie.contains("SameSite=Strict"));
     assert!(set_cookie.contains("Path=/"));
+    assert!(
+        set_cookie.contains("Max-Age=2592000"),
+        "guest session cookie must persist for 30 days: {set_cookie}"
+    );
     assert!(!set_cookie.contains("Secure"), "LAN listener is plain HTTP");
     let signed_cookie = set_cookie
         .split(';')
@@ -2868,7 +2893,7 @@ async fn websocket_join_direct_ack_open_lobby_and_idempotent_rejoin() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn websocket_rejected_guest_can_rejoin_with_fresh_identity_and_ack() {
+async fn websocket_rejected_guest_can_rejoin_with_same_session_identity_and_ack() {
     let server = TestServer::start();
     let cookie = server.create_session();
     let mut stream = connect_ws(server.port(), &cookie).await;
@@ -2907,7 +2932,10 @@ async fn websocket_rejected_guest_can_rejoin_with_fresh_identity_and_ack() {
         .as_str()
         .expect("second participant")
         .to_owned();
-    assert_ne!(second_id, first_id, "re-join must receive a fresh identity");
+    assert_eq!(
+        second_id, first_id,
+        "a returning session keeps its participant identity"
+    );
     assert_eq!(second_ack["pending"], true);
     assert_eq!(second_ack["role"], "pending");
     let snapshot = expect_snapshot(&mut stream).await;
@@ -3440,8 +3468,8 @@ async fn session_exchange_reuses_valid_cookie_and_me_reports_participant() {
     assert_eq!(me.status(), 200);
     assert_eq!(json_body(&mut me), json!({ "participant": alice.as_str() }));
 
-    // Re-exchanging a valid token with the existing cookie reuses the session: 200, no
-    // Set-Cookie and the participant mapping is preserved.
+    // Re-exchanging a valid token with the existing cookie reuses the session and reissues the
+    // same signed cookie with a refreshed persistent Max-Age; the participant mapping is kept.
     let mut reused = server
         .agent
         .post(&server.url("/api/session"))
@@ -3451,10 +3479,21 @@ async fn session_exchange_reuses_valid_cookie_and_me_reports_participant() {
         .expect("POST /api/session reuse");
     assert_eq!(reused.status(), 200);
     assert_eq!(json_body(&mut reused), json!({ "ok": true }));
+    let refreshed_cookie = reused
+        .headers()
+        .get("set-cookie")
+        .and_then(|value| value.to_str().ok())
+        .expect("refreshed Set-Cookie")
+        .to_owned();
     assert!(
-        reused.headers().get("set-cookie").is_none(),
-        "reusing a valid session must not overwrite the cookie"
+        refreshed_cookie.starts_with(&format!("{cookie};")),
+        "reused session must keep the same signed cookie: {refreshed_cookie}"
     );
+    assert!(refreshed_cookie.contains("HttpOnly"));
+    assert!(refreshed_cookie.contains("SameSite=Strict"));
+    assert!(refreshed_cookie.contains("Path=/"));
+    assert!(refreshed_cookie.contains("Max-Age=2592000"));
+    assert!(!refreshed_cookie.contains("Secure"));
     let mut me = server
         .agent
         .get(&server.url("/api/me"))
@@ -3549,7 +3588,13 @@ async fn guest_refresh_with_cookie_and_token_keeps_membership_for_proposal_and_s
         .send(&json!({ "token": server.token }).to_string())
         .expect("POST /api/session with token still in URL");
     assert_eq!(reused.status(), 200);
-    assert!(reused.headers().get("set-cookie").is_none());
+    let refreshed_cookie = reused
+        .headers()
+        .get("set-cookie")
+        .and_then(|value| value.to_str().ok())
+        .expect("refreshed Set-Cookie");
+    assert!(refreshed_cookie.starts_with(&format!("{cookie};")));
+    assert!(refreshed_cookie.contains("Max-Age=2592000"));
 
     // New WebSocket with the same cookie is still the approved member.
     let mut refreshed = connect_ws(server.port(), &cookie).await;
@@ -4035,6 +4080,241 @@ async fn request_skip_requires_approved_member_and_current_playback() {
         error.contains("no track is currently playing"),
         "error: {error}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skip_vote_excludes_offline_guests_and_disconnect_resolves_once() {
+    let server = TestServer::start();
+    let events = subscribe_events(&server.party);
+    let mut guests = connect_guests(&server, &["Alice", "Bob", "Carol"]).await;
+
+    // An approved guest that never opened a live heartbeat WebSocket is not eligible.
+    let ghost = {
+        let mut party = server.party.lock().expect("party");
+        let join = party.request_join("Ghost").expect("ghost join");
+        party
+            .approve_join(&join.participant)
+            .expect("approve ghost");
+        join.participant
+    };
+    server.handle().notify_state_changed();
+    for guest in &mut guests {
+        expect_snapshot(&mut guest.stream).await;
+    }
+    start_playback(&server, &mut guests, "Quorum Track").await;
+    set_playback(&server, 10.0);
+
+    // Carol disconnects before the motion opens: she is excluded from the denominator.
+    let carol = guests.remove(2);
+    let carol_id = carol.participant.as_str().to_owned();
+    drop(carol.stream);
+    wait_for(
+        || {
+            server
+                .handle()
+                .presence()
+                .iter()
+                .any(|entry| entry.participant == carol_id && !entry.online)
+        },
+        "carol offline presence",
+    )
+    .await;
+
+    let opened = send_and_expect_all(&mut guests, 0, json!({ "type": "request_skip" })).await;
+    let skip = opened.skip.as_ref().expect("skip view");
+    assert!(skip.open);
+    assert_eq!(skip.eligible_voters, 2);
+    assert_eq!(skip.yes_votes, 1);
+    assert_eq!(
+        skip.eligible_participants,
+        vec![
+            guests[0].participant.as_str().to_owned(),
+            guests[1].participant.as_str().to_owned()
+        ]
+    );
+    assert!(!skip.eligible_participants.contains(&carol_id));
+    assert!(
+        !skip
+            .eligible_participants
+            .contains(&ghost.as_str().to_owned())
+    );
+    let opened_events: Vec<_> = events
+        .lock()
+        .expect("events")
+        .iter()
+        .filter(|event| matches!(event.kind, DomainEventKind::SkipVoteOpened { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(opened_events.len(), 1);
+    assert!(matches!(
+        opened_events[0].kind,
+        DomainEventKind::SkipVoteOpened {
+            eligible_voters: 2,
+            ..
+        }
+    ));
+
+    // Bob disconnects without voting while the motion is open: the unvoted voter is dropped
+    // immediately and Alice's already-cast Yes resolves the motion exactly once.
+    let bob = guests.remove(1);
+    drop(bob.stream);
+    wait_for(
+        || {
+            server
+                .party
+                .lock()
+                .expect("party")
+                .snapshot()
+                .skip
+                .as_ref()
+                .is_some_and(|skip| skip.outcome == VoteOutcome::Passed)
+        },
+        "skip passed after unvoted voter disconnect",
+    )
+    .await;
+    let snapshot = expect_snapshot(&mut guests[0].stream).await;
+    let skip = snapshot.skip.expect("resolved skip view");
+    assert_eq!(skip.outcome, VoteOutcome::Passed);
+    assert_eq!(skip.eligible_voters, 1);
+    assert_eq!(skip.yes_votes, 1);
+    assert_eq!(skip.no_votes, 0);
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let passed_events: Vec<_> = events
+        .lock()
+        .expect("events")
+        .iter()
+        .filter(|event| matches!(event.kind, DomainEventKind::SkipVotePassed { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(passed_events.len(), 1, "outcome must publish exactly once");
+    assert!(matches!(
+        passed_events[0].kind,
+        DomainEventKind::SkipVotePassed {
+            yes_votes: 1,
+            no_votes: 0,
+            eligible_voters: 1,
+            ..
+        }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skip_vote_reconnect_after_open_cannot_vote_or_change_quorum() {
+    let server = TestServer::start();
+    let mut guests = connect_guests(&server, &["Alice", "Bob", "Carol"]).await;
+    start_playback(&server, &mut guests, "Reconnect Track").await;
+    set_playback(&server, 20.0);
+
+    let carol = guests.remove(2);
+    let carol_cookie = carol.cookie.clone();
+    let carol_id = carol.participant.as_str().to_owned();
+    drop(carol.stream);
+    wait_for(
+        || {
+            server
+                .handle()
+                .presence()
+                .iter()
+                .any(|entry| entry.participant == carol_id && !entry.online)
+        },
+        "carol offline presence",
+    )
+    .await;
+
+    let opened = send_and_expect_all(&mut guests, 0, json!({ "type": "request_skip" })).await;
+    let skip = opened.skip.as_ref().expect("skip view");
+    assert!(skip.open);
+    assert_eq!(skip.eligible_voters, 2);
+    assert_eq!(skip.yes_votes, 1);
+
+    // Carol reconnects with the same session cookie during the open motion: she was not
+    // eligible at open and must not be re-added to the denominator or allowed to vote.
+    let mut carol_reconnected = connect_ws(server.port(), &carol_cookie).await;
+    let sync = expect_snapshot(&mut carol_reconnected).await;
+    let skip = sync.skip.expect("open skip after reconnect");
+    assert_eq!(skip.eligible_voters, 2);
+    assert!(!skip.eligible_participants.contains(&carol_id));
+
+    send_json(
+        &mut carol_reconnected,
+        json!({ "type": "vote", "choice": "no" }),
+    )
+    .await;
+    let error = expect_error(&mut carol_reconnected).await;
+    assert!(error.contains("not eligible"), "error: {error}");
+    let snapshot = server.party.lock().expect("party").snapshot();
+    let skip = snapshot.skip.expect("skip view");
+    assert!(skip.open);
+    assert_eq!(skip.eligible_voters, 2);
+    assert_eq!(skip.no_votes, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_display_name_is_rejected_without_resetting_session() {
+    let server = TestServer::start();
+    let alice_cookie = server.create_session();
+    let mut alice = connect_ws(server.port(), &alice_cookie).await;
+    expect_snapshot(&mut alice).await;
+    send_json(
+        &mut alice,
+        json!({ "type": "join", "display_name": "Alice" }),
+    )
+    .await;
+    let joined = expect_snapshot(&mut alice).await;
+    let alice_id = joined.pending_joins[0].participant.clone();
+    server
+        .party
+        .lock()
+        .expect("party")
+        .approve_join(&alice_id)
+        .expect("approve");
+    server.handle().notify_state_changed();
+    expect_snapshot(&mut alice).await;
+    drop(alice);
+
+    let bob_cookie = server.create_session();
+    let mut bob = connect_ws(server.port(), &bob_cookie).await;
+    expect_snapshot(&mut bob).await;
+    send_json(&mut bob, json!({ "type": "join", "display_name": "Alice" })).await;
+    assert_eq!(
+        expect_error(&mut bob).await,
+        "display name is already in use: Alice"
+    );
+
+    // A genuine duplicate never resets the caller's valid session; a different name works.
+    let mut bob_me = server
+        .agent
+        .get(&server.url("/api/me"))
+        .header("Cookie", &bob_cookie)
+        .call()
+        .expect("GET /api/me");
+    assert_eq!(bob_me.status(), 200);
+    assert_eq!(json_body(&mut bob_me), json!({ "participant": null }));
+    send_json(&mut bob, json!({ "type": "join", "display_name": "Bob" })).await;
+    let bob_ack = expect_joined(&mut bob).await;
+    assert_eq!(bob_ack["pending"], true);
+    assert_ne!(bob_ack["participant"].as_str(), Some(alice_id.as_str()));
+    expect_snapshot(&mut bob).await;
+
+    // Alice returning with her cookie (reopened page/process) restores the same identity
+    // without a name-taken error even though her display name is unchanged.
+    let mut alice_reopened = connect_ws(server.port(), &alice_cookie).await;
+    let sync = expect_snapshot(&mut alice_reopened).await;
+    assert!(
+        sync.members
+            .iter()
+            .any(|member| member.participant == alice_id)
+    );
+    send_json(
+        &mut alice_reopened,
+        json!({ "type": "join", "display_name": "Alice" }),
+    )
+    .await;
+    let ack = expect_joined(&mut alice_reopened).await;
+    assert_eq!(ack["participant"].as_str(), Some(alice_id.as_str()));
+    assert_eq!(ack["pending"], false);
+    expect_snapshot(&mut alice_reopened).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5018,8 +5298,8 @@ async fn offline_grace_expiry_removes_participant_releases_turn_and_preserves_se
     )
     .await;
 
-    // Session and signed cookie survive grace expiry; mapping is cleared so the guest re-enters
-    // under the current join policy without scanning a new QR code.
+    // Session, cookie and participant mapping survive grace expiry; a returning guest restores
+    // the same identity under the current join policy without scanning a new QR code.
     assert_eq!(server.state(Some(&cookie)).status(), 200);
     let mut me = server
         .agent
@@ -5028,16 +5308,24 @@ async fn offline_grace_expiry_removes_participant_releases_turn_and_preserves_se
         .call()
         .expect("GET /api/me");
     assert_eq!(me.status(), 200);
-    assert_eq!(json_body(&mut me), json!({ "participant": null }));
+    assert_eq!(json_body(&mut me), json!({ "participant": alice.as_str() }));
     let mut reconnect = connect_ws(server.port(), &cookie).await;
     expect_snapshot(&mut reconnect).await;
     send_json(
         &mut reconnect,
-        json!({ "type": "join", "display_name": "Alice Again" }),
+        json!({ "type": "join", "display_name": "Alice" }),
     )
     .await;
     let ack = expect_joined(&mut reconnect).await;
-    assert_ne!(ack["participant"].as_str(), Some(alice.as_str()));
+    assert_eq!(
+        ack["participant"].as_str(),
+        Some(alice.as_str()),
+        "returning guest must restore its participant identity"
+    );
+    assert_eq!(ack["display_name"], "Alice");
+    assert_eq!(ack["pending"], true);
+    assert_eq!(ack["role"], "pending");
+    expect_snapshot(&mut reconnect).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5301,20 +5589,31 @@ async fn invite_token_rotation_broadcasts_updates_and_persists_new_invite() {
         qr_svg(&updated.lan_invite_url).expect("new qr")
     );
 
-    let message = expect_realtime_message(&mut stream, "invite").await;
-    let broadcast: GuestInviteView =
-        serde_json::from_value(message["data"].clone()).expect("invite broadcast");
-    assert_eq!(broadcast, updated);
-
+    // Invite rotation is a deliberate revocation boundary: old cookie is rejected and the
+    // affected socket closes with 4003 session-revoked.
+    let (code, reason) = next_close_code(&mut stream).await;
+    assert_eq!(code, 4003);
+    assert_eq!(reason, "session-revoked");
+    assert_eq!(server.state(Some(&cookie)).status(), 401);
     let old_invite = server.post_session(&json!({ "token": old_token }));
     assert_eq!(old_invite.status(), 401);
     let new_invite = server.post_session(&json!({ "token": new_token }));
     assert_eq!(new_invite.status(), 200);
+    let fresh_cookie = new_invite
+        .headers()
+        .get("set-cookie")
+        .and_then(|value| value.to_str().ok())
+        .expect("new session cookie")
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .trim()
+        .to_owned();
 
     let mut invite_response = server
         .agent
         .get(&server.url("/api/invite"))
-        .header("Cookie", &cookie)
+        .header("Cookie", &fresh_cookie)
         .call()
         .expect("GET /api/invite");
     assert_eq!(invite_response.status(), 200);
@@ -5324,7 +5623,7 @@ async fn invite_token_rotation_broadcasts_updates_and_persists_new_invite() {
     let mut qr_response = server
         .agent
         .get(&server.url("/api/qr"))
-        .header("Cookie", &cookie)
+        .header("Cookie", &fresh_cookie)
         .call()
         .expect("GET /api/qr");
     assert_eq!(
@@ -5334,6 +5633,17 @@ async fn invite_token_rotation_broadcasts_updates_and_persists_new_invite() {
     let saved: Value = serde_json::from_str(&fs::read_to_string(&state_path).expect("state file"))
         .expect("state JSON");
     assert_eq!(saved["invite_token"], json!(new_token));
+    assert_eq!(saved["sessions"].as_array().map(Vec::len), Some(1));
+    assert!(saved["sessions"][0]["participant"].is_null());
+    let saved_session_id = saved["sessions"][0]["id"]
+        .as_str()
+        .expect("persisted session id");
+    let fresh_session_id = fresh_cookie
+        .trim_start_matches("pp_session=")
+        .split_once('.')
+        .expect("signed cookie")
+        .0;
+    assert_eq!(saved_session_id, fresh_session_id);
 
     drop(stream);
     let mut server = server;
@@ -5620,9 +5930,17 @@ fn reconnect_and_close_code_client_logic_is_embedded() {
         "id=\"leave-dialog\"",
         "Leave party",
         "Leave this party?",
+        "sheetHistoryPushed",
+        "ppOverlay",
+        "popstate",
     ] {
         assert!(guest.contains(needle), "guest page missing {needle:?}");
     }
+    assert!(
+        !guest.contains("showBanner('Back online'")
+            && !guest.contains("showBanner('Connection lost"),
+        "reconnect churn must not show noisy guest banners"
+    );
     assert!(
         guest.contains("message.type === 'sync' && message.data) {\n        applySync(message.data);\n        if (state.ws === socket) markConnectionLive();")
             || guest.contains("markConnectionLive();"),

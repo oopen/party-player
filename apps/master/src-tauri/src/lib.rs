@@ -6,6 +6,8 @@
 //! ends or is skipped the next turn starts automatically without blocking on a failed track.
 
 mod android_media;
+mod android_network;
+mod android_saf;
 mod android_update;
 mod collection;
 #[cfg(desktop)]
@@ -20,7 +22,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use collection::{
     CollectionAnalysisSummary, CollectionJob, CollectionManager, CollectionSnapshotDto,
-    CollectionTrackDto,
+    CollectionTrackDto, LocalSource,
 };
 use party_analysis::{AnalysisEngine, AnalysisOptions, AnalysisStage, TrackAnalysisData};
 use party_audio::{
@@ -114,6 +116,11 @@ struct AppState {
     likes: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
     likes_path: Arc<OnceLock<PathBuf>>,
     provider_health: Arc<Mutex<ProviderHealthState>>,
+    /// User volume saved while Android audio focus ducks the Rust playback path.
+    audio_duck_saved_volume: Arc<Mutex<Option<f32>>>,
+    /// Generation counter used to coalesce Android network-change reconciliations.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    network_reconcile_generation: Arc<AtomicU64>,
     app: Arc<OnceLock<tauri::AppHandle>>,
 }
 
@@ -867,18 +874,55 @@ fn playback_status(state: &AppState) -> PlaybackStatusDto {
         .map(|guard| guard.clone())
         .unwrap_or_default();
     let waveform_duration = waveform_duration_for_path(state, status.path.as_deref());
+    let display_volume = state
+        .audio_duck_saved_volume
+        .lock()
+        .ok()
+        .and_then(|saved| *saved)
+        .unwrap_or(status.volume);
     PlaybackStatusDto {
         playing: status.playing,
         paused: status.paused,
         path: status.path,
         position_secs: status.position_secs,
         duration_secs: status.duration_secs.or(waveform_duration),
-        volume: status.volume,
+        volume: display_volume,
         preparing: loading.playback_id.is_some(),
         prepare_progress: loading.progress,
         prepare_bytes: loading.bytes,
         xruns: status.xruns,
         seekable: status.seekable,
+    }
+}
+
+const AUDIO_FOCUS_DUCK_FACTOR: f32 = 0.3;
+
+/// Temporarily lowers the Rust audio output for Android audio-focus ducking while keeping the
+/// user's logical volume stored in `audio_duck_saved_volume` (so the UI slider does not move).
+#[cfg(target_os = "android")]
+fn apply_audio_focus_duck(state: &AppState) {
+    let Ok(mut saved) = state.audio_duck_saved_volume.lock() else {
+        return;
+    };
+    if saved.is_some() {
+        return;
+    }
+    let current = state.audio.status().volume;
+    let ducked = (current * AUDIO_FOCUS_DUCK_FACTOR).clamp(0.0, 1.0);
+    if state.audio.set_volume(ducked).is_ok() {
+        *saved = Some(current);
+    }
+}
+
+/// Restores the user's logical volume after Android audio-focus ducking.
+fn restore_audio_focus_duck(state: &AppState) {
+    let saved = state
+        .audio_duck_saved_volume
+        .lock()
+        .ok()
+        .and_then(|mut saved| saved.take());
+    if let Some(volume) = saved {
+        let _ = state.audio.set_volume(volume);
     }
 }
 
@@ -902,6 +946,7 @@ struct AppInfoDto {
     name: String,
     version: String,
     target: String,
+    git_branch: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1038,6 +1083,8 @@ impl AppState {
             likes: Arc::new(Mutex::new(BTreeMap::new())),
             likes_path: Arc::new(OnceLock::new()),
             provider_health: Arc::new(Mutex::new(ProviderHealthState::default())),
+            audio_duck_saved_volume: Arc::new(Mutex::new(None)),
+            network_reconcile_generation: Arc::new(AtomicU64::new(0)),
             app,
         }
     }
@@ -1970,6 +2017,7 @@ async fn stop_party_inner(state: &AppState) -> Result<RuntimeStatusDto, String> 
     cancel_active_download(state);
     clear_loading(state);
     clear_auto_dj_plans(state);
+    restore_audio_focus_duck(state);
     state.audio.stop_with_fade(0.5);
     {
         let mut controller = state.controller.lock().await;
@@ -2025,18 +2073,78 @@ fn android_media_state(state: &AppState) -> android_media::AndroidMediaState {
     let artwork_path = current.and_then(|playback| {
         cached_thumbnail_path_for(state, &playback.provider, &playback.source_id)
     });
-    let has_next = snapshot
+    let playback_id = current.map(|playback| playback.playback_id.to_string());
+    let skip = snapshot
         .as_ref()
-        .is_some_and(|snapshot| !snapshot.pending_proposals.is_empty());
+        .and_then(|snapshot| snapshot.skip.as_ref())
+        .filter(|skip| playback_id.as_deref() == Some(skip.playback_id.as_str()));
+    let skip_vote_open = skip.is_some_and(|skip| skip.open);
+    let host_voted = skip.is_some_and(|skip| skip.host_vote.is_some());
+    let vote_closed = skip.is_some_and(|skip| !skip.open);
+    let can_next = current.is_some() && !host_voted && !vote_closed;
+    let position_ms = playback
+        .position_secs
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        .map(|seconds| (seconds * 1000.0).round() as u64)
+        .unwrap_or(0);
+    let duration_ms = playback
+        .duration_secs
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+        .map(|seconds| (seconds * 1000.0).round() as u64);
     let active = (playback.playing && !playback.paused) || playback.preparing;
-    if active {
-        android_media::AndroidMediaState::playing(title, artist, has_next)
-            .with_artwork(artwork_path.as_deref())
+    let base = if active {
+        android_media::AndroidMediaState::playing(title, artist, can_next)
     } else if current.is_some() && (playback.playing || playback.paused) {
-        android_media::AndroidMediaState::paused(title, artist, has_next)
-            .with_artwork(artwork_path.as_deref())
+        android_media::AndroidMediaState::paused(title, artist, can_next)
     } else {
-        android_media::AndroidMediaState::stopped()
+        return android_media::AndroidMediaState::stopped();
+    };
+    base.with_artwork(artwork_path.as_deref())
+        .with_progress(position_ms, duration_ms)
+        .with_skip_vote(can_next, skip_vote_open, host_voted)
+}
+
+#[cfg(target_os = "android")]
+async fn reconcile_android_network(
+    state: &AppState,
+    network: android_network::AndroidNetworkState,
+) {
+    if !network.available {
+        let tunnel = Arc::clone(&state.tunnel);
+        let _ = tauri::async_runtime::spawn_blocking(move || tunnel.stop()).await;
+        state.publish_runtime();
+        return;
+    }
+    let active = state
+        .runtime
+        .lock()
+        .map(|runtime| runtime.active)
+        .unwrap_or(false);
+    if active {
+        let port = state
+            .guest_server
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|handle| handle.info().port));
+        let generation = state
+            .runtime
+            .lock()
+            .map(|runtime| runtime.generation)
+            .unwrap_or(0);
+        if let Some(port) = port {
+            // Restarts the tunnel lease for the same runtime generation; the guest server,
+            // active playback and guest sessions stay untouched.
+            spawn_tunnel_start(state.clone(), port, generation);
+        }
+    }
+    state.publish_runtime();
+    let invite = state
+        .guest_server
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|handle| handle.invite()));
+    if let Some(invite) = invite {
+        state.emit_event("party://invite", &invite);
     }
 }
 
@@ -2048,6 +2156,7 @@ fn cleanup_on_exit(state: &AppState) {
     cancel_prefetch(state);
     cancel_active_download(state);
     cancel_active_analysis(state);
+    restore_audio_focus_duck(state);
     state.audio.stop_immediate();
     #[cfg(target_os = "android")]
     android_media::stop();
@@ -3534,15 +3643,17 @@ fn resolve_audio_path(
             )?;
             Ok((download.path, download.duration_secs))
         }
-        "local" => state
-            .collection
-            .path_for_source(source_id)
-            .map(|path| (path, state.collection.duration_for_source(source_id)))
-            .ok_or_else(|| {
-                ResolveFailure::Failed(
-                    "This local track is no longer available in Sounds.".to_owned(),
-                )
-            }),
+        "local" => match state.collection.local_source_for(source_id) {
+            Some(LocalSource::Path(path)) => {
+                Ok((path, state.collection.duration_for_source(source_id)))
+            }
+            Some(LocalSource::Tree { .. }) => Err(ResolveFailure::Failed(
+                "This SAF track must be played through the Android document provider.".to_owned(),
+            )),
+            None => Err(ResolveFailure::Failed(
+                "This local track is no longer available in Sounds.".to_owned(),
+            )),
+        },
         other => Err(ResolveFailure::Failed(format!(
             "provider '{other}' has no playable audio source yet"
         ))),
@@ -3557,6 +3668,14 @@ const ANALYSIS_META_TIMEOUT: Duration = Duration::from_secs(30);
 enum PreparedAudio {
     Complete {
         path: PathBuf,
+        duration_hint: Option<f64>,
+    },
+    /// Android SAF document read directly through a detached content-resolver descriptor.
+    Saf {
+        tree_uri: String,
+        document_id: String,
+        file_name: String,
+        file_size: Option<u64>,
         duration_hint: Option<f64>,
     },
     Streaming(StreamingJob),
@@ -3671,14 +3790,25 @@ fn prepare_audio_download(
                 }
             }
         }
-        "local" => state
-            .collection
-            .path_for_source(source_id)
-            .map(|path| PreparedAudio::Complete {
+        "local" => match state.collection.local_source_for(source_id) {
+            Some(LocalSource::Path(path)) => Ok(PreparedAudio::Complete {
                 path,
                 duration_hint: state.collection.duration_for_source(source_id),
-            })
-            .ok_or_else(|| "This local track is no longer available in Sounds.".to_owned()),
+            }),
+            Some(LocalSource::Tree {
+                tree_uri,
+                document_id,
+                file_name,
+                file_size,
+            }) => Ok(PreparedAudio::Saf {
+                tree_uri,
+                document_id,
+                file_name,
+                file_size,
+                duration_hint: state.collection.duration_for_source(source_id),
+            }),
+            None => Err("This local track is no longer available in Sounds.".to_owned()),
+        },
         other => Err(format!(
             "provider '{other}' has no playable audio source yet"
         )),
@@ -3750,6 +3880,97 @@ async fn try_play_stream(
     })
     .await
     .map_err(|error| format!("playback task failed: {error}"))?
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn play_saf_track(
+    state: &AppState,
+    tree_uri: String,
+    document_id: String,
+    file_name: String,
+    file_size: Option<u64>,
+    duration_hint: Option<f64>,
+    playback_id: &str,
+    source_id: &str,
+    cancel: &Arc<AtomicBool>,
+    gain: f32,
+) -> Result<PlayOutcome, String> {
+    if cancel.load(Ordering::SeqCst)
+        || !runtime_active(state)
+        || !playback_is_current(state, playback_id)
+    {
+        return Ok(PlayOutcome::Aborted);
+    }
+    #[cfg(target_os = "android")]
+    {
+        let open_tree = tree_uri.clone();
+        let open_document = document_id.clone();
+        let open_name = file_name.clone();
+        let stream = tauri::async_runtime::spawn_blocking(move || {
+            android_saf::streaming_input(open_tree, open_document, &open_name, file_size)
+        })
+        .await
+        .map_err(|error| format!("SAF reader task failed: {error}"))?;
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(error) => {
+                let lower = error.to_ascii_lowercase();
+                if lower.contains("revoked")
+                    || lower.contains("permission")
+                    || lower.contains("securityexception")
+                {
+                    let _ = state.collection.mark_tree_source_unavailable(source_id);
+                    state.emit_notice(
+                        "warning",
+                        "Folder access was revoked. Pick the folder again to re-authorize it.",
+                    );
+                }
+                return Err(error);
+            }
+        };
+        let audio = state.audio.clone();
+        let play_result = tauri::async_runtime::spawn_blocking(move || {
+            audio.play_stream_with_fades_and_duration_gain(stream, 1.5, 2.0, duration_hint, gain)
+        })
+        .await
+        .map_err(|error| format!("SAF playback task failed: {error}"))?;
+        play_result.map_err(|error| format!("playback failed: {error}"))?;
+        if cancel.load(Ordering::SeqCst)
+            || !runtime_active(state)
+            || !playback_is_current(state, playback_id)
+        {
+            state.audio.stop_with_fade(0.3);
+            return Ok(PlayOutcome::Aborted);
+        }
+        let generation = state.waveform_generation.load(Ordering::SeqCst);
+        if let Some(dto) = mark_waveform_unavailable(
+            state,
+            playback_id,
+            generation,
+            "Waveform analysis is not available for SAF folders yet.",
+            duration_hint,
+        ) {
+            state.emit_event("party://waveform", &dto);
+            state.publish_guest_waveform();
+        }
+        Ok(PlayOutcome::Started)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (
+            state,
+            tree_uri,
+            document_id,
+            file_name,
+            file_size,
+            duration_hint,
+            playback_id,
+            source_id,
+            cancel,
+            gain,
+        );
+        Err("Android SAF playback is only available on Android.".to_owned())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4062,11 +4283,7 @@ async fn fetch_and_play(
     if !runtime_active(state) || cancel.load(Ordering::SeqCst) {
         return Ok(PlayOutcome::Aborted);
     }
-    if playback.provider == "local"
-        && state
-            .collection
-            .path_for_source(&playback.source_id)
-            .is_none()
+    if playback.provider == "local" && !state.collection.local_source_available(&playback.source_id)
     {
         return Err("This local track is no longer available in Sounds.".to_owned());
     }
@@ -4135,6 +4352,29 @@ async fn fetch_and_play(
                 &cancel,
                 playback_gain,
                 playback.provider != "local",
+            )
+            .await;
+        }
+        Ok(PreparedAudio::Saf {
+            tree_uri,
+            document_id,
+            file_name,
+            file_size,
+            duration_hint,
+        }) => {
+            let playback_gain =
+                track_playback_gain_for(state, &playback.provider, &playback.source_id);
+            return play_saf_track(
+                state,
+                tree_uri,
+                document_id,
+                file_name,
+                file_size,
+                duration_hint,
+                &playback_id,
+                &source_id,
+                &cancel,
+                playback_gain,
             )
             .await;
         }
@@ -6760,7 +7000,90 @@ async fn add_collection_folder(
     Ok(snapshot)
 }
 
-#[cfg(not(desktop))]
+#[cfg(target_os = "android")]
+fn is_saf_permission_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("revoked")
+        || lower.contains("securityexception")
+        || lower.contains("lost permission")
+        || lower.contains("permission denied")
+}
+
+#[cfg(target_os = "android")]
+fn reconcile_android_collection_permissions(state: &AppState) {
+    let mut revoked = 0usize;
+    for (folder_id, tree_uri) in state.collection.tree_folders() {
+        match android_saf::has_tree_permission(&tree_uri) {
+            Ok(false) => {
+                if state
+                    .collection
+                    .set_tree_folder_available(&folder_id, false)
+                    .unwrap_or(false)
+                {
+                    revoked += 1;
+                }
+            }
+            Ok(true) => {}
+            Err(error) => eprintln!("SAF permission check failed: {error}"),
+        }
+    }
+    if revoked > 0 {
+        state.emit_notice(
+            "warning",
+            format!(
+                "Access to {revoked} music folder{} was revoked. Pick the folder again to re-authorize it.",
+                if revoked == 1 { "" } else { "s" }
+            ),
+        );
+    }
+}
+
+#[cfg(target_os = "android")]
+async fn add_android_tree_folder(
+    state: &AppState,
+    picked: android_saf::PickedTree,
+) -> Result<CollectionSnapshotDto, String> {
+    let tree_uri = picked.tree_uri.clone();
+    let scan_tree = tree_uri.clone();
+    let scanned = run_low_priority_task("party-collection-scan", move || {
+        android_saf::scan_tree(&scan_tree)
+    })
+    .await
+    .map_err(|error| format!("folder scan task failed: {error}"))?;
+    let entries = match scanned {
+        Ok(entries) => entries,
+        Err(error) => {
+            if is_saf_permission_error(&error) {
+                if let Some((folder_id, _)) = state
+                    .collection
+                    .tree_folders()
+                    .into_iter()
+                    .find(|(_, uri)| uri == &tree_uri)
+                {
+                    let _ = state
+                        .collection
+                        .set_tree_folder_available(&folder_id, false);
+                }
+                state.emit_notice(
+                    "warning",
+                    "Folder access was revoked. Pick the folder again to re-authorize it.",
+                );
+            }
+            return Err(error);
+        }
+    };
+    let manager = Arc::clone(&state.collection);
+    let display_name = picked.display_name;
+    let add_tree = tree_uri.clone();
+    run_low_priority_task("party-collection-scan", move || {
+        manager.add_tree_folder(&add_tree, &display_name, entries)
+    })
+    .await
+    .map_err(|error| format!("folder scan task failed: {error}"))??;
+    Ok(publish_collection_snapshot(state))
+}
+
+#[cfg(not(any(desktop, target_os = "android")))]
 const FOLDER_PICKER_DESKTOP_ONLY_ERROR: &str =
     "Native folder picker is only available on desktop; enter a path manually.";
 
@@ -6813,7 +7136,19 @@ async fn pick_collection_folders(
         }
         Ok(snapshot)
     }
-    #[cfg(not(desktop))]
+    #[cfg(target_os = "android")]
+    {
+        let _ = app;
+        let state = state.inner().clone();
+        let picked = tauri::async_runtime::spawn_blocking(android_saf::pick_tree)
+            .await
+            .map_err(|error| format!("folder picker task failed: {error}"))??;
+        let Some(picked) = picked else {
+            return Ok(build_collection_snapshot(&state));
+        };
+        return add_android_tree_folder(&state, picked).await;
+    }
+    #[cfg(not(any(desktop, target_os = "android")))]
     {
         let _ = (&app, &state);
         Err(FOLDER_PICKER_DESKTOP_ONLY_ERROR.to_owned())
@@ -6826,8 +7161,55 @@ async fn rescan_collection_folder(
     folder_id: String,
 ) -> Result<CollectionSnapshotDto, String> {
     let state = state.inner().clone();
-    let manager = Arc::clone(&state.collection);
     let folder_id = folder_id.trim().to_owned();
+    if let Some(tree_uri) = state.collection.folder_tree_uri(&folder_id) {
+        #[cfg(target_os = "android")]
+        {
+            let scan_tree = tree_uri.clone();
+            let scanned = run_low_priority_task("party-collection-rescan", move || {
+                android_saf::scan_tree(&scan_tree)
+            })
+            .await
+            .map_err(|error| format!("folder rescan task failed: {error}"))?;
+            let entries = match scanned {
+                Ok(entries) => entries,
+                Err(error) => {
+                    if is_saf_permission_error(&error) {
+                        let _ = state
+                            .collection
+                            .set_tree_folder_available(&folder_id, false);
+                        state.emit_notice(
+                            "warning",
+                            "Folder access was revoked. Pick the folder again to re-authorize it.",
+                        );
+                    }
+                    return Err(error);
+                }
+            };
+            let name = state
+                .collection
+                .snapshot()
+                .folders
+                .into_iter()
+                .find(|folder| folder.id == folder_id)
+                .map(|folder| folder.name)
+                .unwrap_or_else(|| "Music folder".to_owned());
+            let manager = Arc::clone(&state.collection);
+            let add_tree = tree_uri.clone();
+            run_low_priority_task("party-collection-rescan", move || {
+                manager.add_tree_folder(&add_tree, &name, entries)
+            })
+            .await
+            .map_err(|error| format!("folder rescan task failed: {error}"))??;
+            return Ok(publish_collection_snapshot(&state));
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = tree_uri;
+            return Err("SAF folders are only available on Android.".to_owned());
+        }
+    }
+    let manager = Arc::clone(&state.collection);
     run_low_priority_task("party-collection-rescan", move || {
         manager.rescan_folder(&folder_id)
     })
@@ -6844,11 +7226,20 @@ async fn remove_collection_folder(
     let state = state.inner().clone();
     let manager = Arc::clone(&state.collection);
     let folder_id = folder_id.trim().to_owned();
+    #[cfg(target_os = "android")]
+    let tree_uri = state.collection.folder_tree_uri(&folder_id);
     run_low_priority_task("party-collection-remove", move || {
         manager.remove_folder(&folder_id)
     })
     .await
     .map_err(|error| format!("folder removal task failed: {error}"))??;
+    #[cfg(target_os = "android")]
+    if let Some(tree_uri) = tree_uri {
+        let _ = run_low_priority_task("party-collection-release-tree", move || {
+            android_saf::release_tree(&tree_uri)
+        })
+        .await;
+    }
     Ok(publish_collection_snapshot(&state))
 }
 
@@ -7067,6 +7458,28 @@ pub(crate) async fn host_skip_action(state: &AppState) -> Result<PartySnapshot, 
     skip_and_advance(state, true)
 }
 
+/// Shared host vote-skip action used by the Master Skip vote button, MPRIS Next and Android Next.
+/// Opens the skip motion when needed and casts the host's Yes ballot; never force-skips.
+pub(crate) fn host_vote_skip_action(state: &AppState) -> Result<PartySnapshot, String> {
+    let elapsed = state.audio.status().position_secs.unwrap_or(0.0);
+    let host = state.host_participant.clone();
+    with_party(state, |party| {
+        party.request_skip_vote(&host, elapsed)?;
+        Ok(())
+    })
+}
+
+fn host_vote_skip_choice(
+    state: &AppState,
+    choice: SkipVoteChoice,
+) -> Result<PartySnapshot, String> {
+    let host = state.host_participant.clone();
+    with_party(state, |party| {
+        party.cast_vote(&host, choice)?;
+        Ok(())
+    })
+}
+
 #[tauri::command]
 async fn skip_current(state: State<'_, AppState>) -> Result<PartySnapshot, String> {
     host_skip_action(state.inner()).await
@@ -7083,10 +7496,30 @@ fn set_playback_volume(
     state: State<'_, AppState>,
     volume: f32,
 ) -> Result<PlaybackStatusDto, String> {
-    state
-        .audio
-        .set_volume(volume)
-        .map_err(|error| error.to_string())?;
+    let ducked = state
+        .audio_duck_saved_volume
+        .lock()
+        .ok()
+        .and_then(|mut saved| {
+            let user_volume = saved.as_mut()?;
+            let clamped = if volume.is_finite() {
+                volume.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            *user_volume = clamped;
+            Some((clamped * AUDIO_FOCUS_DUCK_FACTOR).clamp(0.0, 1.0))
+        });
+    match ducked {
+        Some(ducked) => state
+            .audio
+            .set_volume(ducked)
+            .map_err(|error| error.to_string())?,
+        None => state
+            .audio
+            .set_volume(volume)
+            .map_err(|error| error.to_string())?,
+    }
     Ok(playback_status(&state))
 }
 
@@ -7236,12 +7669,7 @@ fn open_skip_vote(state: State<'_, AppState>) -> Result<PartySnapshot, String> {
 /// Host Skip: opens the normal skip motion if needed and casts the host's Yes vote.
 #[tauri::command]
 fn request_skip_vote(state: State<'_, AppState>) -> Result<PartySnapshot, String> {
-    let elapsed = state.audio.status().position_secs.unwrap_or(0.0);
-    let host = state.host_participant.clone();
-    with_party(&state, |party| {
-        party.request_skip_vote(&host, elapsed)?;
-        Ok(())
-    })
+    host_vote_skip_action(&state)
 }
 
 fn truncate_proposal_title(value: &str) -> String {
@@ -7708,11 +8136,7 @@ fn host_vote_skip(state: State<'_, AppState>, choice: String) -> Result<PartySna
         "no" | "keep" => SkipVoteChoice::No,
         _ => return Err("invalid vote choice".to_owned()),
     };
-    let host = state.host_participant.clone();
-    with_party(&state, |party| {
-        party.cast_vote(&host, choice)?;
-        Ok(())
-    })
+    host_vote_skip_choice(&state, choice)
 }
 
 #[tauri::command]
@@ -7842,12 +8266,34 @@ fn open_kiosk_window(state: State<'_, AppState>, app: tauri::AppHandle) -> Resul
     Err("Party screen window is only available on desktop; open the party screen URL on another display.".to_owned())
 }
 
+fn sanitize_git_branch(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-' | '/') {
+                character
+            } else {
+                '-'
+            }
+        })
+        .take(64)
+        .collect();
+    let cleaned = cleaned.trim_matches('/').trim_matches('-').to_owned();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn dev_git_branch() -> Option<String> {
+    option_env!("PARTY_PLAYER_GIT_BRANCH").and_then(sanitize_git_branch)
+}
+
 #[tauri::command]
 fn get_app_info() -> AppInfoDto {
     AppInfoDto {
         name: "Party Player".to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
         target: compile_target().to_owned(),
+        git_branch: dev_git_branch(),
     }
 }
 
@@ -8275,6 +8721,8 @@ pub fn run() {
     }
     let builder = tauri::Builder::default()
         .plugin(android_media::plugin())
+        .plugin(android_network::plugin())
+        .plugin(android_saf::plugin())
         .plugin(android_update::plugin())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -8307,14 +8755,38 @@ pub fn run() {
                                     state.audio.pause();
                                 }
                             }
-                            android_media::MediaAction::Next => {
-                                if let Err(error) = host_skip_action(&state).await {
-                                    eprintln!("android media next failed: {error}");
+                            android_media::MediaAction::Next
+                            | android_media::MediaAction::SkipVote => {
+                                if let Err(error) = host_vote_skip_action(&state) {
+                                    let lower = error.to_ascii_lowercase();
+                                    if !lower.contains("already")
+                                        && !lower.contains("closed")
+                                        && !lower.contains("no track")
+                                        && !lower.contains("no skip motion")
+                                    {
+                                        eprintln!("android media vote-skip failed: {error}");
+                                    }
                                 }
                             }
+                            android_media::MediaAction::SkipVoteKeep => {
+                                if let Err(error) =
+                                    host_vote_skip_choice(&state, SkipVoteChoice::No)
+                                {
+                                    let lower = error.to_ascii_lowercase();
+                                    if !lower.contains("already")
+                                        && !lower.contains("no skip motion")
+                                        && !lower.contains("no track")
+                                    {
+                                        eprintln!("android media keep vote failed: {error}");
+                                    }
+                                }
+                            }
+                            android_media::MediaAction::Duck => apply_audio_focus_duck(&state),
+                            android_media::MediaAction::Unduck => restore_audio_focus_duck(&state),
                             android_media::MediaAction::Stop => {
                                 cancel_active_download(&state);
                                 clear_loading(&state);
+                                restore_audio_focus_duck(&state);
                                 state.audio.stop_with_fade(0.8);
                                 let mut controller = state.controller.lock().await;
                                 controller.active_playback_id = None;
@@ -8327,6 +8799,23 @@ pub fn run() {
                         android_media::sync_playback(&android_media_state(&state));
                     });
                 });
+
+                let network_state = state.clone();
+                android_network::set_state_handler(move |network| {
+                    let state = network_state.clone();
+                    let generation = state
+                        .network_reconcile_generation
+                        .fetch_add(1, Ordering::SeqCst)
+                        .wrapping_add(1);
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        if state.network_reconcile_generation.load(Ordering::SeqCst) != generation {
+                            return;
+                        }
+                        reconcile_android_network(&state, network).await;
+                    });
+                });
+                android_network::start_listener();
             }
             #[cfg(desktop)]
             state.start_media_controls();
@@ -8367,6 +8856,8 @@ pub fn run() {
                     truncate_error_detail(&error.to_string(), ERROR_DETAIL_MAX_CHARS)
                 );
             }
+            update::configure_state_dir(&app_data_dir);
+            update::reconcile_on_startup();
             let history_path = app_data_dir.join("history.json");
             let loaded_history = load_history_file(&history_path);
             if let Ok(mut history) = state.history.lock() {
@@ -8396,6 +8887,10 @@ pub fn run() {
             {
                 persist_notifications_file(path, &store.items);
             }
+            #[cfg(target_os = "android")]
+            state
+                .tunnel
+                .set_storage_dir(&app_data_dir.join("opentunnel"));
             let _ = state
                 .guest_state_path
                 .set(app_data_dir.join("guest-server-state.json"));
@@ -8433,6 +8928,8 @@ pub fn run() {
                     truncate_error_detail(&error, ERROR_DETAIL_MAX_CHARS)
                 );
             }
+            #[cfg(target_os = "android")]
+            reconcile_android_collection_permissions(&state);
 
             // Apply any persisted analysis sidecars for cached queue candidates immediately.
             let _ = preload_cached_analyses(&state);
@@ -8515,6 +9012,10 @@ pub fn run() {
             update::install_self_update,
             update::download_and_install_android_update,
             update::open_update_url,
+            update::get_update_state,
+            update::mark_update_install_started,
+            update::take_update_installed_notification,
+            update::set_update_banner_dismissed,
         ]);
 
     let app = match builder.build(tauri::generate_context!()) {
@@ -11625,5 +12126,23 @@ mod tests {
         );
         after_stop.shutdown();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_git_branch_limits_length_and_characters() {
+        assert_eq!(
+            sanitize_git_branch(" feature/019-roadmap ").as_deref(),
+            Some("feature/019-roadmap")
+        );
+        assert_eq!(sanitize_git_branch("/"), None);
+        assert_eq!(
+            sanitize_git_branch("bad branch name"),
+            Some("bad-branch-name".to_owned())
+        );
+        let long = "a".repeat(120);
+        assert_eq!(
+            sanitize_git_branch(&long).map(|branch| branch.len()),
+            Some(64)
+        );
     }
 }

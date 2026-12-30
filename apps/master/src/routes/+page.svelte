@@ -11,9 +11,11 @@
 		Clock3,
 		Copy,
 		Download,
+		ExternalLink,
 		FolderOpen,
 		FolderPlus,
 		FolderSearch,
+		GitBranch,
 		Globe,
 		HardDrive,
 		Heart,
@@ -79,6 +81,7 @@
 		getSnapshot,
 		getTrackInsights,
 		getTransitionOptions,
+		getUpdateState,
 		installSelfUpdate,
 		hostAddTrack,
 		hostVoteSkip,
@@ -86,6 +89,7 @@
 		makeQrSvg,
 		markAllNotificationsRead,
 		markNotificationRead,
+		markUpdateInstallStarted,
 		moderateSkipCurrent,
 		openKioskWindow,
 		openUpdateUrl,
@@ -112,9 +116,11 @@
 		setReccobeatsEnabled,
 		setSearchDurationFilter,
 		setTransitionOverride,
+		setUpdateBannerDismissed,
 		startParty,
 		stopParty,
 		subscribePartyEvents,
+		takeUpdateInstalledNotification,
 		toggleCurrentLike,
 		type AppInfo,
 		type AppSettings,
@@ -143,6 +149,7 @@
 		type TrackLyrics,
 		type TransitionOptions,
 		type UpdateEvent,
+		type UpdateState,
 		type UpdateStatus,
 		type Waveform as WaveformData
 	} from '../lib/api';
@@ -172,7 +179,7 @@
 	type SearchSuggestionItem =
 		| { kind: 'collection'; key: string; track: CollectionTrack }
 		| { kind: 'query'; key: string; value: string };
-	type ShareMobileTab = 'invite' | 'runtime' | 'tv';
+	type ShareMobileTab = 'invite' | 'tv';
 	type RuntimeAction = 'start' | 'stop' | 'restart';
 	type ConfirmRuntimeAction = 'stop' | 'restart';
 	type HostAccessAction = 'rotate' | 'revoke';
@@ -258,7 +265,6 @@
 
 	const SHARE_TABS: { id: ShareMobileTab; label: string }[] = [
 		{ id: 'invite', label: 'Invite' },
-		{ id: 'runtime', label: 'Runtime' },
 		{ id: 'tv', label: 'TV screen' }
 	];
 
@@ -277,17 +283,19 @@
 		{
 			key: 'guest_presence',
 			label: 'Guests & presence',
-			description: 'Join requests, approvals, guests going offline, quitting or being removed.'
+			description:
+				'Join requests and presence activity. Only actionable join requests show a toast; history keeps the rest.'
 		},
 		{
 			key: 'skip_votes',
 			label: 'Skip votes',
-			description: 'Skip votes opening, passing or being rejected.'
+			description:
+				'Skip votes and outcomes. Only guest-opened votes show a toast; results stay in history.'
 		},
 		{
 			key: 'likes',
 			label: 'Likes',
-			description: 'Tracks being liked or unliked by guests.'
+			description: 'Track likes and unlikes stay in the durable notification history.'
 		}
 	];
 
@@ -311,10 +319,18 @@
 	let mobileQueueOpen = $state(false);
 	let mobileQueueCloseEl = $state<HTMLButtonElement | null>(null);
 	let isDesktop = $state(typeof window !== 'undefined' ? window.innerWidth >= 1024 : true);
+	// Accordion state is initialized once from the initial viewport and then owned by the user.
+	let audioOpen = $state(typeof window !== 'undefined' ? window.innerWidth >= 1024 : true);
+	let auditOpen = $state(typeof window !== 'undefined' ? window.innerWidth >= 1024 : true);
+	let runtimeOpen = $state(typeof window !== 'undefined' ? window.innerWidth >= 1024 : true);
+	let runtimePanelEl = $state<HTMLElement | null>(null);
 	let expandedOpen = $state(false);
 	let expandedCloseEl = $state<HTMLButtonElement | null>(null);
 	let expandedDialogEl = $state<HTMLDivElement | null>(null);
 	let expandedReturnFocus: HTMLElement | null = null;
+	let expandedHistoryPushed = false;
+	let pendingHistoryBack = false;
+	const NOW_PLAYING_HISTORY_KEY = 'ppOverlay';
 	let transitionSheetOpen = $state(false);
 	let transitionOptions = $state<TransitionOptions | null>(null);
 	let transitionOptionsLoading = $state(false);
@@ -326,6 +342,7 @@
 	let lyricsLoading = $state(false);
 	let lyricsError = $state<string | null>(null);
 	let lyricsTrackKey = $state<string | null>(null);
+	let lyricsExpanded = $state(typeof window !== 'undefined' ? window.innerWidth >= 640 : true);
 	let lyricsSeq = 0;
 	let lyricsPanelEl = $state<HTMLElement | null>(null);
 	let lyricsListEl = $state<HTMLDivElement | null>(null);
@@ -377,6 +394,7 @@
 	let collectionManualPath = $state('');
 	let collectionPathOpen = $state(false);
 	let collectionPickBusy = $state(false);
+	let collectionPickError = $state<string | null>(null);
 	let collectionAddPathBusy = $state(false);
 	let collectionReanalyzeAllBusy = $state(false);
 	let collectionFolderBusyId = $state<string | null>(null);
@@ -453,11 +471,18 @@
 	let publicInviteQrRequestedUrl: string | null = null;
 
 	// Volume, playback anchors, misc
+	const VOLUME_THROTTLE_MS = 40;
 	let volume = $state(1);
 	let lastVolume = $state(0.7);
 	let volumeDirty = $state(false);
 	let volumeTimer: ReturnType<typeof setTimeout> | undefined;
 	let volumeCommitSeq = 0;
+	let volumeInFlight = false;
+	let volumeQueued = false;
+	let volumeFinalPending = false;
+	let volumeLastSentAt = 0;
+	let volumeLastSentTarget = -1;
+	let volumeErrorShownForGesture = false;
 
 	let awaitingAudio = $state(false);
 	let awaitTimer: ReturnType<typeof setTimeout> | undefined;
@@ -476,7 +501,6 @@
 	const UPDATE_STATE_KEY = 'party-player.update-status';
 	const UPDATE_LAST_CHECK_KEY = 'party-player.update-last-check';
 	const UPDATE_DISMISSED_TAG_KEY = 'party-player.dismissed-update-tag';
-	const UPDATE_AUTO_INTERVAL_MS = 24 * 60 * 60 * 1000;
 	let updateStatus = $state<UpdateStatus | null>(null);
 	let updateChecking = $state(false);
 	let updateInstalling = $state(false);
@@ -485,19 +509,31 @@
 	let updateLastCheckedAt = $state<number | null>(null);
 	let updateDismissedTag = $state<string | null>(null);
 	let updateAutoTimer: ReturnType<typeof setTimeout> | undefined;
+	let autoUpdateCheckStarted = false;
+	let updateNoticeChecked = false;
+	let updateInstalledNoticeShown = false;
 
 	// -----------------------------------------------------------------------
 	// Derived view data
 	// -----------------------------------------------------------------------
 
 	const partyName = $derived(snapshot?.party_name?.trim() || 'Party Player');
-	const updateBannerVisible = $derived(
-		Boolean(
-			updateStatus?.update_available &&
-			updateStatus.latest_tag &&
-			updateStatus.latest_tag !== updateDismissedTag
-		)
-	);
+	const devBranchLabel = $derived(sanitizeDevBranch(appInfo?.git_branch));
+	const updateBannerVisible = $derived.by(() => {
+		if (
+			!booted ||
+			!updateStatus?.update_available ||
+			!updateStatus.latest_tag ||
+			updateStatus.latest_tag === updateDismissedTag
+		) {
+			return false;
+		}
+		if (appInfo?.version) {
+			const target = updateStatus.latest_version ?? updateStatus.latest_tag;
+			if (isVersionAtLeast(appInfo.version, target) === true) return false;
+		}
+		return true;
+	});
 	const updateProgressPercent = $derived.by(() => {
 		if (!updateProgress || !updateProgress.total || updateProgress.total <= 0) return null;
 		return Math.max(
@@ -1739,7 +1775,7 @@
 			liveMessage = `Now playing: ${current.title}${proposer}`;
 		} else {
 			liveMessage = 'Nothing playing right now';
-			expandedOpen = false;
+			if (expandedOpen) closeExpandedNowPlaying({ restoreFocus: false });
 			expandedReturnFocus = null;
 			if (transitionSheetOpen) closeTransitionSheet();
 		}
@@ -1810,6 +1846,7 @@
 		};
 		window.addEventListener('online', syncOnline);
 		window.addEventListener('offline', syncOnline);
+		window.addEventListener('popstate', handlePopState);
 		syncOnline();
 		const handleOutsidePointerDown = (event: PointerEvent) => {
 			const target = event.target as Node | null;
@@ -1839,6 +1876,7 @@
 			desktopQuery.removeEventListener('change', syncDesktopLayout);
 			window.removeEventListener('online', syncOnline);
 			window.removeEventListener('offline', syncOnline);
+			window.removeEventListener('popstate', handlePopState);
 			document.removeEventListener('pointerdown', handleOutsidePointerDown, true);
 			clearInterval(pollTimer);
 			clearInterval(presenceTimer);
@@ -1889,7 +1927,7 @@
 		lyricsError = null;
 		lyricsLoading = false;
 		resumeLyricsAutoFollow();
-		if (expandedOpen && current) void ensureLyrics();
+		if (expandedOpen && lyricsExpanded && current) void ensureLyrics();
 	});
 
 	$effect(() => {
@@ -1897,6 +1935,7 @@
 		const container = lyricsListEl;
 		if (
 			!expandedOpen ||
+			!lyricsExpanded ||
 			!lyricsAutoFollow ||
 			!lyrics ||
 			lyrics.status !== 'synced' ||
@@ -1923,14 +1962,16 @@
 	});
 
 	$effect(() => {
-		if (!expandedOpen || !lyricsAutoFollow || lyrics?.status !== 'plain') return;
+		if (!expandedOpen || !lyricsExpanded || !lyricsAutoFollow || lyrics?.status !== 'plain') return;
 		const container = lyricsListEl;
 		if (!container || typeof requestAnimationFrame !== 'function') return;
 		let frame = 0;
 		let cancelled = false;
 		const step = () => {
 			if (cancelled || disposed) return;
-			if (!expandedOpen || !lyricsAutoFollow || lyrics?.status !== 'plain') return;
+			if (!expandedOpen || !lyricsExpanded || !lyricsAutoFollow || lyrics?.status !== 'plain') {
+				return;
+			}
 			const position = displayPosition;
 			const duration = durationSecs;
 			if (position != null && duration != null && duration > 0) {
@@ -2069,11 +2110,13 @@
 					},
 					onNotice: (notice) => {
 						if (disposed) return;
+						const message = typeof notice?.message === 'string' ? notice.message.trim() : '';
+						if (!message) return;
+						if (handleUpdateInstalledNotice(message)) return;
 						if (notice.level === 'error') {
-							toasts.push('error', notice.message);
-							const friendly = noticeToPlaybackError(notice.message);
+							const friendly = noticeToPlaybackError(message);
 							if (friendly) {
-								const lower = notice.message.toLowerCase();
+								const lower = message.toLowerCase();
 								const mentionsYoutube = lower.includes('youtube');
 								const mentionsSoundcloud = lower.includes('soundcloud');
 								const providerMismatch =
@@ -2084,11 +2127,17 @@
 									playbackErrorDismissed = false;
 								}
 							}
+							const title = noticeToastTitle(message, 'Action failed');
+							toasts.push('error', title, title === message ? undefined : message);
 						} else if (notice.level === 'warning') {
-							toasts.push('warning', notice.message);
-						} else {
-							toasts.push('info', notice.message);
+							if (/preferred(?:\s+guest)?\s+port|port\s+\d+\s+is\s+unavailable/i.test(message)) {
+								return;
+							}
+							const title = noticeToastTitle(message, 'Action needed');
+							toasts.push('warning', title, title === message ? undefined : message);
 						}
+						// Informational notices are low-value chatter; status panels and the
+						// notification center already surface them durably.
 					},
 					onWaveform: (next) => {
 						if (disposed) return;
@@ -2129,6 +2178,7 @@
 						) {
 							return;
 						}
+						if (!isNotificationToastWorthy(toast)) return;
 						const tone = toast.tone === 'success' || toast.tone === 'warning' ? toast.tone : 'info';
 						toasts.push(tone, toast.title || 'Notification', toast.detail || undefined);
 					}
@@ -2144,6 +2194,227 @@
 		}
 		if (disposed) return;
 		await bootstrap();
+	}
+
+	function parseVersionParts(value: string | null | undefined): number[] | null {
+		if (!value) return null;
+		const cleaned = value.trim().replace(/^v/i, '').split(/[-+]/)[0] ?? '';
+		if (!/^\d+(?:\.\d+)*$/.test(cleaned)) return null;
+		const parts = cleaned.split('.').map((part) => Number(part));
+		return parts.every((part) => Number.isFinite(part)) ? parts : null;
+	}
+
+	function isVersionAtLeast(
+		current: string | null | undefined,
+		target: string | null | undefined
+	): boolean | null {
+		const currentParts = parseVersionParts(current);
+		const targetParts = parseVersionParts(target);
+		if (!currentParts || !targetParts) return null;
+		const length = Math.max(currentParts.length, targetParts.length);
+		for (let index = 0; index < length; index += 1) {
+			const left = currentParts[index] ?? 0;
+			const right = targetParts[index] ?? 0;
+			if (left > right) return true;
+			if (left < right) return false;
+		}
+		return true;
+	}
+
+	function formatVersionLabel(version: string): string {
+		const clean = version.trim().replace(/^v/i, '');
+		return clean ? `v${clean}` : version.trim();
+	}
+
+	function sanitizeDevBranch(value: string | null | undefined): string | null {
+		if (typeof value !== 'string') return null;
+		const clean = value
+			.replace(/[\u0000-\u001f\u007f]+/g, ' ')
+			.replace(/\s+/g, ' ')
+			.trim();
+		if (!clean || clean.length > 120 || clean.toLowerCase() === 'head') return null;
+		if (clean.startsWith('/') || clean.startsWith('\\') || /^[A-Za-z]:[\\/]/.test(clean)) {
+			return null;
+		}
+		if (clean.includes('..') && /[\\/]/.test(clean)) return null;
+		const short = clean.length > 40 ? `${clean.slice(0, 39).trimEnd()}…` : clean;
+		return `dev · ${short}`;
+	}
+
+	function noticeToastTitle(message: string, fallback: string): string {
+		const firstLine = message.split(/\r?\n/)[0]?.replace(/\s+/g, ' ').trim() ?? '';
+		if (!firstLine) return fallback;
+		if (firstLine.length <= 64) return firstLine;
+		return fallback;
+	}
+
+	function isNotificationToastWorthy(toast: {
+		category: NotificationCategoryKey;
+		title: string;
+		detail: string;
+	}): boolean {
+		const title = (toast.title ?? '').trim().toLowerCase();
+		const detail = (toast.detail ?? '').trim().toLowerCase();
+		if (toast.category === 'likes') return false;
+		if (toast.category === 'skip_votes') {
+			if (
+				title.includes('passed') ||
+				title.includes('rejected') ||
+				title.includes('expired') ||
+				detail.includes('expired')
+			) {
+				return false;
+			}
+			return detail.includes('wants to skip') || title.includes('skip request');
+		}
+		if (toast.category === 'guest_presence') {
+			return (
+				title.includes('join request') ||
+				title.includes('join requested') ||
+				detail.includes('wants to join')
+			);
+		}
+		return false;
+	}
+
+	function applyBackendUpdateState(state: UpdateState) {
+		const dismissed =
+			typeof state.dismissed_tag === 'string' && state.dismissed_tag.trim()
+				? state.dismissed_tag.trim()
+				: null;
+		updateDismissedTag = dismissed;
+		try {
+			if (dismissed) localStorage.setItem(UPDATE_DISMISSED_TAG_KEY, dismissed);
+			else localStorage.removeItem(UPDATE_DISMISSED_TAG_KEY);
+		} catch {
+			// Ignore storage failures.
+		}
+		if (
+			typeof state.last_checked_at_secs === 'number' &&
+			Number.isFinite(state.last_checked_at_secs) &&
+			state.last_checked_at_secs > 0
+		) {
+			updateLastCheckedAt = state.last_checked_at_secs * 1000;
+		}
+	}
+
+	function clearStoredUpdateAvailability(installedVersion?: string | null) {
+		const installed = installedVersion ?? appInfo?.version;
+		if (updateStatus && installed) {
+			const reconciled = reconcileUpdateStatusWithVersion(updateStatus, installed);
+			if (reconciled.update_available) {
+				updateStatus = reconciled;
+				return;
+			}
+		}
+		updateStatus = null;
+		updateLastCheckedAt = null;
+		updateDismissedTag = null;
+		try {
+			localStorage.removeItem(UPDATE_STATE_KEY);
+			localStorage.removeItem(UPDATE_LAST_CHECK_KEY);
+			localStorage.removeItem(UPDATE_DISMISSED_TAG_KEY);
+		} catch {
+			// Ignore storage failures.
+		}
+	}
+
+	function reconcileUpdateStatusWithVersion(
+		status: UpdateStatus,
+		installedVersion: string
+	): UpdateStatus {
+		const target = status.latest_version ?? status.latest_tag;
+		const targetReached = target ? isVersionAtLeast(installedVersion, target) : null;
+		const versionChanged = status.current_version !== installedVersion;
+		const stale = targetReached === true || (versionChanged && targetReached === null);
+		if (!stale) {
+			return versionChanged ? { ...status, current_version: installedVersion } : status;
+		}
+		return {
+			...status,
+			current_version: installedVersion,
+			update_available: false,
+			latest_version: null,
+			latest_tag: null,
+			release_url: null,
+			published_at: null,
+			notes: null,
+			download_url: null,
+			download_label: null,
+			download_asset_name: null,
+			download_asset_sha256: null,
+			download_asset_size: null
+		};
+	}
+
+	function reconcileLocalUpdateState(installedVersion: string) {
+		if (!updateStatus) return;
+		const reconciled = reconcileUpdateStatusWithVersion(updateStatus, installedVersion);
+		if (reconciled === updateStatus) return;
+		updateStatus = reconciled;
+		if (!reconciled.update_available && !reconciled.latest_tag && !reconciled.latest_version) {
+			try {
+				localStorage.removeItem(UPDATE_STATE_KEY);
+				localStorage.removeItem(UPDATE_LAST_CHECK_KEY);
+				localStorage.removeItem(UPDATE_DISMISSED_TAG_KEY);
+			} catch {
+				// Ignore storage failures.
+			}
+			updateLastCheckedAt = null;
+			updateDismissedTag = null;
+		} else {
+			try {
+				localStorage.setItem(UPDATE_STATE_KEY, JSON.stringify(reconciled));
+			} catch {
+				// Ignore storage failures.
+			}
+		}
+	}
+
+	function handleUpdateInstalledNotice(message: string): boolean {
+		const text = message.trim();
+		if (!text) return false;
+		const versionMatch =
+			/\b(?:updated|upgraded|update installed)\b[^0-9]{0,24}(v?\d+(?:\.\d+)+(?:[-+][0-9A-Za-z.-]+)?)/i.exec(
+				text
+			);
+		const looksLikeUpdate =
+			Boolean(versionMatch) ||
+			/\b(?:application|app|party player)\s+(?:was\s+)?updated\b|\bupdate installed\b/i.test(text);
+		if (!looksLikeUpdate) return false;
+		const version = versionMatch?.[1] ?? null;
+		const installed = version?.replace(/^v/i, '') ?? appInfo?.version;
+		if (updateInstalledNoticeShown) {
+			clearStoredUpdateAvailability(installed);
+			return true;
+		}
+		updateInstalledNoticeShown = true;
+		const title = version ? `Updated to ${formatVersionLabel(version)}` : 'Application updated';
+		toasts.success(title, version ? undefined : text);
+		clearStoredUpdateAvailability(installed);
+		return true;
+	}
+
+	async function syncInstalledUpdateNotice() {
+		if (updateNoticeChecked) return;
+		updateNoticeChecked = true;
+		let installedVersion: string | null = null;
+		try {
+			installedVersion = await takeUpdateInstalledNotification();
+		} catch {
+			// Older backend builds may not expose the command; the notice event still works.
+			return;
+		}
+		if (disposed || !installedVersion || typeof installedVersion !== 'string') return;
+		const clean = installedVersion.trim();
+		if (!clean) return;
+		if (updateInstalledNoticeShown) {
+			clearStoredUpdateAvailability(clean);
+			return;
+		}
+		updateInstalledNoticeShown = true;
+		toasts.success(`Updated to ${formatVersionLabel(clean)}`);
+		clearStoredUpdateAvailability(clean);
 	}
 
 	function loadUpdateLocalState() {
@@ -2219,15 +2490,13 @@
 	}
 
 	function scheduleAutomaticUpdateCheck() {
-		if (disposed || updateAutoTimer || updateChecking) return;
-		const now = Date.now();
-		const fresh =
-			updateLastCheckedAt != null && now - updateLastCheckedAt < UPDATE_AUTO_INTERVAL_MS;
-		if (fresh && updateStatus) return;
+		if (disposed || autoUpdateCheckStarted) return;
+		autoUpdateCheckStarted = true;
+		if (updateAutoTimer) clearTimeout(updateAutoTimer);
 		updateAutoTimer = setTimeout(() => {
 			updateAutoTimer = undefined;
 			if (!disposed) void checkForUpdates(false);
-		}, 2500);
+		}, 1500);
 	}
 
 	async function checkForUpdates(manual = true) {
@@ -2237,20 +2506,21 @@
 		try {
 			const status = await checkForUpdate();
 			if (disposed) return;
-			persistUpdateStatus(status);
+			const installedVersion = appInfo?.version ?? status.current_version;
+			const reconciled = reconcileUpdateStatusWithVersion(status, installedVersion);
+			persistUpdateStatus(reconciled);
 			updateError = null;
 			if (manual) {
-				if (status.update_available) {
+				if (reconciled.update_available) {
 					toasts.info(
-						`Party Player ${status.latest_tag ?? status.latest_version ?? 'update'} is available`,
-						`You're on v${status.current_version}.`
+						`Party Player ${reconciled.latest_tag ?? reconciled.latest_version ?? 'update'} is available`,
+						`You're on ${formatVersionLabel(reconciled.current_version)}.`
 					);
 				} else {
+					const latest = reconciled.latest_version ?? reconciled.current_version;
 					toasts.success(
 						'You are up to date',
-						status.latest_version
-							? `Party Player v${status.latest_version} is the latest release.`
-							: undefined
+						latest ? `Party Player ${formatVersionLabel(latest)} is the latest release.` : undefined
 					);
 				}
 			}
@@ -2275,6 +2545,9 @@
 		} catch {
 			// Ignore storage failures.
 		}
+		void setUpdateBannerDismissed(tag).catch(() => {
+			// Local storage remains a fallback for older backend builds.
+		});
 	}
 
 	async function openStoredUpdateUrl(url: string | null | undefined) {
@@ -2321,6 +2594,9 @@
 		updateProgress = null;
 		updateError = null;
 		try {
+			const pendingTarget = (updateStatus.latest_version ?? updateStatus.latest_tag ?? '')
+				.trim()
+				.replace(/^v/i, '');
 			if (updateStatus.install_method === 'android-apk') {
 				const url = updateStatus.download_url;
 				const sha256 = updateStatus.download_asset_sha256;
@@ -2328,6 +2604,10 @@
 				if (!url || !sha256 || !version) {
 					throw new Error('The release manifest is missing the Android update details.');
 				}
+				if (!pendingTarget) {
+					throw new Error('The release manifest is missing the update version.');
+				}
+				await markUpdateInstallStarted(pendingTarget);
 				const result = await downloadAndInstallAndroidUpdate(
 					url,
 					sha256,
@@ -2343,6 +2623,10 @@
 					toasts.info('Android installer opened', 'Confirm the update in the system dialog.');
 				}
 			} else {
+				if (!pendingTarget) {
+					throw new Error('The release manifest is missing the update version.');
+				}
+				await markUpdateInstallStarted(pendingTarget);
 				await installSelfUpdate(handleUpdateEvent);
 			}
 		} catch (err) {
@@ -2369,7 +2653,9 @@
 				persistedHistory,
 				health,
 				collectionSnapshot,
-				notificationSnapshot
+				notificationSnapshot,
+				info,
+				updateStateSnapshot
 			] = await Promise.all([
 				getSnapshot(),
 				getPlaybackStatus(),
@@ -2379,7 +2665,9 @@
 				getHistory().catch(() => null),
 				getProviderHealth().catch(() => null),
 				getCollection().catch(() => null),
-				getNotifications().catch(() => null)
+				getNotifications().catch(() => null),
+				getAppInfo().catch(() => null),
+				getUpdateState().catch(() => null)
 			]);
 			if (disposed) return;
 			snapshot = snap;
@@ -2394,20 +2682,19 @@
 				Array.isArray(persistedHistory) ? persistedHistory : historyFromSnapshot(snap.history)
 			);
 			if (health) applyProviderHealth(health, { announce: false });
+			if (updateStateSnapshot) applyBackendUpdateState(updateStateSnapshot);
+			if (info) {
+				appInfo = info;
+				reconcileLocalUpdateState(info.version);
+			}
 			bootError = null;
-			void getAppInfo()
-				.then((info) => {
-					if (!disposed) appInfo = info;
-				})
-				.catch(() => {
-					// App info is optional diagnostics metadata.
-				});
 		} catch (err) {
 			if (!disposed) bootError = errorMessage(err);
 		} finally {
 			if (!disposed) {
 				booted = true;
 				booting = false;
+				void syncInstalledUpdateNotice();
 				scheduleAutomaticUpdateCheck();
 			}
 		}
@@ -2419,6 +2706,8 @@
 		polling = true;
 		const seekSeqAtStart = seekSeq;
 		const startedDuringSeek = seekBusy;
+		const volumeSeqAtStart = volumeCommitSeq;
+		const volumeDirtyAtStart = volumeDirty;
 		try {
 			const status = await getPlaybackStatus();
 			if (
@@ -2426,7 +2715,9 @@
 				!bootError &&
 				!startedDuringSeek &&
 				!seekBusy &&
-				seekSeq === seekSeqAtStart
+				seekSeq === seekSeqAtStart &&
+				!volumeDirtyAtStart &&
+				volumeCommitSeq === volumeSeqAtStart
 			) {
 				applyPlayback(status);
 			}
@@ -2541,31 +2832,8 @@
 		}
 		skipBusy = true;
 		try {
-			const next = choice === 'yes' ? await requestSkipVote() : await hostVoteSkip('no');
-			snapshot = next;
-			const skip =
-				next.skip && next.current_playback?.playback_id === next.skip.playback_id
-					? next.skip
-					: null;
-			if (skip) {
-				if (skip.outcome === 'passed') {
-					toasts.info('Skip vote passed', 'The current track will fade out and move on.');
-				} else if (skip.outcome === 'rejected') {
-					toasts.info('Skip vote rejected', 'The current track stays on.');
-				} else {
-					const summary = `${skip.yes_votes} yes · ${skip.no_votes} no · ${skip.votes_cast}/${skip.eligible_voters} voted`;
-					toasts.info(
-						choice === 'yes'
-							? skip.host_vote === 'yes'
-								? 'Skip vote opened — you voted Skip'
-								: 'Skip vote recorded'
-							: 'Keep vote recorded',
-						summary
-					);
-				}
-			} else {
-				toasts.info('Skip vote recorded', 'Your vote was recorded.');
-			}
+			snapshot = choice === 'yes' ? await requestSkipVote() : await hostVoteSkip('no');
+			// Skip state and outcomes are shown inline and in durable history; avoid toast echoes.
 			void pollPlayback();
 		} catch (err) {
 			const lower = errorMessage(err).toLowerCase();
@@ -2687,32 +2955,96 @@
 	function onVolumeInput(next: number) {
 		volume = clamp01(next);
 		volumeDirty = true;
-		if (volumeTimer) clearTimeout(volumeTimer);
-		volumeTimer = setTimeout(() => {
-			volumeTimer = undefined;
-			void commitVolume();
-		}, 160);
+		volumeErrorShownForGesture = false;
+		scheduleVolumeCommit();
 	}
 
-	async function commitVolume() {
+	function commitVolume(): void {
+		scheduleVolumeCommit(true);
+	}
+
+	function scheduleVolumeCommit(immediate = false) {
+		if (immediate) {
+			if (volumeTimer) {
+				clearTimeout(volumeTimer);
+				volumeTimer = undefined;
+			}
+			volumeFinalPending = true;
+		}
+		if (volumeInFlight) {
+			volumeQueued = true;
+			return;
+		}
+		const target = Math.round(clamp01(volume) * 100) / 100;
+		if (!volumeDirty && target === volumeLastSentTarget) {
+			if (immediate) {
+				volumeFinalPending = false;
+				volumeQueued = false;
+			}
+			return;
+		}
+		if (volumeTimer) return;
+		const delay = immediate ? 0 : Math.max(0, VOLUME_THROTTLE_MS - (Date.now() - volumeLastSentAt));
+		if (delay === 0) {
+			void sendVolume();
+			return;
+		}
+		volumeTimer = setTimeout(() => {
+			volumeTimer = undefined;
+			void sendVolume();
+		}, delay);
+	}
+
+	async function sendVolume() {
+		if (volumeInFlight) {
+			volumeQueued = true;
+			return;
+		}
 		if (volumeTimer) {
 			clearTimeout(volumeTimer);
 			volumeTimer = undefined;
 		}
-		const seq = ++volumeCommitSeq;
-		volumeDirty = true;
 		const target = Math.round(clamp01(volume) * 100) / 100;
+		const seq = ++volumeCommitSeq;
+		volumeInFlight = true;
+		volumeQueued = false;
+		volumeFinalPending = false;
+		volumeLastSentAt = Date.now();
+		volumeLastSentTarget = target;
+		volumeDirty = true;
 		try {
 			const status = await setPlaybackVolume(target);
 			if (disposed) return;
 			applyPlayback(status, { keepVolume: true });
-			if (seq === volumeCommitSeq && Math.abs(volume - target) < 0.006) {
+			if (seq === volumeCommitSeq && !volumeQueued && Math.abs(volume - target) < 0.006) {
 				volumeDirty = false;
 				volume = clamp01(status.volume);
 			}
 		} catch (err) {
-			if (seq === volumeCommitSeq) volumeDirty = false;
-			toasts.error("Couldn't change the volume", err);
+			if (disposed) return;
+			if (seq === volumeCommitSeq) {
+				if (!volumeQueued && Math.abs(volume - target) < 0.006) volumeDirty = false;
+				if (!volumeErrorShownForGesture) {
+					volumeErrorShownForGesture = true;
+					toasts.error("Couldn't change the volume", err);
+				}
+			}
+		} finally {
+			volumeInFlight = false;
+			if (!disposed) {
+				if (volumeFinalPending) {
+					volumeQueued = false;
+					volumeFinalPending = false;
+					const latestTarget = Math.round(clamp01(volume) * 100) / 100;
+					if (volumeDirty || latestTarget !== volumeLastSentTarget) {
+						volumeLastSentAt = 0;
+						void sendVolume();
+					}
+				} else if (volumeQueued) {
+					volumeQueued = false;
+					scheduleVolumeCommit();
+				}
+			}
 		}
 	}
 
@@ -2724,7 +3056,8 @@
 			volume = clamp01(lastVolume || 0.7);
 		}
 		volumeDirty = true;
-		void commitVolume();
+		volumeErrorShownForGesture = false;
+		commitVolume();
 	}
 
 	async function shareInviteAction() {
@@ -2865,14 +3198,7 @@
 			};
 			appSettings = { ...base, notifications: preferences };
 			if (patch.master_muted !== undefined) {
-				toasts.success(
-					preferences.master_muted ? 'Notifications muted' : 'Notifications unmuted',
-					preferences.master_muted
-						? 'History is still recorded in the center, but toasts are suppressed until you unmute.'
-						: 'Notification toasts are back on for enabled categories.'
-				);
-			} else {
-				toasts.success('Notification preferences updated');
+				toasts.success(preferences.master_muted ? 'Notifications muted' : 'Notifications unmuted');
 			}
 		} catch (err) {
 			if (!disposed) toasts.error("Couldn't update notification preferences", err);
@@ -3255,7 +3581,6 @@
 		kickBusy = true;
 		try {
 			snapshot = await kickParticipant(member.participant);
-			toasts.info('Guest removed from the party', member.display_name);
 		} catch (err) {
 			toasts.error("Couldn't remove that guest", err);
 		} finally {
@@ -3300,6 +3625,14 @@
 		void tick().then(() => mainEl?.scrollTo({ top: 0 }));
 	}
 
+	function openRuntimeSettings() {
+		selectWorkspace('settings');
+		runtimeOpen = true;
+		void tick().then(() => {
+			runtimePanelEl?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+		});
+	}
+
 	function focusSearch() {
 		mobileQueueOpen = false;
 		if (!isDesktop && workspace !== 'search') {
@@ -3332,7 +3665,7 @@
 	}
 
 	function pauseLyricsAutoFollow() {
-		if (!expandedOpen) return;
+		if (!expandedOpen || !lyricsExpanded) return;
 		lyricsAutoFollow = false;
 		clearLyricsManualScrollTimer();
 		lyricsManualScrollTimer = setTimeout(() => {
@@ -3406,37 +3739,96 @@
 		}
 	}
 
+	function pushExpandedHistorySentinel() {
+		if (typeof window === 'undefined' || expandedHistoryPushed) return;
+		try {
+			const browserHistory = window.history;
+			const currentState =
+				browserHistory.state && typeof browserHistory.state === 'object'
+					? (browserHistory.state as Record<string, unknown>)
+					: {};
+			browserHistory.pushState(
+				{ ...currentState, [NOW_PLAYING_HISTORY_KEY]: 'now-playing' },
+				'',
+				window.location.href
+			);
+			expandedHistoryPushed = true;
+		} catch {
+			expandedHistoryPushed = false;
+		}
+	}
+
+	function consumeExpandedHistorySentinel() {
+		if (!expandedHistoryPushed) return;
+		expandedHistoryPushed = false;
+		if (typeof window === 'undefined') return;
+		const state = window.history.state as Record<string, unknown> | null;
+		if (state && state[NOW_PLAYING_HISTORY_KEY] === 'now-playing') {
+			pendingHistoryBack = true;
+			try {
+				window.history.back();
+			} catch {
+				pendingHistoryBack = false;
+			}
+		}
+	}
+
+	function handlePopState() {
+		if (pendingHistoryBack) {
+			pendingHistoryBack = false;
+			return;
+		}
+		if (!expandedOpen || !expandedHistoryPushed) return;
+		const state =
+			typeof window !== 'undefined'
+				? (window.history.state as Record<string, unknown> | null)
+				: null;
+		if (state && state[NOW_PLAYING_HISTORY_KEY] === 'now-playing') return;
+		expandedHistoryPushed = false;
+		closeExpandedNowPlaying({ fromHistory: true });
+	}
+
 	function openExpandedNowPlaying() {
+		if (!current || expandedOpen) return;
 		mobileQueueOpen = false;
 		expandedReturnFocus =
 			document.activeElement instanceof HTMLElement ? document.activeElement : null;
 		dismissKeyboard();
 		resumeLyricsAutoFollow();
 		expandedOpen = true;
-		void ensureLyrics();
+		pushExpandedHistorySentinel();
+		if (lyricsExpanded) void ensureLyrics();
 	}
 
-	function scrollToLyrics() {
-		if (!current) return;
-		void ensureLyrics();
-		void tick().then(() => {
-			lyricsPanelEl?.scrollIntoView({ block: 'start', behavior: 'smooth' });
-		});
+	function toggleLyricsExpanded() {
+		lyricsExpanded = !lyricsExpanded;
+		if (lyricsExpanded) {
+			resumeLyricsAutoFollow();
+			if (current) void ensureLyrics();
+		} else {
+			clearLyricsManualScrollTimer();
+		}
 	}
 
 	function openExpandedLyrics() {
 		if (!current) return;
-		openExpandedNowPlaying();
+		lyricsExpanded = true;
+		resumeLyricsAutoFollow();
+		if (!expandedOpen) openExpandedNowPlaying();
+		void ensureLyrics();
 		void tick().then(() => {
 			lyricsPanelEl?.scrollIntoView({ block: 'start', behavior: 'smooth' });
 		});
 	}
 
-	function closeExpandedNowPlaying() {
+	function closeExpandedNowPlaying(
+		options: { fromHistory?: boolean; restoreFocus?: boolean } = {}
+	) {
 		if (!expandedOpen) return;
 		resumeLyricsAutoFollow();
 		expandedOpen = false;
-		const target = expandedReturnFocus;
+		if (!options.fromHistory) consumeExpandedHistorySentinel();
+		const target = options.restoreFocus === false ? null : expandedReturnFocus;
 		expandedReturnFocus = null;
 		if (target) {
 			void tick().then(() => {
@@ -4170,7 +4562,6 @@
 		removingProposalId = proposal.proposal_id;
 		try {
 			snapshot = await removePendingProposal(proposal.proposal_id);
-			toasts.info('Removed from the queue', proposal.title);
 		} catch (err) {
 			toasts.error("Couldn't remove that track", err);
 		} finally {
@@ -4214,10 +4605,36 @@
 		}
 	}
 
+	function friendlyCollectionError(err: unknown): string {
+		const raw = errorMessage(err).trim();
+		const lower = raw.toLowerCase();
+		if (
+			/revoked|lost.*permission|permission.*(?:denied|lost|revoked)|securityexception/.test(lower)
+		) {
+			return 'Folder access was revoked. Pick the folder again to re-authorize it.';
+		}
+		if (/non[- ]?seekable|not seekable|unsupported provider|not supported/.test(lower)) {
+			return "This storage provider isn't supported for direct playback. Choose a local storage folder.";
+		}
+		if (
+			/picker.*(?:failed|unavailable)|no.*(?:folder picker|activity)|activity.*not found/.test(
+				lower
+			)
+		) {
+			return "Couldn't open the system folder picker. Try again from the device Files app.";
+		}
+		if (!raw || /panic|poison|__TAURI|invoke|TypeError|stack backtrace/i.test(raw)) {
+			return "Couldn't add the selected folders. Try again.";
+		}
+		const singleLine = raw.replace(/\s+/g, ' ').trim();
+		return singleLine.length > 140 ? `${singleLine.slice(0, 139)}…` : singleLine;
+	}
+
 	async function pickCollectionFoldersAction() {
 		if (collectionPickBusy) return;
 		dismissKeyboard();
 		collectionPickBusy = true;
+		collectionPickError = null;
 		const previous = collection;
 		try {
 			const next = await pickCollectionFolders();
@@ -4235,7 +4652,10 @@
 				);
 			}
 		} catch (err) {
-			if (!disposed) toasts.error("Couldn't add music folders", err);
+			if (disposed) return;
+			const message = friendlyCollectionError(err);
+			collectionPickError = message;
+			toasts.error("Couldn't add music folders", message);
 		} finally {
 			if (!disposed) collectionPickBusy = false;
 		}
@@ -4458,6 +4878,266 @@
 		{label}
 		{showValue}
 	/>
+{/snippet}
+
+{#snippet collectionPickErrorBanner(className: string)}
+	{#if collectionPickError}
+		<div
+			role="alert"
+			class="flex items-start gap-2 rounded-2xl border border-rose-400/25 bg-rose-500/[0.1] px-3 py-2.5 text-xs leading-relaxed text-rose-100 {className}"
+		>
+			<TriangleExclamationPoint class="mt-0.5 h-4 w-4 shrink-0 text-rose-200" />
+			<p class="min-w-0 flex-1">{collectionPickError}</p>
+			<button
+				type="button"
+				class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-rose-100/70 transition hover:bg-rose-500/20 hover:text-white focus-visible:ring-2 focus-visible:ring-rose-300 focus-visible:outline-none"
+				onclick={() => (collectionPickError = null)}
+				aria-label="Dismiss folder error"
+				title="Dismiss"
+			>
+				<X class="h-3.5 w-3.5" />
+			</button>
+		</div>
+	{/if}
+{/snippet}
+
+{#snippet runtimePanelContent()}
+	{#if runtime?.preferred_port_fallback}
+		<div
+			role="status"
+			class="flex items-start gap-2.5 rounded-2xl border border-amber-400/25 bg-amber-400/10 px-3 py-2.5 text-amber-50/90"
+		>
+			<TriangleExclamationPoint class="mt-0.5 h-4 w-4 shrink-0 text-amber-200" />
+			<p class="min-w-0 flex-1 text-[11px] leading-relaxed text-amber-100/80">
+				{#if runtime.preferred_port}
+					Preferred port {runtime.preferred_port} is unavailable
+				{:else}
+					The preferred guest port is unavailable
+				{/if}
+				— the party is running on {runtime.info?.port != null
+					? `port ${runtime.info.port}`
+					: 'an alternate port'}. Reshare the new invite QR/link and reset the preferred port below
+				if needed.
+			</p>
+		</div>
+	{/if}
+	<div class="flex flex-wrap items-center gap-2">
+		{#if partyActive}
+			<button
+				type="button"
+				class={buttonClass('secondary', 'md')}
+				onclick={() => (confirmRuntimeAction = 'restart')}
+				disabled={runtimeBusy !== null}
+				title="Restart the guest server and internet tunnel"
+			>
+				{#if runtimeBusy === 'restart'}
+					<LoaderCircle class="h-4 w-4 animate-spin" />
+				{:else}
+					<RotateCw class="h-4 w-4" />
+				{/if}
+				Restart party
+			</button>
+			<button
+				type="button"
+				class={buttonClass('danger', 'md')}
+				onclick={() => (confirmRuntimeAction = 'stop')}
+				disabled={runtimeBusy !== null}
+				title="Stop the party and close guest access"
+			>
+				{#if runtimeBusy === 'stop'}
+					<LoaderCircle class="h-4 w-4 animate-spin" />
+				{:else}
+					<Square class="h-3.5 w-3.5 fill-current" />
+				{/if}
+				Stop party
+			</button>
+		{:else}
+			<button
+				type="button"
+				class={buttonClass('primary', 'md')}
+				onclick={() => void startPartyAction()}
+				disabled={runtimeBusy !== null || !booted}
+				title="Start the party and open guest access"
+			>
+				{#if runtimeBusy === 'start'}
+					<LoaderCircle class="h-4 w-4 animate-spin" />
+				{:else}
+					<Power class="h-4 w-4" />
+				{/if}
+				Start party
+			</button>
+		{/if}
+	</div>
+
+	<div class="mt-3 grid gap-2 sm:mt-4 sm:grid-cols-2 sm:gap-2.5">
+		<div
+			class="flex items-start gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-3 py-2.5 sm:px-3.5"
+		>
+			<span
+				class="mt-1.5 h-2 w-2 shrink-0 rounded-full {guestInfo
+					? 'bg-emerald-400'
+					: runtime?.active
+						? 'live-dot bg-amber-400'
+						: 'bg-white/20'}"
+			></span>
+			<div class="min-w-0 flex-1">
+				<div class="flex items-center justify-between gap-2">
+					<p class="text-xs font-semibold text-white/80">Local network</p>
+					<span
+						class="text-[11px] font-semibold {guestInfo
+							? 'text-emerald-200'
+							: runtime?.active
+								? 'text-amber-200'
+								: 'text-white/35'}"
+					>
+						{guestInfo ? 'On' : runtime?.active ? 'Starting…' : 'Off'}
+					</span>
+				</div>
+				<p class="mt-0.5 truncate font-mono text-[11px] text-white/45">
+					{guestInfo
+						? guestInfo.base_url || localBaseUrl
+						: runtime?.active
+							? 'Opening the guest server…'
+							: 'Starts with the party.'}
+				</p>
+				{#if guestInfo?.mdns_host}
+					<p class="mt-1 truncate font-mono text-[10.5px] text-white/35">
+						mDNS · {guestInfo.mdns_host}
+					</p>
+				{/if}
+				{#if guestInfo?.mdns_error}
+					<p class="mt-1 text-[10.5px] leading-relaxed text-amber-200/70">
+						{guestInfo.mdns_error}
+					</p>
+				{/if}
+			</div>
+		</div>
+
+		<div
+			class="flex items-start gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-3 py-2.5 sm:px-3.5"
+		>
+			<span
+				class="mt-1.5 h-2 w-2 shrink-0 rounded-full {runtime?.tunnel?.active
+					? 'bg-sky-400'
+					: runtime?.tunnel?.error
+						? 'bg-amber-400'
+						: 'bg-white/20'}"
+			></span>
+			<div class="min-w-0 flex-1">
+				<div class="flex items-center justify-between gap-2">
+					<p class="text-xs font-semibold text-white/80">Internet · OpenTunnel</p>
+					<span
+						class="text-[11px] font-semibold {runtime?.tunnel?.active
+							? 'text-sky-200'
+							: runtime?.tunnel?.error
+								? 'text-amber-200'
+								: 'text-white/35'}"
+					>
+						{runtime?.tunnel?.active
+							? 'Reachable'
+							: runtime?.tunnel?.error
+								? 'Unavailable'
+								: 'Local only'}
+					</span>
+				</div>
+				{#if runtime?.tunnel?.active}
+					{#if publicUrl}
+						<p class="mt-0.5 font-mono text-[10.5px] leading-relaxed break-all text-sky-50/70">
+							{publicUrl}
+						</p>
+						<p class="mt-1 text-[10px] leading-relaxed text-white/40">
+							If this tunnel URL changes after a restart, reshare the new link or QR code. LAN links
+							follow the bound port.
+						</p>
+					{:else}
+						<p class="mt-0.5 text-[11px] text-white/45">Assigning tunnel URL…</p>
+					{/if}
+				{:else if runtime?.tunnel?.error}
+					<p class="mt-0.5 text-[10.5px] leading-relaxed text-amber-100/70">
+						{runtime.tunnel.error}
+					</p>
+				{:else}
+					<p class="mt-0.5 text-[10.5px] leading-relaxed text-white/40">
+						{runtime?.active
+							? 'No tunnel route yet — guests on this Wi-Fi can still join.'
+							: 'Starts with the party.'}
+					</p>
+				{/if}
+			</div>
+		</div>
+	</div>
+	{#if runtime?.error}
+		<p
+			class="mt-2.5 rounded-2xl border border-rose-400/20 bg-rose-500/[0.08] px-3 py-2.5 text-xs leading-relaxed text-rose-100/85 sm:mt-3 sm:px-3.5"
+		>
+			{runtime.error}
+		</p>
+	{/if}
+
+	<div class="mt-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] p-3 sm:mt-4 sm:p-4">
+		<div class="flex items-start gap-3">
+			<span
+				class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-amber-400/20 bg-amber-500/10 text-amber-100"
+			>
+				<KeyRound class="h-4 w-4" />
+			</span>
+			<div class="min-w-0">
+				<p class="text-xs font-semibold text-white/85 sm:text-sm">Host access controls</p>
+				<p class="mt-0.5 text-[11px] leading-relaxed text-white/45 sm:text-xs">
+					Rotate the invite link to invalidate old QR codes, revoke all guest sessions, or reset the
+					saved preferred port.
+				</p>
+			</div>
+		</div>
+		<div class="mt-3 flex flex-wrap items-center gap-2">
+			<button
+				type="button"
+				class={buttonClass('secondary', 'sm')}
+				onclick={() => (confirmHostAccessAction = 'rotate')}
+				disabled={hostActionBusy !== null}
+				title="Rotate the invite link and invalidate old links and QR codes"
+			>
+				{#if hostActionBusy === 'rotate'}
+					<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+				{:else}
+					<KeyRound class="h-3.5 w-3.5" />
+				{/if}
+				Rotate invite link
+			</button>
+			<button
+				type="button"
+				class={buttonClass('danger', 'sm')}
+				onclick={() => (confirmHostAccessAction = 'revoke')}
+				disabled={hostActionBusy !== null}
+				title="Sign out every guest and require a fresh invite scan"
+			>
+				{#if hostActionBusy === 'revoke'}
+					<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+				{:else}
+					<ShieldOff class="h-3.5 w-3.5" />
+				{/if}
+				Revoke guest sessions
+			</button>
+			<button
+				type="button"
+				class={buttonClass('secondary', 'sm')}
+				onclick={() => void resetPreferredPortAction()}
+				disabled={hostActionBusy !== null}
+				title="Forget the saved preferred port; the next start picks a fresh one"
+			>
+				{#if hostActionBusy === 'reset-port'}
+					<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+				{:else}
+					<RotateCcw class="h-3.5 w-3.5" />
+				{/if}
+				Reset preferred port
+			</button>
+		</div>
+		<p class="mt-2 text-[10.5px] leading-relaxed text-white/40">
+			Rotating or revoking affects links and guest sessions only; the current party queue and
+			playback continue.
+		</p>
+	</div>
 {/snippet}
 
 {#snippet nowWaveform(size: 'sm' | 'md' | 'lg')}
@@ -4773,7 +5453,10 @@
 			>
 				Skip vote · {skipOutcomeLabel(currentSkip.outcome)}
 			</span>
-			<span class="text-white/55 tabular-nums">
+			<span
+				class="text-white/55 tabular-nums"
+				title="Only online guests and the host are eligible to vote."
+			>
 				{currentSkip.yes_votes} yes · {currentSkip.no_votes} no · {currentSkip.votes_cast}/{currentSkip.eligible_voters}
 				voted
 			</span>
@@ -5521,6 +6204,8 @@
 										</button>
 									</header>
 
+									{@render collectionPickErrorBanner('')}
+
 									{#if collectionError}
 										<div
 											role="alert"
@@ -5572,7 +6257,8 @@
 												class="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-white/50 sm:text-sm"
 											>
 												Add music folders to scan and analyze local files, or play tracks you
-												already cached from YouTube and SoundCloud. Nothing is copied or uploaded.
+												already cached from YouTube and SoundCloud. On Android, folders are read
+												directly through system storage. Nothing is copied or uploaded.
 											</p>
 											<div class="mt-5 flex flex-wrap items-center justify-center gap-2">
 												<button
@@ -6440,22 +7126,22 @@
 											Party access &amp; TV screen
 										</h2>
 										<p class="mt-1 text-xs text-white/50 sm:hidden">
-											Invite guests, control the runtime and share the TV screen.
+											Invite guests and share the TV screen. Runtime controls are in Settings.
 										</p>
 										<p class="mt-1 hidden text-sm text-white/50 sm:block">
-											Runtime controls, network status and read-only TV screen links. The guest
-											invite QR and copy button live in the left sidebar on desktop and appear below
-											on mobile.
+											Invite links, QR codes and read-only TV screen links. Runtime controls live in
+											Settings; the guest invite QR and copy button live in the left sidebar on
+											desktop and appear below on mobile.
 										</p>
 									</header>
 
 									{#if runtime?.preferred_port_fallback}
 										<div
 											role="status"
-											class="flex items-start gap-2.5 rounded-2xl border border-amber-400/25 bg-amber-400/10 px-3 py-2.5 text-amber-50/90 sm:gap-3 sm:px-3.5 sm:py-3"
+											class="flex flex-wrap items-start gap-2.5 rounded-2xl border border-amber-400/25 bg-amber-400/10 px-3 py-2.5 text-amber-50/90 sm:gap-3 sm:px-3.5 sm:py-3"
 										>
 											<TriangleExclamationPoint class="mt-0.5 h-4 w-4 shrink-0 text-amber-200" />
-											<div class="min-w-0">
+											<div class="min-w-0 flex-1">
 												<p class="text-xs font-semibold text-amber-100 sm:text-sm">
 													Preferred port unavailable — reshare the new invite link/QR
 												</p>
@@ -6464,16 +7150,23 @@
 														? `port ${runtime.info.port}`
 														: 'an alternate port'}{runtime.preferred_port
 														? ` instead of preferred port ${runtime.preferred_port}`
-														: ''}. Old links may not reach the party. Use Share / Copy link or the
-													new QR code below, and reset the preferred port if needed. The preferred
-													port will be retried on the next start.
+														: ''}. Old links may not reach the party. Share the new QR code or reset
+													the preferred port in Settings.
 												</p>
 											</div>
+											<button
+												type="button"
+												class={buttonClass('secondary', 'xs')}
+												onclick={openRuntimeSettings}
+												title="Open party runtime controls in Settings"
+											>
+												Runtime settings
+											</button>
 										</div>
 									{/if}
 
 									<div
-										class="grid grid-cols-3 gap-1 rounded-2xl border border-white/[0.07] bg-black/25 p-1 sm:hidden"
+										class="grid grid-cols-2 gap-1 rounded-2xl border border-white/[0.07] bg-black/25 p-1 sm:hidden"
 										role="group"
 										aria-label="Share sections"
 									>
@@ -6508,278 +7201,23 @@
 											</div>
 										{/if}
 
-										<!-- Runtime actions + network status -->
-										<section
-											aria-labelledby="share-runtime-title"
-											class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6 {shareMobileTab ===
-											'runtime'
-												? ''
-												: 'hidden sm:block'}"
+										<div
+											class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-3 py-2.5"
 										>
-											<div class="flex flex-wrap items-start justify-between gap-2.5 sm:gap-3">
-												<div class="min-w-0">
-													<p class={EYEBROW}>Runtime</p>
-													<h2
-														id="share-runtime-title"
-														class="mt-0.5 text-lg font-extrabold tracking-tight text-white sm:mt-1 sm:text-xl"
-													>
-														Party runtime
-													</h2>
-													<p
-														class="mt-1 max-w-lg text-[11px] leading-relaxed text-white/50 sm:mt-1.5 sm:text-xs"
-													>
-														Starting the party opens the local guest server, mDNS address and the
-														OpenTunnel internet route together. Stopping closes guest access.
-													</p>
-												</div>
-												<span
-													class="inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-semibold sm:h-8 sm:gap-2 sm:px-3 sm:text-xs {liveState ===
-													'live'
-														? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-100'
-														: liveState === 'starting'
-															? 'border-amber-300/25 bg-amber-400/10 text-amber-100'
-															: 'border-white/[0.08] bg-white/[0.04] text-white/55'}"
-												>
-													{#if liveState === 'live'}
-														<span class="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
-														Live
-													{:else if liveState === 'starting'}
-														<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-														Starting…
-													{:else}
-														<span class="h-1.5 w-1.5 rounded-full bg-white/30"></span>
-														Offline
-													{/if}
-												</span>
-											</div>
-											<div class="mt-3 flex flex-wrap items-center gap-2 sm:mt-4">
-												{#if partyActive}
-													<button
-														type="button"
-														class={buttonClass('secondary', 'md')}
-														onclick={() => (confirmRuntimeAction = 'restart')}
-														disabled={runtimeBusy !== null}
-														title="Restart the guest server and internet tunnel"
-													>
-														{#if runtimeBusy === 'restart'}
-															<LoaderCircle class="h-4 w-4 animate-spin" />
-														{:else}
-															<RotateCw class="h-4 w-4" />
-														{/if}
-														Restart party
-													</button>
-													<button
-														type="button"
-														class={buttonClass('danger', 'md')}
-														onclick={() => (confirmRuntimeAction = 'stop')}
-														disabled={runtimeBusy !== null}
-														title="Stop the party and close guest access"
-													>
-														{#if runtimeBusy === 'stop'}
-															<LoaderCircle class="h-4 w-4 animate-spin" />
-														{:else}
-															<Square class="h-3.5 w-3.5 fill-current" />
-														{/if}
-														Stop party
-													</button>
-												{:else}
-													<button
-														type="button"
-														class={buttonClass('primary', 'md')}
-														onclick={() => void startPartyAction()}
-														disabled={runtimeBusy !== null || !booted}
-														title="Start the party and open guest access"
-													>
-														{#if runtimeBusy === 'start'}
-															<LoaderCircle class="h-4 w-4 animate-spin" />
-														{:else}
-															<Power class="h-4 w-4" />
-														{/if}
-														Start party
-													</button>
-												{/if}
-											</div>
-
-											<div class="mt-3 grid gap-2 sm:mt-4 sm:grid-cols-2 sm:gap-2.5">
-												<div
-													class="flex items-start gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-3 py-2.5 sm:px-3.5"
-												>
-													<span
-														class="mt-1.5 h-2 w-2 shrink-0 rounded-full {guestInfo
-															? 'bg-emerald-400'
-															: runtime?.active
-																? 'live-dot bg-amber-400'
-																: 'bg-white/20'}"
-													></span>
-													<div class="min-w-0 flex-1">
-														<div class="flex items-center justify-between gap-2">
-															<p class="text-xs font-semibold text-white/80">Local network</p>
-															<span
-																class="text-[11px] font-semibold {guestInfo
-																	? 'text-emerald-200'
-																	: runtime?.active
-																		? 'text-amber-200'
-																		: 'text-white/35'}"
-															>
-																{guestInfo ? 'On' : runtime?.active ? 'Starting…' : 'Off'}
-															</span>
-														</div>
-														<p class="mt-0.5 truncate font-mono text-[11px] text-white/45">
-															{guestInfo
-																? guestInfo.base_url || localBaseUrl
-																: runtime?.active
-																	? 'Opening the guest server…'
-																	: 'Starts with the party.'}
-														</p>
-														{#if guestInfo?.mdns_host}
-															<p class="mt-1 truncate font-mono text-[10.5px] text-white/35">
-																mDNS · {guestInfo.mdns_host}
-															</p>
-														{/if}
-														{#if guestInfo?.mdns_error}
-															<p class="mt-1 text-[10.5px] leading-relaxed text-amber-200/70">
-																{guestInfo.mdns_error}
-															</p>
-														{/if}
-													</div>
-												</div>
-
-												<div
-													class="flex items-start gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-3 py-2.5 sm:px-3.5"
-												>
-													<span
-														class="mt-1.5 h-2 w-2 shrink-0 rounded-full {runtime?.tunnel?.active
-															? 'bg-sky-400'
-															: runtime?.tunnel?.error
-																? 'bg-amber-400'
-																: 'bg-white/20'}"
-													></span>
-													<div class="min-w-0 flex-1">
-														<div class="flex items-center justify-between gap-2">
-															<p class="text-xs font-semibold text-white/80">
-																Internet · OpenTunnel
-															</p>
-															<span
-																class="text-[11px] font-semibold {runtime?.tunnel?.active
-																	? 'text-sky-200'
-																	: runtime?.tunnel?.error
-																		? 'text-amber-200'
-																		: 'text-white/35'}"
-															>
-																{runtime?.tunnel?.active
-																	? 'Reachable'
-																	: runtime?.tunnel?.error
-																		? 'Unavailable'
-																		: 'Local only'}
-															</span>
-														</div>
-														{#if runtime?.tunnel?.active}
-															{#if publicUrl}
-																<p
-																	class="mt-0.5 font-mono text-[10.5px] leading-relaxed break-all text-sky-50/70"
-																>
-																	{publicUrl}
-																</p>
-																<p class="mt-1 text-[10px] leading-relaxed text-white/40">
-																	If this tunnel URL changes after a restart, reshare the new link
-																	or QR code. LAN links follow the bound port.
-																</p>
-															{:else}
-																<p class="mt-0.5 text-[11px] text-white/45">
-																	Assigning tunnel URL…
-																</p>
-															{/if}
-														{:else if runtime?.tunnel?.error}
-															<p class="mt-0.5 text-[10.5px] leading-relaxed text-amber-100/70">
-																{runtime.tunnel.error}
-															</p>
-														{:else}
-															<p class="mt-0.5 text-[10.5px] leading-relaxed text-white/40">
-																{runtime?.active
-																	? 'No tunnel route yet — guests on this Wi-Fi can still join.'
-																	: 'Starts with the party.'}
-															</p>
-														{/if}
-													</div>
-												</div>
-											</div>
-											{#if runtime?.error}
-												<p
-													class="mt-2.5 rounded-2xl border border-rose-400/20 bg-rose-500/[0.08] px-3 py-2.5 text-xs leading-relaxed text-rose-100/85 sm:mt-3 sm:px-3.5"
-												>
-													{runtime.error}
-												</p>
-											{/if}
-
-											<div
-												class="mt-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] p-3 sm:mt-4 sm:p-4"
+											<p class="text-[11px] leading-relaxed text-white/50">
+												Start, restart, stop, tunnel status and host access controls live in
+												Settings.
+											</p>
+											<button
+												type="button"
+												class={buttonClass('secondary', 'xs')}
+												onclick={openRuntimeSettings}
+												title="Open party runtime controls in Settings"
 											>
-												<div class="flex items-start gap-3">
-													<span
-														class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-amber-400/20 bg-amber-500/10 text-amber-100"
-													>
-														<KeyRound class="h-4 w-4" />
-													</span>
-													<div class="min-w-0">
-														<p class="text-xs font-semibold text-white/85 sm:text-sm">
-															Host access controls
-														</p>
-														<p class="mt-0.5 text-[11px] leading-relaxed text-white/45 sm:text-xs">
-															Rotate the invite link to invalidate old QR codes, revoke all guest
-															sessions, or reset the saved preferred port.
-														</p>
-													</div>
-												</div>
-												<div class="mt-3 flex flex-wrap items-center gap-2">
-													<button
-														type="button"
-														class={buttonClass('secondary', 'sm')}
-														onclick={() => (confirmHostAccessAction = 'rotate')}
-														disabled={hostActionBusy !== null}
-														title="Rotate the invite link and invalidate old links and QR codes"
-													>
-														{#if hostActionBusy === 'rotate'}
-															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-														{:else}
-															<KeyRound class="h-3.5 w-3.5" />
-														{/if}
-														Rotate invite link
-													</button>
-													<button
-														type="button"
-														class={buttonClass('danger', 'sm')}
-														onclick={() => (confirmHostAccessAction = 'revoke')}
-														disabled={hostActionBusy !== null}
-														title="Sign out every guest and require a fresh invite scan"
-													>
-														{#if hostActionBusy === 'revoke'}
-															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-														{:else}
-															<ShieldOff class="h-3.5 w-3.5" />
-														{/if}
-														Revoke guest sessions
-													</button>
-													<button
-														type="button"
-														class={buttonClass('secondary', 'sm')}
-														onclick={() => void resetPreferredPortAction()}
-														disabled={hostActionBusy !== null}
-														title="Forget the saved preferred port; the next start picks a fresh one"
-													>
-														{#if hostActionBusy === 'reset-port'}
-															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-														{:else}
-															<RotateCcw class="h-3.5 w-3.5" />
-														{/if}
-														Reset preferred port
-													</button>
-												</div>
-												<p class="mt-2 text-[10.5px] leading-relaxed text-white/40">
-													Rotating or revoking affects links and guest sessions only; the current
-													party queue and playback continue.
-												</p>
-											</div>
-										</section>
+												<Power class="h-3.5 w-3.5" />
+												Runtime settings
+											</button>
+										</div>
 
 										<!-- TV screen -->
 										<section
@@ -6841,10 +7279,10 @@
 												<div class="mt-3 space-y-2.5 sm:mt-4 sm:space-y-3">
 													{#each tvLinks as link (link.key)}
 														<div
-															class="flex flex-row items-center gap-3 rounded-2xl border border-white/[0.07] bg-white/[0.03] p-2.5 sm:gap-4 sm:p-3.5"
+															class="flex flex-col items-stretch gap-3 rounded-2xl border border-white/[0.07] bg-white/[0.03] p-2.5 sm:flex-row sm:items-center sm:gap-4 sm:p-3.5"
 														>
 															<div
-																class="qr-frame w-20 shrink-0 rounded-xl bg-white p-1.5 sm:w-24 sm:rounded-2xl sm:p-2 xl:w-28"
+																class="qr-frame mx-auto w-44 max-w-full shrink-0 rounded-2xl bg-white p-2 shadow-[0_14px_30px_-16px_rgba(0,0,0,0.85)] ring-1 ring-white/20 sm:mx-0 sm:w-48 xl:w-52"
 															>
 																{#if link.qr}
 																	{@html link.qr}
@@ -7165,7 +7603,7 @@
 											Settings
 										</h2>
 										<p class="mt-1 text-xs text-white/50 sm:text-sm">
-											Playback, notifications, audio health and recent activity.
+											Playback, runtime, notifications, audio health and recent activity.
 										</p>
 									</header>
 
@@ -7357,8 +7795,8 @@
 													Notifications
 												</h3>
 												<p class="mt-0.5 text-[11px] text-white/45 sm:text-xs">
-													Choose which party events show toasts in the Master. History stays
-													available in the notification center.
+													Choose which events can toast. Only concise actionable notices show
+													toasts; full history stays in the notification center.
 												</p>
 											</div>
 										</div>
@@ -7406,7 +7844,7 @@
 													Categories
 												</p>
 												<p class="mt-1 text-[11px] leading-relaxed text-white/45 sm:text-xs">
-													Muted categories keep history but suppress toasts.
+													Muted categories stay in history and never toast.
 													{#if notificationPreferences.master_muted}
 														<span class="text-amber-200/80">
 															Do not disturb currently mutes all toasts.
@@ -7455,14 +7893,79 @@
 										</div>
 									</section>
 
-									<!-- Audio diagnostics: collapsible on mobile, open by default on desktop -->
+									<!-- Party runtime (moved from Share) -->
 									<details
+										bind:open={runtimeOpen}
+										bind:this={runtimePanelEl}
 										class="panel group rounded-3xl sm:rounded-[28px]"
-										aria-labelledby="settings-audio-title"
-										open={isDesktop}
+										aria-labelledby="settings-runtime-title"
 									>
 										<summary
 											class="flex cursor-pointer list-none items-center gap-2.5 rounded-3xl p-3.5 pb-2.5 select-none sm:gap-3 sm:rounded-[28px] sm:p-5 sm:pb-3 lg:px-6 lg:pt-6 lg:pb-4 [&::-webkit-details-marker]:hidden"
+											aria-expanded={runtimeOpen}
+											aria-controls="settings-runtime-body"
+										>
+											<span class="{ICON_TILE} text-amber-200">
+												<Power class="h-5 w-5" />
+											</span>
+											<div class="min-w-0 flex-1">
+												<h3
+													id="settings-runtime-title"
+													class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
+												>
+													Party runtime
+												</h3>
+												<p class="mt-0.5 text-[11px] text-white/45 sm:text-xs">
+													Start, restart or stop the guest server, tunnel and invite access.
+												</p>
+											</div>
+											<span
+												class="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full border px-2 text-[10px] font-semibold sm:h-7 sm:gap-2 sm:px-2.5 sm:text-[11px] {liveState ===
+												'live'
+													? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-100'
+													: liveState === 'starting'
+														? 'border-amber-300/25 bg-amber-400/10 text-amber-100'
+														: 'border-white/[0.08] bg-white/[0.04] text-white/55'}"
+											>
+												{#if liveState === 'live'}
+													<span class="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+													Live
+												{:else if liveState === 'starting'}
+													<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+													Starting…
+												{:else}
+													<span class="h-1.5 w-1.5 rounded-full bg-white/30"></span>
+													Offline
+												{/if}
+											</span>
+											<ChevronDown
+												class="h-4 w-4 shrink-0 text-white/40 transition {runtimeOpen
+													? 'rotate-180'
+													: ''}"
+											/>
+										</summary>
+										<div
+											id="settings-runtime-body"
+											class="space-y-3 px-3.5 pb-3.5 sm:px-5 sm:pb-5 lg:px-6 lg:pb-6"
+										>
+											<p class="text-[11px] leading-relaxed text-white/50 sm:text-xs">
+												Starting the party opens the local guest server, mDNS address and the
+												OpenTunnel internet route together. Stopping closes guest access.
+											</p>
+											{@render runtimePanelContent()}
+										</div>
+									</details>
+
+									<!-- Audio diagnostics: collapsible on mobile, open by default on desktop -->
+									<details
+										bind:open={audioOpen}
+										class="panel group rounded-3xl sm:rounded-[28px]"
+										aria-labelledby="settings-audio-title"
+									>
+										<summary
+											class="flex cursor-pointer list-none items-center gap-2.5 rounded-3xl p-3.5 pb-2.5 select-none sm:gap-3 sm:rounded-[28px] sm:p-5 sm:pb-3 lg:px-6 lg:pt-6 lg:pb-4 [&::-webkit-details-marker]:hidden"
+											aria-expanded={audioOpen}
+											aria-controls="settings-audio-body"
 										>
 											<span class="{ICON_TILE} text-sky-200">
 												<Activity class="h-5 w-5" />
@@ -7479,10 +7982,15 @@
 												</p>
 											</div>
 											<ChevronDown
-												class="h-4 w-4 shrink-0 text-white/40 transition group-open:rotate-180"
+												class="h-4 w-4 shrink-0 text-white/40 transition {audioOpen
+													? 'rotate-180'
+													: ''}"
 											/>
 										</summary>
-										<div class="px-3.5 pb-3.5 sm:px-5 sm:pb-5 lg:px-6 lg:pb-6">
+										<div
+											id="settings-audio-body"
+											class="px-3.5 pb-3.5 sm:px-5 sm:pb-5 lg:px-6 lg:pb-6"
+										>
 											<dl class="grid grid-cols-2 gap-2 sm:gap-2.5 xl:grid-cols-4">
 												<div
 													class="rounded-2xl border border-white/[0.06] bg-white/[0.03] px-3 py-2.5 sm:px-3.5 sm:py-3"
@@ -7586,12 +8094,14 @@
 
 									<!-- Audit activity log: collapsible on mobile, open by default on desktop -->
 									<details
+										bind:open={auditOpen}
 										class="panel group rounded-3xl sm:rounded-[28px]"
 										aria-labelledby="settings-audit-title"
-										open={isDesktop}
 									>
 										<summary
 											class="flex cursor-pointer list-none items-center gap-2.5 rounded-3xl p-3.5 pb-2.5 select-none sm:gap-3 sm:rounded-[28px] sm:p-5 sm:pb-3 lg:px-6 lg:pt-6 lg:pb-4 [&::-webkit-details-marker]:hidden"
+											aria-expanded={auditOpen}
+											aria-controls="settings-audit-body"
 										>
 											<span class="{ICON_TILE} text-violet-200">
 												<ScrollText class="h-5 w-5" />
@@ -7613,10 +8123,15 @@
 												{auditEntries.length}
 											</span>
 											<ChevronDown
-												class="h-4 w-4 shrink-0 text-white/40 transition group-open:rotate-180"
+												class="h-4 w-4 shrink-0 text-white/40 transition {auditOpen
+													? 'rotate-180'
+													: ''}"
 											/>
 										</summary>
-										<div class="px-3.5 pb-3.5 sm:px-5 sm:pb-5 lg:px-6 lg:pb-6">
+										<div
+											id="settings-audit-body"
+											class="px-3.5 pb-3.5 sm:px-5 sm:pb-5 lg:px-6 lg:pb-6"
+										>
 											{#if auditEntries.length === 0}
 												<div
 													class="rounded-2xl border border-dashed border-white/10 px-3 py-4 text-center text-xs text-white/40 sm:px-4 sm:py-5"
@@ -7765,8 +8280,9 @@
 											{:else if updateStatus}
 												<p class="text-sm font-semibold text-emerald-100">You're up to date</p>
 												<p class="mt-0.5 text-xs leading-relaxed text-white/50">
-													Party Player v{updateStatus.latest_version ??
-														updateStatus.current_version} is the latest release.
+													Party Player {formatVersionLabel(
+														updateStatus.latest_version ?? updateStatus.current_version
+													)} is the latest release.
 													{#if updateLastCheckedAt}
 														Last checked {formatUpdateCheckTime(updateLastCheckedAt)}.
 													{/if}
@@ -7775,7 +8291,7 @@
 												<p class="text-xs text-white/50">Checking GitHub for the latest release…</p>
 											{:else}
 												<p class="text-xs text-white/50">
-													Not checked yet. Automatic checks run at most once a day.
+													Not checked yet. Automatic checks run on every launch.
 												</p>
 											{/if}
 										</div>
@@ -7798,25 +8314,36 @@
 											</span>
 										</div>
 										<div
-											class="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-white/45"
+											class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-white/45"
 										>
 											<a
 												href="https://github.com/oOpen/party-player"
 												target="_blank"
 												rel="noopener noreferrer"
-												class="font-semibold text-fuchsia-200 underline decoration-fuchsia-300/30 underline-offset-2 transition hover:text-fuchsia-100"
+												class="inline-flex items-center gap-1 font-semibold text-fuchsia-200 underline decoration-fuchsia-300/30 underline-offset-2 transition hover:text-fuchsia-100"
 											>
-												Source code
+												<ExternalLink class="h-3 w-3" />
+												GitHub repository
 											</a>
 											<span aria-hidden="true">·</span>
 											<span>AGPL-3.0-or-later</span>
 											{#if appInfo}
 												<span aria-hidden="true">·</span>
 												<span class="font-mono text-white/40">
-													v{appInfo.version} · {appInfo.target}
+													{formatVersionLabel(appInfo.version)} · {appInfo.target}
 												</span>
 											{:else}
 												<span class="skeleton h-4 w-24 rounded-full"></span>
+											{/if}
+											{#if devBranchLabel}
+												<span aria-hidden="true">·</span>
+												<span
+													class="inline-flex max-w-full items-center gap-1 truncate rounded-full border border-fuchsia-300/25 bg-fuchsia-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-fuchsia-100"
+													title="Development build branch"
+												>
+													<GitBranch class="h-3 w-3 shrink-0" />
+													<span class="truncate">{devBranchLabel}</span>
+												</span>
 											{/if}
 										</div>
 									</section>
@@ -8666,6 +9193,8 @@
 					</button>
 				</div>
 
+				{@render collectionPickErrorBanner('')}
+
 				{#if collectionPathOpen}
 					<form
 						class="rounded-2xl border border-white/[0.07] bg-black/15 p-3"
@@ -8720,7 +9249,8 @@
 						</span>
 						<p class="mt-3 text-sm font-semibold text-white/80">No music folders yet</p>
 						<p class="mx-auto mt-1 max-w-sm text-xs leading-relaxed text-white/45">
-							Add folders to scan and analyze local audio files. Folder paths stay on this device.
+							Add folders to scan and analyze local audio files. On Android, pick a folder through
+							system storage; nothing is copied, and paths stay on this device.
 						</p>
 					</div>
 				{:else}
@@ -8758,10 +9288,21 @@
 										</div>
 										<p
 											class="mt-0.5 truncate font-mono text-[10.5px] text-white/40"
-											title={folder.path}
+											title={folder.location_kind === 'tree' ? folder.name : folder.path}
 										>
-											{folder.path}
+											{#if folder.location_kind === 'tree'}
+												Android storage · managed by system
+											{:else if folder.path && !/^content:\/\//i.test(folder.path)}
+												{folder.path}
+											{:else}
+												Managed by Android storage
+											{/if}
 										</p>
+										{#if !folder.available}
+											<p class="mt-1 text-[11px] leading-relaxed text-rose-100/75">
+												Folder access is unavailable. Re-authorize it or remove it from Sounds.
+											</p>
+										{/if}
 										<div
 											class="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[10.5px] text-white/50"
 										>
@@ -8786,6 +9327,18 @@
 										</div>
 									</div>
 									<div class="ml-auto flex shrink-0 items-center gap-1 sm:ml-0">
+										{#if !folder.available}
+											<button
+												type="button"
+												class={buttonClass('secondary', 'iconSm', 'h-11 w-11 sm:h-9 sm:w-9')}
+												onclick={() => void pickCollectionFoldersAction()}
+												disabled={folderBusy || collectionPickBusy}
+												title="Re-authorize folder access"
+												aria-label="Re-authorize {folder.name}"
+											>
+												<KeyRound class="h-4 w-4" />
+											</button>
+										{/if}
 										<button
 											type="button"
 											class={buttonClass('ghost', 'iconSm', 'h-11 w-11 sm:h-9 sm:w-9')}
@@ -8830,7 +9383,8 @@
 			<p
 				class="shrink-0 border-t border-white/[0.07] px-4 py-2.5 text-[11px] leading-relaxed text-white/40"
 			>
-				Removing a folder only updates the library; your files on disk are untouched.
+				On Android, folders are read directly through system storage without copying. Removing a
+				folder only updates the library; your files on disk are untouched.
 			</p>
 		</div>
 	</div>
@@ -8842,7 +9396,7 @@
 		<button
 			type="button"
 			class="absolute inset-0 cursor-default bg-black/75"
-			onclick={closeExpandedNowPlaying}
+			onclick={() => closeExpandedNowPlaying()}
 			aria-label="Close now playing"
 		></button>
 		<div
@@ -8884,7 +9438,7 @@
 						bind:this={expandedCloseEl}
 						type="button"
 						class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.06] text-white/75 transition hover:bg-white/[0.12] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none sm:h-11 sm:w-11"
-						onclick={closeExpandedNowPlaying}
+						onclick={() => closeExpandedNowPlaying()}
 						aria-label="Close now playing"
 						title="Close (Escape)"
 					>
@@ -9176,17 +9730,6 @@
 								{/if}
 								Auto-DJ {autoDjEnabled ? 'On' : 'Off'}
 							</button>
-
-							<button
-								type="button"
-								class={buttonClass('secondary', 'lg', 'h-11 px-3.5 text-[13px] sm:hidden')}
-								onclick={scrollToLyrics}
-								aria-label="Show lyrics"
-								title="Jump to lyrics"
-							>
-								<Captions class="h-4 w-4" />
-								Lyrics
-							</button>
 						</div>
 
 						{@render skipVoteStatus(false)}
@@ -9201,34 +9744,57 @@
 					<section
 						bind:this={lyricsPanelEl}
 						aria-labelledby="expanded-lyrics-title"
-						class="flex h-[min(44dvh,380px)] min-h-[220px] shrink-0 scroll-mt-16 flex-col rounded-2xl border border-white/[0.08] bg-white/[0.035] p-3.5 sm:h-[min(40dvh,380px)] sm:p-4"
+						class="shrink-0 scroll-mt-16 rounded-2xl border border-white/[0.08] bg-white/[0.035] p-3.5 sm:p-4"
 					>
-						<div class="flex shrink-0 flex-wrap items-center justify-between gap-3">
-							<div class="flex items-center gap-2.5">
+						<div class="flex shrink-0 flex-wrap items-center justify-between gap-2">
+							<button
+								type="button"
+								id="expanded-lyrics-toggle"
+								class="flex min-w-0 flex-1 items-center gap-2.5 rounded-xl text-left focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
+								onclick={toggleLyricsExpanded}
+								aria-expanded={lyricsExpanded}
+								aria-controls="expanded-lyrics-body"
+								title={lyricsExpanded ? 'Collapse lyrics' : 'Expand lyrics'}
+							>
 								<span
-									class="flex h-9 w-9 items-center justify-center rounded-xl border border-fuchsia-300/20 bg-fuchsia-500/10 text-fuchsia-100"
+									class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-fuchsia-300/20 bg-fuchsia-500/10 text-fuchsia-100"
 								>
 									<Captions class="h-4 w-4" />
 								</span>
-								<div>
-									<h3
+								<span class="min-w-0 flex-1">
+									<span
 										id="expanded-lyrics-title"
-										class="text-sm font-extrabold tracking-tight text-white"
+										class="block text-sm font-extrabold tracking-tight text-white"
 									>
 										Lyrics
-									</h3>
-									<p class="mt-0.5 text-[11px] text-white/60">
-										{#if lyrics?.status === 'synced'}
+									</span>
+									<span class="mt-0.5 block truncate text-[11px] text-white/60">
+										{#if lyricsLoading && lyricsExpanded}
+											Looking up lyrics…
+										{:else if lyricsError && lyricsExpanded}
+											Lyrics unavailable
+										{:else if lyrics?.status === 'synced'}
 											Synchronized lyrics — click a line to seek
 										{:else if lyrics?.status === 'plain'}
 											Plain lyrics
+										{:else if lyrics?.status === 'instrumental'}
+											Instrumental — no lyrics
+										{:else if lyrics?.status === 'not_found'}
+											No lyrics found
+										{:else if !lyricsExpanded}
+											Expand to show lyrics
 										{:else}
 											Powered by {lyrics?.source ?? 'LRCLIB'}
 										{/if}
-									</p>
-								</div>
-							</div>
-							{#if lyrics?.status === 'synced' || lyrics?.status === 'plain'}
+									</span>
+								</span>
+								<ChevronDown
+									class="h-4 w-4 shrink-0 text-white/45 transition {lyricsExpanded
+										? 'rotate-180'
+										: ''}"
+								/>
+							</button>
+							{#if lyricsExpanded && (lyrics?.status === 'synced' || lyrics?.status === 'plain')}
 								<button
 									type="button"
 									class="flex h-10 w-10 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/65 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-40 sm:h-8 sm:w-8"
@@ -9242,7 +9808,15 @@
 							{/if}
 						</div>
 
-						<div class="mt-2.5 flex min-h-0 flex-1 flex-col sm:mt-3">
+						<div
+							id="expanded-lyrics-body"
+							class="mt-2.5 min-h-0 flex-col sm:mt-3 {lyricsExpanded
+								? 'flex'
+								: 'hidden'} {lyricsExpanded &&
+							(lyrics?.status === 'synced' || lyrics?.status === 'plain' || lyricsLoading)
+								? 'h-[min(44dvh,380px)] min-h-[220px] sm:h-[min(40dvh,380px)]'
+								: ''}"
+						>
 							{#if lyricsLoading}
 								<div class="flex flex-1 items-center justify-center gap-2 text-sm text-white/60">
 									<LoaderCircle class="h-4 w-4 animate-spin text-fuchsia-200" />
@@ -9250,7 +9824,7 @@
 								</div>
 							{:else if lyricsError}
 								<div
-									class="flex flex-1 flex-col items-center justify-center gap-3 px-2 text-center"
+									class="flex flex-1 flex-col items-center justify-center gap-3 px-2 py-4 text-center"
 								>
 									<p class="text-sm text-white/60">Lyrics unavailable right now.</p>
 									<button
@@ -9262,13 +9836,13 @@
 									</button>
 								</div>
 							{:else if lyrics?.status === 'instrumental'}
-								<div class="flex flex-1 items-center justify-center px-2 text-center">
+								<div class="flex flex-1 items-center justify-center px-2 py-4 text-center">
 									<p class="text-sm text-white/60">
 										This track is instrumental — no lyrics to display.
 									</p>
 								</div>
 							{:else if lyrics?.status === 'not_found'}
-								<div class="flex flex-1 items-center justify-center px-2 text-center">
+								<div class="flex flex-1 items-center justify-center px-2 py-4 text-center">
 									<p class="text-sm text-white/60">No lyrics found for this track.</p>
 								</div>
 							{:else if lyrics?.status === 'synced'}
@@ -9326,7 +9900,7 @@
 									{/each}
 								</div>
 							{:else}
-								<div class="flex flex-1 items-center justify-center px-2 text-center">
+								<div class="flex flex-1 items-center justify-center px-2 py-4 text-center">
 									<p class="text-sm text-white/50">
 										Lyrics will appear here when a track is playing.
 									</p>
@@ -9334,7 +9908,7 @@
 							{/if}
 						</div>
 
-						{#if lyrics?.status === 'synced' || lyrics?.status === 'plain'}
+						{#if lyricsExpanded && (lyrics?.status === 'synced' || lyrics?.status === 'plain')}
 							<p
 								class="mt-2.5 shrink-0 border-t border-white/[0.06] pt-2.5 text-[11px] text-white/55"
 							>

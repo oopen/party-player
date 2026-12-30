@@ -234,6 +234,9 @@ pub struct SkipView {
     pub outcome: VoteOutcome,
     /// Number of eligible voters.
     pub eligible_voters: usize,
+    /// Participant identifiers currently eligible to vote on this motion.
+    #[serde(default)]
+    pub eligible_participants: Vec<String>,
     /// Yes votes cast.
     pub yes_votes: usize,
     /// No votes cast.
@@ -315,6 +318,7 @@ pub struct PartyService {
     likes: BTreeMap<(String, String), BTreeSet<ParticipantId>>,
     skip: Option<SkipMotion>,
     skip_requester: Option<SkipRequester>,
+    reachable_participants: Option<BTreeSet<ParticipantId>>,
     events: Arc<EventBus>,
 }
 
@@ -371,6 +375,7 @@ impl PartyService {
             likes: BTreeMap::new(),
             skip: None,
             skip_requester: None,
+            reachable_participants: None,
             events,
         }
     }
@@ -378,6 +383,182 @@ impl PartyService {
     /// Returns a clone of the shared domain event bus.
     pub fn event_bus(&self) -> Arc<EventBus> {
         Arc::clone(&self.events)
+    }
+
+    /// Returns whether `participant` is the reserved local host.
+    fn is_host_participant(&self, participant: &ParticipantId) -> bool {
+        self.host_participant.as_ref() == Some(participant)
+            || participant.as_str() == HOST_PARTICIPANT_ID
+    }
+
+    /// Returns whether an approved participant is currently reachable for skip voting.
+    ///
+    /// The host is always locally reachable. When no reachability snapshot was supplied, all
+    /// approved members are treated as reachable for local/service-level use.
+    fn participant_reachable(&self, participant: &ParticipantId) -> bool {
+        self.is_host_participant(participant)
+            || self.reachable_participants.is_none()
+            || self
+                .reachable_participants
+                .as_ref()
+                .is_some_and(|reachable| reachable.contains(participant))
+    }
+
+    /// Builds the eligible-voter set for a new skip motion from approved reachable members.
+    fn eligible_voter_set(&self) -> BTreeSet<ParticipantId> {
+        self.lobby
+            .approved_members()
+            .into_iter()
+            .filter(|request| self.participant_reachable(&request.participant))
+            .map(|request| request.participant.clone())
+            .collect()
+    }
+
+    /// Replaces the heartbeat-verified reachable participant snapshot from the transport layer.
+    ///
+    /// The host is always treated as reachable locally even if omitted from `reachable`.
+    /// Returns `true` when an open skip motion changed (an unvoted eligible voter was dropped
+    /// and/or the motion reached a final outcome) and callers should broadcast a fresh snapshot.
+    pub fn set_reachable_participants(
+        &mut self,
+        reachable: impl IntoIterator<Item = ParticipantId>,
+    ) -> bool {
+        self.reachable_participants = Some(reachable.into_iter().collect());
+        self.prune_unreachable_skip_voters()
+    }
+
+    /// Marks one participant reachable/unreachable and re-evaluates an open skip motion.
+    ///
+    /// Calling this before any reachability snapshot initializes tracking from the current
+    /// approved members. Reachability growth never re-adds voters removed from an open motion.
+    pub fn mark_participant_reachable(
+        &mut self,
+        participant: &ParticipantId,
+        reachable: bool,
+    ) -> bool {
+        if self.reachable_participants.is_none() {
+            let approved = self
+                .lobby
+                .approved_members()
+                .into_iter()
+                .map(|request| request.participant.clone())
+                .collect();
+            self.reachable_participants = Some(approved);
+        }
+        let Some(set) = self.reachable_participants.as_mut() else {
+            return false;
+        };
+        if reachable {
+            set.insert(participant.clone());
+        } else {
+            set.remove(participant);
+        }
+        self.prune_unreachable_skip_voters()
+    }
+
+    fn prune_unreachable_skip_voters(&mut self) -> bool {
+        let candidates: Vec<ParticipantId> = {
+            let Some(motion) = self.skip.as_ref() else {
+                return false;
+            };
+            if !motion.is_open() {
+                return false;
+            }
+            motion
+                .eligible_voter_ids()
+                .into_iter()
+                .filter(|voter| motion.vote_of(voter).is_none())
+                .filter(|voter| {
+                    !self.lobby.is_approved(voter) || !self.participant_reachable(voter)
+                })
+                .collect()
+        };
+        let mut changed = false;
+        for voter in candidates {
+            if self.prune_skip_voter(&voter) {
+                changed = true;
+            }
+            if self.skip.as_ref().is_none_or(|motion| !motion.is_open()) {
+                break;
+            }
+        }
+        changed
+    }
+
+    /// Removes one unvoted voter from an open skip motion and publishes any final outcome once.
+    fn prune_skip_voter(&mut self, voter: &ParticipantId) -> bool {
+        let Some(playback) = self
+            .current_playback
+            .as_ref()
+            .map(|playback| playback.playback_id.clone())
+        else {
+            return false;
+        };
+        let (outcome, yes_votes, no_votes, eligible_voters) = {
+            let Some(motion) = self.skip.as_mut() else {
+                return false;
+            };
+            if motion.playback_id() != &playback
+                || !motion.is_open()
+                || !motion.is_eligible(voter)
+                || motion.vote_of(voter).is_some()
+            {
+                return false;
+            }
+            let outcome = motion.remove_eligible_voter(voter);
+            (
+                outcome,
+                motion.yes_votes(),
+                motion.no_votes(),
+                motion.eligible_count(),
+            )
+        };
+        if matches!(outcome, VoteOutcome::Passed | VoteOutcome::Rejected) {
+            self.finish_skip_resolution(
+                &playback,
+                outcome,
+                yes_votes,
+                no_votes,
+                eligible_voters,
+                None,
+            );
+        }
+        true
+    }
+
+    fn finish_skip_resolution(
+        &mut self,
+        playback: &PlaybackId,
+        outcome: VoteOutcome,
+        yes_votes: usize,
+        no_votes: usize,
+        eligible_voters: usize,
+        actor: Option<&ParticipantId>,
+    ) {
+        self.audit.record(AuditEvent::VoteResolved {
+            playback: playback.clone(),
+            outcome,
+        });
+        let kind = if outcome == VoteOutcome::Passed {
+            DomainEventKind::SkipVotePassed {
+                playback_id: playback.to_string(),
+                yes_votes: u32::try_from(yes_votes).unwrap_or(u32::MAX),
+                no_votes: u32::try_from(no_votes).unwrap_or(u32::MAX),
+                eligible_voters: u32::try_from(eligible_voters).unwrap_or(u32::MAX),
+            }
+        } else {
+            DomainEventKind::SkipVoteRejected {
+                playback_id: playback.to_string(),
+                reason: SKIP_REJECTION_REASON_REJECTED.to_owned(),
+            }
+        };
+        let mut event = DomainEvent::new(Self::now_unix_secs(), kind);
+        if let Some(actor) = actor {
+            let display_name = self.display_names.get(actor).cloned();
+            event = event.with_actor(actor.as_str(), display_name);
+        }
+        let event = self.event_with_playback_track(event, playback);
+        self.events.publish(event);
     }
 
     fn now_unix_secs() -> u64 {
@@ -590,13 +771,18 @@ impl PartyService {
         self.host_participant.as_ref()
     }
 
-    fn display_name_taken(&self, candidate: &str) -> bool {
+    fn display_name_taken_except(&self, candidate: &str, exclude: Option<&ParticipantId>) -> bool {
         let lowered = candidate.to_lowercase();
         self.lobby
             .pending_requests()
             .iter()
             .chain(self.lobby.approved_members())
+            .filter(|request| exclude.is_none_or(|id| &request.participant != id))
             .any(|request| request.display_name.to_lowercase() == lowered)
+    }
+
+    fn display_name_taken(&self, candidate: &str) -> bool {
+        self.display_name_taken_except(candidate, None)
     }
 
     /// Registers a guest join request, generating a party-scoped participant id.
@@ -649,6 +835,70 @@ impl PartyService {
             );
         }
 
+        Ok(JoinResult {
+            participant,
+            display_name,
+            outcome,
+        })
+    }
+
+    /// Re-registers a returning session's existing participant identity after rejection, offline
+    /// grace removal or another transient absence.
+    ///
+    /// The participant id is preserved when it is free in the lobby; display-name uniqueness is
+    /// checked against other identities only. The current join policy still applies (open lobby
+    /// admits immediately, approval-required queues a fresh pending request).
+    pub fn request_rejoin(
+        &mut self,
+        participant: ParticipantId,
+        display_name: impl AsRef<str>,
+    ) -> Result<JoinResult, ServiceError> {
+        let trimmed = display_name.as_ref().trim();
+        if trimmed.is_empty() {
+            return Err(LobbyError::EmptyDisplayName.into());
+        }
+        if trimmed.chars().count() > MAX_DISPLAY_NAME_CHARS {
+            return Err(LobbyError::DisplayNameTooLong {
+                max: MAX_DISPLAY_NAME_CHARS,
+            }
+            .into());
+        }
+        if self.display_name_taken_except(trimmed, Some(&participant)) {
+            return Err(ServiceError::DisplayNameTaken(trimmed.to_owned()));
+        }
+        if let Some(sequence) = participant
+            .as_str()
+            .strip_prefix("p-")
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            self.next_participant_seq = self.next_participant_seq.max(sequence.saturating_add(1));
+        }
+        let outcome = self.lobby.request_join(participant.clone(), trimmed)?;
+        self.display_names
+            .insert(participant.clone(), trimmed.to_owned());
+        self.audit.record(AuditEvent::JoinRequested {
+            participant: participant.clone(),
+        });
+        let approved = outcome == JoinOutcome::Admitted;
+        if approved {
+            self.scheduler.add_participant(participant.clone())?;
+            self.audit.record(AuditEvent::JoinAdmitted {
+                participant: participant.clone(),
+            });
+        }
+        let display_name = trimmed.to_owned();
+        self.publish_participant_event(
+            DomainEventKind::GuestJoinRequested,
+            &participant,
+            Some(display_name.clone()),
+        );
+        if approved {
+            self.publish_participant_event(
+                DomainEventKind::GuestJoinApproved,
+                &participant,
+                Some(display_name.clone()),
+            );
+        }
         Ok(JoinResult {
             participant,
             display_name,
@@ -1165,12 +1415,14 @@ impl PartyService {
         if self.skip.as_ref().is_some_and(SkipMotion::is_open) {
             return Err(ServiceError::MotionAlreadyOpen);
         }
-        let eligible_voters = self
-            .lobby
-            .approved_members()
-            .into_iter()
-            .map(|request| request.participant.clone())
-            .collect();
+        let eligible_voters = self.eligible_voter_set();
+        if let Some(requester) = requester
+            && !eligible_voters.contains(requester)
+        {
+            return Err(ServiceError::Vote(VoteError::IneligibleVoter(
+                requester.clone(),
+            )));
+        }
         let motion = SkipMotion::open(
             playback_id.clone(),
             elapsed_secs,
@@ -1219,6 +1471,11 @@ impl PartyService {
     ) -> Result<VoteOutcome, ServiceError> {
         if !self.lobby.is_approved(voter) {
             return Err(ServiceError::NotApproved(voter.clone()));
+        }
+        if !self.participant_reachable(voter) {
+            return Err(ServiceError::Vote(VoteError::IneligibleVoter(
+                voter.clone(),
+            )));
         }
         let playback_id = self
             .current_playback
@@ -1274,33 +1531,15 @@ impl PartyService {
             voter: voter.clone(),
             choice,
         });
-        if outcome != VoteOutcome::Open {
-            self.audit.record(AuditEvent::VoteResolved {
-                playback: playback.clone(),
-                outcome,
-            });
-        }
         if matches!(outcome, VoteOutcome::Passed | VoteOutcome::Rejected) {
-            let kind = if outcome == VoteOutcome::Passed {
-                DomainEventKind::SkipVotePassed {
-                    playback_id: playback.to_string(),
-                    yes_votes: u32::try_from(yes_votes).unwrap_or(u32::MAX),
-                    no_votes: u32::try_from(no_votes).unwrap_or(u32::MAX),
-                    eligible_voters: u32::try_from(eligible_voters).unwrap_or(u32::MAX),
-                }
-            } else {
-                DomainEventKind::SkipVoteRejected {
-                    playback_id: playback.to_string(),
-                    reason: SKIP_REJECTION_REASON_REJECTED.to_owned(),
-                }
-            };
-            let display_name = self.display_names.get(voter).cloned();
-            let event = self.event_with_playback_track(
-                DomainEvent::new(Self::now_unix_secs(), kind)
-                    .with_actor(voter.as_str(), display_name),
+            self.finish_skip_resolution(
                 &playback,
+                outcome,
+                yes_votes,
+                no_votes,
+                eligible_voters,
+                Some(voter),
             );
-            self.events.publish(event);
         }
         Ok(outcome)
     }
@@ -1389,6 +1628,9 @@ impl PartyService {
             participant,
             Some(request.display_name),
         );
+        if self.skip.as_ref().is_some_and(SkipMotion::is_open) {
+            self.prune_skip_voter(participant);
+        }
         Ok(())
     }
 
@@ -1407,6 +1649,9 @@ impl PartyService {
             participant,
             Some(request.display_name),
         );
+        if self.skip.as_ref().is_some_and(SkipMotion::is_open) {
+            self.prune_skip_voter(participant);
+        }
         Ok(())
     }
 
@@ -1429,6 +1674,9 @@ impl PartyService {
             participant,
             Some(request.display_name),
         );
+        if self.skip.as_ref().is_some_and(SkipMotion::is_open) {
+            self.prune_skip_voter(participant);
+        }
         Ok(())
     }
 
@@ -1586,6 +1834,11 @@ impl PartyService {
             playback_id: motion.playback_id().clone(),
             outcome: motion.outcome(),
             eligible_voters: motion.eligible_count(),
+            eligible_participants: motion
+                .eligible_voter_ids()
+                .into_iter()
+                .map(|participant| participant.as_str().to_owned())
+                .collect(),
             yes_votes: motion.yes_votes(),
             no_votes: motion.no_votes(),
             votes_cast: motion.votes_cast(),
@@ -3969,6 +4222,12 @@ mod tests {
         let skip = snapshot.skip.as_ref().expect("open skip stays open");
         assert!(skip.open);
         assert_eq!(skip.yes_votes, 0);
+        // Bob was unvoted when removed, so he is dropped from the eligible denominator.
+        assert_eq!(skip.eligible_voters, 2);
+        assert_eq!(
+            skip.eligible_participants,
+            vec![host.as_str().to_owned(), alice.as_str().to_owned()]
+        );
         assert_eq!(skip.requested_by, None);
         assert_eq!(skip.requested_by_name, None);
         assert_eq!(
@@ -4002,7 +4261,8 @@ mod tests {
         let audit_text = serde_json::to_string(&snapshot.audit).expect("audit json");
         assert!(!audit_text.contains("host_override"));
 
-        // The removed participant can no longer vote, but the remaining voters still can.
+        // The removed participant can no longer vote; with two eligible voters left, a single
+        // No ballot from the host makes a strict majority impossible and rejects immediately.
         assert!(matches!(
             service.cast_vote(&bob, SkipVoteChoice::Yes).unwrap_err(),
             ServiceError::NotApproved(participant) if participant == bob
@@ -4011,12 +4271,6 @@ mod tests {
             service
                 .cast_vote(&host, SkipVoteChoice::No)
                 .expect("host vote"),
-            VoteOutcome::Open
-        );
-        assert_eq!(
-            service
-                .cast_vote(&alice, SkipVoteChoice::No)
-                .expect("alice vote"),
             VoteOutcome::Rejected
         );
         let events = take_events(&captured);
@@ -4028,6 +4282,11 @@ mod tests {
                 reason: SKIP_REJECTION_REASON_REJECTED.to_owned(),
             }
         );
+        assert!(matches!(
+            service.cast_vote(&alice, SkipVoteChoice::Yes).unwrap_err(),
+            ServiceError::Vote(VoteError::MotionClosed(VoteOutcome::Rejected))
+        ));
+        assert!(take_events(&captured).is_empty());
 
         // The removed participant's active turn slot is released.
         let next = service.auto_advance().expect("advance").expect("next turn");
@@ -4456,5 +4715,233 @@ mod tests {
         assert_eq!(second.outcome, JoinOutcome::Pending);
         assert_eq!(*seen.lock().expect("seen lock"), vec![1, 2, 3]);
         assert_eq!(*counter.lock().expect("counter lock"), 3);
+    }
+
+    #[test]
+    fn skip_vote_eligible_voters_exclude_offline_guests_and_keep_host_reachable() {
+        let (mut service, _bus, captured) = recording_service("Reachability", JoinPolicy::Open);
+        let host = service.ensure_host_member("Host").expect("host");
+        let alice = service.request_join("Alice").expect("join").participant;
+        let bob = service.request_join("Bob").expect("join").participant;
+        service
+            .submit_proposal(&host, "Reachability Track")
+            .expect("proposal");
+        service.auto_advance().expect("advance").expect("turn");
+        let _ = take_events(&captured);
+
+        // Only Alice and the host are reachable; Bob is offline and excluded at open.
+        assert!(!service.set_reachable_participants([host.clone(), alice.clone()]));
+        assert_eq!(
+            service.request_skip_vote(&alice, 0.0).expect("alice vote"),
+            VoteOutcome::Open
+        );
+        let skip = service.snapshot().skip.expect("skip view");
+        assert_eq!(skip.eligible_voters, 2);
+        assert!(
+            skip.eligible_participants
+                .contains(&host.as_str().to_owned())
+        );
+        assert!(
+            skip.eligible_participants
+                .contains(&alice.as_str().to_owned())
+        );
+        assert!(
+            !skip
+                .eligible_participants
+                .contains(&bob.as_str().to_owned())
+        );
+
+        // Bob is offline at open, so he cannot vote even after becoming reachable again.
+        assert!(!service.set_reachable_participants([host.clone(), alice.clone(), bob.clone()]));
+        assert!(matches!(
+            service.cast_vote(&bob, SkipVoteChoice::No).unwrap_err(),
+            ServiceError::Vote(VoteError::IneligibleVoter(participant)) if participant == bob
+        ));
+
+        // Host-only motion auto-passes its own Yes ballot.
+        let mut host_only = PartyService::new("Host Only");
+        let solo_host = host_only.ensure_host_member("Host").expect("host");
+        let offline = host_only.request_join("Offline").expect("join").participant;
+        host_only
+            .submit_proposal(&solo_host, "Solo Track")
+            .expect("proposal");
+        host_only.auto_advance().expect("advance").expect("turn");
+        // Host stays reachable locally even when omitted from the transport reachability set.
+        host_only.set_reachable_participants(Vec::<ParticipantId>::new());
+        assert_eq!(
+            host_only
+                .request_skip_vote(&solo_host, 0.0)
+                .expect("host vote"),
+            VoteOutcome::Passed
+        );
+        let skip = host_only.snapshot().skip.expect("host-only skip");
+        assert_eq!(skip.eligible_voters, 1);
+        assert_eq!(
+            skip.eligible_participants,
+            vec![solo_host.as_str().to_owned()]
+        );
+        assert!(matches!(
+            host_only.request_skip_vote(&offline, 0.0).unwrap_err(),
+            ServiceError::SkipVoteClosed(VoteOutcome::Passed)
+                | ServiceError::Vote(VoteError::IneligibleVoter(_))
+        ));
+
+        // Offline requester cannot open a motion.
+        let mut offline_req = PartyService::new("Offline Requester");
+        let host2 = offline_req.ensure_host_member("Host").expect("host");
+        let guest = offline_req.request_join("Guest").expect("join").participant;
+        offline_req
+            .submit_proposal(&host2, "Track")
+            .expect("proposal");
+        offline_req.auto_advance().expect("advance").expect("turn");
+        offline_req.set_reachable_participants([host2.clone()]);
+        assert!(matches!(
+            offline_req.request_skip_vote(&guest, 0.0).unwrap_err(),
+            ServiceError::Vote(VoteError::IneligibleVoter(participant)) if participant == guest
+        ));
+        assert!(offline_req.snapshot().skip.is_none());
+    }
+
+    #[test]
+    fn disconnect_during_open_skip_drops_unvoted_voter_and_resolves_once() {
+        let (mut service, _bus, captured) = recording_service("Disconnect Skip", JoinPolicy::Open);
+        let alice = service.request_join("Alice").expect("join").participant;
+        let bob = service.request_join("Bob").expect("join").participant;
+        let carol = service.request_join("Carol").expect("join").participant;
+        service
+            .submit_proposal(&alice, "Track Disconnect")
+            .expect("proposal");
+        service.auto_advance().expect("advance").expect("turn");
+        let playback_id = service
+            .snapshot()
+            .current_playback
+            .expect("playback")
+            .playback_id;
+        service.set_reachable_participants([alice.clone(), bob.clone(), carol.clone()]);
+        let _ = take_events(&captured);
+
+        assert_eq!(
+            service.request_skip_vote(&alice, 0.0).expect("alice"),
+            VoteOutcome::Open
+        );
+        let opened = take_events(&captured);
+        assert_eq!(opened.len(), 1);
+        assert!(matches!(
+            opened[0].kind,
+            DomainEventKind::SkipVoteOpened { .. }
+        ));
+
+        // Bob disconnects without voting: removed from denominator immediately.
+        assert!(service.set_reachable_participants([alice.clone(), carol.clone()]));
+        let skip = service.snapshot().skip.expect("skip view");
+        assert!(skip.open);
+        assert_eq!(skip.eligible_voters, 2);
+        assert_eq!(skip.yes_votes, 1);
+        assert!(take_events(&captured).is_empty());
+
+        // Carol disconnects too: only Alice's yes ballot remains, so the motion passes once.
+        assert!(service.set_reachable_participants([alice.clone()]));
+        let skip = service.snapshot().skip.expect("skip view");
+        assert_eq!(skip.outcome, VoteOutcome::Passed);
+        assert_eq!(skip.eligible_voters, 1);
+        assert_eq!(skip.yes_votes, 1);
+        let events = take_events(&captured);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].kind,
+            DomainEventKind::SkipVotePassed {
+                playback_id: playback_id.to_string(),
+                yes_votes: 1,
+                no_votes: 0,
+                eligible_voters: 1,
+            }
+        );
+        assert!(take_events(&captured).is_empty());
+
+        // Repeated reachability churn and votes after resolution never re-emit events.
+        assert!(!service.set_reachable_participants([alice.clone(), bob.clone(), carol.clone()]));
+        assert!(matches!(
+            service.cast_vote(&bob, SkipVoteChoice::No).unwrap_err(),
+            ServiceError::Vote(VoteError::MotionClosed(VoteOutcome::Passed))
+        ));
+        assert!(take_events(&captured).is_empty());
+    }
+
+    #[test]
+    fn voted_guest_disconnect_keeps_ballot_counted_in_denominator() {
+        let (mut service, _bus, captured) = recording_service("Voted Disconnect", JoinPolicy::Open);
+        let alice = service.request_join("Alice").expect("join").participant;
+        let bob = service.request_join("Bob").expect("join").participant;
+        service
+            .submit_proposal(&alice, "Voted Track")
+            .expect("proposal");
+        service.auto_advance().expect("advance").expect("turn");
+        service.set_reachable_participants([alice.clone(), bob.clone()]);
+        let _ = take_events(&captured);
+
+        service.open_skip_motion(0.0).expect("open");
+        let _ = take_events(&captured);
+        assert_eq!(
+            service
+                .cast_vote(&alice, SkipVoteChoice::Yes)
+                .expect("alice"),
+            VoteOutcome::Open
+        );
+        // Alice already voted; her disconnect keeps the ballot and denominator unchanged.
+        assert!(!service.set_reachable_participants([bob.clone()]));
+        let skip = service.snapshot().skip.expect("skip view");
+        assert_eq!(skip.outcome, VoteOutcome::Open);
+        assert_eq!(skip.eligible_voters, 2);
+        assert_eq!(skip.votes_cast, 1);
+        assert!(
+            skip.eligible_participants
+                .contains(&alice.as_str().to_owned())
+        );
+
+        // Bob's later vote resolves exactly once.
+        assert_eq!(
+            service.cast_vote(&bob, SkipVoteChoice::Yes).expect("bob"),
+            VoteOutcome::Passed
+        );
+        let events = take_events(&captured);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0].kind,
+            DomainEventKind::SkipVotePassed {
+                yes_votes: 2,
+                eligible_voters: 2,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn request_rejoin_reuses_existing_participant_identity_and_checks_other_names() {
+        let mut service = PartyService::new_with_policy("Rejoin", JoinPolicy::Open);
+        let host = service.ensure_host_member("Host").expect("host");
+        let first = service.request_join("Alice").expect("join").participant;
+        service.set_join_policy(JoinPolicy::ApprovalRequired);
+        service.leave_participant(&first).expect("leave");
+
+        // The same session identity re-enters under the current policy without a new id.
+        let rejoined = service
+            .request_rejoin(first.clone(), "Alice")
+            .expect("rejoin");
+        assert_eq!(rejoined.participant, first);
+        assert_eq!(rejoined.outcome, JoinOutcome::Pending);
+        assert_eq!(rejoined.display_name, "Alice");
+
+        // Another identity cannot steal the display name.
+        let other = ParticipantId::new("p-99");
+        assert!(matches!(
+            service.request_rejoin(other.clone(), "Alice").unwrap_err(),
+            ServiceError::DisplayNameTaken(name) if name == "Alice"
+        ));
+
+        // Rejoining with a fresh id after a reused numeric id never collides.
+        service.set_join_policy(JoinPolicy::Open);
+        let next = service.request_join("Bob").expect("next join");
+        assert_ne!(next.participant, first);
+        assert_ne!(next.participant, host);
     }
 }

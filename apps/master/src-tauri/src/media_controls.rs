@@ -10,7 +10,7 @@ use souvlaki::{
 };
 use tauri::Manager;
 
-use super::{AppState, current_party_snapshot, host_skip_action, playback_status};
+use super::{AppState, current_party_snapshot, host_vote_skip_action, playback_status};
 
 #[derive(Clone, Debug, Default)]
 struct PublishedState {
@@ -101,8 +101,17 @@ async fn handle_media_control_event(state: &AppState, event: MediaControlEvent) 
             }
         }
         MediaControlEvent::Next => {
-            if let Err(error) = host_skip_action(state).await {
-                eprintln!("media control next failed: {error}");
+            // Linux MPRIS/desktop media controls use the democratic vote-skip path, never the
+            // explicit host override. Errors such as an already-closed/duplicate vote are benign.
+            if let Err(error) = host_vote_skip_action(state) {
+                let lower = error.to_ascii_lowercase();
+                if !lower.contains("already")
+                    && !lower.contains("closed")
+                    && !lower.contains("no track")
+                    && !lower.contains("no skip motion")
+                {
+                    eprintln!("media control next vote-skip failed: {error}");
+                }
             }
         }
         MediaControlEvent::Previous => {

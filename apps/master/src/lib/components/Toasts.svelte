@@ -3,6 +3,10 @@
 	import { CircleAlert, CircleCheck, Info, TriangleExclamationPoint, X } from '@lucide/svelte';
 	import { toasts, type ToastTone } from '../toast.svelte';
 
+	const reducedMotion =
+		typeof window !== 'undefined' &&
+		window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
+
 	const TONE_STYLES: Record<ToastTone, { icon: string; wrap: string }> = {
 		info: {
 			icon: 'bg-violet-500/15 text-violet-200',
@@ -24,37 +28,44 @@
 </script>
 
 <div
-	class="pointer-events-none fixed inset-x-4 bottom-[calc(4.75rem+env(safe-area-inset-bottom))] z-[80] flex flex-col items-stretch gap-2.5 sm:inset-x-auto sm:right-6 sm:bottom-6 sm:w-[380px]"
+	class="pointer-events-none fixed inset-x-0 top-0 z-[80] flex flex-col items-center gap-1.5 px-3 sm:gap-2 sm:px-4"
+	style="padding-top: calc(env(safe-area-inset-top) + 0.625rem);"
 	aria-live="polite"
 	aria-atomic="false"
 >
-	{#each toasts.items as toast (toast.id)}
+	{#each toasts.items as toast, index (toast.id)}
 		<div
-			class="pointer-events-auto flex w-full items-start gap-3 rounded-2xl border bg-[#15111f]/95 p-3.5 pr-2.5 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.9)] {TONE_STYLES[
+			class="pointer-events-auto flex w-full max-w-[22rem] items-center gap-2 rounded-xl border bg-[#15111f]/95 py-2 pr-1.5 pl-2.5 shadow-[0_14px_36px_-18px_rgba(0,0,0,0.9)] backdrop-blur-xl sm:max-w-[24rem] {TONE_STYLES[
 				toast.tone
-			].wrap}"
+			].wrap} {index < toasts.items.length - 2 ? 'max-sm:hidden' : ''}"
 			role={toast.tone === 'error' ? 'alert' : 'status'}
-			transition:fly={{ y: 18, duration: 240, opacity: 0.2 }}
+			transition:fly={{
+				y: reducedMotion ? 0 : -10,
+				duration: reducedMotion ? 0 : 200,
+				opacity: 0.2
+			}}
 		>
 			<span
-				class="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full {TONE_STYLES[
+				class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full {TONE_STYLES[
 					toast.tone
 				].icon}"
 			>
 				{#if toast.tone === 'error'}
-					<CircleAlert class="h-4 w-4" />
+					<CircleAlert class="h-3 w-3" />
 				{:else if toast.tone === 'success'}
-					<CircleCheck class="h-4 w-4" />
+					<CircleCheck class="h-3 w-3" />
 				{:else if toast.tone === 'warning'}
-					<TriangleExclamationPoint class="h-4 w-4" />
+					<TriangleExclamationPoint class="h-3 w-3" />
 				{:else}
-					<Info class="h-4 w-4" />
+					<Info class="h-3 w-3" />
 				{/if}
 			</span>
-			<div class="min-w-0 flex-1 pt-0.5">
-				<p class="text-sm leading-snug font-semibold text-white">{toast.title}</p>
+			<div class="min-w-0 flex-1">
+				<p class="truncate text-[12px] leading-tight font-semibold text-white" title={toast.title}>
+					{toast.title}
+				</p>
 				{#if toast.detail}
-					<p class="mt-1 text-xs leading-relaxed [overflow-wrap:anywhere] text-white/55">
+					<p class="mt-0.5 truncate text-[11px] leading-tight text-white/55" title={toast.detail}>
 						{toast.detail}
 					</p>
 				{/if}

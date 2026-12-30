@@ -31,6 +31,11 @@ pub(crate) const MAX_SESSIONS: usize = 4096;
 /// Name of the `HttpOnly` session cookie.
 pub(crate) const SESSION_COOKIE_NAME: &str = "pp_session";
 
+/// Persistent browser lifetime of the guest session cookie (30 days), refreshed on valid session
+/// exchange/re-exchange. Server-side revocation remains authoritative at deliberate party stop,
+/// invite rotation and explicit revoke-all.
+pub(crate) const SESSION_COOKIE_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
+
 /// Generates a lowercase hex string from `bytes` cryptographically secure random bytes.
 pub(crate) fn random_hex(bytes: usize) -> Result<String, ServerError> {
     let mut buffer = vec![0u8; bytes];
@@ -408,6 +413,7 @@ impl SessionStore {
         updated
     }
 
+    #[cfg(test)]
     pub(crate) fn clear_participant(&self, session_id: &str) {
         let mut guard = self.lock();
         let changed = match guard.sessions.get_mut(session_id) {
@@ -452,26 +458,6 @@ impl SessionStore {
             let _ = guard.persist();
         }
         ids
-    }
-
-    /// Clears participant mappings for every session bound to `participant` while keeping the
-    /// sessions (and their signed cookies) valid.
-    pub(crate) fn clear_participant_for_participant(&self, participant: &str) {
-        let mut guard = self.lock();
-        let mut changed = false;
-        for session in guard.sessions.values_mut() {
-            if session
-                .participant_id
-                .as_ref()
-                .is_some_and(|current| current.as_str() == participant)
-            {
-                session.participant_id = None;
-                changed = true;
-            }
-        }
-        if changed {
-            let _ = guard.persist();
-        }
     }
 
     pub(crate) fn revoke_all(&self) -> Result<(), ServerError> {
@@ -586,10 +572,15 @@ fn parse_signed_cookie(raw: &str) -> Option<(&str, &str)> {
     Some((session_id, mac))
 }
 
-/// Builds the signed `Set-Cookie` value for a guest session using an explicit signing secret.
+/// Builds the signed persistent `Set-Cookie` value for a guest session.
+///
+/// The cookie keeps `HttpOnly; SameSite=Strict; Path=/` and intentionally omits `Secure`
+/// because the LAN listener is plain HTTP. `Max-Age` keeps it alive across browser/WebView
+/// process kills for the lifetime of the party; server-side revocation still rejects it with
+/// `401` and active sockets are closed with terminal codes.
 pub(crate) fn session_cookie_value(secret: &SessionSecret, session_id: &str) -> String {
     format!(
-        "{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/",
+        "{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_COOKIE_MAX_AGE_SECS}",
         signed_session_value(secret, session_id)
     )
 }
@@ -673,15 +664,17 @@ mod tests {
     }
 
     #[test]
-    fn cookie_value_is_signed_http_only_and_strict() {
+    fn cookie_value_is_signed_persistent_http_only_and_strict() {
         let secret = SessionSecret::generate().expect("secret");
         let signed = signed_session_value(&secret, "abc123");
         let value = session_cookie_value(&secret, "abc123");
         assert_eq!(
             value,
-            format!("pp_session={signed}; HttpOnly; SameSite=Strict; Path=/")
+            format!("pp_session={signed}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000")
         );
+        assert_eq!(SESSION_COOKIE_MAX_AGE_SECS, 30 * 24 * 60 * 60);
         assert!(value.contains("pp_session=abc123."));
+        assert!(value.contains("Max-Age=2592000"));
         assert!(!value.contains("Secure"));
         assert_eq!(format!("{secret:?}"), "SessionSecret([redacted])");
         assert!(!format!("{secret:?}").contains(&secret.to_hex()));

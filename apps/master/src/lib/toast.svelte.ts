@@ -9,18 +9,36 @@ export interface ToastItem {
 	detail?: string;
 }
 
-const TOAST_TIMEOUT_MS = 5000;
-const MAX_TOASTS = 4;
+const TOAST_TIMEOUT_MS = 4000;
+const MAX_TOASTS = 3;
+const MAX_TITLE_CHARS = 90;
+const MAX_DETAIL_CHARS = 140;
 
-/** Strips raw bridge/developer noise from secondary toast details. */
+function cleanText(value: string | undefined, maxChars: number): string {
+	if (!value) return '';
+	const singleLine = value
+		.replace(/[\u0000-\u001f\u007f]+/g, ' ')
+		.replace(/\s+/g, ' ')
+		.trim();
+	if (!singleLine) return '';
+	return singleLine.length > maxChars
+		? `${singleLine.slice(0, maxChars - 1).trimEnd()}…`
+		: singleLine;
+}
+
+/** Strips raw bridge/developer noise from toast text. */
 function cleanDetail(value: string | undefined): string | undefined {
 	if (!value) return undefined;
 	const trimmed = value.trim();
 	if (!trimmed) return undefined;
-	if (/poisoned|panicked|__TAURI|invoke|TypeError|undefined is not|Cannot read/i.test(trimmed)) {
+	if (
+		/poisoned|panicked|__TAURI|invoke|TypeError|undefined is not|Cannot read|stack backtrace|at .*\.rs:\d+/i.test(
+			trimmed
+		)
+	) {
 		return undefined;
 	}
-	return trimmed.length > 160 ? `${trimmed.slice(0, 157)}…` : trimmed;
+	return cleanText(trimmed, MAX_DETAIL_CHARS) || undefined;
 }
 
 class ToastStore {
@@ -29,19 +47,42 @@ class ToastStore {
 	private timers = new Map<number, ReturnType<typeof setTimeout>>();
 
 	push(tone: ToastTone, title: string, detail?: string, timeoutMs = TOAST_TIMEOUT_MS): number {
-		const id = ++this.nextId;
-		const cleanTitle = title.trim() || 'Something happened';
+		const cleanTitle = cleanText(title, MAX_TITLE_CHARS) || 'Something happened';
 		const clean = cleanDetail(detail);
+		const mergedDetail =
+			clean && clean.toLowerCase() !== cleanTitle.toLowerCase() ? clean : undefined;
+		const existing = this.items.find(
+			(item) => item.title.toLowerCase() === cleanTitle.toLowerCase()
+		);
+		if (existing) {
+			const merged: ToastItem = {
+				...existing,
+				tone,
+				detail: mergedDetail ?? existing.detail
+			};
+			this.items = [...this.items.filter((item) => item.id !== existing.id), merged];
+			this.resetTimer(existing.id, timeoutMs);
+			return existing.id;
+		}
+		const id = ++this.nextId;
 		const item: ToastItem = {
 			id,
 			tone,
 			title: cleanTitle,
-			detail: clean && clean !== cleanTitle ? clean : undefined
+			detail: mergedDetail
 		};
 		this.items = [...this.items.slice(-(MAX_TOASTS - 1)), item];
-		const timer = setTimeout(() => this.dismiss(id), timeoutMs);
-		this.timers.set(id, timer);
+		this.resetTimer(id, timeoutMs);
 		return id;
+	}
+
+	private resetTimer(id: number, timeoutMs: number) {
+		const previous = this.timers.get(id);
+		if (previous) clearTimeout(previous);
+		this.timers.set(
+			id,
+			setTimeout(() => this.dismiss(id), timeoutMs)
+		);
 	}
 
 	info(title: string, detail?: string): number {

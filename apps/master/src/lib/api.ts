@@ -313,6 +313,8 @@ export interface CollectionFolder {
 	id: string;
 	name: string;
 	path: string;
+	/** How the folder is stored: native path on desktop, SAF tree on Android. */
+	location_kind?: 'path' | 'tree';
 	track_count: number;
 	analyzed_count: number;
 	pending_count: number;
@@ -407,6 +409,17 @@ export interface AppInfo {
 	name: string;
 	version: string;
 	target: string;
+	/** Current Git branch in development builds; absent/null in release builds. */
+	git_branch?: string | null;
+}
+
+/** Persisted update lifecycle state owned by the backend (additive contract). */
+export interface UpdateState {
+	schema_version?: number;
+	pending_target?: string | null;
+	last_notified_version?: string | null;
+	dismissed_tag?: string | null;
+	last_checked_at_secs?: number | null;
 }
 
 export type UpdateInstallMethod = 'none' | 'desktop-updater' | 'android-apk';
@@ -445,7 +458,7 @@ export interface GuestPresence {
 }
 
 export interface PartyNotice {
-	level: 'info' | 'warning' | 'error';
+	level: 'info' | 'success' | 'warning' | 'error';
 	message: string;
 }
 
@@ -514,6 +527,13 @@ export const openKioskWindow = () => invoke<void>('open_kiosk_window');
 export const getAppInfo = () => invoke<AppInfo>('get_app_info');
 export const checkForUpdate = () => invoke<UpdateStatus>('check_for_update');
 export const openUpdateUrl = (url: string) => invoke<void>('open_update_url', { url });
+export const getUpdateState = () => invoke<UpdateState>('get_update_state');
+export const markUpdateInstallStarted = (version: string) =>
+	invoke<void>('mark_update_install_started', { version });
+export const takeUpdateInstalledNotification = () =>
+	invoke<string | null>('take_update_installed_notification');
+export const setUpdateBannerDismissed = (tag: string) =>
+	invoke<void>('set_update_banner_dismissed', { tag });
 export const installSelfUpdate = (onEvent: (event: UpdateEvent) => void) => {
 	const channel = new Channel<UpdateEvent>();
 	channel.onmessage = onEvent;

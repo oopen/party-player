@@ -15,7 +15,7 @@ use party_analysis::TrackAnalysisData;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const COLLECTION_VERSION: u32 = 1;
+const COLLECTION_VERSION: u32 = 2;
 const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "webm", "mkv",
 ];
@@ -23,6 +23,8 @@ const MAX_COLLECTION_FILE_BYTES: u64 = 1 << 30;
 const MAX_TITLE_CHARS: usize = 300;
 const MAX_ARTIST_CHARS: usize = 200;
 const PROGRESS_EMIT_DELTA: f32 = 0.05;
+const LOCATION_PATH: &str = "path";
+const LOCATION_TREE: &str = "tree";
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -33,6 +35,14 @@ fn now_secs() -> u64 {
 
 fn default_pending_state() -> String {
     "pending".to_owned()
+}
+
+fn default_location_kind() -> String {
+    LOCATION_PATH.to_owned()
+}
+
+fn default_available() -> bool {
+    true
 }
 
 fn clean_metadata_text(raw: &str, max_chars: usize) -> Option<String> {
@@ -101,12 +111,22 @@ struct CollectionFolderRecord {
     added_at_secs: u64,
     #[serde(default)]
     last_scanned_secs: Option<u64>,
+    /// `path` for desktop filesystem folders, `tree` for Android SAF document trees.
+    #[serde(default = "default_location_kind")]
+    location_kind: String,
+    /// Host-only persisted SAF tree URI. Never sent to guests.
+    #[serde(default)]
+    tree_uri: Option<String>,
+    /// Availability flag for tree folders (revoked permission or provider errors).
+    #[serde(default = "default_available")]
+    available: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CollectionTrackRecord {
     source_id: String,
     folder_id: String,
+    /// Native filesystem path for desktop tracks; empty for SAF document tracks.
     path: String,
     file_name: String,
     title: String,
@@ -123,6 +143,16 @@ struct CollectionTrackRecord {
     analysis_state: String,
     #[serde(default)]
     analyzed_at_secs: Option<u64>,
+    #[serde(default = "default_location_kind")]
+    location_kind: String,
+    /// Host-only SAF tree URI for this track, when `location_kind == "tree"`.
+    #[serde(default)]
+    tree_uri: Option<String>,
+    /// Host-only SAF document identifier, when `location_kind == "tree"`.
+    #[serde(default)]
+    document_id: Option<String>,
+    #[serde(default = "default_available")]
+    available: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -144,11 +174,39 @@ impl Default for CollectionIndex {
     }
 }
 
+fn migrate_collection_index(mut index: CollectionIndex) -> Option<CollectionIndex> {
+    match index.version {
+        1 => {
+            for folder in &mut index.folders {
+                if folder.location_kind.is_empty() {
+                    folder.location_kind = LOCATION_PATH.to_owned();
+                }
+                folder.tree_uri = None;
+                folder.available = true;
+            }
+            for track in &mut index.tracks {
+                if track.location_kind.is_empty() {
+                    track.location_kind = LOCATION_PATH.to_owned();
+                }
+                track.tree_uri = None;
+                track.document_id = None;
+                track.available = true;
+            }
+            index.version = COLLECTION_VERSION;
+            Some(index)
+        }
+        COLLECTION_VERSION => Some(index),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CollectionFolderDto {
     pub id: String,
     pub name: String,
     pub path: String,
+    /// How the folder is stored: native path on desktop, SAF tree on Android.
+    pub location_kind: String,
     pub track_count: usize,
     pub analyzed_count: usize,
     pub pending_count: usize,
@@ -214,6 +272,32 @@ pub struct CollectionTrackInfo {
     pub available: bool,
 }
 
+/// Document entry returned by the Android SAF tree scanner for `CollectionManager`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TreeDocumentEntry {
+    pub document_id: String,
+    pub display_name: String,
+    #[allow(dead_code)]
+    pub mime_type: String,
+    pub file_size: u64,
+    pub modified_secs: u64,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub duration_secs: Option<f64>,
+}
+
+/// Resolved local collection source used by playback/analysis integration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalSource {
+    Path(PathBuf),
+    Tree {
+        tree_uri: String,
+        document_id: String,
+        file_name: String,
+        file_size: Option<u64>,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct CollectionJob {
     pub source_id: String,
@@ -275,7 +359,7 @@ impl CollectionManager {
         let index = fs::read_to_string(&index_path)
             .ok()
             .and_then(|text| serde_json::from_str::<CollectionIndex>(&text).ok())
-            .filter(|index| index.version == COLLECTION_VERSION)
+            .and_then(migrate_collection_index)
             .unwrap_or_default();
         inner.index = index;
         inner.configured = true;
@@ -336,6 +420,12 @@ impl CollectionManager {
                     *pending_by_folder.entry(&track.folder_id).or_default() += 1;
                 }
                 let summary = track.analysis.as_ref();
+                let is_tree = track.location_kind == LOCATION_TREE;
+                let track_available = if is_tree {
+                    track.available
+                } else {
+                    Path::new(&track.path).is_file()
+                };
                 CollectionTrackDto {
                     key: format!("local:{}", track.source_id),
                     provider: "local".to_owned(),
@@ -345,7 +435,7 @@ impl CollectionManager {
                     duration_secs: summary
                         .and_then(|value| value.duration_secs)
                         .or(track.duration_secs),
-                    cached: Path::new(&track.path).is_file(),
+                    cached: track_available,
                     origin: "folder".to_owned(),
                     folder_id: Some(track.folder_id.clone()),
                     folder_name: folder_names
@@ -357,8 +447,13 @@ impl CollectionManager {
                     analysis_state: analysis_state.to_owned(),
                     analysis_stage: entry.and_then(|value| value.stage.clone()),
                     analysis_progress: entry.and_then(|value| value.progress),
-                    analysis_error: (analysis_state == "failed")
-                        .then(|| "Analysis failed. Try reanalyzing this track.".to_owned()),
+                    analysis_error: (analysis_state == "failed").then(|| {
+                        if is_tree {
+                            "Audio analysis is not available for SAF folders yet.".to_owned()
+                        } else {
+                            "Analysis failed. Try reanalyzing this track.".to_owned()
+                        }
+                    }),
                     analysis_source: summary
                         .map(|value| value.source.clone())
                         .unwrap_or_default(),
@@ -384,17 +479,29 @@ impl CollectionManager {
             .index
             .folders
             .iter()
-            .map(|folder| CollectionFolderDto {
-                id: folder.id.clone(),
-                name: folder.name.clone(),
-                path: folder.path.clone(),
-                track_count: *total_by_folder.get(folder.id.as_str()).unwrap_or(&0),
-                analyzed_count: *analyzed_by_folder.get(folder.id.as_str()).unwrap_or(&0),
-                pending_count: *pending_by_folder.get(folder.id.as_str()).unwrap_or(&0),
-                failed_count: *failed_by_folder.get(folder.id.as_str()).unwrap_or(&0),
-                available: Path::new(&folder.path).is_dir(),
-                added_at_secs: folder.added_at_secs,
-                last_scanned_secs: folder.last_scanned_secs,
+            .map(|folder| {
+                let is_tree = folder.location_kind == LOCATION_TREE;
+                CollectionFolderDto {
+                    id: folder.id.clone(),
+                    name: folder.name.clone(),
+                    path: if is_tree {
+                        folder.tree_uri.clone().unwrap_or_default()
+                    } else {
+                        folder.path.clone()
+                    },
+                    location_kind: folder.location_kind.clone(),
+                    track_count: *total_by_folder.get(folder.id.as_str()).unwrap_or(&0),
+                    analyzed_count: *analyzed_by_folder.get(folder.id.as_str()).unwrap_or(&0),
+                    pending_count: *pending_by_folder.get(folder.id.as_str()).unwrap_or(&0),
+                    failed_count: *failed_by_folder.get(folder.id.as_str()).unwrap_or(&0),
+                    available: if is_tree {
+                        folder.available
+                    } else {
+                        Path::new(&folder.path).is_dir()
+                    },
+                    added_at_secs: folder.added_at_secs,
+                    last_scanned_secs: folder.last_scanned_secs,
+                }
             })
             .collect();
         let pending_count = tracks
@@ -455,6 +562,9 @@ impl CollectionManager {
             inner.index.folders[index].path = canonical_text.clone();
             inner.index.folders[index].name = folder_name;
             inner.index.folders[index].last_scanned_secs = Some(scanned_at);
+            inner.index.folders[index].location_kind = LOCATION_PATH.to_owned();
+            inner.index.folders[index].tree_uri = None;
+            inner.index.folders[index].available = true;
         } else {
             inner.index.folders.push(CollectionFolderRecord {
                 id: folder_id.clone(),
@@ -462,6 +572,9 @@ impl CollectionManager {
                 name: folder_name,
                 added_at_secs: scanned_at,
                 last_scanned_secs: Some(scanned_at),
+                location_kind: LOCATION_PATH.to_owned(),
+                tree_uri: None,
+                available: true,
             });
         }
 
@@ -505,6 +618,10 @@ impl CollectionManager {
                         || track.path != file.path_text;
                     track.folder_id = folder_id.clone();
                     track.path = file.path_text.clone();
+                    track.location_kind = LOCATION_PATH.to_owned();
+                    track.tree_uri = None;
+                    track.document_id = None;
+                    track.available = true;
                     track.file_name = file.file_name;
                     track.title = file.title;
                     track.artist = file.artist;
@@ -544,6 +661,10 @@ impl CollectionManager {
                     analysis: None,
                     analysis_state: "pending".to_owned(),
                     analyzed_at_secs: None,
+                    location_kind: LOCATION_PATH.to_owned(),
+                    tree_uri: None,
+                    document_id: None,
+                    available: true,
                 });
                 enqueue_job_locked(&mut inner, file.source_id, false);
             }
@@ -572,19 +693,292 @@ impl CollectionManager {
         Ok(())
     }
 
+    /// Adds or rescans an Android SAF document tree without copying files into app storage.
+    #[allow(dead_code)]
+    pub fn add_tree_folder(
+        &self,
+        tree_uri: &str,
+        display_name: &str,
+        entries: Vec<TreeDocumentEntry>,
+    ) -> Result<(), String> {
+        let tree_uri = tree_uri.trim();
+        if tree_uri.is_empty() {
+            return Err("The selected folder has no usable document tree URI.".to_owned());
+        }
+        let scanned_at = now_secs();
+        let folder_id = hash_id("folder-tree", tree_uri, 16);
+        let folder_name = clean_metadata_text(display_name, MAX_TITLE_CHARS)
+            .unwrap_or_else(|| "Music folder".to_owned());
+
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "Collection lock is poisoned.".to_owned())?;
+        if !inner.configured {
+            return Err("Collection storage is not initialized.".to_owned());
+        }
+        let store_dir = inner
+            .store_dir
+            .clone()
+            .ok_or_else(|| "Collection storage is not initialized.".to_owned())?;
+
+        if let Some(index) = inner
+            .index
+            .folders
+            .iter()
+            .position(|folder| folder.id == folder_id)
+        {
+            inner.index.folders[index].path = tree_uri.to_owned();
+            inner.index.folders[index].name = folder_name;
+            inner.index.folders[index].last_scanned_secs = Some(scanned_at);
+            inner.index.folders[index].location_kind = LOCATION_TREE.to_owned();
+            inner.index.folders[index].tree_uri = Some(tree_uri.to_owned());
+            inner.index.folders[index].available = true;
+        } else {
+            inner.index.folders.push(CollectionFolderRecord {
+                id: folder_id.clone(),
+                path: tree_uri.to_owned(),
+                name: folder_name,
+                added_at_secs: scanned_at,
+                last_scanned_secs: Some(scanned_at),
+                location_kind: LOCATION_TREE.to_owned(),
+                tree_uri: Some(tree_uri.to_owned()),
+                available: true,
+            });
+        }
+
+        let mut scanned_ids: HashSet<String> = HashSet::new();
+        for entry in entries {
+            let document_id = entry.document_id.trim();
+            if document_id.is_empty() {
+                continue;
+            }
+            let display_name = entry.display_name.trim();
+            if !is_tree_audio_entry(display_name, &entry.mime_type) {
+                continue;
+            }
+            if entry.file_size > MAX_COLLECTION_FILE_BYTES {
+                continue;
+            }
+            let source_value = format!("{tree_uri}\0{document_id}");
+            let source_id = hash_id("tree", &source_value, 32);
+            scanned_ids.insert(source_id.clone());
+            let (fallback_title, fallback_artist) = metadata_from_filename(Path::new(display_name));
+            let title = entry
+                .title
+                .as_deref()
+                .and_then(|text| clean_metadata_text(text, MAX_TITLE_CHARS))
+                .unwrap_or(fallback_title);
+            let artist = entry
+                .artist
+                .as_deref()
+                .and_then(|text| clean_metadata_text(text, MAX_ARTIST_CHARS))
+                .or(fallback_artist);
+            let existing = inner
+                .index
+                .tracks
+                .iter()
+                .position(|track| track.source_id == source_id);
+            if let Some(index) = existing {
+                let track = &mut inner.index.tracks[index];
+                let content_changed = track.file_size != entry.file_size
+                    || track.modified_secs != entry.modified_secs
+                    || track.file_name != display_name
+                    || track.tree_uri.as_deref() != Some(tree_uri)
+                    || track.document_id.as_deref() != Some(document_id)
+                    || track.location_kind != LOCATION_TREE;
+                track.folder_id = folder_id.clone();
+                track.path.clear();
+                track.location_kind = LOCATION_TREE.to_owned();
+                track.tree_uri = Some(tree_uri.to_owned());
+                track.document_id = Some(document_id.to_owned());
+                track.available = true;
+                track.file_name = display_name.to_owned();
+                track.title = title;
+                track.artist = artist;
+                track.file_size = entry.file_size;
+                track.modified_secs = entry.modified_secs;
+                if content_changed {
+                    track.analysis = None;
+                    track.analyzed_at_secs = None;
+                    track.duration_secs = entry.duration_secs;
+                    track.analysis_state = "failed".to_owned();
+                } else if track.duration_secs.is_none() {
+                    track.duration_secs = entry.duration_secs;
+                }
+            } else {
+                inner.index.tracks.push(CollectionTrackRecord {
+                    source_id,
+                    folder_id: folder_id.clone(),
+                    path: String::new(),
+                    file_name: display_name.to_owned(),
+                    title,
+                    artist,
+                    file_size: entry.file_size,
+                    modified_secs: entry.modified_secs,
+                    added_at_secs: scanned_at,
+                    duration_secs: entry.duration_secs,
+                    analysis: None,
+                    // Streaming analysis for SAF descriptors is not wired into the path-based
+                    // analysis engine yet; keep the track playable and metadata-visible.
+                    analysis_state: "failed".to_owned(),
+                    analyzed_at_secs: None,
+                    location_kind: LOCATION_TREE.to_owned(),
+                    tree_uri: Some(tree_uri.to_owned()),
+                    document_id: Some(document_id.to_owned()),
+                    available: true,
+                });
+            }
+        }
+
+        let mut removed_ids = Vec::new();
+        inner.index.tracks.retain(|track| {
+            if track.folder_id == folder_id && !scanned_ids.contains(&track.source_id) {
+                removed_ids.push(track.source_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !removed_ids.is_empty() {
+            let removed_set: HashSet<&str> = removed_ids.iter().map(String::as_str).collect();
+            inner
+                .jobs
+                .retain(|job| !removed_set.contains(job.source_id.as_str()));
+            for source_id in &removed_ids {
+                inner.progress.remove(source_id);
+                let _ = fs::remove_file(local_sidecar_path(&store_dir, source_id));
+            }
+        }
+        self.persist_locked(&inner)?;
+        Ok(())
+    }
+
+    /// Lists tree folders so startup can verify persisted Android URI permissions.
+    #[allow(dead_code)]
+    pub fn tree_folders(&self) -> Vec<(String, String)> {
+        self.inner
+            .lock()
+            .ok()
+            .map(|inner| {
+                inner
+                    .index
+                    .folders
+                    .iter()
+                    .filter(|folder| folder.location_kind == LOCATION_TREE)
+                    .filter_map(|folder| {
+                        folder
+                            .tree_uri
+                            .clone()
+                            .map(|tree_uri| (folder.id.clone(), tree_uri))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns the persisted SAF tree URI for a tree folder, if applicable.
+    pub fn folder_tree_uri(&self, folder_id: &str) -> Option<String> {
+        let inner = self.inner.lock().ok()?;
+        inner
+            .index
+            .folders
+            .iter()
+            .find(|folder| folder.id == folder_id && folder.location_kind == LOCATION_TREE)
+            .and_then(|folder| folder.tree_uri.clone())
+    }
+
+    /// Marks a tree folder and its tracks unavailable/available without deleting cached analysis.
+    #[allow(dead_code)]
+    pub fn set_tree_folder_available(
+        &self,
+        folder_id: &str,
+        available: bool,
+    ) -> Result<bool, String> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "Collection lock is poisoned.".to_owned())?;
+        let Some(folder) = inner
+            .index
+            .folders
+            .iter_mut()
+            .find(|folder| folder.id == folder_id && folder.location_kind == LOCATION_TREE)
+        else {
+            return Ok(false);
+        };
+        let mut changed = folder.available != available;
+        folder.available = available;
+        for track in &mut inner.index.tracks {
+            if track.folder_id == folder_id
+                && track.location_kind == LOCATION_TREE
+                && track.available != available
+            {
+                track.available = available;
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist_locked(&inner)?;
+        }
+        Ok(true)
+    }
+
+    /// Marks the owning tree folder unavailable when direct access reports a revoked permission.
+    #[allow(dead_code)]
+    pub fn mark_tree_source_unavailable(&self, source_id: &str) -> Result<bool, String> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "Collection lock is poisoned.".to_owned())?;
+        let Some(folder_id) = inner
+            .index
+            .tracks
+            .iter()
+            .find(|track| track.source_id == source_id)
+            .filter(|track| track.location_kind == LOCATION_TREE)
+            .map(|track| track.folder_id.clone())
+        else {
+            return Ok(false);
+        };
+        let mut changed = false;
+        for folder in &mut inner.index.folders {
+            if folder.id == folder_id && folder.available {
+                folder.available = false;
+                changed = true;
+            }
+        }
+        for track in &mut inner.index.tracks {
+            if track.folder_id == folder_id && track.available {
+                track.available = false;
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist_locked(&inner)?;
+        }
+        Ok(true)
+    }
+
     pub fn rescan_folder(&self, folder_id: &str) -> Result<(), String> {
         let path = {
             let inner = self
                 .inner
                 .lock()
                 .map_err(|_| "Collection lock is poisoned.".to_owned())?;
-            inner
+            let folder = inner
                 .index
                 .folders
                 .iter()
                 .find(|folder| folder.id == folder_id)
-                .map(|folder| folder.path.clone())
-                .ok_or_else(|| "Folder is not in the collection.".to_owned())?
+                .ok_or_else(|| "Folder is not in the collection.".to_owned())?;
+            if folder.location_kind == LOCATION_TREE {
+                return Err(
+                    "SAF folders must be rescanned through the Android document provider."
+                        .to_owned(),
+                );
+            }
+            folder.path.clone()
         };
         self.add_folder(&path)
     }
@@ -645,7 +1039,7 @@ impl CollectionManager {
                 continue;
             }
             matched += 1;
-            if !Path::new(&track.path).is_file() {
+            if track.location_kind == LOCATION_TREE || !Path::new(&track.path).is_file() {
                 track.analysis_state = "failed".to_owned();
                 continue;
             }
@@ -674,6 +1068,12 @@ impl CollectionManager {
             else {
                 continue;
             };
+            if inner.index.tracks[index].location_kind == LOCATION_TREE {
+                inner.index.tracks[index].analysis_state = "failed".to_owned();
+                inner.progress.remove(&queued.source_id);
+                changed = true;
+                continue;
+            }
             let path = PathBuf::from(&inner.index.tracks[index].path);
             if !path.is_file() {
                 inner.index.tracks[index].analysis_state = "failed".to_owned();
@@ -804,8 +1204,50 @@ impl CollectionManager {
             .tracks
             .iter()
             .find(|track| track.source_id == source_id)?;
+        if track.location_kind == LOCATION_TREE || !track.available {
+            return None;
+        }
         let path = PathBuf::from(&track.path);
         path.is_file().then_some(path)
+    }
+
+    /// Resolves either a desktop filesystem path or an Android SAF document reference.
+    pub fn local_source_for(&self, source_id: &str) -> Option<LocalSource> {
+        let inner = self.inner.lock().ok()?;
+        let track = inner
+            .index
+            .tracks
+            .iter()
+            .find(|track| track.source_id == source_id)?;
+        if track.location_kind == LOCATION_TREE {
+            if !track.available {
+                return None;
+            }
+            let folder_available = inner
+                .index
+                .folders
+                .iter()
+                .find(|folder| folder.id == track.folder_id)
+                .is_some_and(|folder| folder.available && folder.location_kind == LOCATION_TREE);
+            if !folder_available {
+                return None;
+            }
+            return Some(LocalSource::Tree {
+                tree_uri: track.tree_uri.clone()?,
+                document_id: track.document_id.clone()?,
+                file_name: track.file_name.clone(),
+                file_size: (track.file_size > 0).then_some(track.file_size),
+            });
+        }
+        if !track.available {
+            return None;
+        }
+        let path = PathBuf::from(&track.path);
+        path.is_file().then_some(LocalSource::Path(path))
+    }
+
+    pub fn local_source_available(&self, source_id: &str) -> bool {
+        self.local_source_for(source_id).is_some()
     }
 
     pub fn track_info(&self, source_id: &str) -> Option<CollectionTrackInfo> {
@@ -815,10 +1257,21 @@ impl CollectionManager {
             .tracks
             .iter()
             .find(|track| track.source_id == source_id)?;
+        let available = if track.location_kind == LOCATION_TREE {
+            track.available
+                && inner
+                    .index
+                    .folders
+                    .iter()
+                    .find(|folder| folder.id == track.folder_id)
+                    .is_some_and(|folder| folder.available)
+        } else {
+            Path::new(&track.path).is_file()
+        };
         Some(CollectionTrackInfo {
             title: track.title.clone(),
             artist: track.artist.clone(),
-            available: Path::new(&track.path).is_file(),
+            available,
         })
     }
 
@@ -1068,6 +1521,37 @@ fn extract_audio_metadata(path: &Path) -> (String, Option<String>, Option<f64>) 
     (title, artist, duration)
 }
 
+#[allow(dead_code)]
+fn is_tree_audio_entry(display_name: &str, mime_type: &str) -> bool {
+    let name = display_name.trim();
+    if name.is_empty() || name.starts_with('.') {
+        return false;
+    }
+    let lower_name = name.to_ascii_lowercase();
+    if lower_name.contains('/')
+        || lower_name.ends_with(".part")
+        || lower_name.ends_with(".tmp")
+        || lower_name.ends_with(".analysis.v1")
+        || lower_name.contains(".waveform")
+        || lower_name.ends_with(".duration")
+    {
+        return false;
+    }
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if AUDIO_EXTENSIONS.contains(&extension.as_str()) {
+        return true;
+    }
+    let mime = mime_type.trim().to_ascii_lowercase();
+    mime.starts_with("audio/")
+        && !mime.contains("playlist")
+        && !lower_name.ends_with(".txt")
+        && !lower_name.ends_with(".json")
+}
+
 fn metadata_from_filename(path: &Path) -> (String, Option<String>) {
     let stem = path
         .file_stem()
@@ -1211,6 +1695,124 @@ mod tests {
         assert!(reopened.snapshot().folders.is_empty());
         assert!(reopened.snapshot().tracks.is_empty());
         assert!(folder.join("Demo Artist - Demo Song.mp3").is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saf_tree_collection_hashes_entries_and_preserves_metadata_on_revoke() {
+        let root = temp_root("saf-tree");
+        let manager = CollectionManager::new();
+        manager
+            .configure(root.join("collection.json"), root.join("analysis"))
+            .expect("configure");
+        let tree_uri = "content://com.android.externalstorage.documents/tree/primary%3AMusic";
+        let entries = vec![
+            TreeDocumentEntry {
+                document_id: "primary:Music/Artist - Song.mp3".to_owned(),
+                display_name: "Artist - Song.mp3".to_owned(),
+                mime_type: "audio/mpeg".to_owned(),
+                file_size: 2048,
+                modified_secs: 1234,
+                title: Some("Tagged Song".to_owned()),
+                artist: Some("Tagged Artist".to_owned()),
+                duration_secs: Some(180.0),
+            },
+            TreeDocumentEntry {
+                document_id: "primary:Music/notes.txt".to_owned(),
+                display_name: "notes.txt".to_owned(),
+                mime_type: "text/plain".to_owned(),
+                file_size: 10,
+                modified_secs: 1234,
+                title: None,
+                artist: None,
+                duration_secs: None,
+            },
+        ];
+        manager
+            .add_tree_folder(tree_uri, "Music", entries)
+            .expect("add tree");
+        let snapshot = manager.snapshot();
+        assert_eq!(snapshot.folders.len(), 1);
+        assert_eq!(snapshot.folders[0].location_kind, "tree");
+        assert_eq!(snapshot.folders[0].name, "Music");
+        assert!(snapshot.folders[0].available);
+        assert_eq!(snapshot.tracks.len(), 1);
+        let track = &snapshot.tracks[0];
+        assert_eq!(track.title, "Tagged Song");
+        assert_eq!(track.artist.as_deref(), Some("Tagged Artist"));
+        assert!(track.cached);
+        assert_eq!(track.source_id.len(), 32);
+        assert_eq!(
+            track.source_id,
+            hash_id(
+                "tree",
+                &format!("{tree_uri}\0primary:Music/Artist - Song.mp3"),
+                32
+            )
+        );
+        assert!(matches!(
+            manager.local_source_for(&track.source_id),
+            Some(LocalSource::Tree { .. })
+        ));
+        assert!(manager.path_for_source(&track.source_id).is_none());
+
+        let folder_id = snapshot.folders[0].id.clone();
+        assert_eq!(
+            manager.folder_tree_uri(&folder_id).as_deref(),
+            Some(tree_uri)
+        );
+        manager
+            .set_tree_folder_available(&folder_id, false)
+            .expect("revoke");
+        let revoked = manager.snapshot();
+        assert!(!revoked.folders[0].available);
+        assert!(!revoked.tracks[0].cached);
+        assert!(manager.local_source_for(&track.source_id).is_none());
+        assert_eq!(
+            manager.tree_folders(),
+            vec![(folder_id.clone(), tree_uri.to_owned())]
+        );
+
+        // Re-authorizing the same tree updates availability and preserves the cached source id.
+        manager
+            .set_tree_folder_available(&folder_id, true)
+            .expect("restore");
+        assert!(manager.local_source_for(&track.source_id).is_some());
+        manager.remove_folder(&folder_id).expect("remove");
+        assert!(manager.snapshot().folders.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrates_v1_collection_index_to_v2_path_locations() {
+        let root = temp_root("migrate-v1");
+        let index_path = root.join("collection.json");
+        fs::write(
+            &index_path,
+            r#"{
+                "version": 1,
+                "folders": [{"id":"folder","path":"/music","name":"Music","added_at_secs":1}],
+                "tracks": [{
+                    "source_id":"abc","folder_id":"folder","path":"/music/a.mp3",
+                    "file_name":"a.mp3","title":"A","file_size":1,"modified_secs":1,
+                    "added_at_secs":1,"analysis_state":"done"
+                }]
+            }"#,
+        )
+        .expect("write v1 index");
+        let manager = CollectionManager::new();
+        manager
+            .configure(index_path, root.join("analysis"))
+            .expect("configure");
+        let snapshot = manager.snapshot();
+        assert_eq!(snapshot.folders.len(), 1);
+        assert_eq!(snapshot.folders[0].location_kind, "path");
+        assert_eq!(snapshot.tracks.len(), 1);
+        assert_eq!(snapshot.tracks[0].analysis_state, "done");
+        let persisted: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(root.join("collection.json")).expect("read"))
+                .expect("parse");
+        assert_eq!(persisted["version"], 2);
         let _ = fs::remove_dir_all(&root);
     }
 }

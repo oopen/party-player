@@ -7,6 +7,7 @@
 //! The crate calls sit behind [`TunnelConnector`] so unit tests never touch the network.
 
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -82,6 +83,12 @@ pub trait TunnelProvider: Send + Sync {
     /// Stops the tunnel described by `lease`. Providers reject leases that do not match their
     /// active tunnel and return [`TunnelError::NotRunning`] when nothing is active.
     fn stop(&self, lease: &TunnelLease) -> Result<(), TunnelError>;
+
+    /// Overrides the directory used for persisted provider identity/state.
+    ///
+    /// Mobile platforms have no writable XDG home; callers pass the app data directory before
+    /// starting a tunnel. Providers with nothing to persist may keep the default no-op.
+    fn set_storage_dir(&self, _dir: &Path) {}
 }
 
 /// Arguments passed from the provider to a connector implementation.
@@ -104,6 +111,8 @@ pub(crate) trait TunnelSession: Send {
 /// crate; tests substitute an in-memory implementation.
 pub(crate) trait TunnelConnector: Send + Sync {
     fn connect(&self, request: &ConnectRequest<'_>) -> Result<Box<dyn TunnelSession>, TunnelError>;
+
+    fn set_storage_dir(&self, _dir: &Path) {}
 }
 
 /// Embedded OpenTunnel provider backed by the official `opentunnel` crate.
@@ -239,16 +248,22 @@ impl TunnelProvider for OpenTunnelProvider {
         drop(guard);
         active.session.close()
     }
+
+    fn set_storage_dir(&self, dir: &Path) {
+        self.connector.set_storage_dir(dir);
+    }
 }
 
 struct CrateConnector {
     client: OnceLock<Client>,
+    storage_dir: Mutex<Option<PathBuf>>,
 }
 
 impl CrateConnector {
     fn new() -> Self {
         Self {
             client: OnceLock::new(),
+            storage_dir: Mutex::new(None),
         }
     }
 
@@ -256,7 +271,25 @@ impl CrateConnector {
     fn with_client(client: Client) -> Self {
         let cell = OnceLock::new();
         let _ = cell.set(client);
-        Self { client: cell }
+        Self {
+            client: cell,
+            storage_dir: Mutex::new(None),
+        }
+    }
+
+    fn build_client(&self) -> Client {
+        let storage_dir = self
+            .storage_dir
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        match storage_dir {
+            Some(dir) => Client::new(opentunnel::ClientOptions {
+                storage: Some(opentunnel::Storage::at(dir)),
+                ..opentunnel::ClientOptions::default()
+            }),
+            None => Client::default(),
+        }
     }
 }
 
@@ -312,6 +345,16 @@ impl Drop for CrateSession {
 }
 
 impl TunnelConnector for CrateConnector {
+    fn set_storage_dir(&self, dir: &Path) {
+        if self.client.get().is_some() {
+            return;
+        }
+        *self
+            .storage_dir
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(dir.to_path_buf());
+    }
+
     fn connect(&self, request: &ConnectRequest<'_>) -> Result<Box<dyn TunnelSession>, TunnelError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -321,7 +364,7 @@ impl TunnelConnector for CrateConnector {
             .map_err(TunnelError::Io)?;
         let stop_timeout = request.stop_timeout;
         let prepared = run_on_runtime(&runtime, async {
-            let client = self.client.get_or_init(Client::default);
+            let client = self.client.get_or_init(|| self.build_client());
             let identity = match tokio::time::timeout(
                 request.provision_timeout,
                 client.ensure(request.profile),
@@ -805,6 +848,15 @@ mod tests {
         assert!(matches!(error, TunnelError::Timeout { .. }));
         assert!(provider.lock_active().is_none());
         drop(listener);
+    }
+
+    #[test]
+    fn storage_dir_override_is_used_by_embedded_client() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let connector = CrateConnector::new();
+        connector.set_storage_dir(directory.path());
+        let client = connector.build_client();
+        assert_eq!(client.storage().root(), directory.path());
     }
 
     #[test]

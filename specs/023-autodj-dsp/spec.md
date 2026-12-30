@@ -6,7 +6,7 @@
 
 **Status**: Draft
 
-**Input**: Roadmap item 023 (`/home/user/.opencode/plan/roadmap-019-025.md`): enrich the custom
+**Input**: Roadmap item 023 from the 019-025 roadmap plan: enrich the custom
 Auto-DJ DSP (echo, filters, saturation/effects, preallocation/zero-allocation), evaluate the stable
 `fundsp` library versus extending the custom DSP, make Smart transitions bolder (style/effect choice
 and scoring), cache mix plans/curves per pair and analysis version, add a bounded next-track

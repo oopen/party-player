@@ -32,6 +32,7 @@ pub use ids::{ParticipantId, PlaybackId, ProposalId, TrackId};
 pub use lobby::{JoinOutcome, JoinPolicy, JoinRequest, Lobby, LobbyError, MAX_DISPLAY_NAME_CHARS};
 pub use notifications::{
     NotificationCategory, NotificationDraft, NotificationPreferences, draft_from_domain_event,
+    is_toast_worthy, toast_eligible,
 };
 pub use ordering::{TrackFeatures, order_proposals, transition_cost};
 pub use party::{Participant, Proposal, TrackRef};

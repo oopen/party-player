@@ -50,9 +50,10 @@
 //!
 //! # Security notes
 //!
-//! - The session cookie is `HttpOnly; SameSite=Strict; Path=/` and intentionally has no `Secure`
-//!   attribute because the LAN listener is plain HTTP; a TLS-terminating tunnel sits in front of
-//!   it for remote access.
+//! - The session cookie is persistent (`Max-Age` 30 days), `HttpOnly; SameSite=Strict; Path=/`
+//!   and intentionally has no `Secure` attribute because the LAN listener is plain HTTP; a
+//!   TLS-terminating tunnel sits in front of it for remote access. Server-side revocation stays
+//!   authoritative at deliberate party stop, invite rotation and explicit revoke-all.
 //! - HTTP request bodies are limited to 16 KiB and WebSocket messages to 8 KiB.
 //! - Every response carries a self-only Content Security Policy and no CORS headers are sent.
 //! - No request path logs tokens, session ids or invite URLs. [`GuestServerInfo::invite_url`] and
@@ -367,6 +368,7 @@ impl GuestServerHandle {
     pub fn notify_state_changed(&self) {
         // Detect host kicks/removals and revoke/close affected sessions with `4003 removed`.
         self.app_state.reconcile_removed_participants();
+        let _ = self.app_state.sync_party_reachability(Instant::now());
         let snapshot = match self.party.lock() {
             Ok(party) => party.snapshot(),
             Err(_) => return,
@@ -515,8 +517,9 @@ impl GuestServerHandle {
         state::collect_presence(&self.party, &self.presence)
     }
 
-    /// Regenerates the invite token, persists it, updates the invite URL/QR, broadcasts the new
-    /// invite to active clients and returns the updated invite view. Old invites stop working.
+    /// Regenerates the invite token, persists it, updates the invite URL/QR, revokes existing
+    /// guest sessions (closing affected sockets with `4003 session-revoked`) and returns the
+    /// updated invite view. Old invites and old session cookies stop working.
     ///
     /// # Errors
     ///
@@ -539,11 +542,12 @@ impl GuestServerHandle {
                 ));
             }
         };
-        if let Some(encoded) = actions::encode_server_message(&actions::ServerMessage::Invite {
-            data: updated.clone(),
-        }) {
-            let _ = self.invite_updates.send(encoded);
-        }
+        // Invite rotation is a deliberate revocation boundary (FR-014): clear sessions and close
+        // existing guest/screen sockets with the existing session-ended terminal code.
+        self.app_state.sessions.revoke_all()?;
+        self.app_state
+            .connections
+            .close_all(CLOSE_SESSION_ENDED, "session-revoked");
         Ok(updated)
     }
 
@@ -767,6 +771,11 @@ impl GuestServer {
             connections: ConnectionRegistry::new(),
             known_approved,
         };
+        // Skip voting starts from an online-only reachable snapshot; live heartbeat WebSockets
+        // are added as they connect and the host is always locally reachable inside the service.
+        if let Ok(mut party_guard) = party.lock() {
+            party_guard.set_reachable_participants(Vec::new());
+        }
         let app = build_router(state.clone());
         let server_thread = spawn_server(
             listener,
