@@ -29,8 +29,8 @@ use crate::search::{
     GuestQualityRequest, GuestQualityResponse, GuestQualityResult, GuestSearchDurationFilter,
     GuestSearchItem, GuestSuggestion, SEARCH_RESULT_LIMIT, provider_error_code,
     sanitize_provider_error, sanitize_quality_result, sanitize_search_item, sanitize_suggestion,
-    validate_artist_filter, validate_cursor, validate_quality_batch, validate_query,
-    validate_source_id,
+    validate_artist_filter, validate_cursor, validate_music_url, validate_quality_batch,
+    validate_query, validate_source_id,
 };
 use crate::session::{SessionId, hex_encode, session_id_from_headers};
 use crate::state::{AppState, CLOSE_STALE_HEARTBEAT, collect_presence};
@@ -102,6 +102,11 @@ struct SuggestResponse {
     suggestions: Vec<GuestSuggestion>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ResolveUrlRequest {
+    url: String,
+}
+
 fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
     error_response_with_code(status, None, message)
 }
@@ -165,6 +170,7 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .route("/api/search", post(api_search))
         .route("/api/suggest", post(api_suggest))
         .route("/api/quality", post(api_quality))
+        .route("/api/resolve-url", post(api_resolve_url))
         .route("/ws", get(ws_handler))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -618,6 +624,59 @@ async fn api_suggest(
         }
         Ok(Err(message)) => provider_failure_response(&message, &query),
         Err(_) => error_response(StatusCode::BAD_GATEWAY, "suggestion provider failed"),
+    }
+}
+
+async fn api_resolve_url(
+    Extension(session_id): Extension<SessionId>,
+    State(state): State<AppState>,
+    payload: Result<Json<ResolveUrlRequest>, JsonRejection>,
+) -> Response {
+    let Json(request) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => {
+            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+            }
+            return error_response(StatusCode::BAD_REQUEST, "invalid request body");
+        }
+    };
+    let url = match validate_music_url(&request.url) {
+        Ok(url) => url,
+        Err(message) => {
+            return error_response_with_code(StatusCode::BAD_REQUEST, Some("invalid_url"), message);
+        }
+    };
+    let Some(provider) = state.search.clone() else {
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, "search is not configured");
+    };
+    let Some(_permit) = state
+        .search_gate
+        .acquire(&session_id.0, SEARCH_GATE_WAIT_TIMEOUT)
+        .await
+    else {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "search is busy right now — try again",
+        );
+    };
+    let provider_url = url.clone();
+    let outcome = tokio::task::spawn_blocking(move || provider.resolve_url(&provider_url)).await;
+    match outcome {
+        Ok(Ok(Some(item))) => Json(SearchResponse {
+            results: vec![item],
+            next_cursor: None,
+            artist_filter: None,
+            duration_filter: None,
+        })
+        .into_response(),
+        Ok(Ok(None)) => error_response_with_code(
+            StatusCode::NOT_FOUND,
+            Some("url_unavailable"),
+            "No track was found for this link",
+        ),
+        Ok(Err(message)) => provider_failure_response(&message, &url),
+        Err(_) => error_response(StatusCode::BAD_GATEWAY, "URL resolution provider failed"),
     }
 }
 

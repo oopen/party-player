@@ -1,5 +1,11 @@
 import { cleanArtist, cleanText, safeSameOriginPath } from '../text';
-import type { QualityInfoLike, QualityTier, SearchOrigin } from '../search/normalize';
+import {
+	normalizeQualityInfo,
+	qualityLabel,
+	type QualityInfoLike,
+	type QualityTier,
+	type SearchOrigin
+} from '../search/normalize';
 
 export type JoinPolicy = 'open' | 'approval_required' | 'closed';
 export type VoteOutcome = 'open' | 'passed' | 'rejected' | 'expired';
@@ -11,6 +17,9 @@ export interface GuestQualityInfo extends QualityInfoLike {
 	container?: string | null;
 	bitrate_kbps?: number | null;
 	protocol?: string | null;
+	sample_rate_hz?: number | null;
+	bit_depth?: number | null;
+	channels?: number | null;
 }
 
 export interface GuestSearchSource {
@@ -152,6 +161,7 @@ export interface PendingProposalView {
 	cached: boolean;
 	origin: SearchOrigin | null;
 	auto_filled: boolean;
+	quality?: GuestQualityInfo | null;
 }
 
 export interface PlaybackView {
@@ -169,6 +179,7 @@ export interface PlaybackView {
 	cached: boolean;
 	origin: SearchOrigin | null;
 	auto_filled: boolean;
+	quality?: GuestQualityInfo | null;
 }
 
 export interface PlaybackHistoryEntry {
@@ -184,6 +195,7 @@ export interface PlaybackHistoryEntry {
 	cached: boolean;
 	origin: SearchOrigin | null;
 	auto_filled: boolean;
+	quality?: GuestQualityInfo | null;
 }
 
 export interface SkipView {
@@ -334,26 +346,12 @@ function providerValue(value: unknown, sourceId?: unknown): string {
 }
 
 export function parseQualityInfo(raw: unknown): GuestQualityInfo | null {
-	const source = record(raw);
-	if (!source) return null;
-	const tierValues = new Set(['lossless', 'high', 'medium', 'low', 'unknown']);
-	const rawTier = stringValue(source.tier, 16).toLowerCase();
-	const tier = (tierValues.has(rawTier) ? rawTier : 'unknown') as QualityTier;
-	const cleanField = (value: unknown, max: number): string | null => {
-		const clean = stringValue(value, max).toLowerCase();
-		return clean || null;
+	const normalized = normalizeQualityInfo(raw);
+	if (!normalized) return null;
+	return {
+		...normalized,
+		tier: (normalized.tier ?? 'unknown') as QualityTier
 	};
-	const codec = cleanField(source.codec, 32);
-	const container = cleanField(source.container, 16);
-	const protocol = cleanField(source.protocol, 32);
-	let bitrate_kbps: number | null = null;
-	const rawBitrate = finite(source.bitrate_kbps);
-	if (rawBitrate != null) {
-		const rounded = Math.round(rawBitrate);
-		if (rounded >= 1 && rounded <= 10000) bitrate_kbps = rounded;
-	}
-	if (tier === 'unknown' && !codec && !container && !protocol && bitrate_kbps == null) return null;
-	return { tier, codec, container, bitrate_kbps, protocol };
 }
 
 function parseSearchSource(raw: unknown): GuestSearchSource | null {
@@ -659,7 +657,8 @@ function parsePendingProposal(raw: unknown): PendingProposalView | null {
 		artist: cleanArtist(source.artist ?? source.author),
 		cached: booleanValue(source.cached),
 		origin: originValue(source.origin),
-		auto_filled: booleanValue(source.auto_filled)
+		auto_filled: booleanValue(source.auto_filled),
+		quality: parseQualityInfo(source.quality)
 	};
 }
 
@@ -682,7 +681,8 @@ function parseHistoryEntry(raw: unknown): PlaybackHistoryEntry | null {
 		artist: cleanArtist(source.artist ?? source.author),
 		cached: booleanValue(source.cached),
 		origin: originValue(source.origin),
-		auto_filled: booleanValue(source.auto_filled)
+		auto_filled: booleanValue(source.auto_filled),
+		quality: parseQualityInfo(source.quality)
 	};
 }
 
@@ -715,7 +715,8 @@ function parsePlaybackSnapshot(raw: unknown): PlaybackView | null {
 		artist: cleanArtist(source.artist ?? source.author),
 		cached: booleanValue(source.cached),
 		origin: originValue(source.origin),
-		auto_filled: booleanValue(source.auto_filled)
+		auto_filled: booleanValue(source.auto_filled),
+		quality: parseQualityInfo(source.quality)
 	};
 }
 
@@ -1017,31 +1018,5 @@ export function parseThumbnailUrl(
 }
 
 export function formatQualityLabel(quality: GuestQualityInfo | null | undefined): string {
-	if (!quality) return '';
-	const tier = quality.tier ?? 'unknown';
-	const codec = stringValue(quality.codec, 32).toUpperCase();
-	const container = stringValue(quality.container, 16).toUpperCase();
-	const protocol = stringValue(quality.protocol, 32).toUpperCase();
-	const bitrate =
-		typeof quality.bitrate_kbps === 'number' &&
-		Number.isFinite(quality.bitrate_kbps) &&
-		quality.bitrate_kbps > 0
-			? Math.round(quality.bitrate_kbps)
-			: null;
-	let label = '';
-	if (tier === 'lossless') label = codec ? `${codec} lossless` : 'Lossless';
-	else if (codec && bitrate) label = `${codec} ${bitrate} kbps`;
-	else if (bitrate) label = `${bitrate} kbps`;
-	else if (codec) label = codec;
-	else if (container) label = container;
-	else if (tier === 'high') label = 'High quality';
-	else if (tier === 'medium') label = 'Medium quality';
-	else if (tier === 'low') label = 'Low quality';
-	if (!label) return '';
-	if (codec && container && container !== codec && (container === 'M4A' || container === 'MP4')) {
-		label = `${label} ${container}`;
-	}
-	if (protocol === 'HLS' || protocol === 'M3U8') label = `HLS ${label}`;
-	else if (protocol === 'DASH') label = `DASH ${label}`;
-	return label;
+	return qualityLabel(quality);
 }

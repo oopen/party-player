@@ -14,7 +14,7 @@ import {
 	structuredErrorCode,
 	trackKey
 } from './discovery';
-import { formatByteSize, trackLikeCount } from './library';
+import { formatByteSize, localTrackQuality, resolveHostLabel, trackLikeCount } from './library';
 import type { MusicSearchResult } from './api';
 
 function makeResult(overrides: Partial<MusicSearchResult> = {}): MusicSearchResult {
@@ -154,5 +154,64 @@ describe('shared search/format helper migrations', () => {
 		expect(trackLikeCount({ like_count: 2.9 })).toBe(2);
 		expect(trackLikeCount({ like_count: -3 })).toBe(0);
 		expect(trackLikeCount({})).toBe(0);
+	});
+});
+
+describe('host label and local quality helpers', () => {
+	it('keeps the Host badge label permanently fixed', () => {
+		expect(resolveHostLabel(null, null)).toBe('Host');
+		expect(
+			resolveHostLabel({ host_label: 'Custom' } as never, { host_label: 'Custom' } as never)
+		).toBe('Host');
+	});
+
+	it('builds structured local quality metadata with bit depth and sample rate', () => {
+		const quality = localTrackQuality({
+			key: 'local:1',
+			provider: 'local',
+			source_id: '1',
+			title: 'Track',
+			artist: null,
+			duration_secs: 180,
+			cached: true,
+			origin: 'folder',
+			folder_id: 'f',
+			folder_name: 'Music',
+			file_name: 'track.flac',
+			added_at_secs: 1,
+			file_size: 100,
+			analysis_state: 'done',
+			analysis_stage: null,
+			analysis_progress: null,
+			analysis_error: null,
+			analysis_source: 'local',
+			bpm: null,
+			bpm_raw: null,
+			bpm_confidence: null,
+			musical_key: null,
+			key_camelot: null,
+			intro_energy: null,
+			outro_energy: null,
+			vocal_score: null,
+			rms_dbfs: null,
+			peak_dbfs: null,
+			style_tags: [],
+			confidence: 0,
+			analyzed_at_secs: null,
+			format: 'flac',
+			bitrate_kbps: 1000,
+			sample_rate_hz: 96000,
+			bit_depth: 24,
+			channels: 2
+		});
+		expect(quality).toMatchObject({
+			tier: 'lossless',
+			codec: 'flac',
+			container: 'flac',
+			bitrate_kbps: 1000,
+			sample_rate_hz: 96000,
+			bit_depth: 24,
+			channels: 2
+		});
 	});
 });

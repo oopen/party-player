@@ -101,3 +101,6 @@ by Dependabot:
   its unit-test fixtures may still contain channel examples for parser coverage.
 - The pinned NDK default is stable `28.2.13676358`; local overrides through `NDK_HOME` are
   allowed for experimentation but are not used by CI or release defaults.
+- Spec 026 (URL support, quality metadata and Android SAF reliability) added no new
+  packages: it reuses the existing `url` crate, SQLite migration v2 and Android framework
+  APIs (`DocumentsContract`/`Intent` sharing).

@@ -29,6 +29,7 @@ pub mod soundcloud;
 pub mod soundcloud_anon;
 pub mod streaming;
 pub mod thumbnail;
+pub mod urls;
 pub mod yt_dlp;
 
 pub use discovery::{
@@ -39,8 +40,9 @@ pub use discovery::{
     SHORT_TITLE_SIMILARITY_MIN_CHARS, TITLE_SIMILARITY_MIN, album_group_key, artist_matches,
     best_quality, bitrate_tier, build_merged_result, durations_compatible, group_albums,
     jaro_winkler, merge_candidate, merge_key_for, mime_to_codec_container, normalize_artist_key,
-    normalize_track, normalize_words, quality_from_extension, quality_from_mime,
-    quality_from_transcoding, quality_score, split_artists, tracks_match, variant_keys_from_phrase,
+    normalize_track, normalize_words, quality_from_extension, quality_from_local_properties,
+    quality_from_mime, quality_from_transcoding, quality_score, split_artists, tracks_match,
+    variant_keys_from_phrase,
 };
 pub use http::{
     CONTROL_TIMEOUT_SECS, DOWNLOAD_TIMEOUT_SECS, HttpProfile, MANIFEST_TIMEOUT_SECS,
@@ -76,11 +78,17 @@ pub use soundcloud::{
 pub use soundcloud_anon::{
     DownloadProgress, HlsPlaylist, SoundCloudAnonDownload, SoundCloudAnonProvider,
     SoundCloudAnonStream, SoundCloudDownloadJob, SoundCloudDownloadStart, TranscodingKind,
-    transcoding_quality,
+    resolve_soundcloud_permalink_url, transcoding_quality,
 };
 pub use streaming::{GrowingFile, GrowingFileReader, GrowingFileWriter, WaitOutcome};
 pub use thumbnail::{
     MAX_THUMBNAIL_BYTES, download_thumbnail_to_file, download_thumbnail_to_file_with_agent,
     thumbnail_content_type, validate_thumbnail_url, youtube_thumbnail_url, youtube_thumbnail_urls,
+};
+pub use urls::{
+    MAX_MUSIC_URL_CHARS, MAX_SOUNDCLOUD_REDIRECTS, ParsedMusicUrl, ResolvedUrlTrack,
+    SOUNDCLOUD_CANONICAL_HOST, SOUNDCLOUD_PROVIDER, SOUNDCLOUD_SHORT_HOST, UrlParseError,
+    YOUTUBE_CANONICAL_HOST, YOUTUBE_PROVIDER, canonical_youtube_url, is_supported_music_url,
+    parse_music_url, resolve_soundcloud_redirect_target,
 };
 pub use yt_dlp::{CommandOutput, CommandRunner, ProcessRunner, YtDlpProvider};

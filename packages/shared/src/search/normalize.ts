@@ -1,3 +1,4 @@
+import { prettyAudioToken } from '../format';
 import { cleanArtist, cleanText, normalizeArtistFilter, safeSameOriginPath } from '../text';
 
 export type SearchOrigin = 'cache' | 'folder';
@@ -10,7 +11,22 @@ export interface QualityInfoLike {
 	container?: string | null;
 	bitrate_kbps?: number | null;
 	protocol?: string | null;
+	sample_rate_hz?: number | null;
+	bit_depth?: number | null;
+	channels?: number | null;
 }
+
+export const QUALITY_LEVELS = ['red', 'orange', 'yellow', 'green', 'unknown'] as const;
+
+export type QualityLevel = (typeof QUALITY_LEVELS)[number];
+export type QualityColorLevel = QualityLevel;
+
+export const QUALITY_BIT_DEPTH_MIN = 1;
+export const QUALITY_BIT_DEPTH_MAX = 64;
+export const QUALITY_CHANNELS_MIN = 1;
+export const QUALITY_CHANNELS_MAX = 32;
+export const QUALITY_SAMPLE_RATE_MIN_HZ = 1;
+export const QUALITY_SAMPLE_RATE_MAX_HZ = 1_000_000;
 
 export interface SearchSourceLike {
 	provider: string;
@@ -395,6 +411,36 @@ export function isCursorExpiredError(error: unknown): boolean {
 	return /cursor[ _-]?expired|search session expired/i.test(text);
 }
 
+function normalizedQualityToken(value: unknown): string {
+	return cleanText(value).toLowerCase();
+}
+
+function validBitrateKbps(value: unknown): number | null {
+	if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+	const rounded = Math.round(value);
+	return rounded >= 1 && rounded <= 10000 ? rounded : null;
+}
+
+function validBitDepth(value: unknown): number | null {
+	if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+	const rounded = Math.round(value);
+	return rounded >= QUALITY_BIT_DEPTH_MIN && rounded <= QUALITY_BIT_DEPTH_MAX ? rounded : null;
+}
+
+function validChannels(value: unknown): number | null {
+	if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+	const rounded = Math.round(value);
+	return rounded >= QUALITY_CHANNELS_MIN && rounded <= QUALITY_CHANNELS_MAX ? rounded : null;
+}
+
+function validSampleRateHz(value: unknown): number | null {
+	if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+	const rounded = Math.round(value);
+	return rounded >= QUALITY_SAMPLE_RATE_MIN_HZ && rounded <= QUALITY_SAMPLE_RATE_MAX_HZ
+		? rounded
+		: null;
+}
+
 export function normalizeQualityInfo(raw: unknown): QualityInfoLike | null {
 	if (!raw || typeof raw !== 'object') return null;
 	const record = raw as Record<string, unknown>;
@@ -409,52 +455,234 @@ export function normalizeQualityInfo(raw: unknown): QualityInfoLike | null {
 	const codec = textField(record.codec, 32);
 	const container = textField(record.container, 16);
 	const protocol = textField(record.protocol, 32);
-	let bitrate: number | null = null;
-	if (typeof record.bitrate_kbps === 'number' && Number.isFinite(record.bitrate_kbps)) {
-		const rounded = Math.round(record.bitrate_kbps);
-		if (rounded >= 1 && rounded <= 10000) bitrate = rounded;
+	const bitrate = validBitrateKbps(record.bitrate_kbps);
+	const bitDepth = validBitDepth(record.bit_depth);
+	const channels = validChannels(record.channels);
+	const sampleRate = validSampleRateHz(record.sample_rate_hz);
+	if (
+		tier === 'unknown' &&
+		!codec &&
+		!container &&
+		!bitrate &&
+		!protocol &&
+		!bitDepth &&
+		!channels &&
+		!sampleRate
+	) {
+		return null;
 	}
-	if (tier === 'unknown' && !codec && !container && !bitrate && !protocol) return null;
-	return { tier, codec, container, bitrate_kbps: bitrate, protocol };
+	return {
+		tier,
+		codec,
+		container,
+		bitrate_kbps: bitrate,
+		protocol,
+		sample_rate_hz: sampleRate,
+		bit_depth: bitDepth,
+		channels
+	};
 }
 
-export function qualityLabel(quality: QualityInfoLike | null | undefined): string {
-	if (!quality) return '';
-	const tier = quality.tier ?? 'unknown';
-	const codec = cleanText(quality.codec).toUpperCase();
-	const container = cleanText(quality.container).toUpperCase();
-	const protocol = cleanText(quality.protocol).toUpperCase();
+const LOSSLESS_QUALITY_TOKENS = new Set([
+	'flac',
+	'alac',
+	'wav',
+	'wave',
+	'aiff',
+	'aif',
+	'pcm',
+	'lpcm',
+	'dsd',
+	'dsf',
+	'ape',
+	'wv'
+]);
+
+function qualityTokens(quality: QualityInfoLike): string[] {
+	const combined = `${normalizedQualityToken(quality.codec)} ${normalizedQualityToken(quality.container)}`;
+	return combined.split(/[^a-z0-9]+/).filter(Boolean);
+}
+
+function isLosslessQuality(quality: QualityInfoLike): boolean {
+	if (normalizedQualityToken(quality.tier) === 'lossless') return true;
+	return qualityTokens(quality).some((token) => LOSSLESS_QUALITY_TOKENS.has(token));
+}
+
+function hasLossyFormat(quality: QualityInfoLike): boolean {
+	const combined = `${normalizedQualityToken(quality.codec)} ${normalizedQualityToken(quality.container)}`;
+	return /\b(?:opus|vorbis|aac|mp3|mpeg|m4a|mp4|ogg|webm)\b/.test(combined);
+}
+
+/**
+ * Efficiency factor represents the relative bitrate needed by a lossy codec compared with AAC.
+ * The effective bitrate is `bitrate / factor`, so efficient codecs (Opus/Vorbis) reach the same
+ * colour threshold at a lower nominal bitrate and less efficient codecs (MP3) need more.
+ */
+function lossyEfficiencyFactor(quality: QualityInfoLike): number {
+	const codec = normalizedQualityToken(quality.codec);
+	const container = normalizedQualityToken(quality.container);
+	const token = codec || container;
+	if (/opus|vorbis/.test(token)) return 0.8;
+	if (/mp3|mpeg/.test(token)) return 1.15;
+	if (/aac|m4a|mp4/.test(token)) return 1;
+	return 1;
+}
+
+function hasHiResDetails(quality: QualityInfoLike): boolean {
+	const bitDepth = validBitDepth(quality.bit_depth);
+	if (bitDepth != null && bitDepth >= 16) return true;
+	const sampleRate = validSampleRateHz(quality.sample_rate_hz);
+	return sampleRate != null && sampleRate >= 48000;
+}
+
+/**
+ * Deterministic red → orange → yellow → green scale with a neutral unknown fallback.
+ * Lossless formats and hi-res metadata are green; lossy codecs are weighted by efficiency and
+ * mapped from effective bitrate thresholds (160/128/80 kbps).
+ */
+export function qualityLevel(quality: QualityInfoLike | null | undefined): QualityLevel {
+	if (!quality) return 'unknown';
+	const tier = normalizedQualityToken(quality.tier) || 'unknown';
+	if (tier === 'lossless' || isLosslessQuality(quality)) return 'green';
+	const lossy = hasLossyFormat(quality);
+	if (hasHiResDetails(quality) && !lossy) return 'green';
 	const bitrate =
 		typeof quality.bitrate_kbps === 'number' &&
 		Number.isFinite(quality.bitrate_kbps) &&
 		quality.bitrate_kbps > 0
-			? Math.round(quality.bitrate_kbps)
+			? quality.bitrate_kbps
 			: null;
-	let label = '';
-	if (tier === 'lossless') {
-		label = codec ? `${codec} lossless` : 'Lossless';
-	} else if (codec && bitrate) {
-		label = `${codec} ${bitrate} kbps`;
-	} else if (bitrate) {
-		label = `${bitrate} kbps`;
-	} else if (codec) {
-		label = codec;
-	} else if (container) {
-		label = container;
-	} else if (tier === 'high') {
-		label = 'High quality';
-	} else if (tier === 'medium') {
-		label = 'Medium quality';
-	} else if (tier === 'low') {
-		label = 'Low quality';
+	if (bitrate != null) {
+		const effective = Math.round((bitrate / lossyEfficiencyFactor(quality)) * 1000) / 1000;
+		if (effective >= 160) return 'green';
+		if (effective >= 128) return 'yellow';
+		if (effective >= 80) return 'orange';
+		return 'red';
 	}
-	if (!label) return '';
-	if (codec && container && container !== codec && (container === 'M4A' || container === 'MP4')) {
-		label = `${label} ${container}`;
+	if (tier === 'high') return 'green';
+	if (tier === 'medium') return 'yellow';
+	if (tier === 'low') return 'orange';
+	if (lossy) return 'yellow';
+	return 'unknown';
+}
+
+const QUALITY_COLOR_CLASSES: Record<QualityLevel, string> = {
+	red: 'border-rose-400/40 bg-rose-500/15 text-rose-100',
+	orange: 'border-orange-400/40 bg-orange-500/15 text-orange-100',
+	yellow: 'border-amber-400/40 bg-amber-500/15 text-amber-100',
+	green: 'border-emerald-400/40 bg-emerald-500/15 text-emerald-100',
+	unknown: 'border-white/10 bg-white/[0.05] text-white/65'
+};
+
+function isQualityLevel(value: unknown): value is QualityLevel {
+	return typeof value === 'string' && (QUALITY_LEVELS as readonly string[]).includes(value);
+}
+
+/** Tailwind classes for a quality level or quality info object. */
+export function qualityColorClass(
+	qualityOrLevel: QualityInfoLike | QualityLevel | null | undefined
+): string {
+	const level = isQualityLevel(qualityOrLevel)
+		? qualityOrLevel
+		: qualityLevel(qualityOrLevel as QualityInfoLike | null | undefined);
+	return QUALITY_COLOR_CLASSES[level];
+}
+
+export function qualityLevelLabel(
+	value: QualityInfoLike | QualityLevel | null | undefined
+): string {
+	const level = isQualityLevel(value) ? value : qualityLevel(value);
+	switch (level) {
+		case 'green':
+			return 'High quality';
+		case 'yellow':
+			return 'Good quality';
+		case 'orange':
+			return 'Low quality';
+		case 'red':
+			return 'Very low quality';
+		default:
+			return 'Unknown quality';
 	}
+}
+
+export function qualityLevelDescription(
+	value: QualityInfoLike | QualityLevel | null | undefined
+): string {
+	const level = isQualityLevel(value) ? value : qualityLevel(value);
+	switch (level) {
+		case 'green':
+			return 'Lossless or high-bitrate audio';
+		case 'yellow':
+			return 'Solid streaming audio quality';
+		case 'orange':
+			return 'Lower-bitrate audio';
+		case 'red':
+			return 'Very low-bitrate audio';
+		default:
+			return 'Audio quality information is unavailable';
+	}
+}
+
+/** Formats a sample rate in Hz as a compact kHz label (`96000` → `96 kHz`). */
+export function formatSampleRateHz(sampleRateHz: number | null | undefined): string {
+	const value = validSampleRateHz(sampleRateHz);
+	if (value == null) return '';
+	if (value < 1000) return `${value} Hz`;
+	const khz = Number((value / 1000).toFixed(3));
+	return `${khz} kHz`;
+}
+
+export function qualityLabel(quality: QualityInfoLike | null | undefined): string {
+	if (!quality) return '';
+	const tier = normalizedQualityToken(quality.tier) || 'unknown';
+	const codec = prettyAudioToken(cleanText(quality.codec));
+	const container = prettyAudioToken(cleanText(quality.container));
+	const protocol = cleanText(quality.protocol).toUpperCase();
+	const bitrate = validBitrateKbps(quality.bitrate_kbps);
+	const bitDepth = validBitDepth(quality.bit_depth);
+	const sampleRate = validSampleRateHz(quality.sample_rate_hz);
+	let format = '';
+	if (tier === 'lossless' || isLosslessQuality(quality)) {
+		if (codec.toLowerCase() === 'pcm' && container) format = container;
+		else format = codec || container || 'Lossless';
+	} else {
+		format = codec || container;
+	}
+	const parts: string[] = [];
+	if (format) parts.push(format);
+	if (bitrate != null && (tier !== 'lossless' || (bitDepth == null && sampleRate == null))) {
+		parts.push(`${bitrate} kbps`);
+	}
+	if (bitDepth != null) parts.push(`${bitDepth}-bit`);
+	if (sampleRate != null) parts.push(formatSampleRateHz(sampleRate));
+	if (
+		codec &&
+		container &&
+		codec.toLowerCase() !== container.toLowerCase() &&
+		(container.toLowerCase() === 'm4a' || container.toLowerCase() === 'mp4') &&
+		format.toLowerCase() !== container.toLowerCase()
+	) {
+		parts.push(container);
+	}
+	if (parts.length === 0) {
+		if (tier === 'high') return 'High quality';
+		if (tier === 'medium') return 'Medium quality';
+		if (tier === 'low') return 'Low quality';
+		return '';
+	}
+	let label = parts.join(' · ');
 	if (protocol === 'HLS' || protocol === 'M3U8') label = `HLS ${label}`;
 	else if (protocol === 'DASH') label = `DASH ${label}`;
 	return label;
+}
+
+/** Accessible quality description combining the rendered label and deterministically derived level. */
+export function qualityDescription(quality: QualityInfoLike | null | undefined): string {
+	const label = qualityLabel(quality);
+	if (!label) return '';
+	const description = qualityLevelDescription(quality);
+	return description ? `${label} · ${description}` : label;
 }
 
 export function bestQualityFromList(
@@ -462,7 +690,7 @@ export function bestQualityFromList(
 ): QualityInfoLike | null {
 	const rank: Record<string, number> = { lossless: 4, high: 3, medium: 2, low: 1, unknown: 0 };
 	let best: QualityInfoLike | null = null;
-	let bestScore = -1;
+	let bestScore: number[] | null = null;
 	for (const quality of qualities) {
 		if (!quality) continue;
 		const tierScore = rank[quality.tier ?? 'unknown'] ?? 0;
@@ -470,21 +698,36 @@ export function bestQualityFromList(
 			typeof quality.bitrate_kbps === 'number' && Number.isFinite(quality.bitrate_kbps)
 				? Math.max(0, quality.bitrate_kbps)
 				: 0;
+		const bitDepth = validBitDepth(quality.bit_depth) ?? 0;
+		const sampleRate = validSampleRateHz(quality.sample_rate_hz) ?? 0;
+		const channels = validChannels(quality.channels) ?? 0;
 		if (
 			tierScore === 0 &&
 			bitrate === 0 &&
+			bitDepth === 0 &&
+			sampleRate === 0 &&
+			channels === 0 &&
 			!cleanText(quality.codec) &&
-			!cleanText(quality.container)
+			!cleanText(quality.container) &&
+			!cleanText(quality.protocol)
 		) {
 			continue;
 		}
-		const score = tierScore * 1_000_000 + bitrate;
-		if (score > bestScore) {
+		const score = [tierScore, bitDepth, sampleRate, bitrate, channels];
+		if (bestScore == null || compareScores(score, bestScore) > 0) {
 			best = quality;
 			bestScore = score;
 		}
 	}
 	return best;
+}
+
+function compareScores(left: number[], right: number[]): number {
+	for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
+		const delta = (left[index] ?? 0) - (right[index] ?? 0);
+		if (delta !== 0) return delta;
+	}
+	return 0;
 }
 
 function normalizeAlbumKeyPart(value: string): string {

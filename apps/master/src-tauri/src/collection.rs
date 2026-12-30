@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use party_analysis::TrackAnalysisData;
+use party_media::{QualityInfo, quality_from_local_properties};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -200,6 +201,14 @@ struct CollectionTrackRecord {
     disc_number: Option<u32>,
     #[serde(default)]
     container_format: Option<String>,
+    #[serde(default)]
+    bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    sample_rate_hz: Option<u32>,
+    #[serde(default)]
+    bit_depth: Option<u8>,
+    #[serde(default)]
+    channels: Option<u8>,
     file_size: u64,
     modified_secs: u64,
     added_at_secs: u64,
@@ -305,6 +314,16 @@ pub struct CollectionTrackDto {
     pub track_number: Option<u32>,
     pub disc_number: Option<u32>,
     pub format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_kbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_rate_hz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_depth: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<QualityInfo>,
     pub liked: bool,
     pub like_count: u32,
     pub waveform_available: bool,
@@ -798,6 +817,11 @@ impl CollectionManager {
                         track_number: track.track_number,
                         disc_number: track.disc_number,
                         format: track.container_format.clone(),
+                        bitrate_kbps: track.bitrate_kbps,
+                        sample_rate_hz: track.sample_rate_hz,
+                        bit_depth: track.bit_depth,
+                        channels: track.channels,
+                        quality: local_quality_for_record(track),
                         liked: false,
                         like_count: 0,
                         waveform_available: false,
@@ -1154,6 +1178,10 @@ impl CollectionManager {
                                 track.track_number = tags.track_number;
                                 track.disc_number = tags.disc_number;
                                 track.container_format = tags.container_format.clone();
+                                track.bitrate_kbps = tags.bitrate_kbps;
+                                track.sample_rate_hz = tags.sample_rate_hz;
+                                track.bit_depth = tags.bit_depth;
+                                track.channels = tags.channels;
                                 track.metadata_probed = tags.metadata_probed;
                                 track.file_size = entry.file_size;
                                 track.modified_secs = entry.modified_secs;
@@ -1226,6 +1254,10 @@ impl CollectionManager {
                             track_number: tags.track_number,
                             disc_number: tags.disc_number,
                             container_format: tags.container_format,
+                            bitrate_kbps: tags.bitrate_kbps,
+                            sample_rate_hz: tags.sample_rate_hz,
+                            bit_depth: tags.bit_depth,
+                            channels: tags.channels,
                             file_size: entry.file_size,
                             modified_secs: entry.modified_secs,
                             added_at_secs: scanned_at,
@@ -1521,6 +1553,8 @@ impl CollectionManager {
                     track.file_name = display_name.to_owned();
                     track.title = title;
                     track.artist = artist;
+                    track.container_format =
+                        container_format_from_extension(Path::new(display_name));
                     track.file_size = entry.file_size;
                     track.modified_secs = entry.modified_secs;
                     if content_changed {
@@ -1546,7 +1580,11 @@ impl CollectionManager {
                         year: None,
                         track_number: None,
                         disc_number: None,
-                        container_format: None,
+                        container_format: container_format_from_extension(Path::new(display_name)),
+                        bitrate_kbps: None,
+                        sample_rate_hz: None,
+                        bit_depth: None,
+                        channels: None,
                         file_size: entry.file_size,
                         modified_secs: entry.modified_secs,
                         added_at_secs: scanned_at,
@@ -2660,6 +2698,10 @@ fn track_to_row(track: &CollectionTrackRecord) -> TrackRow {
         track_number: track.track_number,
         disc_number: track.disc_number,
         container_format: track.container_format.clone(),
+        bitrate_kbps: track.bitrate_kbps,
+        sample_rate_hz: track.sample_rate_hz,
+        bit_depth: track.bit_depth,
+        channels: track.channels,
         duration_secs: track.duration_secs,
         file_size: track.file_size,
         modified_secs: track.modified_secs,
@@ -2693,6 +2735,10 @@ fn track_record_from_row(
         track_number: row.track_number,
         disc_number: row.disc_number,
         container_format: row.container_format,
+        bitrate_kbps: row.bitrate_kbps,
+        sample_rate_hz: row.sample_rate_hz,
+        bit_depth: row.bit_depth,
+        channels: row.channels,
         file_size: row.file_size,
         modified_secs: row.modified_secs,
         added_at_secs: row.added_at_secs,
@@ -2742,6 +2788,26 @@ fn upsert_folder_record(index: &mut CollectionIndex, folder: CollectionFolderRec
     }
 }
 
+fn local_quality_for_record(track: &CollectionTrackRecord) -> Option<QualityInfo> {
+    let extension = track
+        .container_format
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            Path::new(&track.file_name)
+                .extension()
+                .and_then(|value| value.to_str())
+        })?;
+    quality_from_local_properties(
+        extension,
+        track.bitrate_kbps,
+        track.sample_rate_hz,
+        track.bit_depth,
+        track.channels,
+    )
+}
+
 fn track_record_to_dto(
     track: &CollectionTrackRecord,
     folder_map: Option<&HashMap<String, (String, bool)>>,
@@ -2776,6 +2842,11 @@ fn track_record_to_dto(
         track_number: track.track_number,
         disc_number: track.disc_number,
         format: track.container_format.clone(),
+        bitrate_kbps: track.bitrate_kbps,
+        sample_rate_hz: track.sample_rate_hz,
+        bit_depth: track.bit_depth,
+        channels: track.channels,
+        quality: local_quality_for_record(track),
         liked: false,
         like_count: 0,
         waveform_available: false,
@@ -3108,6 +3179,10 @@ struct TrackTags {
     disc_number: Option<u32>,
     duration_secs: Option<f64>,
     container_format: Option<String>,
+    bitrate_kbps: Option<u32>,
+    sample_rate_hz: Option<u32>,
+    bit_depth: Option<u8>,
+    channels: Option<u8>,
     metadata_probed: bool,
 }
 
@@ -3172,11 +3247,19 @@ fn probe_audio_metadata(path: &Path) -> TrackTags {
     };
     use lofty::file::{AudioFile, TaggedFileExt};
     use lofty::tag::{Accessor, ItemKey};
-    let seconds = tagged.properties().duration().as_secs_f64();
+    let properties = tagged.properties();
+    let seconds = properties.duration().as_secs_f64();
     if seconds.is_finite() && seconds > 0.0 {
         tags.duration_secs = Some(seconds);
     }
     tags.container_format = Some(container_format_from_lofty(tagged.file_type()));
+    tags.bitrate_kbps = properties
+        .audio_bitrate()
+        .filter(|value| *value > 0)
+        .or_else(|| properties.overall_bitrate().filter(|value| *value > 0));
+    tags.sample_rate_hz = properties.sample_rate().filter(|value| *value > 0);
+    tags.bit_depth = properties.bit_depth().filter(|value| *value > 0);
+    tags.channels = properties.channels().filter(|value| *value > 0);
     if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
         if let Some(value) = tag
             .title()
@@ -3763,6 +3846,15 @@ mod tests {
             })
             .expect("query");
         assert_eq!(page.1, 1);
+        if fixture.is_file() {
+            assert_eq!(page.0[0].sample_rate_hz, Some(22_050));
+            assert_eq!(page.0[0].bit_depth, Some(16));
+            assert_eq!(page.0[0].channels, Some(1));
+            assert_eq!(
+                page.0[0].quality.as_ref().map(|quality| quality.tier),
+                Some(party_media::QualityTier::Lossless)
+            );
+        }
         let job = manager.claim_next_job().expect("job");
         let mut data = TrackAnalysisData {
             duration_secs: 42.0,
@@ -3784,8 +3876,83 @@ mod tests {
         assert_eq!(snapshot.tracks.len(), 1);
         assert_eq!(snapshot.tracks[0].analysis_state, "done");
         assert_eq!(snapshot.tracks[0].bpm, Some(128.0));
+        if fixture.is_file() {
+            assert_eq!(snapshot.tracks[0].sample_rate_hz, Some(22_050));
+            assert_eq!(snapshot.tracks[0].bit_depth, Some(16));
+            assert_eq!(snapshot.tracks[0].channels, Some(1));
+        }
         reopened.remove_folder(&folder_row.id).expect("remove");
         assert!(db.load_folders().expect("folders").is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probes_and_exposes_local_quality_metadata_from_fixture() {
+        let fixture = fixture_audio();
+        if !fixture.is_file() {
+            return;
+        }
+        let tags = probe_audio_metadata(&fixture);
+        assert_eq!(tags.container_format.as_deref(), Some("wav"));
+        assert_eq!(tags.sample_rate_hz, Some(22_050));
+        assert_eq!(tags.bit_depth, Some(16));
+        assert_eq!(tags.channels, Some(1));
+        assert!(
+            tags.bitrate_kbps
+                .is_some_and(|value| (350..=356).contains(&value)),
+            "unexpected fixture bitrate: {:?}",
+            tags.bitrate_kbps
+        );
+
+        let root = temp_root("quality");
+        let folder = root.join("Music");
+        fs::create_dir_all(&folder).expect("create folder");
+        fs::copy(&fixture, folder.join("Tone Artist - Tone Song.wav")).expect("copy fixture");
+        let manager = CollectionManager::new();
+        manager
+            .configure(root.join("collection.json"), root.join("analysis"))
+            .expect("configure");
+        manager
+            .add_folder(folder.to_str().expect("folder path"))
+            .expect("scan");
+        let snapshot = manager.snapshot();
+        assert_eq!(snapshot.tracks.len(), 1);
+        let track = &snapshot.tracks[0];
+        assert_eq!(track.format.as_deref(), Some("wav"));
+        assert_eq!(track.sample_rate_hz, Some(22_050));
+        assert_eq!(track.bit_depth, Some(16));
+        assert_eq!(track.channels, Some(1));
+        assert!(
+            track
+                .bitrate_kbps
+                .is_some_and(|value| (350..=356).contains(&value))
+        );
+        let quality = track.quality.as_ref().expect("local quality");
+        assert_eq!(quality.tier, party_media::QualityTier::Lossless);
+        assert_eq!(quality.codec.as_deref(), Some("pcm"));
+        assert_eq!(quality.container.as_deref(), Some("wav"));
+        assert_eq!(quality.sample_rate_hz, Some(22_050));
+        assert_eq!(quality.bit_depth, Some(16));
+        assert_eq!(quality.channels, Some(1));
+        assert!(quality.bitrate_kbps.is_some());
+
+        // Legacy JSON index persistence keeps the additive quality fields.
+        let reopened = CollectionManager::new();
+        reopened
+            .configure(root.join("collection.json"), root.join("analysis"))
+            .expect("reopen");
+        let persisted = reopened.snapshot();
+        assert_eq!(persisted.tracks[0].sample_rate_hz, Some(22_050));
+        assert_eq!(persisted.tracks[0].bit_depth, Some(16));
+        assert_eq!(persisted.tracks[0].channels, Some(1));
+        assert!(persisted.tracks[0].quality.is_some());
+
+        // Unreadable files still fall back to filename metadata with unknown quality details.
+        let broken = probe_audio_metadata(&root.join("Broken.wav"));
+        assert_eq!(broken.sample_rate_hz, None);
+        assert_eq!(broken.bit_depth, None);
+        assert_eq!(broken.channels, None);
+        assert_eq!(broken.bitrate_kbps, None);
         let _ = fs::remove_dir_all(&root);
     }
 }

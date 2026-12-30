@@ -127,6 +127,9 @@
 		rescanCollectionFolder,
 		resetPreferredPort,
 		resolveMusicQuality,
+		resolveMusicUrl,
+		takeSharedUrl,
+		openExternalUrl as openMediaExternalUrl,
 		resumePlayback,
 		revokeGuestSessions,
 		rotateInviteToken,
@@ -140,6 +143,7 @@
 		setJoinPolicy,
 		setNotificationPreferences,
 		setPauseAnalysisOnBattery,
+		requestAutoFill,
 		setPlaybackVolume,
 		setReccobeatsEnabled,
 		setSearchDurationFilter,
@@ -194,7 +198,13 @@
 		type Waveform as WaveformData
 	} from '../lib/api';
 	import appLogoUrl from '../lib/assets/app-logo.svg';
-	import { formatLastSeen, groupQueueByRound } from '@party-player/shared';
+	import {
+		formatLastSeen,
+		groupQueueByRound,
+		detectMediaUrl,
+		searchResultVisibility
+	} from '@party-player/shared';
+	import { QualityBadge } from '@party-player/ui';
 	import { EYEBROW, ICON_TILE, buttonClass, clamp01 } from '../lib/ui';
 	import { toasts } from '../lib/toast.svelte';
 	import { t, type MessageKey } from '../lib/i18n';
@@ -202,10 +212,10 @@
 	import {
 		CACHE_CLEAR_SCOPES,
 		COLLECTION_PAGE_SIZE,
-		HOST_LABEL_MAX_CHARS,
 		HOST_NAME_MAX_CHARS,
 		analysisPowerStatusCode,
 		autoFillPendingProposal,
+		localTrackQuality,
 		collectionTagOptions,
 		collectionTrackSearchText,
 		effectiveYearRange,
@@ -222,7 +232,6 @@
 		trackLikeCount,
 		trackLiked,
 		trackYear,
-		validateHostLabelInput,
 		validateHostNameInput,
 		type CollectionFilterValues,
 		type NormalizedPowerState,
@@ -465,7 +474,6 @@
 	let settingsBusy = $state(false);
 	let lastAutoDjEnabledProfile = $state<'smooth' | 'smart'>('smart');
 	let hostNameDraft = $state('Host');
-	let hostLabelDraft = $state('Host');
 	let hostIdentityBusy = $state(false);
 	let hostIdentityError = $state<string | null>(null);
 	let hostIdentityDirty = $state(false);
@@ -473,6 +481,7 @@
 	let powerStatusLoading = $state(false);
 	let pauseOnBatteryBusy = $state(false);
 	let autoFillBusy = $state(false);
+	let autoFillRequestBusy = $state(false);
 	let storageStats = $state<NormalizedStorageStats | null>(null);
 	let storageLoading = $state(false);
 	let storageError = $state<string | null>(null);
@@ -636,6 +645,8 @@
 	let loadingMore = $state(false);
 	let loadMoreError = $state<string | null>(null);
 	let searchError = $state<string | null>(null);
+	let urlResolving = $state(false);
+	let sharedUrlBusy = $state(false);
 	let searchLoadMorePaused = $state(false);
 	let searchRefreshedNotice = $state(false);
 	let searchLiveMessage = $state('');
@@ -1329,25 +1340,21 @@
 	const normalizedSearchDurationMinutes = $derived(
 		normalizeSearchDurationMinutes(appSettings?.search_duration_filter_minutes ?? 8)
 	);
-	const durationFilteredResults = $derived.by(() => {
-		if (!searchDurationFilterEnabled) return results;
-		const maxSecs = normalizedSearchDurationMinutes * 60;
-		return results.filter(
-			(item) =>
-				typeof item.duration_secs === 'number' &&
-				Number.isFinite(item.duration_secs) &&
-				item.duration_secs > 0 &&
-				item.duration_secs < maxSecs
-		);
-	});
+	const submittedMediaUrl = $derived(detectMediaUrl(submittedQuery)?.url ?? null);
+	const searchVisibility = $derived(
+		searchResultVisibility(results, {
+			provider: providerFilter,
+			durationFilterEnabled: searchDurationFilterEnabled,
+			durationFilterMinutes: normalizedSearchDurationMinutes
+		})
+	);
+	const durationFilteredResults = $derived(
+		submittedMediaUrl ? results : searchVisibility.durationFiltered
+	);
 	const durationHiddenResultCount = $derived(
-		Math.max(0, results.length - durationFilteredResults.length)
+		submittedMediaUrl ? 0 : Math.max(0, results.length - durationFilteredResults.length)
 	);
-	const filteredResults = $derived(
-		providerFilter === 'all'
-			? durationFilteredResults
-			: durationFilteredResults.filter((item) => resultMatchesProvider(item, providerFilter))
-	);
+	const filteredResults = $derived(submittedMediaUrl ? results : searchVisibility.visible);
 	const groupedResultRows = $derived(groupSearchResultRows(filteredResults));
 	const artistChipProvider = $derived(artistFilterMeta?.provider ?? null);
 	const artistChipIconUrl = $derived(artistFilterMeta?.icon_url ?? null);
@@ -2245,16 +2252,11 @@
 
 	$effect(() => {
 		const settingsName = appSettings?.host_name;
-		const settingsLabel = appSettings?.host_label;
 		const dirty = hostIdentityDirty;
 		const busy = hostIdentityBusy;
 		if (dirty || busy) return;
-		const nextName =
+		hostNameDraft =
 			typeof settingsName === 'string' && settingsName.trim() ? settingsName.trim() : 'Host';
-		const nextLabel =
-			typeof settingsLabel === 'string' && settingsLabel.trim() ? settingsLabel.trim() : 'Host';
-		hostNameDraft = nextName;
-		hostLabelDraft = nextLabel;
 	});
 
 	$effect(() => {
@@ -2359,12 +2361,18 @@
 		const syncVisibility = () => {
 			documentVisible = !document.hidden;
 		};
+		const syncSharedUrl = () => {
+			if (!document.hidden) void checkSharedUrlAction();
+		};
 		window.addEventListener('online', syncOnline);
 		window.addEventListener('offline', syncOnline);
+		window.addEventListener('focus', syncSharedUrl);
 		window.addEventListener('popstate', handlePopState);
 		document.addEventListener('visibilitychange', syncVisibility);
+		document.addEventListener('visibilitychange', syncSharedUrl);
 		syncOnline();
 		syncVisibility();
+		void checkSharedUrlAction();
 		const handleOutsidePointerDown = (event: PointerEvent) => {
 			const target = event.target as Node | null;
 			if (!target) return;
@@ -2396,8 +2404,10 @@
 			desktopQuery.removeEventListener('change', syncDesktopLayout);
 			window.removeEventListener('online', syncOnline);
 			window.removeEventListener('offline', syncOnline);
+			window.removeEventListener('focus', syncSharedUrl);
 			window.removeEventListener('popstate', handlePopState);
 			document.removeEventListener('visibilitychange', syncVisibility);
+			document.removeEventListener('visibilitychange', syncSharedUrl);
 			document.removeEventListener('pointerdown', handleOutsidePointerDown, true);
 			if (supportRefreshTimer) clearTimeout(supportRefreshTimer);
 			clearInterval(pollTimer);
@@ -3778,14 +3788,9 @@
 	// Host identity, analysis power policy, auto-fill and storage (spec 022)
 	// -----------------------------------------------------------------------
 
-	function hostValidationMessage(
-		reason: 'empty' | 'too_long' | 'control',
-		field: 'name' | 'label'
-	): string {
+	function hostValidationMessage(reason: 'empty' | 'too_long' | 'control'): string {
 		if (reason === 'control') return t('settings.host.errorControl');
-		if (reason === 'too_long') {
-			return field === 'label' ? t('settings.host.labelTooLong') : t('settings.host.errorTooLong');
-		}
+		if (reason === 'too_long') return t('settings.host.errorTooLong');
 		return t('settings.host.errorEmpty');
 	}
 
@@ -3794,20 +3799,12 @@
 		hostIdentityError = null;
 		const nameCheck = validateHostNameInput(hostNameDraft);
 		if (!nameCheck.ok) {
-			hostIdentityError = hostValidationMessage(nameCheck.reason, 'name');
-			return;
-		}
-		const labelCheck = validateHostLabelInput(hostLabelDraft);
-		if (!labelCheck.ok) {
-			hostIdentityError = hostValidationMessage(
-				labelCheck.reason === 'empty' ? 'empty' : labelCheck.reason,
-				'label'
-			);
+			hostIdentityError = hostValidationMessage(nameCheck.reason);
 			return;
 		}
 		hostIdentityBusy = true;
 		try {
-			const result = await setHostIdentity(nameCheck.value, labelCheck.value);
+			const result = await setHostIdentity(nameCheck.value);
 			if (disposed) return;
 			const hasCompleteSettings =
 				Boolean(result.settings) && typeof result.settings?.auto_dj_profile === 'string';
@@ -3832,13 +3829,13 @@
 				appSettings = {
 					...nextSettings,
 					host_name: nextSettings.host_name?.trim() || nameCheck.value,
-					host_label: nextSettings.host_label?.trim() || labelCheck.value
+					host_label: 'Host'
 				};
 			}
 			if (nextSnapshot) {
 				snapshot = {
 					...nextSnapshot,
-					host_label: labelCheck.value,
+					host_label: 'Host',
 					members: (nextSnapshot.members ?? []).map((member) =>
 						member.is_host || member.participant === 'host'
 							? { ...member, display_name: nameCheck.value }
@@ -3847,12 +3844,11 @@
 				};
 			}
 			hostNameDraft = nameCheck.value;
-			hostLabelDraft = labelCheck.value;
 			hostIdentityDirty = false;
 			hostIdentityError = null;
 			toasts.success(
 				t('settings.host.saved'),
-				t('settings.host.savedDetail', { name: nameCheck.value, label: labelCheck.value })
+				t('settings.host.savedDetail', { name: nameCheck.value, label: 'Host' })
 			);
 		} catch (err) {
 			if (!disposed) {
@@ -3924,6 +3920,31 @@
 			if (!disposed) toasts.error(t('settings.autofill.error'), err);
 		} finally {
 			if (!disposed) autoFillBusy = false;
+		}
+	}
+
+	async function requestAutoFillAction() {
+		if (autoFillRequestBusy) return;
+		autoFillRequestBusy = true;
+		try {
+			const next = await requestAutoFill();
+			if (disposed) return;
+			if (next && Array.isArray(next.pending_proposals)) {
+				snapshot = next;
+			} else {
+				try {
+					snapshot = await getSnapshot();
+				} catch {
+					// Keep the current snapshot if refresh fails.
+				}
+			}
+			toasts.success(t('queue.addAutomaticallyAdded'));
+			void refreshAfterTransitionChange();
+			void refreshPlaybackState();
+		} catch (err) {
+			if (!disposed) toasts.error(t('queue.addAutomaticallyError'), errorMessage(err));
+		} finally {
+			if (!disposed) autoFillRequestBusy = false;
 		}
 	}
 
@@ -5453,11 +5474,11 @@
 			resetSearchState();
 			return;
 		}
-		if (trimmed.length < 2) {
+		if (trimmed.length < 2 || detectMediaUrl(trimmed)) {
 			suggestSeq += 1;
 			suggestions = [];
 			activeSuggestion = -1;
-			suggestionsOpen = collectionSearchSuggestions.length > 0;
+			suggestionsOpen = detectMediaUrl(trimmed) ? false : collectionSearchSuggestions.length > 0;
 			return;
 		}
 		const seq = ++suggestSeq;
@@ -5666,6 +5687,51 @@
 		submitSearch();
 	}
 
+	async function resolveSearchUrl(rawUrl: string) {
+		const url = rawUrl.trim();
+		cancelScheduledLoadMore();
+		clearPendingQualityQueue();
+		const seq = ++searchSeq;
+		submittedQuery = url;
+		submittedArtist = null;
+		artistFilter = null;
+		artistFilterMeta = null;
+		searchRefreshedNotice = false;
+		cursorRestartAttempted = false;
+		providerFilter = 'all';
+		results = [];
+		nextCursor = null;
+		searched = true;
+		searching = true;
+		urlResolving = true;
+		loadingMore = false;
+		loadMoreError = null;
+		searchError = null;
+		searchLoadMorePaused = false;
+		seenSearchCursors = new Set();
+		try {
+			const item = await resolveMusicUrl(url);
+			if (disposed || seq !== searchSeq) return;
+			results = item && item.provider && item.source_id ? [item] : [];
+			searched = true;
+			searching = false;
+			urlResolving = false;
+			searchLiveMessage = item?.title
+				? `Resolved link: ${item.title}`
+				: 'No track found for this link.';
+			if (item?.quality) {
+				const key = `${item.provider}:${item.source_id}`;
+				qualityCache = { ...qualityCache, [key]: item.quality };
+			}
+		} catch (err) {
+			if (disposed || seq !== searchSeq) return;
+			searching = false;
+			urlResolving = false;
+			results = [];
+			searchError = errorMessage(err);
+		}
+	}
+
 	function submitSearch() {
 		const trimmed = query.trim();
 		if (!trimmed) {
@@ -5676,7 +5742,58 @@
 		dismissKeyboard();
 		closeSuggestions();
 		selectWorkspace('search');
+		if (detectMediaUrl(trimmed)) {
+			void resolveSearchUrl(trimmed);
+			return;
+		}
 		void runSearch(trimmed);
+	}
+
+	async function openResolvedMediaUrlAction(url: string) {
+		try {
+			await openMediaExternalUrl(url);
+		} catch (err) {
+			toasts.error(t('search.externalOpenError'), errorMessage(err));
+		}
+	}
+
+	async function checkSharedUrlAction() {
+		if (sharedUrlBusy) return;
+		sharedUrlBusy = true;
+		try {
+			const shared = await takeSharedUrl();
+			if (disposed || !shared) return;
+			const detected = detectMediaUrl(shared);
+			if (!detected) return;
+			const item = await resolveMusicUrl(detected.url);
+			if (disposed || !item || !item.provider || !item.source_id) return;
+			selectWorkspace('search');
+			query = item.title || detected.url;
+			submittedQuery = detected.url;
+			submittedArtist = null;
+			artistFilter = null;
+			artistFilterMeta = null;
+			results = [item];
+			nextCursor = null;
+			searched = true;
+			searching = false;
+			searchError = null;
+			providerFilter = 'all';
+			searchLiveMessage = `Shared link: ${item.title}`;
+			if (item.quality) {
+				const key = `${item.provider}:${item.source_id}`;
+				qualityCache = { ...qualityCache, [key]: item.quality };
+			}
+			if (deriveResultQueueState(item, null, snapshot, submittingKey) === 'idle') {
+				addTrack(item);
+			}
+		} catch (err) {
+			if (!disposed) {
+				toasts.error(t('queue.sharedUrlError'), errorMessage(err));
+			}
+		} finally {
+			if (!disposed) sharedUrlBusy = false;
+		}
 	}
 
 	async function runSearch(
@@ -7013,7 +7130,7 @@
 				bind:this={searchInputEl}
 				value={query}
 				type="search"
-				maxlength="200"
+				maxlength="2048"
 				placeholder={t('search.placeholder')}
 				autocomplete="off"
 				autocapitalize="none"
@@ -7908,6 +8025,44 @@
 											</div>
 										{/if}
 
+										{#if submittedMediaUrl}
+											<div
+												class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-fuchsia-300/15 bg-fuchsia-500/[0.06] px-3 py-2 text-xs"
+												role="status"
+											>
+												<div class="min-w-0 flex-1">
+													<p class="font-semibold text-fuchsia-100">
+														{t('search.resolvedFromUrl')}
+													</p>
+													<p class="mt-0.5 break-all text-white/50">{submittedMediaUrl}</p>
+												</div>
+												<div class="flex shrink-0 flex-wrap items-center gap-1.5">
+													<button
+														type="button"
+														class={buttonClass('secondary', 'xs')}
+														onclick={() => void openResolvedMediaUrlAction(submittedMediaUrl)}
+													>
+														<ExternalLink class="h-3 w-3" />
+														{t('search.openExternally')}
+													</button>
+													<button
+														type="button"
+														class={buttonClass('secondary', 'xs')}
+														onclick={() => {
+															if (results[0]) query = results[0].title;
+															submittedQuery = '';
+															results = [];
+															searched = false;
+															searchError = null;
+															void focusSearch();
+														}}
+													>
+														{t('search.editSearch')}
+													</button>
+												</div>
+											</div>
+										{/if}
+
 										{#if searchRefreshedNotice}
 											<div
 												class="mt-3 flex items-start gap-2 rounded-2xl border border-sky-400/20 bg-sky-500/[0.08] px-3 py-2.5 text-xs leading-relaxed text-sky-50"
@@ -7982,8 +8137,11 @@
 													<button
 														type="button"
 														class={buttonClass('secondary', 'sm', 'mt-3')}
-														disabled={searching}
-														onclick={() => void runSearch(submittedQuery)}
+														disabled={searching || urlResolving}
+														onclick={() =>
+															submittedMediaUrl
+																? void resolveSearchUrl(submittedMediaUrl)
+																: void runSearch(submittedQuery)}
 													>
 														{#if searching}
 															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
@@ -7993,7 +8151,7 @@
 														{t('search.tryAgain')}
 													</button>
 												</div>
-											{:else if searching && results.length === 0}
+											{:else if (searching || urlResolving) && results.length === 0}
 												<div
 													class="space-y-2 sm:space-y-2.5"
 													aria-label={t('search.searchingAria')}
@@ -8954,14 +9112,12 @@
 																						})}
 																			</span>
 																		{/if}
-																		{#if formatLabel}
-																			<span
-																				class="inline-flex items-center gap-1 rounded-full border border-sky-300/15 bg-sky-500/[0.08] px-2 py-0.5 font-mono text-[10px] font-semibold text-sky-100/85 uppercase"
-																				title="Audio format"
-																			>
-																				<Tag class="h-2.5 w-2.5" />
-																				{formatLabel}
-																			</span>
+																		{#if formatLabel || localTrackQuality(track)}
+																			<QualityBadge
+																				quality={localTrackQuality(track)}
+																				label={formatLabel ?? undefined}
+																				compact
+																			/>
 																		{/if}
 																	</div>
 																{/if}
@@ -10138,34 +10294,25 @@
 														{t('settings.host.nameHint')}
 													</span>
 												</label>
-												<label class="block min-w-0">
+												<div class="block min-w-0">
 													<span
 														class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
 													>
 														{t('settings.host.labelLabel')}
 													</span>
-													<input
-														value={hostLabelDraft}
-														oninput={(event) => {
-															hostLabelDraft = (event.currentTarget as HTMLInputElement).value;
-															hostIdentityDirty = true;
-															hostIdentityError = null;
-														}}
-														type="text"
-														maxlength={HOST_LABEL_MAX_CHARS}
-														placeholder={t('settings.host.labelPlaceholder')}
-														autocomplete="off"
-														spellcheck="false"
-														aria-describedby="settings-host-label-hint"
-														class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-black/25 px-3 text-sm text-white placeholder:text-white/30 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
-													/>
-													<span
-														id="settings-host-label-hint"
-														class="mt-1 block text-[10.5px] leading-relaxed text-white/40"
+													<div
+														class="mt-1 flex h-11 items-center gap-2 rounded-2xl border border-white/[0.08] bg-white/[0.03] px-3 text-sm text-white/75 sm:h-10"
 													>
-														{t('settings.host.labelHint')}
-													</span>
-												</label>
+														<span
+															class="inline-flex items-center rounded-full border border-fuchsia-300/25 bg-fuchsia-500/10 px-1.5 py-0.5 text-[10px] font-bold tracking-wider text-fuchsia-100 uppercase"
+														>
+															Host
+														</span>
+														<span class="text-[11px] leading-relaxed text-white/45">
+															{t('settings.host.labelFixedHint')}
+														</span>
+													</div>
+												</div>
 											</div>
 											<div
 												class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] px-3 py-2.5"
@@ -10181,11 +10328,9 @@
 													</span>
 													<span
 														class="inline-flex items-center rounded-full border border-fuchsia-300/25 bg-fuchsia-500/10 px-1.5 py-0.5 text-[10px] font-bold tracking-wider text-fuchsia-100 uppercase"
-														aria-label={t('settings.host.badgeAria', {
-															label: hostLabelDraft.trim() || 'Host'
-														})}
+														aria-label={t('settings.host.badgeAria', { label: 'Host' })}
 													>
-														{hostLabelDraft.trim() || 'Host'}
+														Host
 													</span>
 												</div>
 												<button
@@ -10585,7 +10730,7 @@
 										</div>
 									</section>
 
-									<!-- Queue auto-fill (spec 022) -->
+									<!-- Automatic queue fill (spec 022/026) -->
 									<section
 										aria-labelledby="settings-autofill-title"
 										class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6"
@@ -10665,6 +10810,25 @@
 														</span>
 													{/if}
 												</div>
+												<button
+													type="button"
+													class={buttonClass('secondary', 'sm', 'mt-2.5')}
+													disabled={autoFillRequestBusy ||
+														Boolean(current) ||
+														pendingProposals.length > 0}
+													title={current || pendingProposals.length > 0
+														? t('queue.addAutomaticallyUnavailable')
+														: t('settings.autofill.addNow')}
+													onclick={() => void requestAutoFillAction()}
+												>
+													{#if autoFillRequestBusy}
+														<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+														{t('queue.addAutomaticallyBusy')}
+													{:else}
+														<WandSparkles class="h-3.5 w-3.5" />
+														{t('settings.autofill.addNow')}
+													{/if}
+												</button>
 											</div>
 										</div>
 									</section>
@@ -12215,14 +12379,29 @@
 							>
 								{autoFillEnabled ? t('queue.emptyAutoFillOn') : t('queue.emptyAutoFillOff')}
 							</p>
-							<button
-								type="button"
-								class={buttonClass('secondary', 'sm', 'mt-4')}
-								onclick={focusSearch}
-							>
-								<Search class="h-3.5 w-3.5" />
-								Search a track
-							</button>
+							<div class="mt-4 flex flex-wrap items-center justify-center gap-2">
+								<button
+									type="button"
+									class={buttonClass('primary', 'sm')}
+									disabled={autoFillRequestBusy || Boolean(current)}
+									title={current
+										? t('queue.addAutomaticallyUnavailable')
+										: t('queue.addAutomatically')}
+									onclick={() => void requestAutoFillAction()}
+								>
+									{#if autoFillRequestBusy}
+										<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+										{t('queue.addAutomaticallyBusy')}
+									{:else}
+										<WandSparkles class="h-3.5 w-3.5" />
+										{t('queue.addAutomatically')}
+									{/if}
+								</button>
+								<button type="button" class={buttonClass('secondary', 'sm')} onclick={focusSearch}>
+									<Search class="h-3.5 w-3.5" />
+									Search a track
+								</button>
+							</div>
 						</div>
 					{:else}
 						<ol class="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">

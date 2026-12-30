@@ -1,16 +1,17 @@
 import {
 	DEFAULT_MAX_TOASTS,
 	authoritativeQueuedStatuses,
+	bestQualityFromList,
 	clamp01,
 	createInitialSearchState,
 	createSearchController,
 	deriveTurnInfo,
-	formatQualityLabel,
 	likeCount,
 	mergeSearchResults,
 	optimisticLike,
 	parseSuggestions,
 	parseServerMessage,
+	qualityLabel,
 	rollbackOptimisticLike,
 	shouldShowSkipNotice,
 	skipNoticeKey,
@@ -27,6 +28,7 @@ import {
 	type PartySnapshot,
 	type PendingProposalView,
 	type PlaybackView,
+	type QualityInfoLike,
 	type SearchState,
 	type ServerMessage,
 	type SkipView,
@@ -42,6 +44,7 @@ import {
 	fetchState,
 	fetchSync,
 	qualityGuest,
+	resolveGuestUrl,
 	searchGuest,
 	suggestGuest
 } from './api';
@@ -150,6 +153,8 @@ export class GuestController {
 	searchState = $state<SearchState<GuestSearchItem>>(createInitialSearchState<GuestSearchItem>());
 	searchInput = $state('');
 	searchNotice = $state<string | null>(null);
+	urlResolving = $state(false);
+	urlError = $state<string | null>(null);
 	suggestions = $state<GuestSuggestion[]>([]);
 	suggestionsOpen = $state(false);
 	suggestActive = $state(-1);
@@ -159,6 +164,7 @@ export class GuestController {
 	durationFilterEnabled = $state(true);
 	durationFilterMinutes = $state(DEFAULT_DURATION_MINUTES);
 	qualityCache = $state<Record<string, GuestQualityResultItem>>({});
+	qualityPending = $state<Record<string, boolean>>({});
 	updateAvailable = $state(false);
 
 	search!: SearchController<GuestSearchItem>;
@@ -1048,6 +1054,7 @@ export class GuestController {
 		this.clearPendingQueueSubmissions();
 		this.qualityInFlight.clear();
 		this.qualityCache = {};
+		this.qualityPending = {};
 		this.hideSkipNotice();
 		storeSkipNoticeValue('');
 		this.connection = 'offline';
@@ -1458,6 +1465,52 @@ export class GuestController {
 		}
 	}
 
+	async resolveUrl(url: string): Promise<void> {
+		if (this.urlResolving || !this.sessionReady) return;
+		const clean = url.trim();
+		if (!clean) return;
+		this.urlResolving = true;
+		this.urlError = null;
+		try {
+			const item = await this.enqueueSearch(() => resolveGuestUrl(clean));
+			if (!item || !item.provider || !item.source_id) {
+				throw new Error(this.i18n.t('errors.searchFailed'));
+			}
+			this.searchSeqBump();
+			if (this.suggestTimer) {
+				clearTimeout(this.suggestTimer);
+				this.suggestTimer = null;
+			}
+			this.suggestions = [];
+			this.suggestionsOpen = false;
+			this.suggestActive = -1;
+			this.searchNotice = null;
+			this.artistFilter = null;
+			this.artistFilterProvider = null;
+			this.searchInput = clean;
+			this.search.dispatch({ type: 'submit', query: clean });
+			const generation = this.search.getState().generation;
+			this.search.dispatch({
+				type: 'pageLoaded',
+				generation,
+				results: [item],
+				nextCursor: null,
+				append: false
+			});
+		} catch (error) {
+			if (error instanceof GuestApiError && error.unauthorized) {
+				this.stopSession(this.i18n.t('errors.sessionEnded'));
+				return;
+			}
+			this.urlError =
+				error instanceof Error && error.message
+					? error.message
+					: this.i18n.t('errors.searchFailed');
+		} finally {
+			this.urlResolving = false;
+		}
+	}
+
 	submitSearch(query: string, artist: string | null = null): void {
 		const clean = query.trim();
 		if (!clean) {
@@ -1498,6 +1551,8 @@ export class GuestController {
 		this.search.reset();
 		this.searchState = createInitialSearchState<GuestSearchItem>();
 		this.searchNotice = null;
+		this.urlError = null;
+		this.urlResolving = false;
 		this.searchInput = '';
 		this.artistFilter = null;
 		this.artistFilterProvider = null;
@@ -1514,6 +1569,7 @@ export class GuestController {
 
 	handleSearchInput(value: string): void {
 		this.searchInput = value;
+		this.urlError = null;
 		if (!value.trim()) {
 			if (this.artistFilter) {
 				this.artistFilter = null;
@@ -1619,7 +1675,12 @@ export class GuestController {
 	private async fetchQualityBatch(items: GuestSearchItem[]): Promise<void> {
 		if (!this.sessionReady) return;
 		const keys = items.map((item) => `${item.provider}:${item.source_id}`);
-		for (const key of keys) this.qualityInFlight.add(key);
+		const pending = { ...this.qualityPending };
+		for (const key of keys) {
+			this.qualityInFlight.add(key);
+			pending[key] = true;
+		}
+		this.qualityPending = pending;
 		try {
 			const response = await qualityGuest(
 				items.map((item) => ({ provider: item.provider, source_id: item.source_id }))
@@ -1634,15 +1695,32 @@ export class GuestController {
 			}
 			// Quality labels are best-effort; ignore transient failures.
 		} finally {
-			for (const key of keys) this.qualityInFlight.delete(key);
+			const nextPending = { ...this.qualityPending };
+			for (const key of keys) {
+				this.qualityInFlight.delete(key);
+				delete nextPending[key];
+			}
+			this.qualityPending = nextPending;
 		}
 	}
 
-	qualityLabelFor(item: GuestSearchItem): string {
+	qualityFor(item: GuestSearchItem): QualityInfoLike | null {
 		const key = `${item.provider}:${item.source_id}`;
 		const cached = this.qualityCache[key];
-		if (cached?.status === 'resolved' && cached.quality) return formatQualityLabel(cached.quality);
-		return formatQualityLabel(item.quality);
+		const candidates: Array<QualityInfoLike | null | undefined> = [];
+		if (cached?.status === 'resolved' && cached.quality) candidates.push(cached.quality);
+		candidates.push(item.quality);
+		for (const source of item.sources ?? []) candidates.push(source.quality);
+		return bestQualityFromList(candidates);
+	}
+
+	qualityLabelFor(item: GuestSearchItem): string {
+		return qualityLabel(this.qualityFor(item));
+	}
+
+	qualityLoadingFor(item: GuestSearchItem): boolean {
+		const key = `${item.provider}:${item.source_id}`;
+		return Boolean(this.qualityPending[key]);
 	}
 
 	// -------------------------------------------------------------------------

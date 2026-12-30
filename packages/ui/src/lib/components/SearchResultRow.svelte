@@ -1,10 +1,16 @@
 <script lang="ts">
-	import { formatDuration, providerLabel, type SearchResultLike } from '@party-player/shared';
+	import type { Snippet } from 'svelte';
+	import {
+		formatDuration,
+		providerLabel,
+		type QualityInfoLike,
+		type SearchResultLike
+	} from '@party-player/shared';
 	import { useI18n } from '../i18n/svelte.svelte';
 	import { cn } from '../utils';
 	import type { SearchQueueState } from '../types';
-	import Badge from './Badge.svelte';
 	import Button from './Button.svelte';
+	import QualityBadge from './QualityBadge.svelte';
 	import TrackArtwork from './TrackArtwork.svelte';
 	import TrackStatusBadges from './TrackStatusBadges.svelte';
 
@@ -13,9 +19,14 @@
 		index?: number;
 		queueState?: SearchQueueState;
 		queueDisabled?: boolean;
+		quality?: QualityInfoLike | null;
 		qualityLabel?: string;
+		qualityLoading?: boolean;
+		readOnly?: boolean;
 		onAdd?: (item: SearchResultLike) => void;
 		onArtistClick?: (artist: string) => void;
+		rowActions?: Snippet<[SearchResultLike]>;
+		remove?: Snippet<[SearchResultLike]>;
 		class?: string;
 	};
 
@@ -24,9 +35,14 @@
 		index,
 		queueState = 'idle',
 		queueDisabled = false,
+		quality = null,
 		qualityLabel = '',
+		qualityLoading = false,
+		readOnly = false,
 		onAdd,
 		onArtistClick,
+		rowActions,
+		remove,
 		class: className = ''
 	}: Props = $props();
 
@@ -42,6 +58,8 @@
 			item.origin === 'folder'
 	);
 	const resolvedQueueState = $derived(queueState === 'idle' && isLocal ? 'local' : queueState);
+	const resolvedQuality = $derived(quality ?? item.quality ?? null);
+	const fallbackQualityLabel = $derived((qualityLabel ?? '').trim());
 	const disabled = $derived(
 		queueDisabled || resolvedQueueState !== 'idle' || !onAdd || item.provider === 'local'
 	);
@@ -98,7 +116,7 @@
 			<span>{provider}</span>
 			{#if artist}
 				<span>·</span>
-				{#if onArtistClick}
+				{#if onArtistClick && !readOnly}
 					<button
 						type="button"
 						class="truncate text-fuchsia-200 underline-offset-2 hover:underline focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
@@ -122,25 +140,40 @@
 		{/if}
 		<div class="mt-1 flex flex-wrap items-center gap-1.5">
 			<TrackStatusBadges cached={Boolean(item.cached)} local={isLocal} origin={item.origin} />
-			{#if qualityLabel}
-				<Badge tone="neutral" label={i18n.t('quality.aria', { label: qualityLabel })}>
-					{qualityLabel}
-				</Badge>
+			{#if resolvedQuality || fallbackQualityLabel || qualityLoading}
+				<QualityBadge
+					quality={resolvedQuality}
+					label={fallbackQualityLabel}
+					loading={qualityLoading}
+					compact
+				/>
 			{/if}
 		</div>
 	</div>
-	<Button
-		variant={resolvedQueueState === 'queued' || resolvedQueueState === 'playing'
-			? 'success'
-			: 'secondary'}
-		size="sm"
-		{disabled}
-		loading={resolvedQueueState === 'submitting'}
-		aria-label={ariaLabel}
-		title={buttonTitle}
-		class="shrink-0"
-		onclick={() => onAdd?.(item)}
-	>
-		{label}
-	</Button>
+	{#if !readOnly && (rowActions || remove)}
+		<div class="flex shrink-0 items-center gap-1">
+			{#if rowActions}
+				{@render rowActions(item)}
+			{/if}
+			{#if remove}
+				{@render remove(item)}
+			{/if}
+		</div>
+	{/if}
+	{#if !readOnly}
+		<Button
+			variant={resolvedQueueState === 'queued' || resolvedQueueState === 'playing'
+				? 'success'
+				: 'secondary'}
+			size="sm"
+			{disabled}
+			loading={resolvedQueueState === 'submitting'}
+			aria-label={ariaLabel}
+			title={buttonTitle}
+			class="shrink-0"
+			onclick={() => onAdd?.(item)}
+		>
+			{label}
+		</Button>
+	{/if}
 </div>

@@ -1,6 +1,7 @@
 import { likeCount as sharedLikeCount } from '@party-player/shared';
 import type {
 	AppSettings,
+	QualityInfo,
 	CacheClearScope,
 	CollectionPage,
 	CollectionSnapshot,
@@ -669,23 +670,12 @@ export function validateHostNameInput(raw: string): HostFieldValidation {
 	return { ok: true, value };
 }
 
-export function validateHostLabelInput(raw: string): HostFieldValidation {
-	const text = typeof raw === 'string' ? raw : '';
-	if (CONTROL_CHARS.test(text)) return { ok: false, reason: 'control' };
-	const value = text.trim();
-	if (!value) return { ok: true, value: 'Host' };
-	if (Array.from(value).length > HOST_LABEL_MAX_CHARS) return { ok: false, reason: 'too_long' };
-	return { ok: true, value };
-}
-
+/** The host badge label is permanently `Host`; only the Master display name is editable. */
 export function resolveHostLabel(
-	snapshot: PartySnapshot | null | undefined,
-	settings: AppSettings | null | undefined
+	_snapshot?: PartySnapshot | null,
+	_settings?: AppSettings | null
 ): string {
-	const fromSnapshot = typeof snapshot?.host_label === 'string' ? snapshot.host_label.trim() : '';
-	if (fromSnapshot) return fromSnapshot;
-	const fromSettings = typeof settings?.host_label === 'string' ? settings.host_label.trim() : '';
-	return fromSettings || 'Host';
+	return 'Host';
 }
 
 export function resolveHostDisplayName(
@@ -1171,5 +1161,56 @@ export function normalizeNotificationPreferences(
 		skip_votes: raw?.skip_votes !== false,
 		likes: raw?.likes !== false,
 		queue: raw?.queue !== false
+	};
+}
+
+/** Builds a structured quality badge descriptor for a local/cached track. */
+export function localTrackQuality(track: CollectionTrack): QualityInfo | null {
+	if (track.quality) return track.quality;
+	const rawFormat = (track.format ?? track.container_format ?? track.codec ?? '')
+		.trim()
+		.toLowerCase();
+	const fileName = (track.file_name ?? '').trim().toLowerCase();
+	const extension =
+		rawFormat || (fileName.includes('.') ? fileName.substring(fileName.lastIndexOf('.') + 1) : '');
+	if (!extension) return null;
+	const containerMap: Record<string, { codec: string; container: string; lossless?: boolean }> = {
+		flac: { codec: 'flac', container: 'flac', lossless: true },
+		wav: { codec: 'pcm', container: 'wav', lossless: true },
+		wave: { codec: 'pcm', container: 'wav', lossless: true },
+		aiff: { codec: 'pcm', container: 'aiff', lossless: true },
+		aif: { codec: 'pcm', container: 'aiff', lossless: true },
+		alac: { codec: 'alac', container: 'm4a', lossless: true },
+		m4a: { codec: 'aac', container: 'm4a' },
+		mp4: { codec: 'aac', container: 'mp4' },
+		aac: { codec: 'aac', container: 'aac' },
+		mp3: { codec: 'mp3', container: 'mp3' },
+		ogg: { codec: 'vorbis', container: 'ogg' },
+		oga: { codec: 'vorbis', container: 'ogg' },
+		opus: { codec: 'opus', container: 'opus' },
+		webm: { codec: 'opus', container: 'webm' },
+		mkv: { codec: 'opus', container: 'mkv' },
+		caf: { codec: 'aac', container: 'caf' }
+	};
+	const mapped = containerMap[extension] ?? { codec: extension, container: extension };
+	const bitrate =
+		typeof track.bitrate_kbps === 'number' && track.bitrate_kbps > 0 ? track.bitrate_kbps : null;
+	const tier: QualityInfo['tier'] = mapped.lossless
+		? 'lossless'
+		: bitrate == null
+			? 'unknown'
+			: bitrate >= 160
+				? 'high'
+				: bitrate >= 96
+					? 'medium'
+					: 'low';
+	return {
+		tier,
+		codec: mapped.codec,
+		container: mapped.container,
+		bitrate_kbps: bitrate,
+		sample_rate_hz: track.sample_rate_hz ?? null,
+		bit_depth: track.bit_depth ?? null,
+		channels: track.channels ?? null
 	};
 }

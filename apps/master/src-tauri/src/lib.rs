@@ -9,6 +9,7 @@ mod android_media;
 mod android_network;
 mod android_power;
 mod android_saf;
+mod android_share;
 mod android_update;
 mod collection;
 mod db;
@@ -52,11 +53,12 @@ use party_core::{
 use party_media::{
     DownloadProgress, GrowingFile, InnertubeDownloadJob, InnertubeProvider, LyricsClient,
     LyricsResult, LyricsStatus, MAX_AUDIO_BYTES, MAX_QUERY_CHARS, MAX_THUMBNAIL_BYTES, MediaError,
-    MergeCandidate, MergedResult, ProviderSuggestionItem, QualityInfo, SearchPage, SearchRequest,
-    SearchResult, SoundCloudAnonDownload, SoundCloudAnonProvider, SoundCloudDownloadJob,
-    SoundCloudDownloadStart, WaitOutcome, artist_matches, best_quality, build_merged_result,
-    cleanup_partial_downloads, download_thumbnail_to_file, fetch_youtube_track_metadata,
-    normalize_artist_key, normalize_video_id, normalize_words, quality_from_extension,
+    MergeCandidate, MergedResult, ParsedMusicUrl, ProviderSuggestionItem, QualityInfo, SearchPage,
+    SearchRequest, SearchResult, SoundCloudAnonDownload, SoundCloudAnonProvider,
+    SoundCloudDownloadJob, SoundCloudDownloadStart, WaitOutcome, artist_matches, best_quality,
+    build_merged_result, cleanup_partial_downloads, download_thumbnail_to_file,
+    fetch_youtube_track_metadata, is_supported_music_url, normalize_artist_key, normalize_video_id,
+    normalize_words, parse_music_url, quality_from_extension, quality_from_local_properties,
     thumbnail_content_type, youtube_thumbnail_urls,
 };
 use party_node::{
@@ -279,6 +281,21 @@ fn default_host_label() -> String {
     "Host".to_owned()
 }
 
+fn deserialize_fixed_host_label<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Ok(default_host_label())
+}
+
+fn serialize_fixed_host_label<S>(_value: &String, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str("Host")
+}
+
 fn default_search_duration_filter_minutes() -> u32 {
     8
 }
@@ -303,7 +320,11 @@ struct AppSettings {
     search_duration_filter_minutes: u32,
     #[serde(default = "default_host_name")]
     host_name: String,
-    #[serde(default = "default_host_label")]
+    #[serde(
+        default = "default_host_label",
+        deserialize_with = "deserialize_fixed_host_label",
+        serialize_with = "serialize_fixed_host_label"
+    )]
     host_label: String,
     #[serde(default = "default_true")]
     auto_fill_enabled: bool,
@@ -854,6 +875,7 @@ struct MonitorState {
     was_queue_empty: bool,
     queue_empty_generation: u64,
     queue_notification_id: Option<String>,
+    auto_fill_armed: bool,
     auto_fill_last_id: Option<String>,
     auto_fill_replacement_used: bool,
     auto_fill_suppressed: bool,
@@ -1052,6 +1074,12 @@ struct QualityInfoDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bitrate_kbps: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    sample_rate_hz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bit_depth: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    channels: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     protocol: Option<String>,
 }
 
@@ -1062,6 +1090,9 @@ impl From<&QualityInfo> for QualityInfoDto {
             codec: quality.codec.clone(),
             container: quality.container.clone(),
             bitrate_kbps: quality.bitrate_kbps,
+            sample_rate_hz: quality.sample_rate_hz,
+            bit_depth: quality.bit_depth,
+            channels: quality.channels,
             protocol: quality.protocol.clone(),
         }
     }
@@ -2994,6 +3025,9 @@ impl DiscoveryService {
     }
 
     fn local_track_quality(&self, track: &CollectionTrackDto) -> Option<QualityInfo> {
+        if let Some(quality) = track.quality.clone() {
+            return Some(quality);
+        }
         let extension = track
             .file_name
             .as_deref()
@@ -3008,7 +3042,22 @@ impl DiscoveryService {
                             .map(str::to_owned)
                     })
             });
-        extension.and_then(|extension| quality_from_extension(&extension, None))
+        extension
+            .and_then(|extension| {
+                quality_from_local_properties(
+                    &extension,
+                    track.bitrate_kbps,
+                    track.sample_rate_hz,
+                    track.bit_depth,
+                    track.channels,
+                )
+            })
+            .or_else(|| {
+                track
+                    .format
+                    .as_deref()
+                    .and_then(|format| quality_from_extension(format, track.bitrate_kbps))
+            })
     }
 
     fn local_search_candidates(
@@ -4142,6 +4191,9 @@ fn guest_quality_info(quality: &QualityInfoDto) -> GuestQualityInfo {
         codec: quality.codec.clone(),
         container: quality.container.clone(),
         bitrate_kbps: quality.bitrate_kbps,
+        sample_rate_hz: quality.sample_rate_hz,
+        bit_depth: quality.bit_depth,
+        channels: quality.channels,
         protocol: quality.protocol.clone(),
     }
 }
@@ -4276,6 +4328,12 @@ impl GuestSearchProvider for DiscoveryService {
                 quality: result.quality.as_ref().map(guest_quality_info),
             })
             .collect())
+    }
+
+    fn resolve_url(&self, url: &str) -> Result<Option<GuestSearchItem>, String> {
+        let dto = resolve_music_url_inner(&self.innertube, &self.soundcloud, url)
+            .map_err(|error| format!("{}: {}", error.code, error.error))?;
+        Ok(Some(guest_search_item_from_dto(dto)))
     }
 
     fn track_badges(&self, provider: &str, source_id: &str) -> Option<GuestTrackBadges> {
@@ -6233,6 +6291,11 @@ fn cached_collection_tracks(state: &AppState) -> Vec<CollectionTrackDto> {
             track_number: None,
             disc_number: None,
             format,
+            bitrate_kbps: None,
+            sample_rate_hz: None,
+            bit_depth: None,
+            channels: None,
+            quality: None,
             liked: like_count > 0,
             like_count,
             waveform_available,
@@ -6697,12 +6760,45 @@ fn update_queue_notification_detail(state: &AppState, detail: &str) {
     }
 }
 
+fn apply_auto_fill_choice(
+    state: &AppState,
+    choice: &party_core::autofill::AutoFillChoice,
+) -> Result<(String, PartySnapshot), String> {
+    let mut party = state
+        .party
+        .lock()
+        .map_err(|_| "party state lock is poisoned".to_owned())?;
+    party.clear_auto_fill_suppression();
+    let proposal = party
+        .set_auto_fill(
+            &choice.title,
+            &choice.provider,
+            &choice.source_id,
+            choice.artist.as_deref(),
+        )
+        .map_err(|error| error.to_string())?;
+    let snapshot = party.snapshot();
+    Ok((proposal.proposal_id.to_string(), snapshot))
+}
+
+fn record_auto_fill_added(state: &AppState, proposal_id: String) {
+    if let Ok(mut monitor) = state.monitor.lock() {
+        monitor.was_queue_empty = false;
+        monitor.auto_fill_last_id = Some(proposal_id);
+        monitor.auto_fill_suppressed = false;
+        monitor.auto_fill_replacement_used = false;
+    }
+}
+
 fn attempt_auto_fill_on_empty(state: &AppState, generation: u64) {
-    let suppressed = state
+    let (armed, suppressed) = state
         .monitor
         .lock()
-        .map(|monitor| monitor.auto_fill_suppressed)
-        .unwrap_or(false);
+        .map(|monitor| (monitor.auto_fill_armed, monitor.auto_fill_suppressed))
+        .unwrap_or((false, false));
+    if !armed {
+        return;
+    }
     if suppressed {
         update_queue_notification_detail(state, "Auto-filled track removed.");
         return;
@@ -6718,35 +6814,17 @@ fn attempt_auto_fill_on_empty(state: &AppState, generation: u64) {
     let _ = sync_likes_state(state);
     let _ = sync_history_state(state);
     let input = build_autofill_input(state, &snapshot, settings.auto_fill_enabled);
-    if let Some(choice) = select_auto_fill(&input) {
-        let result = {
-            let mut party = match state.party.lock() {
-                Ok(party) => party,
-                Err(_) => return,
-            };
-            party.clear_auto_fill_suppression();
-            let result = party.set_auto_fill(
-                &choice.title,
-                &choice.provider,
-                &choice.source_id,
-                choice.artist.as_deref(),
-            );
-            result.map(|proposal| (proposal, party.snapshot()))
-        };
-        if let Ok((proposal, snapshot)) = result {
-            if let Ok(mut monitor) = state.monitor.lock() {
-                monitor.was_queue_empty = false;
-                monitor.auto_fill_last_id = Some(proposal.proposal_id.to_string());
-                monitor.auto_fill_suppressed = false;
-            }
-            state.publish_snapshot(&snapshot);
-            notify_queue_empty_for_transition(
-                state,
-                generation,
-                Some((&choice.title, choice.artist.as_deref())),
-            );
-            return;
-        }
+    if let Some(choice) = select_auto_fill(&input)
+        && let Ok((proposal_id, snapshot)) = apply_auto_fill_choice(state, &choice)
+    {
+        record_auto_fill_added(state, proposal_id);
+        state.publish_snapshot(&snapshot);
+        notify_queue_empty_for_transition(
+            state,
+            generation,
+            Some((&choice.title, choice.artist.as_deref())),
+        );
+        return;
     }
     if let Ok(mut monitor) = state.monitor.lock() {
         monitor.auto_fill_last_id = None;
@@ -6779,10 +6857,22 @@ fn observe_auto_fill_state(state: &AppState, snapshot: &PartySnapshot) {
 
 fn handle_queue_state(state: &AppState, snapshot: &PartySnapshot) {
     let is_empty = snapshot.current_playback.is_none() && snapshot.pending_proposals.is_empty();
+    let user_playback_started = snapshot
+        .current_playback
+        .as_ref()
+        .is_some_and(|playback| !playback.auto_filled);
     let generation = match state.monitor.lock() {
         Ok(mut monitor) => {
+            if user_playback_started {
+                monitor.auto_fill_armed = true;
+            }
             if is_empty {
-                if monitor.was_queue_empty {
+                if !monitor.auto_fill_armed {
+                    // Cold start / never-played empty queue: no auto-fill and no notification.
+                    monitor.was_queue_empty = true;
+                    monitor.auto_fill_replacement_used = false;
+                    None
+                } else if monitor.was_queue_empty {
                     None
                 } else {
                     monitor.was_queue_empty = true;
@@ -12260,10 +12350,9 @@ fn host_add_track(
     Ok(snapshot)
 }
 
-#[tauri::command]
-fn remove_pending_proposal(
-    state: State<'_, AppState>,
-    proposal_id: String,
+fn remove_pending_proposal_inner(
+    state: &AppState,
+    proposal_id: &str,
 ) -> Result<PartySnapshot, String> {
     let removed_auto_fill = state
         .party
@@ -12275,21 +12364,68 @@ fn remove_pending_proposal(
                 .map(|auto| auto.proposal_id.as_str() == proposal_id.trim())
         })
         .unwrap_or(false);
-    let snapshot = with_party(&state, |party| {
-        party.remove_pending_proposal(&ProposalId::new(proposal_id))?;
+    let snapshot = with_party(state, |party| {
+        party.remove_pending_proposal(&ProposalId::new(proposal_id.to_owned()))?;
         Ok(())
     })?;
     if removed_auto_fill && let Ok(mut monitor) = state.monitor.lock() {
         monitor.auto_fill_suppressed = true;
         monitor.auto_fill_last_id = None;
     }
-    observe_auto_fill_state(&state, &snapshot);
+    observe_auto_fill_state(state, &snapshot);
     if removed_auto_fill {
-        update_queue_notification_detail(&state, "Auto-filled track removed by the host.");
+        update_queue_notification_detail(state, "Auto-filled track removed by the host.");
     }
-    handle_queue_state(&state, &snapshot);
-    sync_transition_override(&state, &snapshot);
+    handle_queue_state(state, &snapshot);
+    sync_transition_override(state, &snapshot);
     Ok(snapshot)
+}
+
+#[tauri::command]
+fn remove_pending_proposal(
+    state: State<'_, AppState>,
+    proposal_id: String,
+) -> Result<PartySnapshot, String> {
+    remove_pending_proposal_inner(state.inner(), &proposal_id)
+}
+
+fn request_auto_fill_inner(state: &AppState) -> Result<PartySnapshot, String> {
+    let snapshot = current_party_snapshot(state)?;
+    if snapshot.current_playback.is_some() || !snapshot.pending_proposals.is_empty() {
+        return Err(
+            "The queue is not empty. Wait for it to finish or clear it before adding an automatic track."
+                .to_owned(),
+        );
+    }
+    let _ = sync_likes_state(state);
+    let _ = sync_history_state(state);
+    // Explicit host action ignores the auto-fill toggle and existing suppression.
+    let input = build_autofill_input(state, &snapshot, true);
+    let Some(choice) = select_auto_fill(&input) else {
+        return Err("No eligible track was found to auto-fill the queue.".to_owned());
+    };
+    let (proposal_id, snapshot) = apply_auto_fill_choice(state, &choice)?;
+    record_auto_fill_added(state, proposal_id);
+    state.publish_snapshot(&snapshot);
+    let generation = state
+        .monitor
+        .lock()
+        .map(|mut monitor| {
+            monitor.queue_empty_generation = monitor.queue_empty_generation.wrapping_add(1);
+            monitor.queue_empty_generation
+        })
+        .unwrap_or(0);
+    notify_queue_empty_for_transition(
+        state,
+        generation,
+        Some((&choice.title, choice.artist.as_deref())),
+    );
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn request_auto_fill(state: State<'_, AppState>) -> Result<PartySnapshot, String> {
+    request_auto_fill_inner(state.inner())
 }
 
 const LYRICS_CACHE_VERSION: &str = "v3";
@@ -12644,6 +12780,160 @@ async fn resolve_music_quality(
     Ok(resolution)
 }
 
+fn resolve_music_url_inner(
+    innertube: &InnertubeSlot,
+    soundcloud: &SoundCloudSlot,
+    raw_url: &str,
+) -> Result<MusicSearchItemDto, SearchCommandError> {
+    let parsed = parse_music_url(raw_url)
+        .map_err(|error| SearchCommandError::new("invalid_url", error.to_string()))?;
+    let resolved = match parsed {
+        ParsedMusicUrl::YouTube { video_id } => {
+            let provider = innertube_from_slot(innertube)
+                .map_err(|error| SearchCommandError::new("provider_unavailable", error))?;
+            provider.url_track_metadata(&video_id).map_err(|error| {
+                SearchCommandError::new("resolve_failed", sanitize_url_resolution_error(&error))
+            })?
+        }
+        ParsedMusicUrl::SoundCloud { permalink, .. } => {
+            let provider = soundcloud_from_slot(soundcloud)
+                .map_err(|error| SearchCommandError::new("provider_unavailable", error))?;
+            provider.url_track_metadata(&permalink).map_err(|error| {
+                SearchCommandError::new("resolve_failed", sanitize_url_resolution_error(&error))
+            })?
+        }
+    };
+    let provider = resolved.provider.trim().to_ascii_lowercase();
+    let source_id = resolved.source_id.trim().to_owned();
+    if provider.is_empty()
+        || source_id.is_empty()
+        || provider.len() > 32
+        || source_id.len() > 256
+        || provider.chars().any(char::is_control)
+        || source_id.chars().any(char::is_control)
+    {
+        return Err(SearchCommandError::new(
+            "resolve_failed",
+            "The URL resolved to an invalid track identifier.",
+        ));
+    }
+    let title = sanitize_discovery_text(Some(&resolved.title), 300)
+        .unwrap_or_else(|| "Untitled".to_owned());
+    let artist = sanitize_artist_metadata(resolved.artist.clone());
+    let quality = resolved.quality.clone().map(QualityInfoDto::from);
+    let source = MusicSearchSourceDto {
+        provider: provider.clone(),
+        source_id: source_id.clone(),
+        cached: false,
+        origin: None,
+        quality: quality.clone(),
+    };
+    Ok(MusicSearchItemDto {
+        provider,
+        source_id,
+        title,
+        artist,
+        duration_secs: resolved.duration_secs.filter(|duration| *duration > 0),
+        thumbnail_url: sanitize_discovery_text(resolved.thumbnail_url.as_deref(), 2048),
+        cached: false,
+        origin: None,
+        local: false,
+        album: None,
+        album_artist: None,
+        track_number: None,
+        year: None,
+        merge_key: String::new(),
+        sources: vec![source],
+        quality,
+    })
+}
+
+fn sanitize_url_resolution_error(error: &MediaError) -> String {
+    let message = error.to_string();
+    let clean = message
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(240)
+        .collect::<String>();
+    if clean.trim().is_empty() {
+        "Could not resolve this music URL.".to_owned()
+    } else {
+        clean.trim().to_owned()
+    }
+}
+
+#[tauri::command]
+async fn resolve_music_url(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<MusicSearchItemDto, SearchCommandError> {
+    let innertube = Arc::clone(&state.innertube);
+    let soundcloud = Arc::clone(&state.soundcloud);
+    tauri::async_runtime::spawn_blocking(move || {
+        resolve_music_url_inner(&innertube, &soundcloud, &url)
+    })
+    .await
+    .map_err(|_| SearchCommandError::new("internal_error", "URL resolution task failed"))?
+}
+
+fn extract_shared_music_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 8192 {
+        return None;
+    }
+    if is_supported_music_url(trimmed) {
+        return Some(trimmed.to_owned());
+    }
+    for token in trimmed.split_whitespace() {
+        let candidate = token.trim_matches(|character: char| {
+            matches!(
+                character,
+                '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | ',' | ';' | '.'
+            )
+        });
+        if is_supported_music_url(candidate) {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "android"))]
+fn take_desktop_shared_url() -> Option<String> {
+    static INITIAL_URL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    let slot = INITIAL_URL.get_or_init(|| {
+        let found = std::env::args()
+            .skip(1)
+            .find_map(|arg| extract_shared_music_url(&arg));
+        Mutex::new(found)
+    });
+    slot.lock().ok().and_then(|mut guard| guard.take())
+}
+
+#[tauri::command]
+fn take_shared_url() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        return android_share::take_shared_url()
+            .as_deref()
+            .and_then(extract_shared_music_url);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        take_desktop_shared_url()
+    }
+}
+
+#[tauri::command]
+fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    let parsed = parse_music_url(&url).map_err(|error| error.to_string())?;
+    let canonical = parsed.canonical_url();
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_url(canonical, None::<&str>)
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 fn make_qr_svg(url: String) -> Result<String, String> {
     let url = url.trim();
@@ -12866,25 +13156,15 @@ fn validate_host_name(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
-fn validate_host_label(raw: &str) -> Result<String, String> {
-    if raw.chars().any(char::is_control) {
-        return Err("Host label cannot contain control characters.".to_owned());
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok("Host".to_owned());
-    }
-    let max = party_node::MAX_HOST_LABEL_CHARS;
-    if trimmed.chars().count() > max {
-        return Err(format!("Host label must be at most {max} characters."));
-    }
-    Ok(trimmed.to_owned())
+/// Legacy Host label validator normalized to the fixed `"Host"` badge label.
+fn validate_host_label(_raw: &str) -> Result<String, String> {
+    Ok(default_host_label())
 }
 
 fn apply_host_identity_to_party(
     state: &AppState,
     host_name: &str,
-    host_label: &str,
+    _host_label: &str,
 ) -> Result<(), String> {
     let mut party = state
         .party
@@ -12894,13 +13174,13 @@ fn apply_host_identity_to_party(
         .set_host_display_name(host_name)
         .map_err(|error| error.to_string())?;
     party
-        .set_host_label(host_label)
+        .set_host_label(default_host_label())
         .map_err(|error| error.to_string())?;
     Ok(())
 }
 
-/// Applies the persisted Host identity during startup; invalid or conflicting saved values fall
-/// back to defaults with a host notice.
+/// Applies the persisted Host identity during startup; invalid or conflicting saved names fall
+/// back to defaults with a host notice. The Host badge label is always fixed to `"Host"`.
 fn configure_host_identity(state: &AppState) {
     let (saved_name, saved_label) = state
         .settings
@@ -12915,16 +13195,7 @@ fn configure_host_identity(state: &AppState) {
             "Host".to_owned()
         }
     };
-    let label = match validate_host_label(&saved_label) {
-        Ok(value) => value,
-        Err(error) => {
-            notice = Some(match notice {
-                Some(existing) => format!("{existing} {error} Using \"Host\" instead."),
-                None => format!("{error} Using \"Host\" instead."),
-            });
-            "Host".to_owned()
-        }
-    };
+    let label = validate_host_label(&saved_label).unwrap_or_else(|_| default_host_label());
     let applied_name = match apply_host_identity_to_party(state, &name, &label) {
         Ok(()) => name,
         Err(error) => {
@@ -12937,7 +13208,7 @@ fn configure_host_identity(state: &AppState) {
     };
     if let Ok(mut settings) = state.settings.lock() {
         settings.host_name = applied_name;
-        settings.host_label = label;
+        settings.host_label = default_host_label();
     }
     persist_settings(state);
     if let Some(notice) = notice {
@@ -12945,15 +13216,14 @@ fn configure_host_identity(state: &AppState) {
     }
 }
 
-#[tauri::command]
-fn set_host_identity(
-    state: State<'_, AppState>,
+fn set_host_identity_inner(
+    state: &AppState,
     host_name: String,
-    host_label: String,
+    host_label: Option<String>,
 ) -> Result<HostIdentityResultDto, String> {
+    let _ = host_label;
     let host_name = validate_host_name(&host_name)?;
-    let host_label = validate_host_label(&host_label)?;
-    let state = state.inner();
+    let host_label = validate_host_label("")?;
     apply_host_identity_to_party(state, &host_name, &host_label)?;
     let settings = {
         let mut settings = state
@@ -12961,7 +13231,7 @@ fn set_host_identity(
             .lock()
             .map_err(|_| "settings lock is poisoned".to_owned())?;
         settings.host_name = host_name;
-        settings.host_label = host_label;
+        settings.host_label = default_host_label();
         settings.clone()
     };
     persist_settings(state);
@@ -12973,6 +13243,15 @@ fn set_host_identity(
     state.publish_snapshot(&snapshot);
     state.publish_presence();
     Ok(HostIdentityResultDto { settings, snapshot })
+}
+
+#[tauri::command]
+fn set_host_identity(
+    state: State<'_, AppState>,
+    host_name: String,
+    host_label: Option<String>,
+) -> Result<HostIdentityResultDto, String> {
+    set_host_identity_inner(state.inner(), host_name, host_label)
 }
 
 #[tauri::command]
@@ -13067,6 +13346,7 @@ fn get_settings(state: State<'_, AppState>) -> AppSettings {
         .lock()
         .map(|settings| {
             let mut settings = settings.clone();
+            settings.host_label = default_host_label();
             settings.search_duration_filter_minutes =
                 clamp_search_duration_filter_minutes(settings.search_duration_filter_minutes);
             settings
@@ -13078,9 +13358,10 @@ fn persist_settings(state: &AppState) {
     let Some(path) = state.settings_path.get() else {
         return;
     };
-    let Ok(settings) = state.settings.lock().map(|settings| settings.clone()) else {
+    let Ok(mut settings) = state.settings.lock().map(|settings| settings.clone()) else {
         return;
     };
+    settings.host_label = default_host_label();
     if let Ok(text) = serde_json::to_string_pretty(&settings) {
         let _ = fs::write(path, text);
     }
@@ -13724,6 +14005,7 @@ pub fn run() {
         .plugin(android_network::plugin())
         .plugin(android_power::plugin())
         .plugin(android_saf::plugin())
+        .plugin(android_share::plugin())
         .plugin(android_update::plugin())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -13840,6 +14122,7 @@ pub fn run() {
             {
                 if let Ok(mut settings) = state.settings.lock() {
                     *settings = loaded.clone();
+                    settings.host_label = default_host_label();
                 }
                 configure_analysis_reccobeats(&state, loaded.reccobeats_enabled);
             }
@@ -14085,6 +14368,9 @@ pub fn run() {
             search_music_page,
             search_music_suggestions,
             resolve_music_quality,
+            resolve_music_url,
+            take_shared_url,
+            open_external_url,
             make_qr_svg,
             get_presence,
             host_vote_skip,
@@ -14101,6 +14387,7 @@ pub fn run() {
             set_support_prompt_opt_out,
             set_host_identity,
             set_auto_fill_enabled,
+            request_auto_fill,
             set_pause_analysis_on_battery,
             get_power_status,
             set_auto_dj_profile,
@@ -17390,12 +17677,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shared_music_url_extraction_accepts_only_provider_tracks() {
+        assert_eq!(
+            extract_shared_music_url("https://www.youtube.com/watch?v=A2VpR8HahKc"),
+            Some("https://www.youtube.com/watch?v=A2VpR8HahKc".to_owned())
+        );
+        assert_eq!(
+            extract_shared_music_url("Listen: https://youtu.be/A2VpR8HahKc, enjoy!"),
+            Some("https://youtu.be/A2VpR8HahKc".to_owned())
+        );
+        assert_eq!(
+            extract_shared_music_url("https://soundcloud.com/artist-one/modern-track?utm=1"),
+            Some("https://soundcloud.com/artist-one/modern-track?utm=1".to_owned())
+        );
+        assert_eq!(
+            extract_shared_music_url("https://example.com/watch?v=A2VpR8HahKc"),
+            None
+        );
+        assert_eq!(extract_shared_music_url("nothing to share"), None);
+    }
+
     fn high_test_quality(bits: u32) -> QualityInfo {
         QualityInfo {
             tier: party_media::QualityTier::High,
             codec: Some("opus".to_owned()),
             container: Some("webm".to_owned()),
             bitrate_kbps: Some(bits),
+            sample_rate_hz: None,
+            bit_depth: None,
+            channels: None,
             protocol: None,
         }
     }
@@ -18087,6 +18398,9 @@ mod tests {
                     codec: Some("opus".to_owned()),
                     container: Some("webm".to_owned()),
                     bitrate_kbps: Some(160),
+                    sample_rate_hz: None,
+                    bit_depth: None,
+                    channels: None,
                     protocol: None,
                 }),
             }],
@@ -18095,6 +18409,9 @@ mod tests {
                 codec: Some("opus".to_owned()),
                 container: Some("webm".to_owned()),
                 bitrate_kbps: Some(160),
+                sample_rate_hz: None,
+                bit_depth: None,
+                channels: None,
                 protocol: None,
             }),
         };
@@ -18517,13 +18834,84 @@ mod tests {
         assert!(legacy.pause_analysis_on_battery);
         assert!(legacy.notifications.queue);
 
+        let legacy_custom_label: AppSettings = serde_json::from_str(
+            r#"{"auto_dj_profile":"smart","reccobeats_enabled":true,"allow_audio_upload":false,"host_name":"DJ Alex","host_label":"DJ"}"#,
+        )
+        .expect("legacy custom host label settings");
+        assert_eq!(legacy_custom_label.host_name, "DJ Alex");
+        assert_eq!(legacy_custom_label.host_label, "Host");
+        let serialized_label =
+            serde_json::to_value(&legacy_custom_label).expect("serialize legacy settings");
+        assert_eq!(serialized_label["host_label"], "Host");
+
         assert!(validate_host_name("   ").is_err());
         assert!(validate_host_name("Bad\nName").is_err());
         assert!(validate_host_name(&"x".repeat(party_core::MAX_DISPLAY_NAME_CHARS + 1)).is_err());
         assert_eq!(validate_host_name("  DJ Alex  ").expect("name"), "DJ Alex");
         assert_eq!(validate_host_label("   ").expect("empty label"), "Host");
-        assert_eq!(validate_host_label(" DJ ").expect("label"), "DJ");
-        assert!(validate_host_label(&"x".repeat(party_node::MAX_HOST_LABEL_CHARS + 1)).is_err());
+        assert_eq!(validate_host_label(" DJ ").expect("legacy label"), "Host");
+        assert_eq!(
+            validate_host_label(&"x".repeat(party_node::MAX_HOST_LABEL_CHARS + 1))
+                .expect("long legacy label"),
+            "Host"
+        );
+    }
+
+    #[test]
+    fn legacy_custom_host_label_is_normalized_on_startup_and_identity_updates() {
+        let state = AppState::new();
+        let dir = temp_dir("host-label-legacy");
+        let settings_path = dir.join("settings.json");
+        state
+            .settings_path
+            .set(settings_path.clone())
+            .expect("settings path");
+        {
+            let mut settings = state.settings.lock().expect("settings");
+            settings.host_name = "DJ Alex".to_owned();
+            settings.host_label = "Custom".to_owned();
+        }
+        configure_host_identity(&state);
+        {
+            let settings = state.settings.lock().expect("settings").clone();
+            assert_eq!(settings.host_name, "DJ Alex");
+            assert_eq!(settings.host_label, "Host");
+        }
+        assert_eq!(
+            current_party_snapshot(&state).expect("snapshot").host_label,
+            "Host"
+        );
+        assert_eq!(
+            state
+                .party
+                .lock()
+                .expect("party")
+                .host_display_name()
+                .as_deref(),
+            Some("DJ Alex")
+        );
+        let persisted: AppSettings =
+            serde_json::from_str(&fs::read_to_string(&settings_path).expect("settings written"))
+                .expect("settings json");
+        assert_eq!(persisted.host_label, "Host");
+
+        let identity =
+            set_host_identity_inner(&state, "  DJ Alex  ".to_owned(), Some("Custom".to_owned()))
+                .expect("identity update");
+        assert_eq!(identity.settings.host_name, "DJ Alex");
+        assert_eq!(identity.settings.host_label, "Host");
+        assert_eq!(identity.snapshot.host_label, "Host");
+        let persisted: AppSettings =
+            serde_json::from_str(&fs::read_to_string(&settings_path).expect("settings written"))
+                .expect("settings json");
+        assert_eq!(persisted.host_label, "Host");
+
+        let no_label = set_host_identity_inner(&state, "Host".to_owned(), None)
+            .expect("identity without label");
+        assert_eq!(no_label.settings.host_label, "Host");
+        assert_eq!(no_label.snapshot.host_label, "Host");
+        assert!(set_host_identity_inner(&state, "   ".to_owned(), None).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -18644,14 +19032,15 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn queue_empty_notifies_once_and_auto_fills_liked_artist_track() {
+    fn auto_fill_test_state(tag: &str, tracks: &[&str]) -> (AppState, PathBuf) {
         let state = AppState::new();
-        let dir = temp_dir("autofill-queue");
+        let dir = temp_dir(tag);
         state.cache_dir.set(dir.join("cache")).expect("cache dir");
         let folder = dir.join("Music");
         fs::create_dir_all(&folder).expect("music dir");
-        fs::write(folder.join("Artist - Song.mp3"), b"audio").expect("audio file");
+        for track in tracks {
+            fs::write(folder.join(track), b"audio").expect("audio file");
+        }
         state
             .collection
             .configure(dir.join("collection.json"), dir.join("analysis"))
@@ -18660,29 +19049,114 @@ mod tests {
             .collection
             .add_folder(folder.to_str().expect("folder"))
             .expect("add folder");
-        let source_id = state.collection.snapshot().tracks[0].source_id.clone();
+        let source_ids: Vec<String> = state
+            .collection
+            .snapshot()
+            .tracks
+            .iter()
+            .map(|track| track.source_id.clone())
+            .collect();
+        let host = state.host_participant.clone();
         {
             let mut party = state.party.lock().expect("party");
-            let host = state.host_participant.clone();
-            party
-                .toggle_track_like(&host, "local", &source_id)
-                .expect("like");
+            for source_id in &source_ids {
+                party
+                    .toggle_track_like(&host, "local", source_id)
+                    .expect("like");
+            }
         }
         let _ = sync_likes_state(&state);
-        // The like itself produced a TrackLiked notification; clear it so the queue-empty
-        // transition notification is isolated for this assertion.
+        // Track likes emit TrackLiked notifications; clear them so queue transitions are isolated.
         {
             let mut store = state.notifications.lock().expect("notifications");
             store.clear();
         }
+        (state, dir)
+    }
+
+    fn start_user_playback_and_arm_auto_fill(state: &AppState) {
+        let host = state.host_participant.clone();
+        let pending_snapshot = {
+            let mut party = state.party.lock().expect("party");
+            party
+                .submit_external_proposal(&host, "User Pick", "youtube", "user-pick")
+                .expect("user proposal");
+            party.snapshot()
+        };
+        handle_queue_state(state, &pending_snapshot);
+        assert!(
+            !state.monitor.lock().expect("monitor").auto_fill_armed,
+            "pending user proposals alone must not arm auto-fill"
+        );
+        let playback_snapshot = {
+            let mut party = state.party.lock().expect("party");
+            party.auto_advance().expect("advance").expect("turn");
+            party.snapshot()
+        };
+        assert!(
+            playback_snapshot
+                .current_playback
+                .as_ref()
+                .is_some_and(|playback| !playback.auto_filled)
+        );
+        handle_queue_state(state, &playback_snapshot);
+        assert!(
+            state.monitor.lock().expect("monitor").auto_fill_armed,
+            "user playback must arm auto-fill"
+        );
+    }
+
+    fn drain_current_playback(state: &AppState) {
+        let drained = {
+            let mut party = state.party.lock().expect("party");
+            let playback_id = party
+                .snapshot()
+                .current_playback
+                .expect("current playback")
+                .playback_id;
+            party
+                .mark_playback_completed(&playback_id)
+                .expect("complete");
+            party.auto_advance().expect("advance");
+            party.snapshot()
+        };
+        assert!(drained.current_playback.is_none());
+        assert!(drained.pending_proposals.is_empty());
+        handle_queue_state(state, &drained);
+    }
+
+    #[test]
+    fn cold_start_empty_queue_does_not_auto_fill_or_notify() {
+        let (state, dir) = auto_fill_test_state("autofill-cold-start", &["Artist - Song.mp3"]);
+        let initial = current_party_snapshot(&state).expect("snapshot");
+        assert!(initial.current_playback.is_none());
+        assert!(initial.pending_proposals.is_empty());
+        handle_queue_state(&state, &initial);
+        handle_queue_state(&state, &initial);
+        let snapshot = current_party_snapshot(&state).expect("snapshot after");
+        assert!(snapshot.current_playback.is_none());
+        assert!(snapshot.pending_proposals.is_empty());
+        assert!(!state.monitor.lock().expect("monitor").auto_fill_armed);
+        let notifications = state.notifications.lock().expect("notifications").state();
+        assert!(notifications.items.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_fill_arms_after_user_playback_and_fills_once_when_drained() {
+        let (state, dir) = auto_fill_test_state("autofill-armed", &["Artist - Song.mp3"]);
         let initial = current_party_snapshot(&state).expect("snapshot");
         handle_queue_state(&state, &initial);
+        start_user_playback_and_arm_auto_fill(&state);
+        drain_current_playback(&state);
         let snapshot = current_party_snapshot(&state).expect("snapshot after fill");
         assert_eq!(snapshot.pending_proposals.len(), 1);
         assert!(snapshot.pending_proposals[0].auto_filled);
+        assert!(snapshot.pending_proposals[0].title.contains("Song"));
         let notifications = state.notifications.lock().expect("notifications").state();
         assert_eq!(notifications.items.len(), 1);
         assert_eq!(notifications.items[0].category, "queue");
+        assert_eq!(notifications.items[0].kind, "queue_auto_filled");
         assert!(notifications.items[0].detail.contains("Song"));
         handle_queue_state(&state, &snapshot);
         assert_eq!(
@@ -18694,7 +19168,148 @@ mod tests {
                 .len(),
             1
         );
+        assert_eq!(
+            current_party_snapshot(&state)
+                .expect("snapshot again")
+                .pending_proposals
+                .len(),
+            1
+        );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_fill_continues_on_second_drain_after_armed() {
+        let (state, dir) = auto_fill_test_state(
+            "autofill-continuous",
+            &["Artist - Alpha.mp3", "Artist - Beta.mp3"],
+        );
+        let initial = current_party_snapshot(&state).expect("snapshot");
+        handle_queue_state(&state, &initial);
+        start_user_playback_and_arm_auto_fill(&state);
+        drain_current_playback(&state);
+        let first = current_party_snapshot(&state).expect("first fill");
+        assert_eq!(first.pending_proposals.len(), 1);
+        assert!(first.pending_proposals[0].auto_filled);
+        let first_source_id = first.pending_proposals[0].source_id.clone();
+
+        let auto_playing = {
+            let mut party = state.party.lock().expect("party");
+            party.auto_advance().expect("advance").expect("auto turn");
+            party.snapshot()
+        };
+        assert!(
+            auto_playing
+                .current_playback
+                .as_ref()
+                .is_some_and(|playback| playback.auto_filled)
+        );
+        handle_queue_state(&state, &auto_playing);
+        assert!(state.monitor.lock().expect("monitor").auto_fill_armed);
+
+        drain_current_playback(&state);
+        let second = current_party_snapshot(&state).expect("second fill");
+        assert_eq!(second.pending_proposals.len(), 1);
+        assert!(second.pending_proposals[0].auto_filled);
+        assert_ne!(second.pending_proposals[0].source_id, first_source_id);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_removal_of_auto_fill_still_suppresses_refill() {
+        let (state, dir) = auto_fill_test_state("autofill-removal", &["Artist - Song.mp3"]);
+        let initial = current_party_snapshot(&state).expect("snapshot");
+        handle_queue_state(&state, &initial);
+        start_user_playback_and_arm_auto_fill(&state);
+        drain_current_playback(&state);
+        let filled = current_party_snapshot(&state).expect("filled");
+        let auto_id = filled.pending_proposals[0].proposal_id.to_string();
+        let after_removal = remove_pending_proposal_inner(&state, &auto_id).expect("remove");
+        assert!(after_removal.current_playback.is_none());
+        assert!(after_removal.pending_proposals.is_empty());
+        assert!(state.monitor.lock().expect("monitor").auto_fill_suppressed);
+        assert!(state.party.lock().expect("party").auto_fill_suppressed());
+        handle_queue_state(&state, &after_removal);
+        let final_snapshot = current_party_snapshot(&state).expect("final");
+        assert!(final_snapshot.current_playback.is_none());
+        assert!(final_snapshot.pending_proposals.is_empty());
+        let notifications = state.notifications.lock().expect("notifications").state();
+        assert!(
+            notifications
+                .items
+                .iter()
+                .any(|item| item.detail.contains("Auto-filled track removed"))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_fill_disabled_setting_prevents_drain_refill() {
+        let (state, dir) = auto_fill_test_state("autofill-disabled", &["Artist - Song.mp3"]);
+        let initial = current_party_snapshot(&state).expect("snapshot");
+        handle_queue_state(&state, &initial);
+        start_user_playback_and_arm_auto_fill(&state);
+        state.settings.lock().expect("settings").auto_fill_enabled = false;
+        drain_current_playback(&state);
+        let snapshot = current_party_snapshot(&state).expect("snapshot after disabled drain");
+        assert!(snapshot.current_playback.is_none());
+        assert!(snapshot.pending_proposals.is_empty());
+        let notifications = state.notifications.lock().expect("notifications").state();
+        assert!(
+            notifications
+                .items
+                .iter()
+                .any(|item| item.kind == "queue_empty")
+        );
+        assert!(
+            notifications
+                .items
+                .iter()
+                .all(|item| item.kind != "queue_auto_filled")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn request_auto_fill_adds_one_track_on_demand_and_clears_suppression() {
+        let (state, dir) = auto_fill_test_state("autofill-request", &["Artist - Song.mp3"]);
+        state.settings.lock().expect("settings").auto_fill_enabled = false;
+        let snapshot = request_auto_fill_inner(&state).expect("manual auto fill");
+        assert_eq!(snapshot.pending_proposals.len(), 1);
+        assert!(snapshot.pending_proposals[0].auto_filled);
+        assert!(snapshot.pending_proposals[0].title.contains("Song"));
+        assert!(!state.monitor.lock().expect("monitor").auto_fill_armed);
+        assert!(snapshot.audit.iter().any(|entry| matches!(
+            &entry.event,
+            party_core::AuditEvent::ProposalSubmitted { proposal, .. }
+                if proposal == &snapshot.pending_proposals[0].proposal_id
+        )));
+        let notifications = state.notifications.lock().expect("notifications").state();
+        assert_eq!(notifications.items.len(), 1);
+        assert_eq!(notifications.items[0].kind, "queue_auto_filled");
+        assert!(notifications.items[0].detail.contains("Song"));
+
+        let non_empty_error = request_auto_fill_inner(&state).expect_err("queue not empty");
+        assert!(non_empty_error.contains("queue"));
+
+        let auto_id = snapshot.pending_proposals[0].proposal_id.to_string();
+        let _ = remove_pending_proposal_inner(&state, &auto_id).expect("remove");
+        assert!(state.monitor.lock().expect("monitor").auto_fill_suppressed);
+        assert!(state.party.lock().expect("party").auto_fill_suppressed());
+        let refilled = request_auto_fill_inner(&state).expect("manual refill");
+        assert_eq!(refilled.pending_proposals.len(), 1);
+        assert!(refilled.pending_proposals[0].auto_filled);
+        assert!(!state.monitor.lock().expect("monitor").auto_fill_suppressed);
+        assert!(!state.party.lock().expect("party").auto_fill_suppressed());
+        let _ = fs::remove_dir_all(&dir);
+
+        let (empty_state, empty_dir) = auto_fill_test_state("autofill-request-empty", &[]);
+        let empty_error = request_auto_fill_inner(&empty_state).expect_err("no candidate");
+        assert_eq!(
+            empty_error,
+            "No eligible track was found to auto-fill the queue."
+        );
+        let _ = fs::remove_dir_all(&empty_dir);
     }
 
     #[test]

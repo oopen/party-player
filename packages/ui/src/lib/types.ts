@@ -1,9 +1,15 @@
+import type { Snippet } from 'svelte';
 import type {
+	DetectedMediaUrl,
 	GuestLyrics,
 	MessageKey,
 	NotificationLike,
 	ProposalLike,
-	SearchResultLike
+	QualityInfoLike,
+	SearchErrorScope,
+	SearchProviderFilter,
+	SearchResultLike,
+	SearchStatus
 } from '@party-player/shared';
 
 export type ButtonVariant =
@@ -33,6 +39,7 @@ export interface PlaybackViewLike {
 	like_count?: number | null;
 	liked_by?: string[] | null;
 	auto_filled?: boolean;
+	quality?: QualityInfoLike | null;
 }
 
 export interface PlaybackStatusView {
@@ -106,7 +113,73 @@ export interface QualityLabelOptions {
 		container?: string | null;
 		bitrate_kbps?: number | null;
 		protocol?: string | null;
+		sample_rate_hz?: number | null;
+		bit_depth?: number | null;
+		channels?: number | null;
 	} | null;
 }
 
-export type { GuestLyrics, MessageKey, NotificationLike, ProposalLike, SearchResultLike };
+export interface SearchWorkspaceProps {
+	query?: string;
+	input?: string;
+	status?: SearchStatus;
+	items?: SearchResultLike[];
+	nextCursor?: string | null;
+	error?: string | null;
+	errorScope?: SearchErrorScope;
+	cursorExpired?: boolean;
+	loadingMore?: boolean;
+	notice?: string | null;
+	suggestions?: SearchFieldSuggestion[];
+	suggestionsOpen?: boolean;
+	suggestActive?: number;
+	suggestionLoading?: boolean;
+	providerFilter?: SearchProviderFilter;
+	providerUnavailable?: Partial<Record<'youtube' | 'soundcloud', boolean>>;
+	artistFilter?: string | null;
+	artistFilterProvider?: string | null;
+	durationFilterEnabled?: boolean;
+	durationFilterMinutes?: number;
+	qualityFor?: (item: SearchResultLike) => QualityInfoLike | null | undefined;
+	qualityLabelFor?: (item: SearchResultLike) => string;
+	qualityLoadingFor?: (item: SearchResultLike) => boolean;
+	queueStateFor?: (item: SearchResultLike) => SearchQueueState;
+	queueDisabled?: boolean;
+	detectedUrl?: DetectedMediaUrl | null;
+	detectUrls?: boolean;
+	urlResolving?: boolean;
+	urlError?: string | null;
+	onResolveUrl?: (detected: DetectedMediaUrl) => void;
+	readOnly?: boolean;
+	autoLoadMore?: boolean;
+	compact?: boolean;
+	label?: string;
+	placeholder?: string;
+	submitLabel?: string;
+	showSearchField?: boolean;
+	showProviderFilters?: boolean;
+	class?: string;
+	onInput?: (value: string) => void;
+	onSubmit?: (query: string) => void;
+	onClear?: () => void;
+	onSuggestionSelect?: (suggestion: SearchFieldSuggestion, index: number) => void;
+	onProviderFilterChange?: (provider: SearchProviderFilter) => void;
+	onClearArtistFilter?: () => void;
+	onArtistClick?: (artist: string) => void;
+	onAdd?: (item: SearchResultLike) => void;
+	onLoadMore?: () => void;
+	onRetry?: () => void;
+	rowActions?: Snippet<[SearchResultLike]>;
+	remove?: Snippet<[SearchResultLike]>;
+}
+
+export type {
+	DetectedMediaUrl,
+	GuestLyrics,
+	MessageKey,
+	NotificationLike,
+	ProposalLike,
+	QualityInfoLike,
+	SearchProviderFilter,
+	SearchResultLike
+};
