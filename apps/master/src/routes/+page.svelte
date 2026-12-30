@@ -1,7 +1,10 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
+	import type { Component } from 'svelte';
 	import {
 		Activity,
+		Award,
+		BatteryCharging,
 		Bell,
 		BellOff,
 		Captions,
@@ -10,11 +13,18 @@
 		CircleCheck,
 		Clock3,
 		Copy,
+		Database,
 		Download,
+		Eraser,
+		ExternalLink,
+		FileDown,
+		FileUp,
 		FolderOpen,
 		FolderPlus,
 		FolderSearch,
+		GitBranch,
 		Globe,
+		HandHeart,
 		HardDrive,
 		Heart,
 		History as HistoryIcon,
@@ -35,6 +45,7 @@
 		RefreshCw,
 		RotateCcw,
 		RotateCw,
+		Save,
 		ScrollText,
 		Search,
 		Settings,
@@ -44,12 +55,15 @@
 		SkipForward,
 		Sparkles,
 		Square,
+		Tag,
 		Trash2,
 		TriangleExclamationPoint,
 		UserMinus,
+		UserRound,
 		Users,
 		Volume2,
 		VolumeX,
+		WandSparkles,
 		Wifi,
 		X,
 		type LucideIcon
@@ -61,44 +75,58 @@
 		auditSummary,
 		checkForUpdate,
 		checkProviderHealth,
+		clearCache,
 		clearNotifications,
 		downloadAndInstallAndroidUpdate,
 		errorMessage,
+		exportLibrary,
 		formatDuration,
 		getAppInfo,
 		getCollection,
+		getCollectionFilterOptions,
 		getCurrentWaveform,
 		getHistory,
 		getLyrics,
 		getNotifications,
 		getPlaybackStatus,
+		getPowerStatus,
 		getPresence,
 		getProviderHealth,
 		getRuntimeStatus,
 		getSettings,
 		getSnapshot,
+		getStorageStats,
+		getSupportPromptState,
 		getTrackInsights,
 		getTransitionOptions,
+		getUpdateState,
+		importLibrary,
 		installSelfUpdate,
+		isUnsupportedCommandError,
+		historyFromSnapshot,
 		hostAddTrack,
 		hostVoteSkip,
 		kickParticipant,
 		makeQrSvg,
 		markAllNotificationsRead,
 		markNotificationRead,
+		markUpdateInstallStarted,
 		moderateSkipCurrent,
 		openKioskWindow,
 		openUpdateUrl,
 		pausePlayback,
 		pickCollectionFolders,
 		publicInviteUrl,
+		queryCollection,
 		reanalyzeCollection,
 		rejectJoin,
+		recordSupportPromptShown,
 		removeCollectionFolder,
 		removePendingProposal,
 		requestSkipVote,
 		rescanCollectionFolder,
 		resetPreferredPort,
+		resolveMusicQuality,
 		resumePlayback,
 		revokeGuestSessions,
 		rotateInviteToken,
@@ -106,29 +134,43 @@
 		searchMusicSuggestions,
 		seekPlayback,
 		setAutoDjProfile,
+		setMixMode,
+		setAutoFillEnabled,
+		setHostIdentity,
 		setJoinPolicy,
 		setNotificationPreferences,
+		setPauseAnalysisOnBattery,
 		setPlaybackVolume,
 		setReccobeatsEnabled,
 		setSearchDurationFilter,
+		setSupportPromptOptOut,
 		setTransitionOverride,
+		setUpdateBannerDismissed,
+		snoozeSupportPrompt,
 		startParty,
 		stopParty,
 		subscribePartyEvents,
+		takeUpdateInstalledNotification,
 		toggleCurrentLike,
+		toggleTrackLike,
 		type AppInfo,
 		type AppSettings,
 		type AutoDjProfile,
+		type AutoDjMixMode,
+		type CacheClearScope,
+		type CollectionFilterOptions,
 		type CollectionFolder,
+		type CollectionQuery,
+		type CollectionQuerySort,
 		type CollectionSnapshot,
 		type CollectionTrack,
 		type GuestInviteView,
 		type GuestPresence,
-		type HistoryEntry,
 		type HistoryOutcome,
 		type JoinPolicy,
 		type MemberView,
 		type MusicSearchResult,
+		type SearchSource,
 		type NotificationEntry,
 		type NotificationPreferences,
 		type NotificationState,
@@ -136,47 +178,132 @@
 		type PendingProposalView,
 		type PlaybackStatus,
 		type ProviderHealth,
+		type QualityInfo,
+		type QualityItemRequest,
 		type RuntimeStatus,
+		type SearchSuggestion,
 		type SkipView,
+		type SupportPromptState,
 		type TrackHistoryEntry,
 		type TrackInsight,
 		type TrackLyrics,
 		type TransitionOptions,
 		type UpdateEvent,
+		type UpdateState,
 		type UpdateStatus,
 		type Waveform as WaveformData
 	} from '../lib/api';
 	import appLogoUrl from '../lib/assets/app-logo.svg';
+	import { formatLastSeen, groupQueueByRound } from '@party-player/shared';
 	import { EYEBROW, ICON_TILE, buttonClass, clamp01 } from '../lib/ui';
 	import { toasts } from '../lib/toast.svelte';
+	import { t, type MessageKey } from '../lib/i18n';
+	import { canDisplaySupportPrompt, formatSupportDate } from '../lib/funding';
+	import {
+		CACHE_CLEAR_SCOPES,
+		COLLECTION_PAGE_SIZE,
+		HOST_LABEL_MAX_CHARS,
+		HOST_NAME_MAX_CHARS,
+		analysisPowerStatusCode,
+		autoFillPendingProposal,
+		collectionTagOptions,
+		collectionTrackSearchText,
+		effectiveYearRange,
+		formatByteSize,
+		mergeCollectionPageItems,
+		mergeCollectionSnapshot,
+		mergeSortedFilterOptions,
+		normalizePowerState,
+		parseCollectionYear,
+		queryCollectionFallback,
+		resolveHostDisplayName,
+		resolveHostLabel,
+		trackFormatLabel,
+		trackLikeCount,
+		trackLiked,
+		trackYear,
+		validateHostLabelInput,
+		validateHostNameInput,
+		type CollectionFilterValues,
+		type NormalizedPowerState,
+		type NormalizedStorageStats
+	} from '../lib/library';
+	import {
+		bestQualityForResult,
+		cleanArtist,
+		cleanText,
+		deriveQueueState,
+		deriveResultQueueState,
+		groupSearchResultRows,
+		isCursorExpiredError,
+		mergeSearchResultPages,
+		normalizeArtistFilter,
+		resultBadgeState,
+		resultIdentity,
+		resultKey,
+		resultMatchesProvider,
+		resultSources,
+		selectSourceForResult,
+		structuredErrorCode,
+		trackKey,
+		type QueueButtonState
+	} from '../lib/discovery';
 	import AnalysisProgress from '../lib/components/AnalysisProgress.svelte';
+	import ArtistIcon from '../lib/components/ArtistIcon.svelte';
+	import ArtistLink from '../lib/components/ArtistLink.svelte';
 	import Avatar from '../lib/components/Avatar.svelte';
 	import ConfirmDialog from '../lib/components/ConfirmDialog.svelte';
 	import InviteCard from '../lib/components/InviteCard.svelte';
-	import NotificationCenter from '../lib/components/NotificationCenter.svelte';
 	import NowPlayingBackdrop from '../lib/components/NowPlayingBackdrop.svelte';
+	import SearchAlbumHeading from '../lib/components/SearchAlbumHeading.svelte';
+	import SearchArtistChip from '../lib/components/SearchArtistChip.svelte';
+	import SearchQualityBadge from '../lib/components/SearchQualityBadge.svelte';
 	import SearchSourceBadges from '../lib/components/SearchSourceBadges.svelte';
+	import SupportPrompt from '../lib/components/SupportPrompt.svelte';
 	import Toasts from '../lib/components/Toasts.svelte';
 	import TrackStatusBadges from '../lib/components/TrackStatusBadges.svelte';
 	import TrackThumb from '../lib/components/TrackThumb.svelte';
-	import TransitionSheet from '../lib/components/TransitionSheet.svelte';
 	import UpdateBanner from '../lib/components/UpdateBanner.svelte';
 	import VolumeControl from '../lib/components/VolumeControl.svelte';
 	import Waveform from '../lib/components/Waveform.svelte';
 
+	type LazyComponent = Component<any>;
+	let TransitionSheetLazy = $state<LazyComponent | null>(null);
+	let transitionSheetLoadFailed = $state(false);
+	let NotificationCenterLazy = $state<LazyComponent | null>(null);
+	let notificationCenterLoadFailed = $state(false);
+	let SupportPageLazy = $state<LazyComponent | null>(null);
+	let supportPageLoadFailed = $state(false);
+	let ContributorsPageLazy = $state<LazyComponent | null>(null);
+	let contributorsPageLoadFailed = $state(false);
+
 	type AudioState = 'playing' | 'paused' | 'loading' | 'idle';
-	type Workspace = 'search' | 'sounds' | 'history' | 'share' | 'salon' | 'settings';
+	type Workspace =
+		'search' | 'sounds' | 'history' | 'share' | 'salon' | 'support' | 'contributors' | 'settings';
 	type ProviderFilter = 'all' | 'youtube' | 'soundcloud';
 	type CollectionOriginFilter = 'all' | 'cache' | 'folder';
-	type CollectionSort = 'title' | 'artist' | 'duration' | 'bpm' | 'recent';
+	type CollectionSort = CollectionQuerySort;
+	type CollectionFilterKey =
+		| 'query'
+		| 'liked'
+		| 'origin'
+		| 'style'
+		| 'artist'
+		| 'album'
+		| 'genre'
+		| 'year'
+		| 'format'
+		| 'sort';
 	type SearchSuggestionItem =
 		| { kind: 'collection'; key: string; track: CollectionTrack }
-		| { kind: 'query'; key: string; value: string };
-	type ShareMobileTab = 'invite' | 'runtime' | 'tv';
+		| { kind: 'artist'; key: string; suggestion: SearchSuggestion }
+		| { kind: 'query'; key: string; suggestion: SearchSuggestion };
+	type QualityUiStatus = 'loading' | 'resolved' | 'unavailable' | 'unsupported';
+	type ShareMobileTab = 'invite' | 'tv';
 	type RuntimeAction = 'start' | 'stop' | 'restart';
 	type ConfirmRuntimeAction = 'stop' | 'restart';
 	type HostAccessAction = 'rotate' | 'revoke';
-	type NotificationCategoryKey = 'guest_presence' | 'skip_votes' | 'likes';
+	type NotificationCategoryKey = 'guest_presence' | 'skip_votes' | 'likes' | 'queue';
 
 	interface QrState {
 		url: string;
@@ -200,14 +327,17 @@
 		title: string;
 	}
 
-	const NAV_ITEMS: { id: Workspace; label: string; icon: LucideIcon }[] = [
+	const NAV_ITEMS: { id: Workspace; label: string; icon: LucideIcon; mobile?: boolean }[] = [
 		{ id: 'search', label: 'Search', icon: Search },
 		{ id: 'sounds', label: 'Sounds', icon: Library },
 		{ id: 'history', label: 'History', icon: HistoryIcon },
 		{ id: 'share', label: 'Share', icon: Share2 },
 		{ id: 'salon', label: 'Room', icon: Users },
+		{ id: 'support', label: t('nav.support'), icon: HandHeart },
+		{ id: 'contributors', label: t('nav.contributors'), icon: Award, mobile: false },
 		{ id: 'settings', label: 'Settings', icon: Settings }
 	];
+	const MOBILE_NAV_ITEMS = NAV_ITEMS.filter((item) => item.mobile !== false);
 
 	const COLLECTION_ORIGINS: { value: CollectionOriginFilter; label: string }[] = [
 		{ value: 'all', label: 'All sources' },
@@ -218,9 +348,12 @@
 	const COLLECTION_SORTS: { value: CollectionSort; label: string }[] = [
 		{ value: 'title', label: 'Title A–Z' },
 		{ value: 'artist', label: 'Artist A–Z' },
+		{ value: 'album', label: 'Album A–Z' },
 		{ value: 'duration', label: 'Duration (longest)' },
 		{ value: 'bpm', label: 'BPM (low to high)' },
-		{ value: 'recent', label: 'Recently added' }
+		{ value: 'year', label: 'Year (newest)' },
+		{ value: 'recent', label: 'Recently added' },
+		{ value: 'likes', label: 'Likes (most liked)' }
 	];
 
 	const COLLECTION_STAGE_LABELS: Record<string, string> = {
@@ -258,7 +391,6 @@
 
 	const SHARE_TABS: { id: ShareMobileTab; label: string }[] = [
 		{ id: 'invite', label: 'Invite' },
-		{ id: 'runtime', label: 'Runtime' },
 		{ id: 'tv', label: 'TV screen' }
 	];
 
@@ -266,8 +398,31 @@
 		master_muted: false,
 		guest_presence: true,
 		skip_votes: true,
-		likes: true
+		likes: true,
+		queue: true
 	};
+
+	const CACHE_SCOPE_LABEL_KEYS = {
+		audio: 'settings.storage.scope.audio',
+		thumbnails: 'settings.storage.scope.thumbnails',
+		lyrics: 'settings.storage.scope.lyrics',
+		models: 'settings.storage.scope.models',
+		analyses: 'settings.storage.scope.analyses',
+		waveforms: 'settings.storage.scope.waveforms',
+		inference_cache: 'settings.storage.scope.inference_cache',
+		all_derived: 'settings.storage.scope.all_derived'
+	} as const satisfies Record<CacheClearScope, MessageKey>;
+
+	const CACHE_SCOPE_HINT_KEYS = {
+		audio: 'settings.storage.scopeHint.audio',
+		thumbnails: 'settings.storage.scopeHint.thumbnails',
+		lyrics: 'settings.storage.scopeHint.lyrics',
+		models: 'settings.storage.scopeHint.models',
+		analyses: 'settings.storage.scopeHint.analyses',
+		waveforms: 'settings.storage.scopeHint.waveforms',
+		inference_cache: 'settings.storage.scopeHint.inference_cache',
+		all_derived: 'settings.storage.scopeHint.all_derived'
+	} as const satisfies Record<CacheClearScope, MessageKey>;
 
 	const NOTIFICATION_CATEGORY_OPTIONS: {
 		key: NotificationCategoryKey;
@@ -277,17 +432,24 @@
 		{
 			key: 'guest_presence',
 			label: 'Guests & presence',
-			description: 'Join requests, approvals, guests going offline, quitting or being removed.'
+			description:
+				'Join requests and presence activity. Only actionable join requests show a toast; history keeps the rest.'
 		},
 		{
 			key: 'skip_votes',
 			label: 'Skip votes',
-			description: 'Skip votes opening, passing or being rejected.'
+			description:
+				'Skip votes and outcomes. Only guest-opened votes show a toast; results stay in history.'
 		},
 		{
 			key: 'likes',
 			label: 'Likes',
-			description: 'Tracks being liked or unliked by guests.'
+			description: 'Track likes and unlikes stay in the durable notification history.'
+		},
+		{
+			key: 'queue',
+			label: t('notifications.queue.label'),
+			description: t('notifications.queue.description')
 		}
 	];
 
@@ -302,6 +464,25 @@
 	let appSettings = $state<AppSettings | null>(null);
 	let settingsBusy = $state(false);
 	let lastAutoDjEnabledProfile = $state<'smooth' | 'smart'>('smart');
+	let hostNameDraft = $state('Host');
+	let hostLabelDraft = $state('Host');
+	let hostIdentityBusy = $state(false);
+	let hostIdentityError = $state<string | null>(null);
+	let hostIdentityDirty = $state(false);
+	let powerStatus = $state<NormalizedPowerState | null>(null);
+	let powerStatusLoading = $state(false);
+	let pauseOnBatteryBusy = $state(false);
+	let autoFillBusy = $state(false);
+	let storageStats = $state<NormalizedStorageStats | null>(null);
+	let storageLoading = $state(false);
+	let storageError = $state<string | null>(null);
+	let storageSupported = $state<boolean | null>(null);
+	let storageClearBusy = $state<CacheClearScope | null>(null);
+	let storageExportBusy = $state(false);
+	let storageImportBusy = $state(false);
+	let storageExportIncludePaths = $state(false);
+	let confirmClearScope = $state<CacheClearScope | null>(null);
+	let confirmImportMode = $state<'merge' | 'replace' | null>(null);
 	let booted = $state(false);
 	let booting = $state(true);
 	let bootError = $state<string | null>(null);
@@ -311,10 +492,18 @@
 	let mobileQueueOpen = $state(false);
 	let mobileQueueCloseEl = $state<HTMLButtonElement | null>(null);
 	let isDesktop = $state(typeof window !== 'undefined' ? window.innerWidth >= 1024 : true);
+	// Accordion state is initialized once from the initial viewport and then owned by the user.
+	let audioOpen = $state(typeof window !== 'undefined' ? window.innerWidth >= 1024 : true);
+	let auditOpen = $state(typeof window !== 'undefined' ? window.innerWidth >= 1024 : true);
+	let runtimeOpen = $state(typeof window !== 'undefined' ? window.innerWidth >= 1024 : true);
+	let runtimePanelEl = $state<HTMLElement | null>(null);
 	let expandedOpen = $state(false);
 	let expandedCloseEl = $state<HTMLButtonElement | null>(null);
 	let expandedDialogEl = $state<HTMLDivElement | null>(null);
 	let expandedReturnFocus: HTMLElement | null = null;
+	let expandedHistoryPushed = false;
+	let pendingHistoryBack = false;
+	const NOW_PLAYING_HISTORY_KEY = 'ppOverlay';
 	let transitionSheetOpen = $state(false);
 	let transitionOptions = $state<TransitionOptions | null>(null);
 	let transitionOptionsLoading = $state(false);
@@ -326,6 +515,7 @@
 	let lyricsLoading = $state(false);
 	let lyricsError = $state<string | null>(null);
 	let lyricsTrackKey = $state<string | null>(null);
+	let lyricsExpanded = $state(typeof window !== 'undefined' ? window.innerWidth >= 640 : true);
 	let lyricsSeq = 0;
 	let lyricsPanelEl = $state<HTMLElement | null>(null);
 	let lyricsListEl = $state<HTMLDivElement | null>(null);
@@ -360,6 +550,23 @@
 	let playbackErrorDismissed = $state(false);
 	let browserOnline = $state(typeof navigator !== 'undefined' ? navigator.onLine : true);
 
+	// Support pages and optional reminders (spec 025, Master only)
+	let supportPromptState = $state<SupportPromptState | null>(null);
+	let supportPromptLoaded = $state(false);
+	let supportPromptDismissedSession = $state(false);
+	let supportPromptBusy = $state(false);
+	let supportPromptRecordedKey: string | null = null;
+	let supportPromptRecordInFlight = false;
+	let supportRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+	let supportRefreshInFlight = false;
+	let supportRefreshLastAt = 0;
+	let supportIdleInitialized = false;
+	let supportWasIdle = false;
+	let supportOptOutBusy = $state(false);
+	let supportOptOutError = $state<string | null>(null);
+	let supportReturnWorkspace = $state<Workspace>('search');
+	let documentVisible = $state(typeof document !== 'undefined' ? !document.hidden : true);
+
 	// Persisted playback history (across sessions) + search
 	let history = $state<TrackHistoryEntry[]>([]);
 	let historyQuery = $state('');
@@ -373,10 +580,32 @@
 	let collectionOrigin = $state('all');
 	let collectionStyle = $state('all');
 	let collectionArtist = $state('all');
-	let collectionSort = $state('title');
+	let collectionAlbum = $state('all');
+	let collectionGenre = $state('all');
+	let collectionFormat = $state('all');
+	let collectionYearFrom = $state('');
+	let collectionYearTo = $state('');
+	let collectionLikedOnly = $state(false);
+	let collectionSort = $state<CollectionSort>('title');
+	let collectionServerSupported = $state<boolean | null>(null);
+	let collectionServerLoading = $state(false);
+	let collectionServerLoadingMore = $state(false);
+	let collectionServerError = $state<string | null>(null);
+	let collectionPageItems = $state<CollectionTrack[]>([]);
+	let collectionPageTotal = $state(0);
+	let collectionPageHasMore = $state(false);
+	let collectionPageRevision = $state<number | null>(null);
+	let collectionPageLoaded = $state(false);
+	let collectionServerFilterOptions = $state<CollectionFilterOptions | null>(null);
+	let collectionFallbackLimit = $state(COLLECTION_PAGE_SIZE);
+	let collectionLikeBusyKey = $state<string | null>(null);
+	let collectionQuerySeq = 0;
+	let collectionQueryTimer: ReturnType<typeof setTimeout> | undefined;
+	let collectionRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 	let collectionManualPath = $state('');
 	let collectionPathOpen = $state(false);
 	let collectionPickBusy = $state(false);
+	let collectionPickError = $state<string | null>(null);
 	let collectionAddPathBusy = $state(false);
 	let collectionReanalyzeAllBusy = $state(false);
 	let collectionFolderBusyId = $state<string | null>(null);
@@ -397,6 +626,9 @@
 	// Unique search input + Search workspace state
 	let query = $state('');
 	let submittedQuery = $state('');
+	let submittedArtist = $state<string | null>(null);
+	let artistFilter = $state<string | null>(null);
+	let artistFilterMeta = $state<{ provider: string | null; icon_url: string | null } | null>(null);
 	let results = $state<MusicSearchResult[]>([]);
 	let nextCursor = $state<string | null>(null);
 	let searched = $state(false);
@@ -405,8 +637,11 @@
 	let loadMoreError = $state<string | null>(null);
 	let searchError = $state<string | null>(null);
 	let searchLoadMorePaused = $state(false);
+	let searchRefreshedNotice = $state(false);
+	let searchLiveMessage = $state('');
+	let artistFilterLiveMessage = $state('');
+	let qualityLiveMessage = $state('');
 	let searchSentinelEl = $state<HTMLElement | null>(null);
-	const MAX_SEARCH_RESULTS = 120;
 	const DEFAULT_SEARCH_DURATION_MINUTES = 8;
 	const MAX_SEARCH_DURATION_MINUTES = 240;
 	const SEARCH_PAGE_SIZE = 12;
@@ -418,21 +653,37 @@
 	let lastLoadMoreAt = 0;
 	let seenSearchCursors = new Set<string>();
 	let searchAutoFillQueued = false;
+	let cursorRestartAttempted = false;
 	let providerFilter = $state<ProviderFilter>('all');
-	let suggestions = $state<string[]>([]);
+	let suggestions = $state<SearchSuggestion[]>([]);
 	let activeSuggestion = $state(-1);
 	let suggestionsOpen = $state(false);
 	let searchFocused = $state(false);
 	let searchHistory = $state<string[]>([]);
 	let knownDurations = $state<Record<string, number>>({});
-	let addingKey = $state<string | null>(null);
-	let addedKeys = $state<Set<string>>(new Set());
+	let submittingKey = $state<string | null>(null);
+	let collapsedAlbumKeys = $state<Set<string>>(new Set());
+	let selectedSourceKeys = $state<Record<string, string>>({});
 	let suggestTimer: ReturnType<typeof setTimeout> | undefined;
 	let suggestSeq = 0;
 	let searchSeq = 0;
 	let searchInputEl = $state<HTMLInputElement | null>(null);
 	let searchWrapEl = $state<HTMLDivElement | null>(null);
 	let mainEl = $state<HTMLElement | null>(null);
+
+	// Lazy quality resolution (visible rows only, debounced batches <= 20, shared cache)
+	let qualityCache = $state<Record<string, QualityInfo>>({});
+	let qualityStates = $state<Record<string, QualityUiStatus>>({});
+	const QUALITY_BATCH_SIZE = 20;
+	const QUALITY_DEBOUNCE_MS = 120;
+	const QUALITY_PROVIDERS = new Set(['youtube', 'soundcloud', 'local']);
+	const qualityQueue: QualityItemRequest[] = [];
+	const qualityQueuedKeys = new Set<string>();
+	const qualityInFlightKeys = new Set<string>();
+	const qualityNodeItems = new WeakMap<Element, MusicSearchResult>();
+	let qualityFlushTimer: ReturnType<typeof setTimeout> | undefined;
+	let qualityFlushing = false;
+	let qualityObserver: IntersectionObserver | null = null;
 
 	// Per-track analysis/cache/transition insights (keyed provider:source_id)
 	let trackInsights = $state<Record<string, TrackInsight>>({});
@@ -453,11 +704,18 @@
 	let publicInviteQrRequestedUrl: string | null = null;
 
 	// Volume, playback anchors, misc
+	const VOLUME_THROTTLE_MS = 40;
 	let volume = $state(1);
 	let lastVolume = $state(0.7);
 	let volumeDirty = $state(false);
 	let volumeTimer: ReturnType<typeof setTimeout> | undefined;
 	let volumeCommitSeq = 0;
+	let volumeInFlight = false;
+	let volumeQueued = false;
+	let volumeFinalPending = false;
+	let volumeLastSentAt = 0;
+	let volumeLastSentTarget = -1;
+	let volumeErrorShownForGesture = false;
 
 	let awaitingAudio = $state(false);
 	let awaitTimer: ReturnType<typeof setTimeout> | undefined;
@@ -476,7 +734,6 @@
 	const UPDATE_STATE_KEY = 'party-player.update-status';
 	const UPDATE_LAST_CHECK_KEY = 'party-player.update-last-check';
 	const UPDATE_DISMISSED_TAG_KEY = 'party-player.dismissed-update-tag';
-	const UPDATE_AUTO_INTERVAL_MS = 24 * 60 * 60 * 1000;
 	let updateStatus = $state<UpdateStatus | null>(null);
 	let updateChecking = $state(false);
 	let updateInstalling = $state(false);
@@ -485,19 +742,31 @@
 	let updateLastCheckedAt = $state<number | null>(null);
 	let updateDismissedTag = $state<string | null>(null);
 	let updateAutoTimer: ReturnType<typeof setTimeout> | undefined;
+	let autoUpdateCheckStarted = false;
+	let updateNoticeChecked = false;
+	let updateInstalledNoticeShown = false;
 
 	// -----------------------------------------------------------------------
 	// Derived view data
 	// -----------------------------------------------------------------------
 
 	const partyName = $derived(snapshot?.party_name?.trim() || 'Party Player');
-	const updateBannerVisible = $derived(
-		Boolean(
-			updateStatus?.update_available &&
-			updateStatus.latest_tag &&
-			updateStatus.latest_tag !== updateDismissedTag
-		)
-	);
+	const devBranchLabel = $derived(sanitizeDevBranch(appInfo?.git_branch));
+	const updateBannerVisible = $derived.by(() => {
+		if (
+			!booted ||
+			!updateStatus?.update_available ||
+			!updateStatus.latest_tag ||
+			updateStatus.latest_tag === updateDismissedTag
+		) {
+			return false;
+		}
+		if (appInfo?.version) {
+			const target = updateStatus.latest_version ?? updateStatus.latest_tag;
+			if (isVersionAtLeast(appInfo.version, target) === true) return false;
+		}
+		return true;
+	});
 	const updateProgressPercent = $derived.by(() => {
 		if (!updateProgress || !updateProgress.total || updateProgress.total <= 0) return null;
 		return Math.max(
@@ -833,16 +1102,7 @@
 	});
 	const fairnessTooltip =
 		'Sliding rounds: one title per participant per round; every round is ordered by BPM/style compatibility, anchored on the previous round last title.';
-	const queueGroups = $derived.by(() => {
-		const groups: Array<{ round: number; items: PendingProposalView[] }> = [];
-		for (const proposal of pendingProposals) {
-			const round = proposal.round ?? 1;
-			const last = groups[groups.length - 1];
-			if (!last || last.round !== round) groups.push({ round, items: [proposal] });
-			else last.items.push(proposal);
-		}
-		return groups;
-	});
+	const queueGroups = $derived(groupQueueByRound(pendingProposals));
 
 	const liveState = $derived.by<'live' | 'starting' | 'offline' | 'unknown'>(() => {
 		if (!runtime) return 'unknown';
@@ -903,9 +1163,152 @@
 		return 'One title per person per round';
 	});
 
-	const notificationPreferences = $derived<NotificationPreferences>({
-		...DEFAULT_NOTIFICATION_PREFERENCES,
-		...(appSettings?.notifications ?? {})
+	const notificationPreferences = $derived<Required<NotificationPreferences>>({
+		master_muted: appSettings?.notifications?.master_muted ?? false,
+		guest_presence: appSettings?.notifications?.guest_presence ?? true,
+		skip_votes: appSettings?.notifications?.skip_votes ?? true,
+		likes: appSettings?.notifications?.likes ?? true,
+		queue: appSettings?.notifications?.queue ?? true
+	});
+	const hostLabelText = $derived(resolveHostLabel(snapshot, appSettings));
+	const hostDisplayName = $derived(resolveHostDisplayName(snapshot, appSettings));
+	const currentIsHost = $derived(
+		Boolean(
+			current && (current.participant === 'host' || current.participant === hostParticipantId)
+		)
+	);
+	const autoFillEnabled = $derived(appSettings?.auto_fill_enabled ?? true);
+	const autoFillPending = $derived(autoFillPendingProposal(snapshot));
+	const pauseAnalysisOnBattery = $derived(appSettings?.pause_analysis_on_battery ?? true);
+	const effectivePowerStatus = $derived.by<NormalizedPowerState | null>(() => {
+		const fromCommand = powerStatus ?? normalizePowerState(appSettings?.power_state);
+		if (fromCommand) return fromCommand;
+		if (
+			typeof appSettings?.analysis_paused_by_power === 'boolean' ||
+			appSettings?.analysis_pause_reason
+		) {
+			return {
+				available: true,
+				onBattery: null,
+				charging: null,
+				lowBattery: null,
+				powerSaver: null,
+				batteryPercent: null,
+				backgroundPaused: appSettings.analysis_paused_by_power ?? null,
+				reason: appSettings.analysis_pause_reason ?? null
+			};
+		}
+		return null;
+	});
+	const powerStatusCode = $derived(
+		analysisPowerStatusCode(effectivePowerStatus, pauseAnalysisOnBattery)
+	);
+	const powerStatusText = $derived.by(() => {
+		const code = powerStatusCode;
+		if (code === 'unavailable') return t('settings.analysis.statusUnavailable');
+		if (code === 'paused') {
+			const reason = effectivePowerStatus?.reason?.trim();
+			return reason
+				? t('settings.analysis.statusPaused', { reason })
+				: t('settings.analysis.statusPausedDefault');
+		}
+		if (code === 'power_saver') return t('settings.analysis.statusPowerSaver');
+		if (code === 'low_battery') return t('settings.analysis.statusLowBattery');
+		if (code === 'on_battery') return t('settings.analysis.statusOnBattery');
+		if (code === 'charging') return t('settings.analysis.statusCharging');
+		if (!pauseAnalysisOnBattery) return t('settings.analysis.statusPluggedInPolicyOff');
+		return t('settings.analysis.statusPluggedIn');
+	});
+	const powerBatteryLabel = $derived(
+		effectivePowerStatus?.available && effectivePowerStatus.batteryPercent != null
+			? t('settings.analysis.batteryPercent', { percent: effectivePowerStatus.batteryPercent })
+			: null
+	);
+	const autoFillStatusText = $derived.by(() => {
+		if (autoFillPending) {
+			return t('settings.autofill.statusPending', { title: autoFillPending.title });
+		}
+		if (current?.auto_filled) {
+			return t('settings.autofill.statusPlaying', { title: current.title });
+		}
+		return autoFillEnabled
+			? t('settings.autofill.statusEnabled')
+			: t('settings.autofill.statusDisabled');
+	});
+	const supportPlaybackActive = $derived(
+		Boolean(current) ||
+			Boolean(playback && (playback.playing || playback.paused || playback.preparing)) ||
+			audioBusy ||
+			skipBusy ||
+			moderateBusy ||
+			awaitingAudio
+	);
+	const supportPartyActive = $derived(Boolean(runtime?.active) || Boolean(runtime?.guest_running));
+	const supportContextIdle = $derived(!supportPlaybackActive && !supportPartyActive);
+	const supportOverlayBlocked = $derived(
+		searchFocused ||
+			suggestionsOpen ||
+			notificationCenterOpen ||
+			expandedOpen ||
+			mobileQueueOpen ||
+			collectionFoldersOpen ||
+			transitionSheetOpen ||
+			confirmRuntimeAction !== null ||
+			confirmHostAccessAction !== null ||
+			confirmModerateSkip ||
+			confirmKick !== null ||
+			confirmRemoveFolder !== null ||
+			confirmClearScope !== null ||
+			confirmImportMode !== null
+	);
+	const supportPromptSuppressed = $derived(
+		!booted ||
+			Boolean(bootError) ||
+			supportPromptDismissedSession ||
+			!supportContextIdle ||
+			supportOverlayBlocked ||
+			!documentVisible ||
+			workspace === 'support' ||
+			workspace === 'contributors'
+	);
+	const supportPromptShouldShow = $derived(
+		canDisplaySupportPrompt(supportPromptState, { suppressed: supportPromptSuppressed })
+	);
+	const supportOptOut = $derived(
+		supportPromptState?.opt_out ?? appSettings?.support_prompts?.opt_out ?? false
+	);
+	const supportRemindersAvailable = $derived(
+		supportPromptState !== null || Boolean(appSettings?.support_prompts)
+	);
+	const supportReminderStatusText = $derived.by(() => {
+		if (!supportPromptLoaded && !supportPromptState) return t('settings.support.loading');
+		if (!supportPromptState) return t('settings.support.remindersUnavailable');
+		const state = supportPromptState;
+		if (state.opt_out) return t('settings.support.remindersOptedOut');
+		if (!state.configured_channel_present) return t('settings.support.remindersPending');
+		if (state.blocked_reason === 'snoozed') {
+			const date = formatSupportDate(state.snoozed_until_unix ?? state.next_eligible_unix);
+			return date
+				? t('settings.support.remindersSnoozed', { date })
+				: t('settings.support.remindersScheduledNoDate');
+		}
+		if (state.blocked_reason === 'first_use_grace') {
+			const date = formatSupportDate(state.next_eligible_unix);
+			return date
+				? t('settings.support.remindersGraceDate', { date })
+				: t('settings.support.remindersGrace');
+		}
+		if (state.blocked_reason === 'rolling_cap') return t('settings.support.remindersRollingCap');
+		if (state.blocked_reason === 'scheduled') {
+			const date = formatSupportDate(state.next_eligible_unix);
+			return date
+				? t('settings.support.remindersScheduled', { date })
+				: t('settings.support.remindersScheduledNoDate');
+		}
+		if (state.blocked_reason === 'playback_active' || state.blocked_reason === 'party_running') {
+			return t('settings.support.remindersActiveParty');
+		}
+		return t('settings.support.remindersEnabled');
 	});
 	const notificationUnreadCount = $derived(
 		Math.max(0, Math.floor(Number(notifications.unread_count) || 0))
@@ -943,8 +1346,11 @@
 	const filteredResults = $derived(
 		providerFilter === 'all'
 			? durationFilteredResults
-			: durationFilteredResults.filter((item) => item.provider === providerFilter)
+			: durationFilteredResults.filter((item) => resultMatchesProvider(item, providerFilter))
 	);
+	const groupedResultRows = $derived(groupSearchResultRows(filteredResults));
+	const artistChipProvider = $derived(artistFilterMeta?.provider ?? null);
+	const artistChipIconUrl = $derived(artistFilterMeta?.icon_url ?? null);
 
 	const deduplicatedHistory = $derived.by<TrackHistoryEntry[]>(() => {
 		const seen = new Set<string>();
@@ -994,26 +1400,23 @@
 
 	const collectionFolders = $derived(collection?.folders ?? []);
 	const collectionTracks = $derived(collection?.tracks ?? []);
+	const collectionServerTracks = $derived(
+		collectionServerSupported === true && collectionPageLoaded ? collectionPageItems : []
+	);
+	const collectionKnownTracks = $derived(
+		collectionTracks.length > 0 ? collectionTracks : collectionServerTracks
+	);
 	const collectionSearchSuggestions = $derived.by<CollectionTrack[]>(() => {
 		const raw = query.trim().toLowerCase();
 		if (!raw) return [];
 		const terms = raw.split(/\s+/).filter(Boolean);
 		const seen = new Set<string>();
 		const matches: CollectionTrack[] = [];
-		for (const track of collectionTracks) {
+		for (const track of collectionKnownTracks) {
 			if (!track.cached) continue;
 			const key = `${track.provider}:${track.source_id}`;
 			if (seen.has(key)) continue;
-			const haystack = [
-				track.title,
-				track.artist ?? '',
-				track.folder_name ?? '',
-				track.file_name ?? '',
-				providerLabel(track.provider),
-				track.origin === 'cache' ? 'cached offline' : 'local folder'
-			]
-				.join(' ')
-				.toLowerCase();
+			const haystack = collectionTrackSearchText(track);
 			if (!terms.every((term) => haystack.includes(term))) continue;
 			seen.add(key);
 			matches.push(track);
@@ -1030,148 +1433,247 @@
 			})
 			.slice(0, 4);
 	});
+	const remoteArtistSuggestions = $derived(
+		suggestions.filter(
+			(suggestion) =>
+				suggestion.kind === 'artist' && Boolean(cleanArtist(suggestion.artist ?? suggestion.text))
+		)
+	);
 	const filteredQuerySuggestions = $derived(
-		suggestions.filter((value) => {
-			const lower = value.trim().toLowerCase();
+		suggestions.filter((suggestion) => {
+			if (suggestion.kind === 'artist') return false;
+			const lower = suggestion.text.trim().toLowerCase();
+			if (!lower) return false;
 			return !collectionSearchSuggestions.some(
 				(track) => track.title.trim().toLowerCase() === lower
 			);
 		})
 	);
-	const combinedSuggestions = $derived.by<SearchSuggestionItem[]>(() => [
-		...collectionSearchSuggestions.map((track) => ({
-			kind: 'collection' as const,
-			key: `collection:${track.key}`,
-			track
-		})),
-		...filteredQuerySuggestions.map((value) => ({
-			kind: 'query' as const,
-			key: `query:${value}`,
-			value
-		}))
-	]);
+	const combinedSuggestions = $derived.by<SearchSuggestionItem[]>(() => {
+		const items: SearchSuggestionItem[] = [];
+		for (const track of collectionSearchSuggestions) {
+			items.push({
+				kind: 'collection',
+				key: `collection:${track.key}`,
+				track
+			});
+		}
+		for (const suggestion of remoteArtistSuggestions) {
+			const artist = cleanArtist(suggestion.artist ?? suggestion.text) ?? suggestion.text.trim();
+			items.push({
+				kind: 'artist',
+				key: `artist:${artist.toLowerCase()}`,
+				suggestion: {
+					...suggestion,
+					kind: 'artist',
+					artist,
+					text: suggestion.text.trim() || artist
+				}
+			});
+		}
+		for (const suggestion of filteredQuerySuggestions) {
+			const text = suggestion.text.trim();
+			if (!text) continue;
+			items.push({
+				kind: 'query',
+				key: `query:${text.toLowerCase()}`,
+				suggestion: { ...suggestion, kind: 'query', text }
+			});
+		}
+		return items;
+	});
 	const hasSuggestionDropdown = $derived(suggestionsOpen && combinedSuggestions.length > 0);
 	const collectionPendingCount = $derived(collection?.pending_count ?? 0);
 	const collectionAnalyzingCount = $derived(collection?.analyzing_count ?? 0);
+	const collectionFolderStatsFromFolders = $derived.by(() => {
+		let tracks = 0;
+		let analyzed = 0;
+		let failed = 0;
+		for (const folder of collectionFolders) {
+			tracks += folder.track_count ?? 0;
+			analyzed += folder.analyzed_count ?? 0;
+			failed += folder.failed_count ?? 0;
+		}
+		return { tracks, analyzed, failed };
+	});
 	const collectionCacheCount = $derived(
-		collectionTracks.filter((track) => track.origin === 'cache').length
+		typeof collection?.cache_track_count === 'number'
+			? collection.cache_track_count
+			: collectionTracks.filter((track) => track.origin === 'cache').length
 	);
 	const collectionFolderTrackCount = $derived(
-		collectionTracks.filter((track) => track.origin === 'folder').length
+		typeof collection?.folder_track_count === 'number'
+			? collection.folder_track_count
+			: collectionTracks.length > 0
+				? collectionTracks.filter((track) => track.origin === 'folder').length
+				: collectionFolderStatsFromFolders.tracks
 	);
 	const collectionAnalyzedCount = $derived(
-		collectionTracks.filter((track) => track.analysis_state === 'done').length
+		typeof collection?.analyzed_track_count === 'number'
+			? collection.analyzed_track_count
+			: collectionTracks.length > 0
+				? collectionTracks.filter((track) => track.analysis_state === 'done').length
+				: collectionFolderStatsFromFolders.analyzed
 	);
 	const collectionFailedCount = $derived(
-		collectionTracks.filter((track) => track.analysis_state === 'failed').length
+		typeof collection?.failed_track_count === 'number'
+			? collection.failed_track_count
+			: collectionTracks.length > 0
+				? collectionTracks.filter((track) => track.analysis_state === 'failed').length
+				: collectionFolderStatsFromFolders.failed
 	);
 	const collectionFolderAnalyzedCount = $derived(
-		collectionTracks.filter((track) => track.origin === 'folder' && track.analysis_state === 'done')
-			.length
+		collectionTracks.length > 0
+			? collectionTracks.filter(
+					(track) => track.origin === 'folder' && track.analysis_state === 'done'
+				).length
+			: collectionFolderStatsFromFolders.analyzed
+	);
+	const collectionTotalTracks = $derived(
+		typeof collection?.total_tracks === 'number' && collection.total_tracks > 0
+			? collection.total_tracks
+			: collectionTracks.length > 0
+				? collectionTracks.length
+				: collectionFolderTrackCount + collectionCacheCount > 0
+					? collectionFolderTrackCount + collectionCacheCount
+					: collectionPageTotal
 	);
 	const collectionAnalysisPercent = $derived(
 		collectionFolderTrackCount > 0
 			? Math.round((collectionFolderAnalyzedCount / collectionFolderTrackCount) * 100)
 			: 100
 	);
-	const collectionStyles = $derived.by<string[]>(() => {
-		const tags = new Set<string>();
-		for (const track of collectionTracks) {
-			for (const tag of track.style_tags) {
-				if (tag.trim()) tags.add(tag);
-			}
-		}
-		return [...tags].sort((left, right) =>
-			styleTagLabel(left).localeCompare(styleTagLabel(right), undefined, {
-				sensitivity: 'base'
-			})
-		);
+	const collectionFilterOptions = $derived.by(() => {
+		const local = collectionTagOptions(collectionKnownTracks);
+		const server = collectionServerFilterOptions;
+		return {
+			styles: local.styles,
+			artists: mergeSortedFilterOptions(server?.artists ?? [], local.artists),
+			albums: mergeSortedFilterOptions(server?.albums ?? [], local.albums),
+			genres: mergeSortedFilterOptions(server?.genres ?? [], local.genres),
+			formats: local.formats,
+			years: [...new Set([...(server?.years ?? []), ...local.years])].sort(
+				(left, right) => left - right
+			)
+		};
 	});
-	const collectionArtists = $derived.by<string[]>(() => {
-		const artists = new Set<string>();
-		for (const track of collectionTracks) {
-			const artist = track.artist?.trim();
-			if (artist) artists.add(artist);
-		}
-		return [...artists].sort((left, right) =>
-			left.localeCompare(right, undefined, { sensitivity: 'base' })
-		);
-	});
+	const collectionStyles = $derived(collectionFilterOptions.styles);
+	const collectionArtists = $derived(collectionFilterOptions.artists);
+	const collectionAlbums = $derived(collectionFilterOptions.albums);
+	const collectionGenres = $derived(collectionFilterOptions.genres);
+	const collectionFormats = $derived(collectionFilterOptions.formats);
 	const collectionHasLibrary = $derived(
-		collectionTracks.length > 0 || collectionFolders.length > 0
+		collectionTotalTracks > 0 || collectionKnownTracks.length > 0 || collectionFolders.length > 0
 	);
+	const collectionYearFromValue = $derived(parseCollectionYear(collectionYearFrom));
+	const collectionYearToValue = $derived(parseCollectionYear(collectionYearTo));
+	const collectionEffectiveYear = $derived(
+		effectiveYearRange(collectionYearFromValue, collectionYearToValue)
+	);
+	const collectionFilterValues = $derived.by<CollectionFilterValues>(() => ({
+		query: collectionQuery,
+		origin: collectionOrigin,
+		likedOnly: collectionLikedOnly,
+		style: collectionStyle,
+		artist: collectionArtist,
+		album: collectionAlbum,
+		genre: collectionGenre,
+		format: collectionFormat,
+		yearFrom: collectionEffectiveYear.from,
+		yearTo: collectionEffectiveYear.to,
+		sort: collectionSort
+	}));
 	const collectionFiltersActive = $derived(
 		Boolean(
 			collectionQuery.trim() ||
 			collectionOrigin !== 'all' ||
 			collectionStyle !== 'all' ||
 			collectionArtist !== 'all' ||
+			collectionAlbum !== 'all' ||
+			collectionGenre !== 'all' ||
+			collectionFormat !== 'all' ||
+			collectionYearFrom.trim() ||
+			collectionYearTo.trim() ||
+			collectionLikedOnly ||
 			collectionSort !== 'title'
 		)
 	);
-	const filteredCollectionTracks = $derived.by<CollectionTrack[]>(() => {
-		const needle = collectionQuery.trim().toLowerCase();
-		const matching = collectionTracks.filter((track) => {
-			if (collectionOrigin === 'cache' && track.origin !== 'cache') return false;
-			if (collectionOrigin === 'folder' && track.origin !== 'folder') return false;
-			if (collectionStyle !== 'all' && !track.style_tags.includes(collectionStyle)) return false;
-			if (collectionArtist !== 'all' && (track.artist?.trim() ?? '') !== collectionArtist) {
-				return false;
-			}
-			if (needle) {
-				const haystack = [
-					track.title,
-					track.artist ?? '',
-					track.folder_name ?? '',
-					track.file_name ?? '',
-					providerLabel(track.provider),
-					track.origin === 'cache' ? 'cached offline' : 'local folder'
-				]
-					.join(' ')
-					.toLowerCase();
-				if (!haystack.includes(needle)) return false;
-			}
-			return true;
-		});
-		const sorted = [...matching];
-		const byTitle = (left: CollectionTrack, right: CollectionTrack) =>
-			left.title.localeCompare(right.title, undefined, { sensitivity: 'base' });
-		switch (collectionSort) {
-			case 'artist':
-				sorted.sort(
-					(left, right) =>
-						(left.artist ?? '~').localeCompare(right.artist ?? '~', undefined, {
-							sensitivity: 'base'
-						}) || byTitle(left, right)
-				);
-				break;
-			case 'duration':
-				sorted.sort(
-					(left, right) =>
-						(right.duration_secs ?? -1) - (left.duration_secs ?? -1) || byTitle(left, right)
-				);
-				break;
-			case 'bpm':
-				sorted.sort(
-					(left, right) =>
-						(left.bpm ?? Number.POSITIVE_INFINITY) - (right.bpm ?? Number.POSITIVE_INFINITY) ||
-						byTitle(left, right)
-				);
-				break;
-			case 'recent':
-				sorted.sort(
-					(left, right) =>
-						(right.added_at_secs ?? 0) - (left.added_at_secs ?? 0) || byTitle(left, right)
-				);
-				break;
-			default:
-				sorted.sort(byTitle);
+	const filteredCollectionTracks = $derived.by<CollectionTrack[]>(() =>
+		queryCollectionFallback(collectionTracks, collectionFilterValues)
+	);
+	const collectionFallbackVisibleTracks = $derived(
+		filteredCollectionTracks.slice(0, collectionFallbackLimit)
+	);
+	const collectionUsingServerQuery = $derived(
+		collectionServerSupported === true && collectionPageLoaded
+	);
+	const displayedCollectionTracks = $derived(
+		collectionUsingServerQuery ? collectionPageItems : collectionFallbackVisibleTracks
+	);
+	const collectionResultTotal = $derived(
+		collectionUsingServerQuery
+			? Math.max(collectionPageTotal, collectionPageItems.length)
+			: filteredCollectionTracks.length
+	);
+	const collectionHasMore = $derived(
+		collectionUsingServerQuery
+			? collectionPageHasMore
+			: filteredCollectionTracks.length > collectionFallbackVisibleTracks.length
+	);
+	const collectionRemainingCount = $derived(
+		Math.max(0, collectionResultTotal - displayedCollectionTracks.length)
+	);
+	const collectionActiveFilterChips = $derived.by<
+		Array<{ key: CollectionFilterKey; label: string }>
+	>(() => {
+		const chips: Array<{ key: CollectionFilterKey; label: string }> = [];
+		const queryText = collectionQuery.trim();
+		if (queryText) {
+			chips.push({ key: 'query', label: t('sounds.chipQuery', { value: queryText }) });
 		}
-		return sorted;
+		if (collectionLikedOnly) {
+			chips.push({ key: 'liked', label: t('sounds.chipLiked') });
+		}
+		if (collectionOrigin !== 'all') {
+			const originLabel =
+				COLLECTION_ORIGINS.find((option) => option.value === collectionOrigin)?.label ??
+				collectionOrigin;
+			chips.push({ key: 'origin', label: t('sounds.chipOrigin', { value: originLabel }) });
+		}
+		if (collectionStyle !== 'all') {
+			chips.push({
+				key: 'style',
+				label: t('sounds.chipStyle', { value: styleTagLabel(collectionStyle) })
+			});
+		}
+		if (collectionArtist !== 'all') {
+			chips.push({ key: 'artist', label: t('sounds.chipArtist', { value: collectionArtist }) });
+		}
+		if (collectionAlbum !== 'all') {
+			chips.push({ key: 'album', label: t('sounds.chipAlbum', { value: collectionAlbum }) });
+		}
+		if (collectionGenre !== 'all') {
+			chips.push({ key: 'genre', label: t('sounds.chipGenre', { value: collectionGenre }) });
+		}
+		if (collectionFormat !== 'all') {
+			chips.push({ key: 'format', label: t('sounds.chipFormat', { value: collectionFormat }) });
+		}
+		if (collectionYearFromValue != null || collectionYearToValue != null) {
+			const from = collectionEffectiveYear.from;
+			const to = collectionEffectiveYear.to;
+			const yearText =
+				from != null && to != null ? `${from}–${to}` : from != null ? `≥ ${from}` : `≤ ${to}`;
+			chips.push({ key: 'year', label: t('sounds.chipYear', { value: yearText }) });
+		}
+		if (collectionSort !== 'title') {
+			const sortLabel =
+				COLLECTION_SORTS.find((option) => option.value === collectionSort)?.label ?? collectionSort;
+			chips.push({ key: 'sort', label: t('sounds.chipSort', { value: sortLabel }) });
+		}
+		return chips;
 	});
 
-	const hasMoreResults = $derived(Boolean(nextCursor) && results.length < MAX_SEARCH_RESULTS);
-	const searchResultsCapped = $derived(Boolean(nextCursor) && results.length >= MAX_SEARCH_RESULTS);
+	const hasMoreResults = $derived(Boolean(nextCursor));
 
 	const selectedProviderLabel = $derived(
 		PROVIDERS.find((provider) => provider.value === providerFilter)?.label ?? 'All'
@@ -1265,14 +1767,7 @@
 
 	function presenceLabel(online: boolean, lastSeen: number | null): string {
 		if (online) return 'Online';
-		if (lastSeen == null) return 'Offline';
-		const secs = Math.max(0, Math.round(lastSeen));
-		if (secs < 5) return 'Seen just now';
-		if (secs < 60) return `Seen ${secs}s ago`;
-		const mins = Math.floor(secs / 60);
-		if (mins < 60) return `Seen ${mins}m ago`;
-		const hours = Math.floor(mins / 60);
-		return `Seen ${hours}h ago`;
+		return formatLastSeen(lastSeen);
 	}
 
 	function providerLabel(provider: string): string {
@@ -1294,14 +1789,15 @@
 
 	function formatCollectionSize(bytes: number | null): string {
 		if (bytes == null || !Number.isFinite(bytes) || bytes <= 0) return '';
-		if (bytes >= 1_073_741_824) return `${(bytes / 1_073_741_824).toFixed(1)} GB`;
-		if (bytes >= 1_048_576) return `${(bytes / 1_048_576).toFixed(1)} MB`;
-		if (bytes >= 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-		return `${Math.round(bytes)} B`;
+		return formatByteSize(bytes);
 	}
 
 	function styleLabel(style: string): string {
 		switch (style) {
+			case 'reverb_blend':
+				return 'Reverb blend';
+			case 'riser_build':
+				return 'Riser build';
 			case 'fade_out_in':
 				return 'Fade out/in';
 			case 'beat_aligned_fade':
@@ -1395,28 +1891,6 @@
 		const sourceId = entry.source_id?.trim() ?? '';
 		if (sourceId) return `${provider}:${sourceId}`;
 		return `${entry.title.trim().toLowerCase()}|${(entry.artist ?? '').trim().toLowerCase()}`;
-	}
-
-	function historyFromSnapshot(entries: HistoryEntry[] | undefined): TrackHistoryEntry[] {
-		return (entries ?? []).map((entry, index) => ({
-			id: `snapshot:${entry.playback_id}:${index}`,
-			played_at_secs: 0,
-			playback_id: entry.playback_id,
-			round: entry.round,
-			participant: entry.participant,
-			display_name: entry.display_name,
-			title: entry.title,
-			provider: entry.provider,
-			source_id: entry.source_id,
-			artist: entry.artist ?? null,
-			cached: false,
-			outcome: 'completed' as const,
-			liked: false,
-			like_count: 0,
-			skip_yes: null,
-			skip_no: null,
-			skip_eligible: null
-		}));
 	}
 
 	function historyOutcome(entry: TrackHistoryEntry): HistoryOutcome {
@@ -1659,8 +2133,21 @@
 		}
 	}
 
+	function loadTransitionSheet() {
+		if (TransitionSheetLazy) return;
+		transitionSheetLoadFailed = false;
+		void import('../lib/components/TransitionSheet.svelte')
+			.then((module) => {
+				TransitionSheetLazy = module.default;
+			})
+			.catch(() => {
+				transitionSheetLoadFailed = true;
+			});
+	}
+
 	function openTransitionSheet() {
 		if (!nextProposal) return;
+		loadTransitionSheet();
 		transitionReturnFocus =
 			document.activeElement instanceof HTMLElement ? document.activeElement : null;
 		transitionSheetOpen = true;
@@ -1739,7 +2226,7 @@
 			liveMessage = `Now playing: ${current.title}${proposer}`;
 		} else {
 			liveMessage = 'Nothing playing right now';
-			expandedOpen = false;
+			if (expandedOpen) closeExpandedNowPlaying({ restoreFocus: false });
 			expandedReturnFocus = null;
 			if (transitionSheetOpen) closeTransitionSheet();
 		}
@@ -1754,6 +2241,20 @@
 		if (profile === 'smooth' || profile === 'smart') {
 			if (lastAutoDjEnabledProfile !== profile) lastAutoDjEnabledProfile = profile;
 		}
+	});
+
+	$effect(() => {
+		const settingsName = appSettings?.host_name;
+		const settingsLabel = appSettings?.host_label;
+		const dirty = hostIdentityDirty;
+		const busy = hostIdentityBusy;
+		if (dirty || busy) return;
+		const nextName =
+			typeof settingsName === 'string' && settingsName.trim() ? settingsName.trim() : 'Host';
+		const nextLabel =
+			typeof settingsLabel === 'string' && settingsLabel.trim() ? settingsLabel.trim() : 'Host';
+		hostNameDraft = nextName;
+		hostLabelDraft = nextLabel;
 	});
 
 	$effect(() => {
@@ -1796,6 +2297,53 @@
 		previousPublicUrl = url;
 	});
 
+	$effect(() => {
+		if (!supportPromptLoaded) return;
+		const idle = booted && !bootError && supportContextIdle;
+		if (!supportIdleInitialized) {
+			supportIdleInitialized = true;
+			supportWasIdle = idle;
+			return;
+		}
+		if (idle && !supportWasIdle) {
+			supportWasIdle = true;
+			scheduleSupportPromptRefresh(600);
+		} else if (!idle) {
+			supportWasIdle = false;
+			if (supportRefreshTimer) {
+				clearTimeout(supportRefreshTimer);
+				supportRefreshTimer = undefined;
+			}
+		}
+	});
+
+	$effect(() => {
+		if (!supportPromptShouldShow) return;
+		const state = supportPromptState;
+		if (!state) return;
+		const key = [
+			state.eligible,
+			state.opt_out,
+			state.configured_channel_present,
+			state.blocked_reason ?? '',
+			state.snoozed_until_unix ?? '',
+			state.next_eligible_unix ?? ''
+		].join(':');
+		if (supportPromptRecordedKey === key || supportPromptRecordInFlight) return;
+		supportPromptRecordedKey = key;
+		supportPromptRecordInFlight = true;
+		void recordSupportPromptShown()
+			.then((next) => {
+				if (!disposed && next) supportPromptState = next;
+			})
+			.catch(() => {
+				// Reminder IPC is best-effort; keep the UI quiet on older backends.
+			})
+			.finally(() => {
+				supportPromptRecordInFlight = false;
+			});
+	});
+
 	onMount(() => {
 		disposed = false;
 		const desktopQuery = window.matchMedia('(min-width: 1024px)');
@@ -1808,9 +2356,15 @@
 		const syncOnline = () => {
 			browserOnline = navigator.onLine;
 		};
+		const syncVisibility = () => {
+			documentVisible = !document.hidden;
+		};
 		window.addEventListener('online', syncOnline);
 		window.addEventListener('offline', syncOnline);
+		window.addEventListener('popstate', handlePopState);
+		document.addEventListener('visibilitychange', syncVisibility);
 		syncOnline();
+		syncVisibility();
 		const handleOutsidePointerDown = (event: PointerEvent) => {
 			const target = event.target as Node | null;
 			if (!target) return;
@@ -1830,6 +2384,9 @@
 		const pollTimer = setInterval(() => void pollPlayback(), 3000);
 		// Presence arrives over `party://presence`; this low-frequency poll is only a safety net.
 		const presenceTimer = setInterval(() => void pollPresence(), 5000);
+		const powerTimer = setInterval(() => {
+			if (!document.hidden && workspace === 'settings') void refreshPowerStatus();
+		}, 30000);
 		void pollPresence();
 		const tickTimer = setInterval(() => {
 			if (anchorRunning) clockNow = Date.now();
@@ -1839,9 +2396,13 @@
 			desktopQuery.removeEventListener('change', syncDesktopLayout);
 			window.removeEventListener('online', syncOnline);
 			window.removeEventListener('offline', syncOnline);
+			window.removeEventListener('popstate', handlePopState);
+			document.removeEventListener('visibilitychange', syncVisibility);
 			document.removeEventListener('pointerdown', handleOutsidePointerDown, true);
+			if (supportRefreshTimer) clearTimeout(supportRefreshTimer);
 			clearInterval(pollTimer);
 			clearInterval(presenceTimer);
+			clearInterval(powerTimer);
 			clearInterval(tickTimer);
 			if (awaitTimer) clearTimeout(awaitTimer);
 			if (volumeTimer) clearTimeout(volumeTimer);
@@ -1849,6 +2410,12 @@
 			if (suggestTimer) clearTimeout(suggestTimer);
 			if (lyricsManualScrollTimer) clearTimeout(lyricsManualScrollTimer);
 			if (updateAutoTimer) clearTimeout(updateAutoTimer);
+			if (qualityFlushTimer) clearTimeout(qualityFlushTimer);
+			if (collectionQueryTimer) clearTimeout(collectionQueryTimer);
+			if (collectionRefreshTimer) clearTimeout(collectionRefreshTimer);
+			qualityFlushTimer = undefined;
+			qualityObserver?.disconnect();
+			qualityObserver = null;
 			cancelScheduledLoadMore();
 			unlistenEvents?.();
 			unlistenEvents = null;
@@ -1889,7 +2456,7 @@
 		lyricsError = null;
 		lyricsLoading = false;
 		resumeLyricsAutoFollow();
-		if (expandedOpen && current) void ensureLyrics();
+		if (expandedOpen && lyricsExpanded && current) void ensureLyrics();
 	});
 
 	$effect(() => {
@@ -1897,6 +2464,7 @@
 		const container = lyricsListEl;
 		if (
 			!expandedOpen ||
+			!lyricsExpanded ||
 			!lyricsAutoFollow ||
 			!lyrics ||
 			lyrics.status !== 'synced' ||
@@ -1923,14 +2491,16 @@
 	});
 
 	$effect(() => {
-		if (!expandedOpen || !lyricsAutoFollow || lyrics?.status !== 'plain') return;
+		if (!expandedOpen || !lyricsExpanded || !lyricsAutoFollow || lyrics?.status !== 'plain') return;
 		const container = lyricsListEl;
 		if (!container || typeof requestAnimationFrame !== 'function') return;
 		let frame = 0;
 		let cancelled = false;
 		const step = () => {
 			if (cancelled || disposed) return;
-			if (!expandedOpen || !lyricsAutoFollow || lyrics?.status !== 'plain') return;
+			if (!expandedOpen || !lyricsExpanded || !lyricsAutoFollow || lyrics?.status !== 'plain') {
+				return;
+			}
 			const position = displayPosition;
 			const duration = durationSecs;
 			if (position != null && duration != null && duration > 0) {
@@ -2069,11 +2639,13 @@
 					},
 					onNotice: (notice) => {
 						if (disposed) return;
+						const message = typeof notice?.message === 'string' ? notice.message.trim() : '';
+						if (!message) return;
+						if (handleUpdateInstalledNotice(message)) return;
 						if (notice.level === 'error') {
-							toasts.push('error', notice.message);
-							const friendly = noticeToPlaybackError(notice.message);
+							const friendly = noticeToPlaybackError(message);
 							if (friendly) {
-								const lower = notice.message.toLowerCase();
+								const lower = message.toLowerCase();
 								const mentionsYoutube = lower.includes('youtube');
 								const mentionsSoundcloud = lower.includes('soundcloud');
 								const providerMismatch =
@@ -2084,11 +2656,17 @@
 									playbackErrorDismissed = false;
 								}
 							}
+							const title = noticeToastTitle(message, 'Action failed');
+							toasts.push('error', title, title === message ? undefined : message);
 						} else if (notice.level === 'warning') {
-							toasts.push('warning', notice.message);
-						} else {
-							toasts.push('info', notice.message);
+							if (/preferred(?:\s+guest)?\s+port|port\s+\d+\s+is\s+unavailable/i.test(message)) {
+								return;
+							}
+							const title = noticeToastTitle(message, 'Action needed');
+							toasts.push('warning', title, title === message ? undefined : message);
 						}
+						// Informational notices are low-value chatter; status panels and the
+						// notification center already surface them durably.
 					},
 					onWaveform: (next) => {
 						if (disposed) return;
@@ -2106,7 +2684,9 @@
 					},
 					onHistory: (next) => {
 						if (disposed) return;
-						history = sortHistoryNewestFirst(Array.isArray(next) ? next : []);
+						history = sortHistoryNewestFirst(
+							Array.isArray(next) ? next : historyFromSnapshot(snapshot?.history)
+						);
 					},
 					onProviderHealth: (next) => {
 						if (disposed) return;
@@ -2129,6 +2709,7 @@
 						) {
 							return;
 						}
+						if (!isNotificationToastWorthy(toast)) return;
 						const tone = toast.tone === 'success' || toast.tone === 'warning' ? toast.tone : 'info';
 						toasts.push(tone, toast.title || 'Notification', toast.detail || undefined);
 					}
@@ -2144,6 +2725,228 @@
 		}
 		if (disposed) return;
 		await bootstrap();
+	}
+
+	function parseVersionParts(value: string | null | undefined): number[] | null {
+		if (!value) return null;
+		const cleaned = value.trim().replace(/^v/i, '').split(/[-+]/)[0] ?? '';
+		if (!/^\d+(?:\.\d+)*$/.test(cleaned)) return null;
+		const parts = cleaned.split('.').map((part) => Number(part));
+		return parts.every((part) => Number.isFinite(part)) ? parts : null;
+	}
+
+	function isVersionAtLeast(
+		current: string | null | undefined,
+		target: string | null | undefined
+	): boolean | null {
+		const currentParts = parseVersionParts(current);
+		const targetParts = parseVersionParts(target);
+		if (!currentParts || !targetParts) return null;
+		const length = Math.max(currentParts.length, targetParts.length);
+		for (let index = 0; index < length; index += 1) {
+			const left = currentParts[index] ?? 0;
+			const right = targetParts[index] ?? 0;
+			if (left > right) return true;
+			if (left < right) return false;
+		}
+		return true;
+	}
+
+	function formatVersionLabel(version: string): string {
+		const clean = version.trim().replace(/^v/i, '');
+		return clean ? `v${clean}` : version.trim();
+	}
+
+	function sanitizeDevBranch(value: string | null | undefined): string | null {
+		if (typeof value !== 'string') return null;
+		const clean = value
+			.replace(/[\u0000-\u001f\u007f]+/g, ' ')
+			.replace(/\s+/g, ' ')
+			.trim();
+		if (!clean || clean.length > 120 || clean.toLowerCase() === 'head') return null;
+		if (clean.startsWith('/') || clean.startsWith('\\') || /^[A-Za-z]:[\\/]/.test(clean)) {
+			return null;
+		}
+		if (clean.includes('..') && /[\\/]/.test(clean)) return null;
+		const short = clean.length > 40 ? `${clean.slice(0, 39).trimEnd()}…` : clean;
+		return `dev · ${short}`;
+	}
+
+	function noticeToastTitle(message: string, fallback: string): string {
+		const firstLine = message.split(/\r?\n/)[0]?.replace(/\s+/g, ' ').trim() ?? '';
+		if (!firstLine) return fallback;
+		if (firstLine.length <= 64) return firstLine;
+		return fallback;
+	}
+
+	function isNotificationToastWorthy(toast: {
+		category: NotificationCategoryKey;
+		title: string;
+		detail: string;
+	}): boolean {
+		const title = (toast.title ?? '').trim().toLowerCase();
+		const detail = (toast.detail ?? '').trim().toLowerCase();
+		if (toast.category === 'queue') return true;
+		if (toast.category === 'likes') return false;
+		if (toast.category === 'skip_votes') {
+			if (
+				title.includes('passed') ||
+				title.includes('rejected') ||
+				title.includes('expired') ||
+				detail.includes('expired')
+			) {
+				return false;
+			}
+			return detail.includes('wants to skip') || title.includes('skip request');
+		}
+		if (toast.category === 'guest_presence') {
+			return (
+				title.includes('join request') ||
+				title.includes('join requested') ||
+				detail.includes('wants to join')
+			);
+		}
+		return false;
+	}
+
+	function applyBackendUpdateState(state: UpdateState) {
+		const dismissed =
+			typeof state.dismissed_tag === 'string' && state.dismissed_tag.trim()
+				? state.dismissed_tag.trim()
+				: null;
+		updateDismissedTag = dismissed;
+		try {
+			if (dismissed) localStorage.setItem(UPDATE_DISMISSED_TAG_KEY, dismissed);
+			else localStorage.removeItem(UPDATE_DISMISSED_TAG_KEY);
+		} catch {
+			// Ignore storage failures.
+		}
+		if (
+			typeof state.last_checked_at_secs === 'number' &&
+			Number.isFinite(state.last_checked_at_secs) &&
+			state.last_checked_at_secs > 0
+		) {
+			updateLastCheckedAt = state.last_checked_at_secs * 1000;
+		}
+	}
+
+	function clearStoredUpdateAvailability(installedVersion?: string | null) {
+		const installed = installedVersion ?? appInfo?.version;
+		if (updateStatus && installed) {
+			const reconciled = reconcileUpdateStatusWithVersion(updateStatus, installed);
+			if (reconciled.update_available) {
+				updateStatus = reconciled;
+				return;
+			}
+		}
+		updateStatus = null;
+		updateLastCheckedAt = null;
+		updateDismissedTag = null;
+		try {
+			localStorage.removeItem(UPDATE_STATE_KEY);
+			localStorage.removeItem(UPDATE_LAST_CHECK_KEY);
+			localStorage.removeItem(UPDATE_DISMISSED_TAG_KEY);
+		} catch {
+			// Ignore storage failures.
+		}
+	}
+
+	function reconcileUpdateStatusWithVersion(
+		status: UpdateStatus,
+		installedVersion: string
+	): UpdateStatus {
+		const target = status.latest_version ?? status.latest_tag;
+		const targetReached = target ? isVersionAtLeast(installedVersion, target) : null;
+		const versionChanged = status.current_version !== installedVersion;
+		const stale = targetReached === true || (versionChanged && targetReached === null);
+		if (!stale) {
+			return versionChanged ? { ...status, current_version: installedVersion } : status;
+		}
+		return {
+			...status,
+			current_version: installedVersion,
+			update_available: false,
+			latest_version: null,
+			latest_tag: null,
+			release_url: null,
+			published_at: null,
+			notes: null,
+			download_url: null,
+			download_label: null,
+			download_asset_name: null,
+			download_asset_sha256: null,
+			download_asset_size: null
+		};
+	}
+
+	function reconcileLocalUpdateState(installedVersion: string) {
+		if (!updateStatus) return;
+		const reconciled = reconcileUpdateStatusWithVersion(updateStatus, installedVersion);
+		if (reconciled === updateStatus) return;
+		updateStatus = reconciled;
+		if (!reconciled.update_available && !reconciled.latest_tag && !reconciled.latest_version) {
+			try {
+				localStorage.removeItem(UPDATE_STATE_KEY);
+				localStorage.removeItem(UPDATE_LAST_CHECK_KEY);
+				localStorage.removeItem(UPDATE_DISMISSED_TAG_KEY);
+			} catch {
+				// Ignore storage failures.
+			}
+			updateLastCheckedAt = null;
+			updateDismissedTag = null;
+		} else {
+			try {
+				localStorage.setItem(UPDATE_STATE_KEY, JSON.stringify(reconciled));
+			} catch {
+				// Ignore storage failures.
+			}
+		}
+	}
+
+	function handleUpdateInstalledNotice(message: string): boolean {
+		const text = message.trim();
+		if (!text) return false;
+		const versionMatch =
+			/\b(?:updated|upgraded|update installed)\b[^0-9]{0,24}(v?\d+(?:\.\d+)+(?:[-+][0-9A-Za-z.-]+)?)/i.exec(
+				text
+			);
+		const looksLikeUpdate =
+			Boolean(versionMatch) ||
+			/\b(?:application|app|party player)\s+(?:was\s+)?updated\b|\bupdate installed\b/i.test(text);
+		if (!looksLikeUpdate) return false;
+		const version = versionMatch?.[1] ?? null;
+		const installed = version?.replace(/^v/i, '') ?? appInfo?.version;
+		if (updateInstalledNoticeShown) {
+			clearStoredUpdateAvailability(installed);
+			return true;
+		}
+		updateInstalledNoticeShown = true;
+		const title = version ? `Updated to ${formatVersionLabel(version)}` : 'Application updated';
+		toasts.success(title, version ? undefined : text);
+		clearStoredUpdateAvailability(installed);
+		return true;
+	}
+
+	async function syncInstalledUpdateNotice() {
+		if (updateNoticeChecked) return;
+		updateNoticeChecked = true;
+		let installedVersion: string | null = null;
+		try {
+			installedVersion = await takeUpdateInstalledNotification();
+		} catch {
+			// Older backend builds may not expose the command; the notice event still works.
+			return;
+		}
+		if (disposed || !installedVersion || typeof installedVersion !== 'string') return;
+		const clean = installedVersion.trim();
+		if (!clean) return;
+		if (updateInstalledNoticeShown) {
+			clearStoredUpdateAvailability(clean);
+			return;
+		}
+		updateInstalledNoticeShown = true;
+		toasts.success(`Updated to ${formatVersionLabel(clean)}`);
+		clearStoredUpdateAvailability(clean);
 	}
 
 	function loadUpdateLocalState() {
@@ -2219,15 +3022,13 @@
 	}
 
 	function scheduleAutomaticUpdateCheck() {
-		if (disposed || updateAutoTimer || updateChecking) return;
-		const now = Date.now();
-		const fresh =
-			updateLastCheckedAt != null && now - updateLastCheckedAt < UPDATE_AUTO_INTERVAL_MS;
-		if (fresh && updateStatus) return;
+		if (disposed || autoUpdateCheckStarted) return;
+		autoUpdateCheckStarted = true;
+		if (updateAutoTimer) clearTimeout(updateAutoTimer);
 		updateAutoTimer = setTimeout(() => {
 			updateAutoTimer = undefined;
 			if (!disposed) void checkForUpdates(false);
-		}, 2500);
+		}, 1500);
 	}
 
 	async function checkForUpdates(manual = true) {
@@ -2237,20 +3038,21 @@
 		try {
 			const status = await checkForUpdate();
 			if (disposed) return;
-			persistUpdateStatus(status);
+			const installedVersion = appInfo?.version ?? status.current_version;
+			const reconciled = reconcileUpdateStatusWithVersion(status, installedVersion);
+			persistUpdateStatus(reconciled);
 			updateError = null;
 			if (manual) {
-				if (status.update_available) {
+				if (reconciled.update_available) {
 					toasts.info(
-						`Party Player ${status.latest_tag ?? status.latest_version ?? 'update'} is available`,
-						`You're on v${status.current_version}.`
+						`Party Player ${reconciled.latest_tag ?? reconciled.latest_version ?? 'update'} is available`,
+						`You're on ${formatVersionLabel(reconciled.current_version)}.`
 					);
 				} else {
+					const latest = reconciled.latest_version ?? reconciled.current_version;
 					toasts.success(
 						'You are up to date',
-						status.latest_version
-							? `Party Player v${status.latest_version} is the latest release.`
-							: undefined
+						latest ? `Party Player ${formatVersionLabel(latest)} is the latest release.` : undefined
 					);
 				}
 			}
@@ -2275,6 +3077,9 @@
 		} catch {
 			// Ignore storage failures.
 		}
+		void setUpdateBannerDismissed(tag).catch(() => {
+			// Local storage remains a fallback for older backend builds.
+		});
 	}
 
 	async function openStoredUpdateUrl(url: string | null | undefined) {
@@ -2321,6 +3126,9 @@
 		updateProgress = null;
 		updateError = null;
 		try {
+			const pendingTarget = (updateStatus.latest_version ?? updateStatus.latest_tag ?? '')
+				.trim()
+				.replace(/^v/i, '');
 			if (updateStatus.install_method === 'android-apk') {
 				const url = updateStatus.download_url;
 				const sha256 = updateStatus.download_asset_sha256;
@@ -2328,6 +3136,10 @@
 				if (!url || !sha256 || !version) {
 					throw new Error('The release manifest is missing the Android update details.');
 				}
+				if (!pendingTarget) {
+					throw new Error('The release manifest is missing the update version.');
+				}
+				await markUpdateInstallStarted(pendingTarget);
 				const result = await downloadAndInstallAndroidUpdate(
 					url,
 					sha256,
@@ -2343,6 +3155,10 @@
 					toasts.info('Android installer opened', 'Confirm the update in the system dialog.');
 				}
 			} else {
+				if (!pendingTarget) {
+					throw new Error('The release manifest is missing the update version.');
+				}
+				await markUpdateInstallStarted(pendingTarget);
 				await installSelfUpdate(handleUpdateEvent);
 			}
 		} catch (err) {
@@ -2369,7 +3185,10 @@
 				persistedHistory,
 				health,
 				collectionSnapshot,
-				notificationSnapshot
+				notificationSnapshot,
+				info,
+				updateStateSnapshot,
+				supportPromptSnapshot
 			] = await Promise.all([
 				getSnapshot(),
 				getPlaybackStatus(),
@@ -2379,13 +3198,19 @@
 				getHistory().catch(() => null),
 				getProviderHealth().catch(() => null),
 				getCollection().catch(() => null),
-				getNotifications().catch(() => null)
+				getNotifications().catch(() => null),
+				getAppInfo().catch(() => null),
+				getUpdateState().catch(() => null),
+				getSupportPromptState().catch(() => null)
 			]);
 			if (disposed) return;
 			snapshot = snap;
 			applyPlayback(audio);
 			runtime = rt;
 			if (settings) appSettings = settings;
+			if (supportPromptSnapshot) supportPromptState = supportPromptSnapshot;
+			supportPromptLoaded = true;
+			supportRefreshLastAt = Date.now();
 			if (notificationSnapshot) notifications = normalizeNotificationState(notificationSnapshot);
 			if (insights) mergeInsights(insights);
 			if (collectionSnapshot) applyCollectionSnapshot(collectionSnapshot);
@@ -2394,20 +3219,20 @@
 				Array.isArray(persistedHistory) ? persistedHistory : historyFromSnapshot(snap.history)
 			);
 			if (health) applyProviderHealth(health, { announce: false });
+			if (updateStateSnapshot) applyBackendUpdateState(updateStateSnapshot);
+			if (info) {
+				appInfo = info;
+				reconcileLocalUpdateState(info.version);
+			}
 			bootError = null;
-			void getAppInfo()
-				.then((info) => {
-					if (!disposed) appInfo = info;
-				})
-				.catch(() => {
-					// App info is optional diagnostics metadata.
-				});
 		} catch (err) {
 			if (!disposed) bootError = errorMessage(err);
 		} finally {
 			if (!disposed) {
 				booted = true;
 				booting = false;
+				supportPromptLoaded = true;
+				void syncInstalledUpdateNotice();
 				scheduleAutomaticUpdateCheck();
 			}
 		}
@@ -2419,6 +3244,8 @@
 		polling = true;
 		const seekSeqAtStart = seekSeq;
 		const startedDuringSeek = seekBusy;
+		const volumeSeqAtStart = volumeCommitSeq;
+		const volumeDirtyAtStart = volumeDirty;
 		try {
 			const status = await getPlaybackStatus();
 			if (
@@ -2426,7 +3253,9 @@
 				!bootError &&
 				!startedDuringSeek &&
 				!seekBusy &&
-				seekSeq === seekSeqAtStart
+				seekSeq === seekSeqAtStart &&
+				!volumeDirtyAtStart &&
+				volumeCommitSeq === volumeSeqAtStart
 			) {
 				applyPlayback(status);
 			}
@@ -2541,31 +3370,8 @@
 		}
 		skipBusy = true;
 		try {
-			const next = choice === 'yes' ? await requestSkipVote() : await hostVoteSkip('no');
-			snapshot = next;
-			const skip =
-				next.skip && next.current_playback?.playback_id === next.skip.playback_id
-					? next.skip
-					: null;
-			if (skip) {
-				if (skip.outcome === 'passed') {
-					toasts.info('Skip vote passed', 'The current track will fade out and move on.');
-				} else if (skip.outcome === 'rejected') {
-					toasts.info('Skip vote rejected', 'The current track stays on.');
-				} else {
-					const summary = `${skip.yes_votes} yes · ${skip.no_votes} no · ${skip.votes_cast}/${skip.eligible_voters} voted`;
-					toasts.info(
-						choice === 'yes'
-							? skip.host_vote === 'yes'
-								? 'Skip vote opened — you voted Skip'
-								: 'Skip vote recorded'
-							: 'Keep vote recorded',
-						summary
-					);
-				}
-			} else {
-				toasts.info('Skip vote recorded', 'Your vote was recorded.');
-			}
+			snapshot = choice === 'yes' ? await requestSkipVote() : await hostVoteSkip('no');
+			// Skip state and outcomes are shown inline and in durable history; avoid toast echoes.
 			void pollPlayback();
 		} catch (err) {
 			const lower = errorMessage(err).toLowerCase();
@@ -2687,32 +3493,96 @@
 	function onVolumeInput(next: number) {
 		volume = clamp01(next);
 		volumeDirty = true;
-		if (volumeTimer) clearTimeout(volumeTimer);
-		volumeTimer = setTimeout(() => {
-			volumeTimer = undefined;
-			void commitVolume();
-		}, 160);
+		volumeErrorShownForGesture = false;
+		scheduleVolumeCommit();
 	}
 
-	async function commitVolume() {
+	function commitVolume(): void {
+		scheduleVolumeCommit(true);
+	}
+
+	function scheduleVolumeCommit(immediate = false) {
+		if (immediate) {
+			if (volumeTimer) {
+				clearTimeout(volumeTimer);
+				volumeTimer = undefined;
+			}
+			volumeFinalPending = true;
+		}
+		if (volumeInFlight) {
+			volumeQueued = true;
+			return;
+		}
+		const target = Math.round(clamp01(volume) * 100) / 100;
+		if (!volumeDirty && target === volumeLastSentTarget) {
+			if (immediate) {
+				volumeFinalPending = false;
+				volumeQueued = false;
+			}
+			return;
+		}
+		if (volumeTimer) return;
+		const delay = immediate ? 0 : Math.max(0, VOLUME_THROTTLE_MS - (Date.now() - volumeLastSentAt));
+		if (delay === 0) {
+			void sendVolume();
+			return;
+		}
+		volumeTimer = setTimeout(() => {
+			volumeTimer = undefined;
+			void sendVolume();
+		}, delay);
+	}
+
+	async function sendVolume() {
+		if (volumeInFlight) {
+			volumeQueued = true;
+			return;
+		}
 		if (volumeTimer) {
 			clearTimeout(volumeTimer);
 			volumeTimer = undefined;
 		}
-		const seq = ++volumeCommitSeq;
-		volumeDirty = true;
 		const target = Math.round(clamp01(volume) * 100) / 100;
+		const seq = ++volumeCommitSeq;
+		volumeInFlight = true;
+		volumeQueued = false;
+		volumeFinalPending = false;
+		volumeLastSentAt = Date.now();
+		volumeLastSentTarget = target;
+		volumeDirty = true;
 		try {
 			const status = await setPlaybackVolume(target);
 			if (disposed) return;
 			applyPlayback(status, { keepVolume: true });
-			if (seq === volumeCommitSeq && Math.abs(volume - target) < 0.006) {
+			if (seq === volumeCommitSeq && !volumeQueued && Math.abs(volume - target) < 0.006) {
 				volumeDirty = false;
 				volume = clamp01(status.volume);
 			}
 		} catch (err) {
-			if (seq === volumeCommitSeq) volumeDirty = false;
-			toasts.error("Couldn't change the volume", err);
+			if (disposed) return;
+			if (seq === volumeCommitSeq) {
+				if (!volumeQueued && Math.abs(volume - target) < 0.006) volumeDirty = false;
+				if (!volumeErrorShownForGesture) {
+					volumeErrorShownForGesture = true;
+					toasts.error("Couldn't change the volume", err);
+				}
+			}
+		} finally {
+			volumeInFlight = false;
+			if (!disposed) {
+				if (volumeFinalPending) {
+					volumeQueued = false;
+					volumeFinalPending = false;
+					const latestTarget = Math.round(clamp01(volume) * 100) / 100;
+					if (volumeDirty || latestTarget !== volumeLastSentTarget) {
+						volumeLastSentAt = 0;
+						void sendVolume();
+					}
+				} else if (volumeQueued) {
+					volumeQueued = false;
+					scheduleVolumeCommit();
+				}
+			}
 		}
 	}
 
@@ -2724,7 +3594,8 @@
 			volume = clamp01(lastVolume || 0.7);
 		}
 		volumeDirty = true;
-		void commitVolume();
+		volumeErrorShownForGesture = false;
+		commitVolume();
 	}
 
 	async function shareInviteAction() {
@@ -2772,6 +3643,25 @@
 			if (transitionSheetOpen) void loadTransitionOptions();
 		} catch (err) {
 			toasts.error("Couldn't update Auto-DJ", err);
+		} finally {
+			settingsBusy = false;
+		}
+	}
+
+	async function changeMixMode(mode: AutoDjMixMode) {
+		if (settingsBusy || (appSettings?.mix_mode ?? 'balanced') === mode) return;
+		settingsBusy = true;
+		try {
+			appSettings = await setMixMode(mode);
+			if (transitionSheetOpen) void loadTransitionOptions();
+			toasts.success(
+				'Mix mode updated',
+				mode === 'bold'
+					? 'Bold prefers bigger effects when the safety gates pass.'
+					: 'Balanced keeps effects conservative.'
+			);
+		} catch (err) {
+			toasts.error("Couldn't update mix mode", err);
 		} finally {
 			settingsBusy = false;
 		}
@@ -2852,6 +3742,7 @@
 		const next: NotificationPreferences = {
 			...DEFAULT_NOTIFICATION_PREFERENCES,
 			...(current.notifications ?? {}),
+			queue: patch.queue ?? current.notifications?.queue ?? true,
 			...patch
 		};
 		settingsBusy = true;
@@ -2861,18 +3752,12 @@
 			const base = returned && typeof returned === 'object' ? returned : current;
 			const preferences: NotificationPreferences = {
 				...DEFAULT_NOTIFICATION_PREFERENCES,
-				...(returned?.notifications ?? next)
+				...(returned?.notifications ?? next),
+				queue: returned?.notifications?.queue ?? next.queue ?? true
 			};
 			appSettings = { ...base, notifications: preferences };
 			if (patch.master_muted !== undefined) {
-				toasts.success(
-					preferences.master_muted ? 'Notifications muted' : 'Notifications unmuted',
-					preferences.master_muted
-						? 'History is still recorded in the center, but toasts are suppressed until you unmute.'
-						: 'Notification toasts are back on for enabled categories.'
-				);
-			} else {
-				toasts.success('Notification preferences updated');
+				toasts.success(preferences.master_muted ? 'Notifications muted' : 'Notifications unmuted');
 			}
 		} catch (err) {
 			if (!disposed) toasts.error("Couldn't update notification preferences", err);
@@ -2887,6 +3772,325 @@
 			[key]: !notificationPreferences[key]
 		};
 		void updateNotificationPreferences(patch);
+	}
+
+	// -----------------------------------------------------------------------
+	// Host identity, analysis power policy, auto-fill and storage (spec 022)
+	// -----------------------------------------------------------------------
+
+	function hostValidationMessage(
+		reason: 'empty' | 'too_long' | 'control',
+		field: 'name' | 'label'
+	): string {
+		if (reason === 'control') return t('settings.host.errorControl');
+		if (reason === 'too_long') {
+			return field === 'label' ? t('settings.host.labelTooLong') : t('settings.host.errorTooLong');
+		}
+		return t('settings.host.errorEmpty');
+	}
+
+	async function saveHostIdentityAction() {
+		if (hostIdentityBusy) return;
+		hostIdentityError = null;
+		const nameCheck = validateHostNameInput(hostNameDraft);
+		if (!nameCheck.ok) {
+			hostIdentityError = hostValidationMessage(nameCheck.reason, 'name');
+			return;
+		}
+		const labelCheck = validateHostLabelInput(hostLabelDraft);
+		if (!labelCheck.ok) {
+			hostIdentityError = hostValidationMessage(
+				labelCheck.reason === 'empty' ? 'empty' : labelCheck.reason,
+				'label'
+			);
+			return;
+		}
+		hostIdentityBusy = true;
+		try {
+			const result = await setHostIdentity(nameCheck.value, labelCheck.value);
+			if (disposed) return;
+			const hasCompleteSettings =
+				Boolean(result.settings) && typeof result.settings?.auto_dj_profile === 'string';
+			const hasCompleteSnapshot =
+				Boolean(result.snapshot) && Array.isArray(result.snapshot?.members);
+			let nextSettings = result.settings ?? appSettings;
+			let nextSnapshot = result.snapshot ?? snapshot;
+			if (!hasCompleteSettings || !hasCompleteSnapshot) {
+				const [settingsResult, snapshotResult] = await Promise.all([
+					hasCompleteSettings
+						? Promise.resolve(result.settings)
+						: getSettings().catch(() => result.settings ?? null),
+					hasCompleteSnapshot
+						? Promise.resolve(result.snapshot)
+						: getSnapshot().catch(() => result.snapshot ?? null)
+				]);
+				if (disposed) return;
+				if (settingsResult) nextSettings = settingsResult;
+				if (snapshotResult) nextSnapshot = snapshotResult;
+			}
+			if (nextSettings) {
+				appSettings = {
+					...nextSettings,
+					host_name: nextSettings.host_name?.trim() || nameCheck.value,
+					host_label: nextSettings.host_label?.trim() || labelCheck.value
+				};
+			}
+			if (nextSnapshot) {
+				snapshot = {
+					...nextSnapshot,
+					host_label: labelCheck.value,
+					members: (nextSnapshot.members ?? []).map((member) =>
+						member.is_host || member.participant === 'host'
+							? { ...member, display_name: nameCheck.value }
+							: member
+					)
+				};
+			}
+			hostNameDraft = nameCheck.value;
+			hostLabelDraft = labelCheck.value;
+			hostIdentityDirty = false;
+			hostIdentityError = null;
+			toasts.success(
+				t('settings.host.saved'),
+				t('settings.host.savedDetail', { name: nameCheck.value, label: labelCheck.value })
+			);
+		} catch (err) {
+			if (!disposed) {
+				const message = errorMessage(err);
+				hostIdentityError = message;
+				toasts.error(t('settings.host.errorGeneric'), message);
+			}
+		} finally {
+			if (!disposed) hostIdentityBusy = false;
+		}
+	}
+
+	async function refreshPowerStatus() {
+		if (powerStatusLoading) return;
+		powerStatusLoading = true;
+		try {
+			const next = await getPowerStatus();
+			if (disposed) return;
+			powerStatus = next;
+		} catch {
+			if (!disposed) powerStatus = null;
+		} finally {
+			if (!disposed) powerStatusLoading = false;
+		}
+	}
+
+	async function updatePauseAnalysisOnBattery(enabled: boolean) {
+		if (pauseOnBatteryBusy || !appSettings) return;
+		pauseOnBatteryBusy = true;
+		try {
+			const updated = await setPauseAnalysisOnBattery(enabled);
+			if (disposed) return;
+			const base = updated && typeof updated === 'object' ? updated : appSettings;
+			appSettings = {
+				...base,
+				pause_analysis_on_battery: updated?.pause_analysis_on_battery ?? enabled
+			};
+			toasts.success(
+				t('settings.analysis.updated'),
+				enabled ? t('settings.analysis.updatedEnabled') : t('settings.analysis.updatedDisabled')
+			);
+			void refreshPowerStatus();
+		} catch (err) {
+			if (!disposed) toasts.error(t('settings.analysis.error'), err);
+		} finally {
+			if (!disposed) pauseOnBatteryBusy = false;
+		}
+	}
+
+	function togglePauseAnalysisOnBattery() {
+		if (!appSettings || pauseOnBatteryBusy) return;
+		void updatePauseAnalysisOnBattery(!pauseAnalysisOnBattery);
+	}
+
+	async function toggleAutoFillEnabledAction() {
+		if (autoFillBusy || !appSettings) return;
+		const enabled = !autoFillEnabled;
+		autoFillBusy = true;
+		try {
+			const updated = await setAutoFillEnabled(enabled);
+			if (disposed) return;
+			const base = updated && typeof updated === 'object' ? updated : appSettings;
+			appSettings = { ...base, auto_fill_enabled: updated?.auto_fill_enabled ?? enabled };
+			toasts.success(
+				enabled ? t('settings.autofill.enabledToast') : t('settings.autofill.disabledToast'),
+				enabled ? t('settings.autofill.enabledDetail') : t('settings.autofill.disabledDetail')
+			);
+		} catch (err) {
+			if (!disposed) toasts.error(t('settings.autofill.error'), err);
+		} finally {
+			if (!disposed) autoFillBusy = false;
+		}
+	}
+
+	async function loadStorageStats() {
+		if (storageLoading) return;
+		storageLoading = true;
+		storageError = null;
+		try {
+			const next = await getStorageStats();
+			if (disposed) return;
+			if (next == null) {
+				storageSupported = false;
+				storageStats = null;
+				return;
+			}
+			storageSupported = true;
+			storageStats = next;
+		} catch (err) {
+			if (disposed) return;
+			if (isUnsupportedCommandError(err)) {
+				storageSupported = false;
+				storageStats = null;
+				storageError = null;
+			} else {
+				storageSupported = true;
+				storageError = errorMessage(err);
+			}
+		} finally {
+			if (!disposed) storageLoading = false;
+		}
+	}
+
+	function openClearCacheConfirm(scope: CacheClearScope) {
+		if (storageClearBusy) return;
+		confirmClearScope = scope;
+	}
+
+	async function confirmClearCacheAction() {
+		const scope = confirmClearScope;
+		if (!scope || storageClearBusy) return;
+		storageClearBusy = scope;
+		try {
+			await clearCache(scope);
+			if (disposed) return;
+			confirmClearScope = null;
+			toasts.success(
+				t('settings.storage.cleared', { scope: t(CACHE_SCOPE_LABEL_KEYS[scope]) }),
+				t('settings.storage.clearedDetail')
+			);
+			await Promise.allSettled([loadStorageStats(), refreshAfterLibraryDataChange()]);
+		} catch (err) {
+			if (!disposed) {
+				const message = isUnsupportedCommandError(err)
+					? t('settings.storage.unavailable')
+					: errorMessage(err);
+				toasts.error(t('settings.storage.clearFailed'), message);
+			}
+		} finally {
+			if (!disposed) storageClearBusy = null;
+		}
+	}
+
+	async function exportLibraryAction() {
+		if (storageExportBusy) return;
+		storageExportBusy = true;
+		try {
+			const result = await exportLibrary(storageExportIncludePaths);
+			if (disposed) return;
+			if (result.cancelled) {
+				toasts.info(t('settings.storage.exportCancelled'));
+				return;
+			}
+			if (!result.ok) {
+				toasts.error(t('settings.storage.exportFailed'), result.message ?? undefined);
+				return;
+			}
+			toasts.success(
+				t('settings.storage.exported'),
+				result.path
+					? t('settings.storage.exportedDetail', { path: result.path })
+					: (result.message ?? undefined)
+			);
+		} catch (err) {
+			if (!disposed) {
+				const message = isUnsupportedCommandError(err)
+					? t('settings.storage.unavailable')
+					: errorMessage(err);
+				toasts.error(t('settings.storage.exportFailed'), message);
+			}
+		} finally {
+			if (!disposed) storageExportBusy = false;
+		}
+	}
+
+	function openImportConfirm(mode: 'merge' | 'replace') {
+		if (storageImportBusy) return;
+		confirmImportMode = mode;
+	}
+
+	async function confirmImportAction() {
+		const mode = confirmImportMode;
+		if (!mode || storageImportBusy) return;
+		storageImportBusy = true;
+		try {
+			const result = await importLibrary(mode);
+			if (disposed) return;
+			if (result.cancelled) {
+				toasts.info(t('settings.storage.importCancelled'));
+				return;
+			}
+			if (!result.ok) {
+				toasts.error(t('settings.storage.importFailed'), result.message ?? undefined);
+				return;
+			}
+			toasts.success(
+				t('settings.storage.imported'),
+				result.message ?? t('settings.storage.importedDetail')
+			);
+			await Promise.allSettled([refreshAfterLibraryDataChange(), loadStorageStats()]);
+		} catch (err) {
+			if (!disposed) {
+				const message = isUnsupportedCommandError(err)
+					? t('settings.storage.unavailable')
+					: errorMessage(err);
+				toasts.error(t('settings.storage.importFailed'), message);
+			}
+		} finally {
+			if (!disposed) {
+				storageImportBusy = false;
+				confirmImportMode = null;
+			}
+		}
+	}
+
+	async function refreshAfterLibraryDataChange() {
+		const tasks: Promise<unknown>[] = [
+			loadCollection({ silent: true }),
+			getNotifications()
+				.then((next) => {
+					if (!disposed) notifications = normalizeNotificationState(next);
+				})
+				.catch(() => undefined),
+			getSnapshot()
+				.then((next) => {
+					if (!disposed) snapshot = next;
+				})
+				.catch(() => undefined),
+			getHistory()
+				.then((next) => {
+					if (!disposed) {
+						history = sortHistoryNewestFirst(
+							Array.isArray(next) ? next : historyFromSnapshot(snapshot?.history)
+						);
+					}
+				})
+				.catch(() => undefined),
+			refreshTrackInsights(),
+			refreshPowerStatus()
+		];
+		if (collectionServerSupported !== false) {
+			const page = collectionPageLoaded
+				? refreshCollectionQuery({ silent: true })
+				: Promise.resolve();
+			tasks.push(page);
+			tasks.push(loadCollectionFilterOptions());
+		}
+		await Promise.allSettled(tasks);
 	}
 
 	// -----------------------------------------------------------------------
@@ -2973,7 +4177,8 @@
 				category:
 					item.category === 'guest_presence' ||
 					item.category === 'skip_votes' ||
-					item.category === 'likes'
+					item.category === 'likes' ||
+					item.category === 'queue'
 						? item.category
 						: ('guest_presence' as const),
 				tone: item.tone === 'success' || item.tone === 'warning' ? item.tone : ('info' as const),
@@ -2996,8 +4201,21 @@
 		};
 	}
 
+	function loadNotificationCenter() {
+		if (NotificationCenterLazy) return;
+		notificationCenterLoadFailed = false;
+		void import('../lib/components/NotificationCenter.svelte')
+			.then((module) => {
+				NotificationCenterLazy = module.default;
+			})
+			.catch(() => {
+				notificationCenterLoadFailed = true;
+			});
+	}
+
 	function openNotificationCenter() {
 		if (notificationCenterOpen) return;
+		loadNotificationCenter();
 		notificationReturnFocus =
 			document.activeElement instanceof HTMLElement ? document.activeElement : notificationBellEl;
 		notificationCenterOpen = true;
@@ -3255,7 +4473,6 @@
 		kickBusy = true;
 		try {
 			snapshot = await kickParticipant(member.participant);
-			toasts.info('Guest removed from the party', member.display_name);
 		} catch (err) {
 			toasts.error("Couldn't remove that guest", err);
 		} finally {
@@ -3279,9 +4496,39 @@
 		searchInputEl?.blur();
 	}
 
+	function loadSupportPage() {
+		if (SupportPageLazy) return;
+		supportPageLoadFailed = false;
+		void import('../lib/components/SupportPage.svelte')
+			.then((module) => {
+				SupportPageLazy = module.default;
+			})
+			.catch(() => {
+				supportPageLoadFailed = true;
+			});
+	}
+
+	function loadContributorsPage() {
+		if (ContributorsPageLazy) return;
+		contributorsPageLoadFailed = false;
+		void import('../lib/components/ContributorsPage.svelte')
+			.then((module) => {
+				ContributorsPageLazy = module.default;
+			})
+			.catch(() => {
+				contributorsPageLoadFailed = true;
+			});
+	}
+
+	function prefetchWorkspace(next: Workspace) {
+		if (next === 'support') loadSupportPage();
+		else if (next === 'contributors') loadContributorsPage();
+	}
+
 	function selectWorkspace(next: Workspace) {
 		dismissKeyboard();
 		searchFocused = false;
+		prefetchWorkspace(next);
 		if (collectionFoldersOpen) {
 			collectionFoldersOpen = false;
 			collectionPathOpen = false;
@@ -3295,9 +4542,155 @@
 		if (confirmModerateSkip && !moderateBusy) confirmModerateSkip = false;
 		mobileQueueOpen = false;
 		volumeMenuOpen = false;
+		if (
+			(next === 'support' || next === 'contributors') &&
+			workspace !== 'support' &&
+			workspace !== 'contributors'
+		) {
+			supportReturnWorkspace = workspace;
+		}
 		workspace = next;
-		if (next === 'sounds' && !collection && !collectionLoading) void loadCollection();
+		if (next === 'sounds') {
+			if (!collection && !collectionLoading) void loadCollection();
+			if (collectionServerSupported !== false) {
+				void refreshCollectionQuery({ silent: collectionPageLoaded });
+				void loadCollectionFilterOptions();
+			}
+		}
+		if (next === 'settings') {
+			void refreshPowerStatus();
+			if (!storageStats && !storageLoading && storageSupported !== false) {
+				void loadStorageStats();
+			}
+		}
 		void tick().then(() => mainEl?.scrollTo({ top: 0 }));
+	}
+
+	function openRuntimeSettings() {
+		selectWorkspace('settings');
+		runtimeOpen = true;
+		void tick().then(() => {
+			runtimePanelEl?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+		});
+	}
+
+	function openSupportWorkspace() {
+		supportPromptDismissedSession = true;
+		selectWorkspace('support');
+	}
+
+	function openContributorsWorkspace() {
+		selectWorkspace('contributors');
+	}
+
+	function returnFromFundingWorkspace() {
+		selectWorkspace(supportReturnWorkspace);
+	}
+
+	async function refreshSupportPromptState(options: { force?: boolean } = {}) {
+		if (disposed || !booted || bootError) return;
+		if (supportRefreshInFlight) return;
+		const now = Date.now();
+		if (!options.force && now - supportRefreshLastAt < 15_000) return;
+		supportRefreshInFlight = true;
+		supportRefreshLastAt = now;
+		try {
+			const next = await getSupportPromptState();
+			if (!disposed && next) {
+				supportPromptState = next;
+				supportPromptLoaded = true;
+			}
+		} catch {
+			// Support reminders are optional; older backend builds may omit these commands.
+		} finally {
+			supportRefreshInFlight = false;
+		}
+	}
+
+	function scheduleSupportPromptRefresh(delay = 600) {
+		if (disposed) return;
+		if (supportRefreshTimer) clearTimeout(supportRefreshTimer);
+		supportRefreshTimer = setTimeout(() => {
+			supportRefreshTimer = undefined;
+			if (!disposed) void refreshSupportPromptState({ force: true });
+		}, delay);
+	}
+
+	function dismissSupportPromptForSession() {
+		supportPromptDismissedSession = true;
+	}
+
+	function syncSupportSettingsState(next: SupportPromptState) {
+		if (!appSettings) return;
+		const existing = appSettings.support_prompts;
+		appSettings = {
+			...appSettings,
+			support_prompts: {
+				opt_out: next.opt_out,
+				snoozed_until_unix: next.snoozed_until_unix,
+				next_eligible_unix: next.next_eligible_unix,
+				recent_impressions_unix: existing?.recent_impressions_unix ?? [],
+				first_seen_unix: existing?.first_seen_unix ?? null
+			}
+		};
+	}
+
+	async function snoozeSupportPromptAction() {
+		if (supportPromptBusy) return;
+		supportPromptBusy = true;
+		supportPromptDismissedSession = true;
+		try {
+			const next = await snoozeSupportPrompt();
+			if (!disposed && next) {
+				supportPromptState = next;
+				supportPromptLoaded = true;
+				syncSupportSettingsState(next);
+			}
+		} catch {
+			// Failures stay silent; the reminder is dismissed for this session.
+		} finally {
+			if (!disposed) supportPromptBusy = false;
+		}
+	}
+
+	async function optOutSupportPromptAction() {
+		if (supportPromptBusy) return;
+		supportPromptBusy = true;
+		supportPromptDismissedSession = true;
+		try {
+			const next = await setSupportPromptOptOut(true);
+			if (!disposed && next) {
+				supportPromptState = next;
+				supportPromptLoaded = true;
+				syncSupportSettingsState(next);
+			}
+		} catch {
+			// Failures stay silent; the reminder is dismissed for this session.
+		} finally {
+			if (!disposed) supportPromptBusy = false;
+		}
+	}
+
+	async function updateSupportOptOut(nextOptOut: boolean) {
+		if (supportOptOutBusy) return;
+		supportOptOutBusy = true;
+		supportOptOutError = null;
+		supportPromptDismissedSession = true;
+		try {
+			const next = await setSupportPromptOptOut(nextOptOut);
+			if (disposed) return;
+			if (next) {
+				supportPromptState = next;
+				supportPromptLoaded = true;
+				syncSupportSettingsState(next);
+			} else {
+				supportOptOutError = t('settings.support.updateFailed');
+			}
+		} catch {
+			if (!disposed) supportOptOutError = t('settings.support.updateFailed');
+		} finally {
+			if (!disposed) supportOptOutBusy = false;
+		}
 	}
 
 	function focusSearch() {
@@ -3332,7 +4725,7 @@
 	}
 
 	function pauseLyricsAutoFollow() {
-		if (!expandedOpen) return;
+		if (!expandedOpen || !lyricsExpanded) return;
 		lyricsAutoFollow = false;
 		clearLyricsManualScrollTimer();
 		lyricsManualScrollTimer = setTimeout(() => {
@@ -3406,37 +4799,96 @@
 		}
 	}
 
+	function pushExpandedHistorySentinel() {
+		if (typeof window === 'undefined' || expandedHistoryPushed) return;
+		try {
+			const browserHistory = window.history;
+			const currentState =
+				browserHistory.state && typeof browserHistory.state === 'object'
+					? (browserHistory.state as Record<string, unknown>)
+					: {};
+			browserHistory.pushState(
+				{ ...currentState, [NOW_PLAYING_HISTORY_KEY]: 'now-playing' },
+				'',
+				window.location.href
+			);
+			expandedHistoryPushed = true;
+		} catch {
+			expandedHistoryPushed = false;
+		}
+	}
+
+	function consumeExpandedHistorySentinel() {
+		if (!expandedHistoryPushed) return;
+		expandedHistoryPushed = false;
+		if (typeof window === 'undefined') return;
+		const state = window.history.state as Record<string, unknown> | null;
+		if (state && state[NOW_PLAYING_HISTORY_KEY] === 'now-playing') {
+			pendingHistoryBack = true;
+			try {
+				window.history.back();
+			} catch {
+				pendingHistoryBack = false;
+			}
+		}
+	}
+
+	function handlePopState() {
+		if (pendingHistoryBack) {
+			pendingHistoryBack = false;
+			return;
+		}
+		if (!expandedOpen || !expandedHistoryPushed) return;
+		const state =
+			typeof window !== 'undefined'
+				? (window.history.state as Record<string, unknown> | null)
+				: null;
+		if (state && state[NOW_PLAYING_HISTORY_KEY] === 'now-playing') return;
+		expandedHistoryPushed = false;
+		closeExpandedNowPlaying({ fromHistory: true });
+	}
+
 	function openExpandedNowPlaying() {
+		if (!current || expandedOpen) return;
 		mobileQueueOpen = false;
 		expandedReturnFocus =
 			document.activeElement instanceof HTMLElement ? document.activeElement : null;
 		dismissKeyboard();
 		resumeLyricsAutoFollow();
 		expandedOpen = true;
-		void ensureLyrics();
+		pushExpandedHistorySentinel();
+		if (lyricsExpanded) void ensureLyrics();
 	}
 
-	function scrollToLyrics() {
-		if (!current) return;
-		void ensureLyrics();
-		void tick().then(() => {
-			lyricsPanelEl?.scrollIntoView({ block: 'start', behavior: 'smooth' });
-		});
+	function toggleLyricsExpanded() {
+		lyricsExpanded = !lyricsExpanded;
+		if (lyricsExpanded) {
+			resumeLyricsAutoFollow();
+			if (current) void ensureLyrics();
+		} else {
+			clearLyricsManualScrollTimer();
+		}
 	}
 
 	function openExpandedLyrics() {
 		if (!current) return;
-		openExpandedNowPlaying();
+		lyricsExpanded = true;
+		resumeLyricsAutoFollow();
+		if (!expandedOpen) openExpandedNowPlaying();
+		void ensureLyrics();
 		void tick().then(() => {
 			lyricsPanelEl?.scrollIntoView({ block: 'start', behavior: 'smooth' });
 		});
 	}
 
-	function closeExpandedNowPlaying() {
+	function closeExpandedNowPlaying(
+		options: { fromHistory?: boolean; restoreFocus?: boolean } = {}
+	) {
 		if (!expandedOpen) return;
 		resumeLyricsAutoFollow();
 		expandedOpen = false;
-		const target = expandedReturnFocus;
+		if (!options.fromHistory) consumeExpandedHistorySentinel();
+		const target = options.restoreFocus === false ? null : expandedReturnFocus;
 		expandedReturnFocus = null;
 		if (target) {
 			void tick().then(() => {
@@ -3481,7 +4933,13 @@
 
 	function handleGlobalKeydown(event: KeyboardEvent) {
 		// The notification center owns its own Escape/Tab handling while mounted.
-		if (notificationCenterOpen) return;
+		if (notificationCenterOpen) {
+			if (!NotificationCenterLazy && event.key === 'Escape') {
+				event.preventDefault();
+				closeNotificationCenter();
+			}
+			return;
+		}
 		if (transitionSheetOpen) {
 			if (event.key === 'Escape') {
 				event.preventDefault();
@@ -3521,6 +4979,20 @@
 			if (event.key === 'Escape' && !removeFolderBusy) {
 				event.preventDefault();
 				confirmRemoveFolder = null;
+			}
+			return;
+		}
+		if (confirmClearScope) {
+			if (event.key === 'Escape' && storageClearBusy === null) {
+				event.preventDefault();
+				confirmClearScope = null;
+			}
+			return;
+		}
+		if (confirmImportMode) {
+			if (event.key === 'Escape' && !storageImportBusy) {
+				event.preventDefault();
+				confirmImportMode = null;
 			}
 			return;
 		}
@@ -3615,10 +5087,6 @@
 		suggestionsOpen = false;
 	}
 
-	function resultKey(item: MusicSearchResult): string {
-		return `${item.provider}:${item.source_id}`;
-	}
-
 	function normalizeSearchCursor(value: unknown): string | null {
 		return typeof value === 'string' && value.length > 0 ? value : null;
 	}
@@ -3657,18 +5125,270 @@
 		existing: MusicSearchResult[],
 		incoming: MusicSearchResult[]
 	): { items: MusicSearchResult[]; added: number } {
-		const seen = new Set(existing.map(resultKey));
-		const items = [...existing];
-		let added = 0;
-		for (const item of incoming) {
-			if (items.length >= MAX_SEARCH_RESULTS) break;
-			const key = resultKey(item);
-			if (seen.has(key)) continue;
-			seen.add(key);
-			items.push(item);
-			added += 1;
+		return mergeSearchResultPages(existing, incoming);
+	}
+
+	function searchErrorText(error: unknown): string {
+		const code = structuredErrorCode(error);
+		if (code === 'cursor_expired') return t('search.cursorExpired');
+		if (code === 'invalid_artist') return t('search.invalidArtist');
+		return errorMessage(error);
+	}
+
+	function resultsLiveMessage(count: number): string {
+		return count === 1 ? t('search.resultsLoadedOne') : t('search.resultsLoaded', { count });
+	}
+
+	function albumBodyId(key: string): string {
+		let hash = 0;
+		for (let index = 0; index < key.length; index += 1) {
+			hash = (hash * 31 + key.charCodeAt(index)) | 0;
 		}
-		return { items, added };
+		return `search-album-body-${Math.abs(hash)}`;
+	}
+
+	function toggleAlbumRow(key: string) {
+		const next = new Set(collapsedAlbumKeys);
+		if (next.has(key)) next.delete(key);
+		else next.add(key);
+		collapsedAlbumKeys = next;
+	}
+
+	function selectResultSource(
+		item: MusicSearchResult,
+		source: { provider: string; source_id: string }
+	) {
+		selectedSourceKeys = {
+			...selectedSourceKeys,
+			[resultIdentity(item)]: trackKey(source.provider, source.source_id)
+		};
+	}
+
+	// --- Lazy quality resolution -------------------------------------------------
+
+	function qualityForResult(item: MusicSearchResult): QualityInfo | null {
+		return bestQualityForResult(item, qualityCache);
+	}
+
+	function qualityRowStatus(item: MusicSearchResult): QualityUiStatus | null {
+		const keys = new Set<string>([resultKey(item)]);
+		for (const source of resultSources(item)) {
+			keys.add(trackKey(source.provider, source.source_id));
+		}
+		for (const key of keys) {
+			const state = qualityStates[key];
+			if (state === 'loading') return 'loading';
+		}
+		return null;
+	}
+
+	function sourceNeedsQualityResolution(source: {
+		provider: string;
+		source_id: string;
+		cached?: boolean;
+		origin?: string | null;
+		quality?: QualityInfo | null;
+	}): boolean {
+		if (!QUALITY_PROVIDERS.has(source.provider)) return false;
+		if (source.quality && qualityLabelDescriptorFor(source.quality)) return false;
+		const key = trackKey(source.provider, source.source_id);
+		if (
+			qualityCache[key] ||
+			qualityStates[key] ||
+			qualityInFlightKeys.has(key) ||
+			qualityQueuedKeys.has(key)
+		) {
+			return false;
+		}
+		return true;
+	}
+
+	// Local wrapper keeps quality import out of the hot path while validating hints.
+	function qualityLabelDescriptorFor(quality: QualityInfo | null | undefined): boolean {
+		if (!quality) return false;
+		const tier = quality.tier ?? 'unknown';
+		if (tier !== 'unknown') return true;
+		return Boolean(
+			(quality.codec && quality.codec.trim()) ||
+			(quality.container && quality.container.trim()) ||
+			(typeof quality.bitrate_kbps === 'number' && quality.bitrate_kbps > 0) ||
+			(quality.protocol && quality.protocol.trim())
+		);
+	}
+
+	function shouldResolveQuality(item: MusicSearchResult): boolean {
+		if (qualityForResult(item)) return false;
+		return resultSources(item).some((source) => sourceNeedsQualityResolution(source));
+	}
+
+	function ensureQualityObserver(): IntersectionObserver | null {
+		if (typeof IntersectionObserver !== 'function') return null;
+		if (!qualityObserver) {
+			qualityObserver = new IntersectionObserver(
+				(entries) => {
+					for (const entry of entries) {
+						if (!entry.isIntersecting) continue;
+						const item = qualityNodeItems.get(entry.target);
+						qualityObserver?.unobserve(entry.target);
+						if (item) enqueueResultQuality(item);
+					}
+				},
+				{
+					root: mainEl,
+					rootMargin: '120px 0px',
+					threshold: 0.01
+				}
+			);
+		}
+		return qualityObserver;
+	}
+
+	function observeSearchQuality(node: HTMLElement, item: MusicSearchResult) {
+		const configure = (next: MusicSearchResult) => {
+			qualityNodeItems.set(node, next);
+			if (shouldResolveQuality(next)) {
+				const observer = ensureQualityObserver();
+				if (observer) observer.observe(node);
+			} else {
+				qualityObserver?.unobserve(node);
+			}
+		};
+		configure(item);
+		return {
+			update(next: MusicSearchResult) {
+				configure(next);
+			},
+			destroy() {
+				qualityObserver?.unobserve(node);
+				qualityNodeItems.delete(node);
+			}
+		};
+	}
+
+	function enqueueResultQuality(item: MusicSearchResult) {
+		if (disposed || qualityForResult(item)) return;
+		let changed = false;
+		const nextStates = { ...qualityStates };
+		for (const source of resultSources(item)) {
+			if (!sourceNeedsQualityResolution(source)) continue;
+			const key = trackKey(source.provider, source.source_id);
+			if (qualityQueuedKeys.has(key) || qualityInFlightKeys.has(key) || qualityStates[key]) {
+				continue;
+			}
+			qualityQueuedKeys.add(key);
+			qualityQueue.push({ provider: source.provider, source_id: source.source_id });
+			nextStates[key] = 'loading';
+			changed = true;
+		}
+		if (changed) {
+			qualityStates = nextStates;
+			scheduleQualityFlush();
+		}
+	}
+
+	function scheduleQualityFlush() {
+		if (disposed || qualityFlushTimer) return;
+		qualityFlushTimer = setTimeout(() => {
+			qualityFlushTimer = undefined;
+			void flushQualityQueue();
+		}, QUALITY_DEBOUNCE_MS);
+	}
+
+	function clearPendingQualityQueue() {
+		if (qualityFlushTimer) {
+			clearTimeout(qualityFlushTimer);
+			qualityFlushTimer = undefined;
+		}
+		if (qualityQueuedKeys.size === 0) {
+			qualityQueue.length = 0;
+			return;
+		}
+		const nextStates = { ...qualityStates };
+		for (const key of qualityQueuedKeys) {
+			if (nextStates[key] === 'loading') delete nextStates[key];
+		}
+		qualityQueuedKeys.clear();
+		qualityQueue.length = 0;
+		qualityStates = nextStates;
+	}
+
+	function applyQualityResolutions(
+		batch: QualityItemRequest[],
+		resolutions: Awaited<ReturnType<typeof resolveMusicQuality>>
+	) {
+		const nextCache = { ...qualityCache };
+		const nextStates = { ...qualityStates };
+		const byKey = new Map(
+			resolutions.map((entry) => [trackKey(entry.provider, entry.source_id), entry])
+		);
+		let resolvedCount = 0;
+		for (const request of batch) {
+			const key = trackKey(request.provider, request.source_id);
+			const resolution = byKey.get(key);
+			if (!resolution) {
+				nextStates[key] = 'unavailable';
+				continue;
+			}
+			if (resolution.status === 'resolved' && resolution.quality) {
+				nextCache[key] = resolution.quality;
+				nextStates[key] = 'resolved';
+				resolvedCount += 1;
+			} else {
+				nextStates[key] = resolution.status;
+			}
+		}
+		qualityCache = nextCache;
+		qualityStates = nextStates;
+		if (resolvedCount > 0) {
+			qualityLiveMessage = t('quality.batchResolved', { count: resolvedCount });
+		}
+	}
+
+	async function flushQualityQueue() {
+		if (qualityFlushing) return;
+		qualityFlushing = true;
+		try {
+			while (!disposed && qualityQueue.length > 0) {
+				const batch: QualityItemRequest[] = [];
+				while (batch.length < QUALITY_BATCH_SIZE && qualityQueue.length > 0) {
+					const next = qualityQueue.shift();
+					if (!next) break;
+					const key = trackKey(next.provider, next.source_id);
+					qualityQueuedKeys.delete(key);
+					if (
+						qualityInFlightKeys.has(key) ||
+						qualityCache[key] ||
+						qualityStates[key] === 'resolved' ||
+						qualityStates[key] === 'unavailable' ||
+						qualityStates[key] === 'unsupported'
+					) {
+						continue;
+					}
+					qualityInFlightKeys.add(key);
+					batch.push(next);
+				}
+				if (batch.length === 0) continue;
+				try {
+					const resolutions = await resolveMusicQuality(batch);
+					if (disposed) return;
+					applyQualityResolutions(batch, resolutions);
+				} catch {
+					if (disposed) return;
+					const nextStates = { ...qualityStates };
+					for (const request of batch) {
+						nextStates[trackKey(request.provider, request.source_id)] = 'unavailable';
+					}
+					qualityStates = nextStates;
+				} finally {
+					for (const request of batch) {
+						qualityInFlightKeys.delete(trackKey(request.provider, request.source_id));
+					}
+				}
+			}
+		} finally {
+			qualityFlushing = false;
+			if (!disposed && qualityQueue.length > 0) scheduleQualityFlush();
+		}
 	}
 
 	function cancelScheduledLoadMore() {
@@ -3685,6 +5405,7 @@
 	function resetSearchState() {
 		searchSeq += 1;
 		cancelScheduledLoadMore();
+		clearPendingQualityQueue();
 		loadingMore = false;
 		searching = false;
 		loadMoreError = null;
@@ -3692,13 +5413,21 @@
 		seenSearchCursors = new Set();
 		lastLoadMoreAt = 0;
 		submittedQuery = '';
+		submittedArtist = null;
+		artistFilter = null;
+		artistFilterMeta = null;
+		searchRefreshedNotice = false;
+		searchLiveMessage = '';
+		artistFilterLiveMessage = '';
+		qualityLiveMessage = '';
+		cursorRestartAttempted = false;
 		results = [];
 		nextCursor = null;
 		searched = false;
 		searchError = null;
+		collapsedAlbumKeys = new Set();
 		providerFilter = youtubeUnavailable ? 'soundcloud' : 'all';
 		providerForcedByHealth = youtubeUnavailable;
-		addedKeys = new Set();
 		closeSuggestions();
 	}
 
@@ -3804,7 +5533,8 @@
 			if (picked) {
 				event.preventDefault();
 				if (picked.kind === 'collection') chooseCollectionSuggestion(picked.track);
-				else chooseSuggestion(picked.value);
+				else if (picked.kind === 'artist') chooseArtistSuggestion(picked.suggestion);
+				else chooseSuggestion(picked.suggestion);
 			}
 		}
 	}
@@ -3856,31 +5586,68 @@
 		if (changed) knownDurations = next;
 	}
 
-	function queueState(provider: string, sourceId: string): 'playing' | 'queued' | 'added' | 'idle' {
-		const key = `${provider}:${sourceId}`;
-		if (current && current.provider === provider && current.source_id === sourceId) {
-			return 'playing';
-		}
-		if (
-			pendingProposals.some(
-				(proposal) => proposal.provider === provider && proposal.source_id === sourceId
-			)
-		) {
-			return 'queued';
-		}
-		return addedKeys.has(key) ? 'added' : 'idle';
+	function queueState(provider: string, sourceId: string): QueueButtonState {
+		return deriveQueueState(provider, sourceId, snapshot, submittingKey);
 	}
 
-	function trackState(item: MusicSearchResult): 'playing' | 'queued' | 'added' | 'idle' {
-		return queueState(item.provider, item.source_id);
+	function artistSuggestionName(suggestion: SearchSuggestion): string {
+		return cleanArtist(suggestion.artist ?? suggestion.text) ?? suggestion.text.trim();
 	}
 
-	function chooseSuggestion(value: string) {
-		query = value;
+	function chooseSuggestion(suggestion: SearchSuggestion | string) {
+		const text = typeof suggestion === 'string' ? suggestion.trim() : suggestion.text.trim();
+		if (!text) return;
+		query = text;
 		searchFocused = false;
 		dismissKeyboard();
 		closeSuggestions();
 		submitSearch();
+	}
+
+	function chooseArtistSuggestion(suggestion: SearchSuggestion) {
+		const artist = normalizeArtistFilter(suggestion.artist ?? suggestion.text);
+		if (!artist) return;
+		artistFilter = artist;
+		artistFilterMeta = {
+			provider: suggestion.provider ?? (suggestion.local ? 'local' : null),
+			icon_url: suggestion.icon_url ?? null
+		};
+		query = suggestion.artist?.trim() || suggestion.text.trim() || artist;
+		searchFocused = false;
+		dismissKeyboard();
+		closeSuggestions();
+		selectWorkspace('search');
+		artistFilterLiveMessage = t('discovery.artistChipApplied', { artist });
+		void runSearch(query, { artist });
+	}
+
+	function openArtist(raw: string | null | undefined) {
+		const artist = normalizeArtistFilter(raw);
+		if (!artist) return;
+		if (expandedOpen) closeExpandedNowPlaying({ restoreFocus: false });
+		mobileQueueOpen = false;
+		dismissKeyboard();
+		closeSuggestions();
+		if (workspace !== 'search') selectWorkspace('search');
+		artistFilter = artist;
+		artistFilterMeta = null;
+		query = artist;
+		searchFocused = false;
+		artistFilterLiveMessage = t('discovery.artistChipApplied', { artist });
+		void runSearch(artist, { artist });
+	}
+
+	function removeArtistFilter() {
+		const nextQuery = (submittedQuery || query).trim();
+		artistFilter = null;
+		artistFilterMeta = null;
+		artistFilterLiveMessage = t('discovery.artistChipRemoved');
+		if (nextQuery) {
+			query = nextQuery;
+			void runSearch(nextQuery, { artist: null });
+		} else {
+			resetSearchState();
+		}
 	}
 
 	function chooseCollectionSuggestion(track: CollectionTrack) {
@@ -3912,13 +5679,30 @@
 		void runSearch(trimmed);
 	}
 
-	async function runSearch(raw: string) {
+	async function runSearch(
+		raw: string,
+		options: {
+			artist?: string | null;
+			preserveNotice?: boolean;
+			isCursorRestart?: boolean;
+			remember?: boolean;
+		} = {}
+	) {
 		const trimmed = raw.trim();
 		if (!trimmed) return;
+		const artist = normalizeArtistFilter(
+			options.artist !== undefined ? options.artist : artistFilter
+		);
 		cancelScheduledLoadMore();
+		clearPendingQualityQueue();
 		const seq = ++searchSeq;
 		submittedQuery = trimmed;
-		rememberSearch(trimmed);
+		submittedArtist = artist;
+		artistFilter = artist;
+		if (artist === null) artistFilterMeta = null;
+		if (!options.preserveNotice) searchRefreshedNotice = false;
+		if (!options.isCursorRestart) cursorRestartAttempted = false;
+		if (options.remember !== false) rememberSearch(trimmed);
 		searching = true;
 		loadingMore = false;
 		loadMoreError = null;
@@ -3929,6 +5713,11 @@
 		results = [];
 		nextCursor = null;
 		searched = false;
+		collapsedAlbumKeys = new Set();
+		qualityLiveMessage = '';
+		searchLiveMessage = artist
+			? t('search.loadingArtistStatus', { artist })
+			: t('search.loadingStatus', { query: trimmed });
 		if (youtubeUnavailable) {
 			if (providerFilter !== 'soundcloud') {
 				providerFilter = 'soundcloud';
@@ -3938,19 +5727,20 @@
 			providerFilter = 'all';
 			providerForcedByHealth = false;
 		}
-		addedKeys = new Set();
 		void tick().then(() => mainEl?.scrollTo({ top: 0 }));
 		try {
-			const page = await searchMusicPage(trimmed, null, SEARCH_PAGE_SIZE);
+			const page = await searchMusicPage(trimmed, null, SEARCH_PAGE_SIZE, artist);
 			if (disposed || seq !== searchSeq) return;
 			const incoming = Array.isArray(page.results) ? page.results : [];
 			results = mergeSearchResults([], incoming).items;
 			nextCursor = normalizeSearchCursor(page.next_cursor);
 			searched = true;
 			rememberResultDurations(incoming);
+			searchLiveMessage = resultsLiveMessage(results.length);
 		} catch (err) {
 			if (disposed || seq !== searchSeq) return;
-			searchError = errorMessage(err);
+			searchError = searchErrorText(err);
+			searchLiveMessage = searchError;
 			results = [];
 			nextCursor = null;
 			searched = true;
@@ -3964,7 +5754,6 @@
 
 	async function loadMore(options: { auto?: boolean } = {}) {
 		if (loadingMore || searching || !nextCursor || !submittedQuery) return;
-		if (results.length >= MAX_SEARCH_RESULTS) return;
 		if (options.auto) {
 			if (loadMoreError || searchLoadMorePaused) return;
 			const elapsed = Date.now() - lastLoadMoreAt;
@@ -3982,6 +5771,7 @@
 			loadMoreTimer = undefined;
 		}
 		const seq = searchSeq;
+		const artist = submittedArtist;
 		let cursor = nextCursor;
 		let addedTotal = 0;
 		let pagesFetched = 0;
@@ -3993,7 +5783,7 @@
 			while (pagesFetched < MAX_EMPTY_SEARCH_PAGES_PER_LOAD) {
 				pagesFetched += 1;
 				seenSearchCursors.add(cursor);
-				const page = await searchMusicPage(submittedQuery, cursor, SEARCH_PAGE_SIZE);
+				const page = await searchMusicPage(submittedQuery, cursor, SEARCH_PAGE_SIZE, artist);
 				if (disposed || seq !== searchSeq) return;
 				const incoming = Array.isArray(page.results) ? page.results : [];
 				const { items, added } = mergeSearchResults(results, incoming);
@@ -4006,7 +5796,7 @@
 					break;
 				}
 				nextCursor = next;
-				if (results.length >= MAX_SEARCH_RESULTS || added > 0) break;
+				if (added > 0) break;
 				cursor = next;
 				if (pagesFetched >= MAX_EMPTY_SEARCH_PAGES_PER_LOAD) {
 					// Keep the cursor, but require an explicit retry instead of spinning forever.
@@ -4016,7 +5806,21 @@
 			}
 		} catch (err) {
 			if (disposed || seq !== searchSeq) return;
-			loadMoreError = errorMessage(err);
+			if (isCursorExpiredError(err) && !cursorRestartAttempted) {
+				cursorRestartAttempted = true;
+				searchRefreshedNotice = true;
+				searchLiveMessage = t('search.resultsRefreshedDetail');
+				const restartQuery = submittedQuery;
+				const restartArtist = submittedArtist;
+				void runSearch(restartQuery, {
+					artist: restartArtist,
+					preserveNotice: true,
+					isCursorRestart: true,
+					remember: false
+				});
+				return;
+			}
+			loadMoreError = isCursorExpiredError(err) ? t('search.cursorExpired') : searchErrorText(err);
 		} finally {
 			if (seq === searchSeq) {
 				loadingMore = false;
@@ -4029,14 +5833,7 @@
 
 	function handleMainScroll(event: Event) {
 		if (workspace !== 'search') return;
-		if (
-			loadingMore ||
-			searching ||
-			loadMoreError ||
-			searchLoadMorePaused ||
-			!nextCursor ||
-			results.length >= MAX_SEARCH_RESULTS
-		) {
+		if (loadingMore || searching || loadMoreError || searchLoadMorePaused || !nextCursor) {
 			return;
 		}
 		const node = event.currentTarget as HTMLElement;
@@ -4100,6 +5897,48 @@
 		return `${chars.slice(0, MAX_PROPOSAL_TITLE_CHARS - 1).join('')}…`;
 	}
 
+	const QUEUE_ADD_TIMEOUT_MS = 15_000;
+
+	function queueStateLabel(state: QueueButtonState): string {
+		switch (state) {
+			case 'submitting':
+				return t('queue.adding');
+			case 'queued':
+				return t('queue.queued');
+			case 'playing':
+				return t('queue.playing');
+			default:
+				return t('queue.add');
+		}
+	}
+
+	function queueStateAria(title: string, state: QueueButtonState): string {
+		switch (state) {
+			case 'submitting':
+				return t('queue.addingAria', { title });
+			case 'queued':
+				return t('queue.queuedAria', { title });
+			case 'playing':
+				return t('queue.playingAria', { title });
+			default:
+				return t('queue.addAria', { title });
+		}
+	}
+
+	function replayStateLabel(state: QueueButtonState, blocked: boolean): string {
+		if (blocked) return t('queue.offline');
+		switch (state) {
+			case 'submitting':
+				return t('queue.adding');
+			case 'queued':
+				return t('queue.queued');
+			case 'playing':
+				return t('queue.playing');
+			default:
+				return t('queue.replay');
+		}
+	}
+
 	async function queueTrack(
 		provider: string,
 		sourceId: string,
@@ -4113,54 +5952,75 @@
 		} = {}
 	) {
 		const key = `${provider}:${sourceId}`;
-		if (addingKey) return;
+		if (submittingKey === key) return;
 		const state = queueState(provider, sourceId);
 		if (state === 'playing' || state === 'queued') {
-			toasts.info(state === 'playing' ? 'Already playing' : 'Already in the queue', title);
+			toasts.info(
+				state === 'playing' ? t('queue.alreadyPlaying') : t('queue.alreadyQueued'),
+				title
+			);
 			return;
 		}
-		addingKey = key;
+		if (submittingKey != null) return;
+		submittingKey = key;
+		let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
 		try {
 			const proposalTitle = truncateProposalTitle(title);
-			const next = await hostAddTrack(provider, sourceId, proposalTitle, options.artist ?? null);
+			const next = await Promise.race([
+				hostAddTrack(provider, sourceId, proposalTitle, cleanArtist(options.artist) ?? null),
+				new Promise<never>((_resolve, reject) => {
+					timeoutHandle = setTimeout(
+						() => reject(new Error('queue-add-timeout')),
+						QUEUE_ADD_TIMEOUT_MS
+					);
+				})
+			]);
+			if (disposed) return;
 			snapshot = next;
-			addedKeys = new Set([...addedKeys, key]);
 			if (options.durationSecs != null && options.durationSecs > 0) {
 				knownDurations = { ...knownDurations, [key]: options.durationSecs };
 			}
-			toasts.success(options.successTitle ?? 'Added to the queue', title);
+			toasts.success(options.successTitle ?? t('queue.added'), title);
 		} catch (err) {
-			if (options.offlineSensitive) {
+			if (disposed) return;
+			const timedOut = err instanceof Error && err.message === 'queue-add-timeout';
+			if (timedOut) {
+				toasts.error(t('queue.timeoutTitle'), t('queue.timeoutDetail'));
+			} else if (options.offlineSensitive) {
 				toasts.error(
-					options.errorTitle ?? "Couldn't replay that track",
-					"This track isn't cached and couldn't be fetched. Check your connection and try again."
+					options.errorTitle ?? t('queue.couldNotReplay'),
+					t('queue.offlineReplayDetail')
 				);
 			} else {
-				toasts.error(options.errorTitle ?? "Couldn't add that track", err);
+				toasts.error(options.errorTitle ?? t('queue.couldNotAdd'), err);
 			}
 		} finally {
-			addingKey = null;
+			if (timeoutHandle) clearTimeout(timeoutHandle);
+			if (submittingKey === key) submittingKey = null;
 		}
 	}
 
-	function addTrack(item: MusicSearchResult) {
+	function addTrack(item: MusicSearchResult, sourceOverride?: SearchSource | null) {
 		dismissKeyboard();
-		void queueTrack(item.provider, item.source_id, item.title, {
+		const source =
+			sourceOverride ?? selectSourceForResult(item, selectedSourceKeys[resultIdentity(item)]);
+		if (deriveResultQueueState(item, source, snapshot, submittingKey) !== 'idle') return;
+		void queueTrack(source.provider, source.source_id, item.title, {
 			durationSecs: item.duration_secs,
-			artist: item.author ?? null
+			artist: cleanArtist(item.artist) ?? null
 		});
 	}
 
 	function replayHistoryEntry(entry: TrackHistoryEntry) {
 		dismissKeyboard();
 		if (!entry.cached && !browserOnline) {
-			toasts.warning("This track isn't cached", 'Connect to the internet to replay it.');
+			toasts.warning(t('queue.offlineReplayTitle'), t('queue.offlineReplayDetail'));
 			return;
 		}
 		void queueTrack(entry.provider, entry.source_id, entry.title, {
-			artist: entry.artist ?? null,
-			errorTitle: "Couldn't replay that track",
-			successTitle: 'Re-added to the queue',
+			artist: cleanArtist(entry.artist) ?? null,
+			errorTitle: t('queue.couldNotReplay'),
+			successTitle: t('queue.replayAdded'),
 			offlineSensitive: !entry.cached
 		});
 	}
@@ -4170,7 +6030,6 @@
 		removingProposalId = proposal.proposal_id;
 		try {
 			snapshot = await removePendingProposal(proposal.proposal_id);
-			toasts.info('Removed from the queue', proposal.title);
 		} catch (err) {
 			toasts.error("Couldn't remove that track", err);
 		} finally {
@@ -4183,25 +6042,64 @@
 	// -----------------------------------------------------------------------
 
 	function applyCollectionSnapshot(next: CollectionSnapshot) {
-		collection = next;
+		if (!next || typeof next !== 'object') return;
+		const previous = collection;
+		const merged = mergeCollectionSnapshot(previous, next);
+		if (!merged) return;
+		collection = merged;
 		collectionLoading = false;
 		collectionError = null;
-		if (
-			collectionStyle !== 'all' &&
-			!next.tracks.some((track) => track.style_tags.includes(collectionStyle))
-		) {
-			collectionStyle = 'all';
+		const incomingTracks = Array.isArray(next.tracks) ? next.tracks : null;
+		if (incomingTracks && incomingTracks.length > 0 && collectionPageItems.length > 0) {
+			const byKey = new Map(incomingTracks.map((track) => [track.key, track]));
+			collectionPageItems = collectionPageItems.map((track) => byKey.get(track.key) ?? track);
 		}
+		if (collectionServerSupported !== true && incomingTracks) {
+			if (
+				collectionStyle !== 'all' &&
+				!incomingTracks.some((track) => track.style_tags.includes(collectionStyle))
+			) {
+				collectionStyle = 'all';
+			}
+			if (
+				collectionArtist !== 'all' &&
+				!incomingTracks.some((track) => (track.artist?.trim() ?? '') === collectionArtist)
+			) {
+				collectionArtist = 'all';
+			}
+			if (
+				collectionAlbum !== 'all' &&
+				!incomingTracks.some((track) => (track.album?.trim() ?? '') === collectionAlbum)
+			) {
+				collectionAlbum = 'all';
+			}
+			if (
+				collectionGenre !== 'all' &&
+				!incomingTracks.some((track) => (track.genre?.trim() ?? '') === collectionGenre)
+			) {
+				collectionGenre = 'all';
+			}
+		}
+		const previousRevision = collectionPageRevision;
+		const eventRevision =
+			typeof next.revision === 'number' && Number.isFinite(next.revision) ? next.revision : null;
+		const eventHasRevision = eventRevision != null;
+		const nextRevision = eventRevision ?? previousRevision;
+		collectionPageRevision = nextRevision;
+		const revisionChanged = eventHasRevision && nextRevision !== previousRevision;
 		if (
-			collectionArtist !== 'all' &&
-			!next.tracks.some((track) => (track.artist?.trim() ?? '') === collectionArtist)
+			collectionServerSupported !== false &&
+			collectionPageLoaded &&
+			workspace === 'sounds' &&
+			(revisionChanged ||
+				(!eventHasRevision && (incomingTracks == null || incomingTracks.length === 0)))
 		) {
-			collectionArtist = 'all';
+			scheduleCollectionRefresh();
 		}
 	}
 
-	async function loadCollection() {
-		collectionLoading = true;
+	async function loadCollection(options: { silent?: boolean } = {}) {
+		if (!options.silent) collectionLoading = true;
 		collectionError = null;
 		try {
 			const next = await getCollection();
@@ -4214,20 +6112,290 @@
 		}
 	}
 
+	function buildCollectionQuery(offset: number): CollectionQuery {
+		const { from, to } = collectionEffectiveYear;
+		return {
+			query: collectionQuery.trim(),
+			origin:
+				collectionOrigin === 'cache' || collectionOrigin === 'folder' ? collectionOrigin : 'all',
+			liked_only: collectionLikedOnly,
+			style: collectionStyle === 'all' ? null : collectionStyle,
+			artist: collectionArtist === 'all' ? null : collectionArtist,
+			album: collectionAlbum === 'all' ? null : collectionAlbum,
+			genre: collectionGenre === 'all' ? null : collectionGenre,
+			year_from: from,
+			year_to: to,
+			format: collectionFormat === 'all' ? null : collectionFormat,
+			sort: collectionSort,
+			limit: COLLECTION_PAGE_SIZE,
+			offset
+		};
+	}
+
+	async function loadCollectionFilterOptions() {
+		if (collectionServerSupported === false) return;
+		const options = await getCollectionFilterOptions();
+		if (!disposed && options) collectionServerFilterOptions = options;
+	}
+
+	async function refreshCollectionQuery(options: { append?: boolean; silent?: boolean } = {}) {
+		if (collectionServerSupported === false) return;
+		const append = Boolean(options.append);
+		if (append && collectionServerLoadingMore) return;
+		const offset = append ? collectionPageItems.length : 0;
+		const seq = ++collectionQuerySeq;
+		if (append) {
+			collectionServerLoadingMore = true;
+			collectionServerLoading = false;
+		} else {
+			collectionServerLoadingMore = false;
+			if (!options.silent) collectionServerLoading = true;
+			collectionServerError = null;
+		}
+		try {
+			const page = await queryCollection(buildCollectionQuery(offset));
+			if (disposed || seq !== collectionQuerySeq) return;
+			collectionServerSupported = true;
+			collectionPageLoaded = true;
+			collectionServerError = null;
+			collectionPageTotal = page.total;
+			if (page.revision != null) collectionPageRevision = page.revision;
+			collectionPageItems = append
+				? mergeCollectionPageItems(collectionPageItems, page.items)
+				: page.items;
+			collectionPageHasMore =
+				page.has_more ??
+				(page.next_offset != null
+					? page.items.length > 0
+					: offset + page.items.length < page.total);
+		} catch (err) {
+			if (disposed || seq !== collectionQuerySeq) return;
+			if (isUnsupportedCommandError(err)) {
+				collectionServerSupported = false;
+				collectionPageLoaded = false;
+				collectionServerError = null;
+			} else {
+				collectionServerError = errorMessage(err);
+			}
+		} finally {
+			if (!disposed && seq === collectionQuerySeq) {
+				collectionServerLoading = false;
+				collectionServerLoadingMore = false;
+			}
+		}
+	}
+
+	function scheduleCollectionQuery() {
+		collectionFallbackLimit = COLLECTION_PAGE_SIZE;
+		if (collectionQueryTimer) {
+			clearTimeout(collectionQueryTimer);
+			collectionQueryTimer = undefined;
+		}
+		if (collectionServerSupported === false) return;
+		collectionQueryTimer = setTimeout(() => {
+			collectionQueryTimer = undefined;
+			if (disposed) return;
+			void refreshCollectionQuery({ silent: collectionPageLoaded });
+		}, 300);
+	}
+
+	function applyCollectionFilterChange() {
+		collectionFallbackLimit = COLLECTION_PAGE_SIZE;
+		if (collectionQueryTimer) {
+			clearTimeout(collectionQueryTimer);
+			collectionQueryTimer = undefined;
+		}
+		if (collectionServerSupported === false) return;
+		void refreshCollectionQuery({ silent: collectionPageLoaded });
+	}
+
+	function scheduleCollectionRefresh() {
+		if (collectionServerSupported === false) return;
+		if (collectionRefreshTimer) clearTimeout(collectionRefreshTimer);
+		collectionRefreshTimer = setTimeout(() => {
+			collectionRefreshTimer = undefined;
+			if (disposed || collectionServerSupported === false) return;
+			void refreshCollectionQuery({ silent: true });
+		}, 400);
+	}
+
+	async function loadMoreCollectionAction() {
+		if (collectionServerLoading || collectionServerLoadingMore || !collectionHasMore) return;
+		if (collectionUsingServerQuery) {
+			await refreshCollectionQuery({ append: true, silent: true });
+		} else {
+			collectionFallbackLimit += COLLECTION_PAGE_SIZE;
+		}
+	}
+
+	function removeCollectionFilter(key: CollectionFilterKey) {
+		switch (key) {
+			case 'query':
+				collectionQuery = '';
+				break;
+			case 'liked':
+				collectionLikedOnly = false;
+				break;
+			case 'origin':
+				collectionOrigin = 'all';
+				break;
+			case 'style':
+				collectionStyle = 'all';
+				break;
+			case 'artist':
+				collectionArtist = 'all';
+				break;
+			case 'album':
+				collectionAlbum = 'all';
+				break;
+			case 'genre':
+				collectionGenre = 'all';
+				break;
+			case 'year':
+				collectionYearFrom = '';
+				collectionYearTo = '';
+				break;
+			case 'format':
+				collectionFormat = 'all';
+				break;
+			case 'sort':
+				collectionSort = 'title';
+				break;
+		}
+		applyCollectionFilterChange();
+	}
+
+	function collectionFilterSelectChange(
+		event: Event,
+		field: 'origin' | 'style' | 'artist' | 'album' | 'genre' | 'format' | 'sort'
+	) {
+		const value = (event.currentTarget as HTMLSelectElement).value;
+		switch (field) {
+			case 'origin':
+				collectionOrigin = value;
+				break;
+			case 'style':
+				collectionStyle = value;
+				break;
+			case 'artist':
+				collectionArtist = value;
+				break;
+			case 'album':
+				collectionAlbum = value;
+				break;
+			case 'genre':
+				collectionGenre = value;
+				break;
+			case 'format':
+				collectionFormat = value;
+				break;
+			case 'sort':
+				collectionSort = value as CollectionSort;
+				break;
+		}
+		applyCollectionFilterChange();
+	}
+
+	function collectionYearInput(event: Event, field: 'from' | 'to') {
+		const value = (event.currentTarget as HTMLInputElement).value;
+		if (field === 'from') collectionYearFrom = value;
+		else collectionYearTo = value;
+		scheduleCollectionQuery();
+	}
+
+	function collectionQueryInput(event: Event) {
+		collectionQuery = (event.currentTarget as HTMLInputElement).value;
+		scheduleCollectionQuery();
+	}
+
+	function clearCollectionQuery() {
+		collectionQuery = '';
+		applyCollectionFilterChange();
+	}
+
+	function toggleCollectionLikedFilter() {
+		collectionLikedOnly = !collectionLikedOnly;
+		applyCollectionFilterChange();
+	}
+
+	async function toggleCollectionTrackLike(track: CollectionTrack) {
+		if (collectionLikeBusyKey) return;
+		collectionLikeBusyKey = track.key;
+		const previousLiked = trackLiked(track);
+		const previousCount = trackLikeCount(track);
+		try {
+			const outcome = await toggleTrackLike(track.provider, track.source_id);
+			if (disposed) return;
+			if (outcome.snapshot) snapshot = outcome.snapshot;
+			const nextLiked = outcome.liked ?? !previousLiked;
+			const nextCount =
+				outcome.likeCount ??
+				Math.max(0, previousCount + (nextLiked === previousLiked ? 0 : nextLiked ? 1 : -1));
+			const patchTrack = (item: CollectionTrack): CollectionTrack =>
+				item.key === track.key ? { ...item, liked: nextLiked, like_count: nextCount } : item;
+			collectionPageItems = collectionPageItems.map(patchTrack);
+			if (collection) {
+				collection = {
+					...collection,
+					tracks: collection.tracks ? collection.tracks.map(patchTrack) : collection.tracks
+				};
+			}
+			history = history.map((entry) =>
+				entry.provider === track.provider && entry.source_id === track.source_id
+					? { ...entry, liked: nextLiked, like_count: nextCount }
+					: entry
+			);
+			if (collectionLikedOnly && !nextLiked && collectionUsingServerQuery) {
+				void refreshCollectionQuery({ silent: true });
+			}
+		} catch (err) {
+			if (!disposed) toasts.error("Couldn't update that like", err);
+		} finally {
+			if (!disposed) collectionLikeBusyKey = null;
+		}
+	}
+
+	function friendlyCollectionError(err: unknown): string {
+		const raw = errorMessage(err).trim();
+		const lower = raw.toLowerCase();
+		if (
+			/revoked|lost.*permission|permission.*(?:denied|lost|revoked)|securityexception/.test(lower)
+		) {
+			return 'Folder access was revoked. Pick the folder again to re-authorize it.';
+		}
+		if (/non[- ]?seekable|not seekable|unsupported provider|not supported/.test(lower)) {
+			return "This storage provider isn't supported for direct playback. Choose a local storage folder.";
+		}
+		if (
+			/picker.*(?:failed|unavailable)|no.*(?:folder picker|activity)|activity.*not found/.test(
+				lower
+			)
+		) {
+			return "Couldn't open the system folder picker. Try again from the device Files app.";
+		}
+		if (!raw || /panic|poison|__TAURI|invoke|TypeError|stack backtrace/i.test(raw)) {
+			return "Couldn't add the selected folders. Try again.";
+		}
+		const singleLine = raw.replace(/\s+/g, ' ').trim();
+		return singleLine.length > 140 ? `${singleLine.slice(0, 139)}…` : singleLine;
+	}
+
 	async function pickCollectionFoldersAction() {
 		if (collectionPickBusy) return;
 		dismissKeyboard();
 		collectionPickBusy = true;
+		collectionPickError = null;
 		const previous = collection;
 		try {
 			const next = await pickCollectionFolders();
 			if (disposed) return;
 			const changed =
 				!previous ||
-				previous.folders.length !== next.folders.length ||
-				previous.tracks.length !== next.tracks.length ||
+				(previous.folders?.length ?? 0) !== (next.folders?.length ?? 0) ||
+				(previous.tracks?.length ?? 0) !== (next.tracks?.length ?? 0) ||
 				JSON.stringify(previous.folders) !== JSON.stringify(next.folders);
 			applyCollectionSnapshot(next);
+			if (collectionServerSupported !== false) scheduleCollectionRefresh();
 			if (changed) {
 				toasts.success(
 					'Music folders updated',
@@ -4235,7 +6403,10 @@
 				);
 			}
 		} catch (err) {
-			if (!disposed) toasts.error("Couldn't add music folders", err);
+			if (disposed) return;
+			const message = friendlyCollectionError(err);
+			collectionPickError = message;
+			toasts.error("Couldn't add music folders", message);
 		} finally {
 			if (!disposed) collectionPickBusy = false;
 		}
@@ -4249,6 +6420,7 @@
 			const next = await addCollectionFolder(path);
 			if (disposed) return;
 			applyCollectionSnapshot(next);
+			if (collectionServerSupported !== false) scheduleCollectionRefresh();
 			collectionManualPath = '';
 			collectionPathOpen = false;
 			toasts.success('Folder added', 'Scanning and analyzing tracks in the background.');
@@ -4266,6 +6438,7 @@
 			const next = await rescanCollectionFolder(folder.id);
 			if (disposed) return;
 			applyCollectionSnapshot(next);
+			if (collectionServerSupported !== false) scheduleCollectionRefresh();
 			toasts.success('Folder rescanned', folder.name);
 		} catch (err) {
 			if (!disposed) toasts.error("Couldn't rescan that folder", err);
@@ -4276,7 +6449,7 @@
 
 	async function reanalyzeCollectionFolderAction(folder: CollectionFolder) {
 		if (collectionFolderBusyId) return;
-		const sourceIds = collectionTracks
+		const sourceIds = collectionKnownTracks
 			.filter((track) => track.folder_id === folder.id && track.cached)
 			.map((track) => track.source_id);
 		if (sourceIds.length === 0) {
@@ -4288,6 +6461,7 @@
 			const next = await reanalyzeCollection(sourceIds);
 			if (disposed) return;
 			applyCollectionSnapshot(next);
+			if (collectionServerSupported !== false) scheduleCollectionRefresh();
 			toasts.success(
 				'Reanalysis queued',
 				`${sourceIds.length} ${sourceIds.length === 1 ? 'track' : 'tracks'} in ${folder.name}.`
@@ -4301,7 +6475,7 @@
 
 	async function reanalyzeAllCollectionAction() {
 		if (collectionReanalyzeAllBusy) return;
-		const sourceIds = collectionTracks
+		const sourceIds = collectionKnownTracks
 			.filter((track) => track.origin === 'folder' && track.cached)
 			.map((track) => track.source_id);
 		if (sourceIds.length === 0) {
@@ -4313,6 +6487,7 @@
 			const next = await reanalyzeCollection(sourceIds);
 			if (disposed) return;
 			applyCollectionSnapshot(next);
+			if (collectionServerSupported !== false) scheduleCollectionRefresh();
 			toasts.success(
 				'Reanalysis queued',
 				`${sourceIds.length} ${sourceIds.length === 1 ? 'track' : 'tracks'} will be analyzed again.`
@@ -4331,6 +6506,7 @@
 			const next = await reanalyzeCollection([track.source_id]);
 			if (disposed) return;
 			applyCollectionSnapshot(next);
+			if (collectionServerSupported !== false) scheduleCollectionRefresh();
 			toasts.success('Analysis queued', track.title);
 		} catch (err) {
 			if (!disposed) toasts.error("Couldn't reanalyze that track", err);
@@ -4347,6 +6523,7 @@
 			const next = await removeCollectionFolder(folder.id);
 			if (disposed) return;
 			applyCollectionSnapshot(next);
+			if (collectionServerSupported !== false) scheduleCollectionRefresh();
 			confirmRemoveFolder = null;
 			toasts.info('Folder removed', `${folder.name} and its files stay on disk.`);
 		} catch (err) {
@@ -4393,7 +6570,14 @@
 		collectionOrigin = 'all';
 		collectionStyle = 'all';
 		collectionArtist = 'all';
+		collectionAlbum = 'all';
+		collectionGenre = 'all';
+		collectionFormat = 'all';
+		collectionYearFrom = '';
+		collectionYearTo = '';
+		collectionLikedOnly = false;
 		collectionSort = 'title';
+		applyCollectionFilterChange();
 	}
 
 	// -----------------------------------------------------------------------
@@ -4460,6 +6644,266 @@
 	/>
 {/snippet}
 
+{#snippet collectionPickErrorBanner(className: string)}
+	{#if collectionPickError}
+		<div
+			role="alert"
+			class="flex items-start gap-2 rounded-2xl border border-rose-400/25 bg-rose-500/[0.1] px-3 py-2.5 text-xs leading-relaxed text-rose-100 {className}"
+		>
+			<TriangleExclamationPoint class="mt-0.5 h-4 w-4 shrink-0 text-rose-200" />
+			<p class="min-w-0 flex-1">{collectionPickError}</p>
+			<button
+				type="button"
+				class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-rose-100/70 transition hover:bg-rose-500/20 hover:text-white focus-visible:ring-2 focus-visible:ring-rose-300 focus-visible:outline-none"
+				onclick={() => (collectionPickError = null)}
+				aria-label="Dismiss folder error"
+				title="Dismiss"
+			>
+				<X class="h-3.5 w-3.5" />
+			</button>
+		</div>
+	{/if}
+{/snippet}
+
+{#snippet runtimePanelContent()}
+	{#if runtime?.preferred_port_fallback}
+		<div
+			role="status"
+			class="flex items-start gap-2.5 rounded-2xl border border-amber-400/25 bg-amber-400/10 px-3 py-2.5 text-amber-50/90"
+		>
+			<TriangleExclamationPoint class="mt-0.5 h-4 w-4 shrink-0 text-amber-200" />
+			<p class="min-w-0 flex-1 text-[11px] leading-relaxed text-amber-100/80">
+				{#if runtime.preferred_port}
+					Preferred port {runtime.preferred_port} is unavailable
+				{:else}
+					The preferred guest port is unavailable
+				{/if}
+				— the party is running on {runtime.info?.port != null
+					? `port ${runtime.info.port}`
+					: 'an alternate port'}. Reshare the new invite QR/link and reset the preferred port below
+				if needed.
+			</p>
+		</div>
+	{/if}
+	<div class="flex flex-wrap items-center gap-2">
+		{#if partyActive}
+			<button
+				type="button"
+				class={buttonClass('secondary', 'md')}
+				onclick={() => (confirmRuntimeAction = 'restart')}
+				disabled={runtimeBusy !== null}
+				title="Restart the guest server and internet tunnel"
+			>
+				{#if runtimeBusy === 'restart'}
+					<LoaderCircle class="h-4 w-4 animate-spin" />
+				{:else}
+					<RotateCw class="h-4 w-4" />
+				{/if}
+				Restart party
+			</button>
+			<button
+				type="button"
+				class={buttonClass('danger', 'md')}
+				onclick={() => (confirmRuntimeAction = 'stop')}
+				disabled={runtimeBusy !== null}
+				title="Stop the party and close guest access"
+			>
+				{#if runtimeBusy === 'stop'}
+					<LoaderCircle class="h-4 w-4 animate-spin" />
+				{:else}
+					<Square class="h-3.5 w-3.5 fill-current" />
+				{/if}
+				Stop party
+			</button>
+		{:else}
+			<button
+				type="button"
+				class={buttonClass('primary', 'md')}
+				onclick={() => void startPartyAction()}
+				disabled={runtimeBusy !== null || !booted}
+				title="Start the party and open guest access"
+			>
+				{#if runtimeBusy === 'start'}
+					<LoaderCircle class="h-4 w-4 animate-spin" />
+				{:else}
+					<Power class="h-4 w-4" />
+				{/if}
+				Start party
+			</button>
+		{/if}
+	</div>
+
+	<div class="mt-3 grid gap-2 sm:mt-4 sm:grid-cols-2 sm:gap-2.5">
+		<div
+			class="flex items-start gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-3 py-2.5 sm:px-3.5"
+		>
+			<span
+				class="mt-1.5 h-2 w-2 shrink-0 rounded-full {guestInfo
+					? 'bg-emerald-400'
+					: runtime?.active
+						? 'live-dot bg-amber-400'
+						: 'bg-white/20'}"
+			></span>
+			<div class="min-w-0 flex-1">
+				<div class="flex items-center justify-between gap-2">
+					<p class="text-xs font-semibold text-white/80">Local network</p>
+					<span
+						class="text-[11px] font-semibold {guestInfo
+							? 'text-emerald-200'
+							: runtime?.active
+								? 'text-amber-200'
+								: 'text-white/35'}"
+					>
+						{guestInfo ? 'On' : runtime?.active ? 'Starting…' : 'Off'}
+					</span>
+				</div>
+				<p class="mt-0.5 truncate font-mono text-[11px] text-white/45">
+					{guestInfo
+						? guestInfo.base_url || localBaseUrl
+						: runtime?.active
+							? 'Opening the guest server…'
+							: 'Starts with the party.'}
+				</p>
+				{#if guestInfo?.mdns_host}
+					<p class="mt-1 truncate font-mono text-[10.5px] text-white/35">
+						mDNS · {guestInfo.mdns_host}
+					</p>
+				{/if}
+				{#if guestInfo?.mdns_error}
+					<p class="mt-1 text-[10.5px] leading-relaxed text-amber-200/70">
+						{guestInfo.mdns_error}
+					</p>
+				{/if}
+			</div>
+		</div>
+
+		<div
+			class="flex items-start gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-3 py-2.5 sm:px-3.5"
+		>
+			<span
+				class="mt-1.5 h-2 w-2 shrink-0 rounded-full {runtime?.tunnel?.active
+					? 'bg-sky-400'
+					: runtime?.tunnel?.error
+						? 'bg-amber-400'
+						: 'bg-white/20'}"
+			></span>
+			<div class="min-w-0 flex-1">
+				<div class="flex items-center justify-between gap-2">
+					<p class="text-xs font-semibold text-white/80">Internet · OpenTunnel</p>
+					<span
+						class="text-[11px] font-semibold {runtime?.tunnel?.active
+							? 'text-sky-200'
+							: runtime?.tunnel?.error
+								? 'text-amber-200'
+								: 'text-white/35'}"
+					>
+						{runtime?.tunnel?.active
+							? 'Reachable'
+							: runtime?.tunnel?.error
+								? 'Unavailable'
+								: 'Local only'}
+					</span>
+				</div>
+				{#if runtime?.tunnel?.active}
+					{#if publicUrl}
+						<p class="mt-0.5 font-mono text-[10.5px] leading-relaxed break-all text-sky-50/70">
+							{publicUrl}
+						</p>
+						<p class="mt-1 text-[10px] leading-relaxed text-white/40">
+							If this tunnel URL changes after a restart, reshare the new link or QR code. LAN links
+							follow the bound port.
+						</p>
+					{:else}
+						<p class="mt-0.5 text-[11px] text-white/45">Assigning tunnel URL…</p>
+					{/if}
+				{:else if runtime?.tunnel?.error}
+					<p class="mt-0.5 text-[10.5px] leading-relaxed text-amber-100/70">
+						{runtime.tunnel.error}
+					</p>
+				{:else}
+					<p class="mt-0.5 text-[10.5px] leading-relaxed text-white/40">
+						{runtime?.active
+							? 'No tunnel route yet — guests on this Wi-Fi can still join.'
+							: 'Starts with the party.'}
+					</p>
+				{/if}
+			</div>
+		</div>
+	</div>
+	{#if runtime?.error}
+		<p
+			class="mt-2.5 rounded-2xl border border-rose-400/20 bg-rose-500/[0.08] px-3 py-2.5 text-xs leading-relaxed text-rose-100/85 sm:mt-3 sm:px-3.5"
+		>
+			{runtime.error}
+		</p>
+	{/if}
+
+	<div class="mt-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] p-3 sm:mt-4 sm:p-4">
+		<div class="flex items-start gap-3">
+			<span
+				class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-amber-400/20 bg-amber-500/10 text-amber-100"
+			>
+				<KeyRound class="h-4 w-4" />
+			</span>
+			<div class="min-w-0">
+				<p class="text-xs font-semibold text-white/85 sm:text-sm">Host access controls</p>
+				<p class="mt-0.5 text-[11px] leading-relaxed text-white/45 sm:text-xs">
+					Rotate the invite link to invalidate old QR codes, revoke all guest sessions, or reset the
+					saved preferred port.
+				</p>
+			</div>
+		</div>
+		<div class="mt-3 flex flex-wrap items-center gap-2">
+			<button
+				type="button"
+				class={buttonClass('secondary', 'sm')}
+				onclick={() => (confirmHostAccessAction = 'rotate')}
+				disabled={hostActionBusy !== null}
+				title="Rotate the invite link and invalidate old links and QR codes"
+			>
+				{#if hostActionBusy === 'rotate'}
+					<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+				{:else}
+					<KeyRound class="h-3.5 w-3.5" />
+				{/if}
+				Rotate invite link
+			</button>
+			<button
+				type="button"
+				class={buttonClass('danger', 'sm')}
+				onclick={() => (confirmHostAccessAction = 'revoke')}
+				disabled={hostActionBusy !== null}
+				title="Sign out every guest and require a fresh invite scan"
+			>
+				{#if hostActionBusy === 'revoke'}
+					<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+				{:else}
+					<ShieldOff class="h-3.5 w-3.5" />
+				{/if}
+				Revoke guest sessions
+			</button>
+			<button
+				type="button"
+				class={buttonClass('secondary', 'sm')}
+				onclick={() => void resetPreferredPortAction()}
+				disabled={hostActionBusy !== null}
+				title="Forget the saved preferred port; the next start picks a fresh one"
+			>
+				{#if hostActionBusy === 'reset-port'}
+					<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+				{:else}
+					<RotateCcw class="h-3.5 w-3.5" />
+				{/if}
+				Reset preferred port
+			</button>
+		</div>
+		<p class="mt-2 text-[10.5px] leading-relaxed text-white/40">
+			Rotating or revoking affects links and guest sessions only; the current party queue and
+			playback continue.
+		</p>
+	</div>
+{/snippet}
+
 {#snippet nowWaveform(size: 'sm' | 'md' | 'lg')}
 	<Waveform
 		peaks={waveformHasPeaks ? waveformPeaks : []}
@@ -4507,6 +6951,8 @@
 			class="group inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-full border border-white/[0.1] bg-white/[0.045] px-2 py-1 text-left font-semibold transition hover:border-fuchsia-300/30 hover:bg-fuchsia-500/10 hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none {transitionChipView.pending
 				? 'text-white/55'
 				: 'text-white/75'} {compact ? 'text-[10px]' : 'text-[11px]'}"
+			onpointerenter={loadTransitionSheet}
+			onfocus={loadTransitionSheet}
 			onclick={openTransitionSheet}
 			title={transitionChipView.title}
 			aria-label="Change transition mix for the next track"
@@ -4568,7 +7014,7 @@
 				value={query}
 				type="search"
 				maxlength="200"
-				placeholder="Search a song, artist or collection…"
+				placeholder={t('search.placeholder')}
 				autocomplete="off"
 				autocapitalize="none"
 				autocorrect="off"
@@ -4576,7 +7022,7 @@
 				inputmode="search"
 				enterkeyhint="search"
 				role="combobox"
-				aria-label="Search music"
+				aria-label={t('search.ariaLabel')}
 				aria-autocomplete="list"
 				aria-controls="master-search-suggestions"
 				aria-expanded={hasSuggestionDropdown ||
@@ -4608,15 +7054,15 @@
 					type="button"
 					class="absolute top-1/2 right-1.5 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full text-white/45 transition hover:bg-white/[0.08] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
 					onclick={clearSearch}
-					aria-label="Clear search"
-					title="Clear search"
+					aria-label={t('search.clear')}
+					title={t('search.clearTitle')}
 				>
 					<X class="h-3.5 w-3.5" />
 				</button>
 			{:else if !mobile}
 				<kbd
 					class="pointer-events-none absolute top-1/2 right-2.5 hidden -translate-y-1/2 items-center rounded-md border border-white/10 bg-white/[0.05] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white/40 sm:inline-flex"
-					title="Focus search (Ctrl/Cmd+K or /)"
+					title={t('search.focusHint')}
 				>
 					Ctrl/Cmd+K
 				</kbd>
@@ -4628,13 +7074,13 @@
 				id="master-search-suggestions"
 				class="absolute inset-x-0 top-full z-50 mt-2 max-h-[min(60dvh,420px)] overflow-y-auto rounded-2xl border border-white/10 bg-[#15111f] p-1.5 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.9)]"
 				role="listbox"
-				aria-label="Search suggestions"
+				aria-label={t('search.suggestionsLabel')}
 			>
 				{#if collectionSearchSuggestions.length > 0}
 					<li
 						class="px-3 pt-1.5 pb-1 text-[10px] font-bold tracking-[0.16em] text-white/35 uppercase"
 					>
-						From your collection
+						{t('discovery.suggestions.collection')}
 					</li>
 					{#each collectionSearchSuggestions as track, index (track.key)}
 						<li
@@ -4642,54 +7088,111 @@
 							role="option"
 							aria-selected={index === activeSuggestion}
 						>
+							<div
+								class="rounded-xl transition {index === activeSuggestion
+									? 'bg-white/[0.09]'
+									: 'hover:bg-white/[0.06]'}"
+							>
+								<button
+									type="button"
+									class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
+									onmousedown={(event) => event.preventDefault()}
+									onclick={() => chooseCollectionSuggestion(track)}
+								>
+									<span
+										class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/[0.07] bg-white/[0.04] {track.origin ===
+										'cache'
+											? 'text-sky-200'
+											: 'text-violet-200'}"
+									>
+										{#if track.origin === 'cache'}
+											<HardDrive class="h-3.5 w-3.5" />
+										{:else}
+											<FolderOpen class="h-3.5 w-3.5" />
+										{/if}
+									</span>
+									<span class="min-w-0 flex-1">
+										<span class="flex min-w-0 items-center gap-1.5">
+											<span class="min-w-0 flex-1 truncate text-sm font-semibold text-white/90">
+												{track.title}
+											</span>
+											<SearchSourceBadges
+												cached={track.origin === 'cache'}
+												local={track.origin === 'folder'}
+												compact
+											/>
+										</span>
+										<span class="mt-0.5 block truncate text-[11px] text-white/45">
+											{track.origin === 'cache'
+												? t('discovery.origin.cached')
+												: t('discovery.origin.local')}
+										</span>
+									</span>
+									<span
+										class="shrink-0 rounded-full border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 text-[9.5px] font-semibold text-white/45"
+									>
+										{t('discovery.suggestions.queue')}
+									</span>
+								</button>
+								{#if cleanArtist(track.artist)}
+									<div class="flex items-center gap-1.5 px-3 pb-2 text-[11px] text-white/45">
+										<ArtistLink
+											artist={track.artist}
+											onopen={openArtist}
+											class="max-w-full text-white/65"
+										/>
+									</div>
+								{/if}
+							</div>
+						</li>
+					{/each}
+				{/if}
+				{#if remoteArtistSuggestions.length > 0}
+					<li
+						class="px-3 pt-1.5 pb-1 text-[10px] font-bold tracking-[0.16em] text-white/35 uppercase {collectionSearchSuggestions.length >
+						0
+							? 'mt-1 border-t border-white/[0.06] pt-2.5'
+							: ''}"
+					>
+						{t('discovery.suggestions.artists')}
+					</li>
+					{#each remoteArtistSuggestions as suggestion, artistIndex (artistSuggestionName(suggestion))}
+						{const suggestionIndex = $derived(collectionSearchSuggestions.length + artistIndex)}
+						{const displayArtist = $derived(artistSuggestionName(suggestion))}
+						<li
+							id="master-search-suggestion-{suggestionIndex}"
+							role="option"
+							aria-selected={suggestionIndex === activeSuggestion}
+						>
 							<button
 								type="button"
-								class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left transition {index ===
+								class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none {suggestionIndex ===
 								activeSuggestion
 									? 'bg-white/[0.09]'
 									: 'hover:bg-white/[0.06]'}"
 								onmousedown={(event) => event.preventDefault()}
-								onclick={() => chooseCollectionSuggestion(track)}
+								onclick={() => chooseArtistSuggestion(suggestion)}
 							>
-								<span
-									class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/[0.07] bg-white/[0.04] {track.origin ===
-									'cache'
-										? 'text-sky-200'
-										: 'text-violet-200'}"
-								>
-									{#if track.origin === 'cache'}
-										<HardDrive class="h-3.5 w-3.5" />
-									{:else}
-										<FolderOpen class="h-3.5 w-3.5" />
-									{/if}
-								</span>
+								<ArtistIcon
+									name={displayArtist}
+									provider={suggestion.provider ?? (suggestion.local ? 'local' : null)}
+									iconUrl={suggestion.icon_url ?? null}
+									baseUrl={localBaseUrl}
+									size="sm"
+								/>
 								<span class="min-w-0 flex-1">
-									<span class="flex min-w-0 items-center gap-1.5">
-										<span class="min-w-0 flex-1 truncate text-sm font-semibold text-white/90">
-											{track.title}
-										</span>
-										<SearchSourceBadges
-											cached={track.origin === 'cache'}
-											local={track.origin === 'folder'}
-											compact
-										/>
+									<span class="block truncate text-sm font-semibold text-white/90">
+										{displayArtist}
 									</span>
-									<span
-										class="mt-0.5 flex min-w-0 flex-wrap items-center gap-1.5 text-[11px] text-white/45"
-									>
-										{#if track.artist?.trim()}
-											<span class="truncate">{track.artist.trim()}</span>
+									<span class="mt-0.5 flex items-center gap-1.5 text-[10.5px] text-white/45">
+										<span>{t('discovery.suggestions.artistHint')}</span>
+										{#if suggestion.provider}
+											<span aria-hidden="true">·</span>
+											<span>{providerLabel(suggestion.provider)}</span>
 										{/if}
-										<span class="truncate">
-											{track.origin === 'cache' ? 'Cached offline' : 'Local folder'}
-										</span>
 									</span>
 								</span>
-								<span
-									class="shrink-0 rounded-full border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 text-[9.5px] font-semibold text-white/45"
-								>
-									Queue
-								</span>
+								<SearchSourceBadges cached={suggestion.cached} local={suggestion.local} compact />
 							</button>
 						</li>
 					{/each}
@@ -4697,22 +7200,24 @@
 				{#if filteredQuerySuggestions.length > 0}
 					<li
 						class="px-3 pt-1.5 pb-1 text-[10px] font-bold tracking-[0.16em] text-white/35 uppercase {collectionSearchSuggestions.length >
-						0
+							0 || remoteArtistSuggestions.length > 0
 							? 'mt-1 border-t border-white/[0.06] pt-2.5'
 							: ''}"
 					>
-						Search online
+						{t('discovery.suggestions.online')}
 					</li>
-					{#each filteredQuerySuggestions as suggestion, queryIndex (suggestion)}
+					{#each filteredQuerySuggestions as suggestion, queryIndex (suggestion.text)}
+						{const suggestionIndex = $derived(
+							collectionSearchSuggestions.length + remoteArtistSuggestions.length + queryIndex
+						)}
 						<li
-							id="master-search-suggestion-{collectionSearchSuggestions.length + queryIndex}"
+							id="master-search-suggestion-{suggestionIndex}"
 							role="option"
-							aria-selected={collectionSearchSuggestions.length + queryIndex === activeSuggestion}
+							aria-selected={suggestionIndex === activeSuggestion}
 						>
 							<button
 								type="button"
-								class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-sm text-white/85 transition {collectionSearchSuggestions.length +
-									queryIndex ===
+								class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-sm text-white/85 transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none {suggestionIndex ===
 								activeSuggestion
 									? 'bg-white/[0.09]'
 									: 'hover:bg-white/[0.06]'}"
@@ -4720,7 +7225,8 @@
 								onclick={() => chooseSuggestion(suggestion)}
 							>
 								<Search class="h-3.5 w-3.5 shrink-0 text-white/35" />
-								<span class="truncate">{suggestion}</span>
+								<span class="min-w-0 flex-1 truncate">{suggestion.text}</span>
+								<SearchSourceBadges cached={suggestion.cached} local={suggestion.local} compact />
 							</button>
 						</li>
 					{/each}
@@ -4729,18 +7235,18 @@
 		{:else if searchFocused && !query.trim() && searchHistory.length > 0}
 			<ul
 				class="absolute inset-x-0 top-full z-50 mt-2 overflow-hidden rounded-2xl border border-white/10 bg-[#15111f] p-1.5 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.9)]"
-				aria-label="Recent searches"
+				aria-label={t('search.recentSearches')}
 			>
 				<li
 					class="px-3 pt-1.5 pb-1 text-[10px] font-bold tracking-[0.16em] text-white/35 uppercase"
 				>
-					Recent searches
+					{t('search.recentSearches')}
 				</li>
 				{#each searchHistory as term (term)}
 					<li>
 						<button
 							type="button"
-							class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm text-white/80 transition hover:bg-white/[0.06]"
+							class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm text-white/80 transition hover:bg-white/[0.06] focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
 							onmousedown={(event) => event.preventDefault()}
 							onclick={() => chooseRecentSearch(term)}
 						>
@@ -4773,7 +7279,10 @@
 			>
 				Skip vote · {skipOutcomeLabel(currentSkip.outcome)}
 			</span>
-			<span class="text-white/55 tabular-nums">
+			<span
+				class="text-white/55 tabular-nums"
+				title="Only online guests and the host are eligible to vote."
+			>
 				{currentSkip.yes_votes} yes · {currentSkip.no_votes} no · {currentSkip.votes_cast}/{currentSkip.eligible_voters}
 				voted
 			</span>
@@ -4784,6 +7293,134 @@
 			{/if}
 		</div>
 	{/if}
+{/snippet}
+
+{#snippet searchResultRow(item: MusicSearchResult)}
+	{const identity = $derived(resultIdentity(item))}
+	{const selectedSource = $derived(
+		selectSourceForResult(item, selectedSourceKeys[identity] ?? null)
+	)}
+	{const itemState = $derived(
+		deriveResultQueueState(item, selectedSource, snapshot, submittingKey)
+	)}
+	{const sources = $derived(resultSources(item))}
+	{const merged = $derived(sources.length > 1)}
+	{const itemQuality = $derived(qualityForResult(item))}
+	{const qualityLoading = $derived(!itemQuality && qualityRowStatus(item) === 'loading')}
+	{const sourceBadges = $derived(resultBadgeState(item, selectedSource))}
+	{const artistName = $derived(cleanArtist(item.artist))}
+	{const albumName = $derived(cleanText(item.album))}
+	<article
+		use:observeSearchQuality={item}
+		class="flex items-center gap-2.5 rounded-2xl border border-white/[0.05] bg-white/[0.03] p-2 transition hover:border-white/[0.09] hover:bg-white/[0.05] sm:gap-3.5 sm:p-2.5"
+	>
+		<TrackThumb
+			baseUrl={localBaseUrl}
+			provider={selectedSource.provider}
+			sourceId={selectedSource.source_id}
+			label={item.title}
+			class="h-12 w-12 rounded-xl text-sm sm:h-[68px] sm:w-[68px] sm:rounded-2xl sm:text-lg"
+		/>
+		<div class="min-w-0 flex-1">
+			<div class="flex min-w-0 items-start gap-2">
+				<p
+					class="line-clamp-2 min-w-0 flex-1 text-[13px] leading-snug font-semibold text-white/95 sm:text-sm"
+					title={item.title}
+				>
+					{item.title}
+				</p>
+				<SearchSourceBadges
+					cached={sourceBadges.cached}
+					local={sourceBadges.local}
+					origin={sourceBadges.origin}
+					compact
+					class="mt-0.5"
+				/>
+			</div>
+			<div
+				class="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-white/45 sm:mt-1 sm:text-xs"
+			>
+				{#if artistName}
+					<ArtistLink
+						artist={item.artist}
+						onopen={openArtist}
+						class="max-w-full min-w-0 text-white/65"
+					/>
+					<span aria-hidden="true" class="text-white/25">·</span>
+				{/if}
+				<span class="shrink-0">
+					{item.duration_secs != null ? formatDuration(item.duration_secs) : '—'}
+				</span>
+				{#if !merged}
+					<span aria-hidden="true" class="text-white/25">·</span>
+					<span class="shrink-0 font-semibold text-white/60">
+						{providerLabel(selectedSource.provider)}
+					</span>
+				{/if}
+				{#if albumName}
+					<span aria-hidden="true" class="text-white/25">·</span>
+					<span class="max-w-[16rem] min-w-0 truncate text-white/35">
+						{albumName}{#if item.year != null}&nbsp;· {item.year}{/if}
+					</span>
+				{/if}
+				<SearchQualityBadge quality={itemQuality} loading={qualityLoading} compact />
+			</div>
+			{#if merged}
+				<div
+					class="mt-1 flex flex-wrap items-center gap-1"
+					role="group"
+					aria-label={t('discovery.sources.select', { title: item.title })}
+				>
+					<span class="sr-only">{t('discovery.sources.label')}</span>
+					{#each sources as source (trackKey(source.provider, source.source_id))}
+						{const sourceKey = $derived(trackKey(source.provider, source.source_id))}
+						{const selected = $derived(
+							trackKey(selectedSource.provider, selectedSource.source_id) === sourceKey
+						)}
+						<button
+							type="button"
+							class="inline-flex h-6 items-center gap-1 rounded-full border px-2 text-[10px] font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none {selected
+								? 'border-fuchsia-300/30 bg-fuchsia-500/15 text-fuchsia-100'
+								: 'border-white/[0.08] bg-white/[0.04] text-white/55 hover:border-white/20 hover:text-white'}"
+							aria-pressed={selected}
+							title={t('discovery.sources.use', { provider: providerLabel(source.provider) })}
+							onclick={() => selectResultSource(item, source)}
+						>
+							{providerLabel(source.provider)}
+							{#if source.cached}
+								<HardDrive class="h-2.5 w-2.5" aria-hidden="true" />
+							{/if}
+						</button>
+					{/each}
+				</div>
+			{/if}
+		</div>
+		<button
+			type="button"
+			class={buttonClass(itemState === 'idle' ? 'primary' : 'success', 'sm', 'min-w-[72px]')}
+			disabled={submittingKey != null || itemState !== 'idle'}
+			onclick={() => void addTrack(item, selectedSource)}
+			aria-label={queueStateAria(item.title, itemState)}
+			title={itemState === 'playing'
+				? t('queue.playingTitle')
+				: itemState === 'queued'
+					? t('queue.alreadyQueuedTitle')
+					: itemState === 'submitting'
+						? t('queue.adding')
+						: t('queue.addToQueueTitle')}
+		>
+			{#if itemState === 'submitting'}
+				<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+			{:else if itemState === 'playing'}
+				<Play class="h-3.5 w-3.5 fill-current" />
+			{:else if itemState === 'queued'}
+				<Check class="h-3.5 w-3.5" />
+			{:else}
+				<Plus class="h-3.5 w-3.5" />
+			{/if}
+			{queueStateLabel(itemState)}
+		</button>
+	</article>
 {/snippet}
 
 <div
@@ -4910,6 +7547,8 @@
 					bind:this={notificationBellEl}
 					type="button"
 					class="relative inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/80 transition hover:border-white/20 hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none lg:h-10 lg:w-10"
+					onpointerenter={loadNotificationCenter}
+					onfocus={loadNotificationCenter}
 					onclick={openNotificationCenter}
 					aria-label={notificationBellLabel}
 					aria-haspopup="dialog"
@@ -4963,6 +7602,17 @@
 			/>
 		{/if}
 
+		<SupportPrompt
+			state={supportPromptState}
+			eligible={Boolean(supportPromptState?.eligible)}
+			suppressed={supportPromptSuppressed}
+			busy={supportPromptBusy}
+			openSupport={openSupportWorkspace}
+			onSnooze={() => void snoozeSupportPromptAction()}
+			onOptOut={() => void optOutSupportPromptAction()}
+			onDismiss={dismissSupportPromptForSession}
+		/>
+
 		<div class="flex min-h-0 flex-1">
 			<!-- Left sidebar: desktop navigation + sticky-bottom Invite card -->
 			<aside
@@ -4982,6 +7632,8 @@
 										? 'bg-white/[0.08] text-white ring-1 ring-white/10'
 										: 'text-white/60 hover:bg-white/[0.05] hover:text-white'}"
 									aria-current={workspace === item.id ? 'page' : undefined}
+									onpointerenter={() => prefetchWorkspace(item.id)}
+									onfocus={() => prefetchWorkspace(item.id)}
 									onclick={() => selectWorkspace(item.id)}
 								>
 									<span
@@ -5102,7 +7754,7 @@
 								<div class="mx-auto w-full max-w-[940px] lg:p-7">
 									{#if !isDesktop}
 										<div
-											class="sticky top-0 z-30 border-b border-white/[0.07] bg-[#0b0912]/95 px-3 py-2 backdrop-blur-xl"
+											class="sticky top-0 z-30 border-b border-white/[0.07] bg-[#0b0912]/95 px-3 py-2"
 										>
 											{@render searchField(true)}
 										</div>
@@ -5112,15 +7764,15 @@
 											class="flex flex-wrap items-center justify-between gap-2 sm:items-end sm:gap-3"
 										>
 											<div class="min-w-0">
-												<p class={EYEBROW}>Search</p>
+												<p class={EYEBROW}>{t('search.eyebrow')}</p>
 												<h2
 													class="mt-0.5 text-xl font-extrabold tracking-tight text-white sm:mt-1 sm:text-2xl"
 												>
-													Search music
+													{t('search.title')}
 												</h2>
 												{#if submittedQuery}
 													<p class="mt-1 truncate text-xs text-white/50 sm:text-sm">
-														Results for
+														{t('search.resultsFor')}
 														<span class="font-semibold text-white/85">“{submittedQuery}”</span>
 													</p>
 												{/if}
@@ -5129,14 +7781,14 @@
 												<div
 													class="flex w-full max-w-full items-center gap-1 overflow-x-auto rounded-full border border-white/[0.07] bg-black/25 p-1 sm:w-auto"
 													role="group"
-													aria-label="Filter results by provider"
+													aria-label={t('search.filterProviderGroup')}
 												>
 													{#each PROVIDERS as provider (provider.value)}
 														{const count = $derived(
 															provider.value === 'all'
 																? durationFilteredResults.length
-																: durationFilteredResults.filter(
-																		(item) => item.provider === provider.value
+																: durationFilteredResults.filter((item) =>
+																		resultMatchesProvider(item, provider.value)
 																	).length
 														)}
 														{const providerUnavailable = $derived(
@@ -5153,12 +7805,16 @@
 															aria-pressed={providerFilter === provider.value &&
 																!providerUnavailable}
 															aria-label={providerUnavailable
-																? `${provider.label} unavailable`
+																? t('search.providerUnavailable', { provider: provider.label })
 																: undefined}
 															disabled={providerUnavailable}
 															title={providerUnavailable
-																? `${provider.label} is temporarily unavailable`
-																: `Show ${provider.label} results`}
+																? t('search.providerUnavailableTitle', {
+																		provider: provider.label
+																	})
+																: t('search.showProviderResults', {
+																		provider: provider.label
+																	})}
 															onclick={() => selectProviderFilter(provider.value)}
 														>
 															{provider.label}
@@ -5166,7 +7822,7 @@
 																<span
 																	class="text-[9px] font-bold tracking-wide uppercase opacity-75"
 																>
-																	Unavailable
+																	{t('search.unavailable')}
 																</span>
 															{:else}
 																<span class="font-mono text-[10px] tabular-nums opacity-70">
@@ -5178,6 +7834,104 @@
 												</div>
 											{/if}
 										</header>
+
+										<p class="sr-only" role="status" aria-live="polite">{searchLiveMessage}</p>
+										<p class="sr-only" role="status" aria-live="polite">
+											{artistFilterLiveMessage}
+										</p>
+										<p class="sr-only" role="status" aria-live="polite">
+											{qualityLiveMessage}
+										</p>
+
+										{#if artistFilter}
+											<div
+												class="mt-3 flex flex-wrap items-center gap-2 rounded-2xl border border-fuchsia-300/15 bg-fuchsia-500/[0.06] px-2.5 py-2 sm:px-3"
+												role="group"
+												aria-label={t('search.artistFilterGroup')}
+											>
+												<SearchArtistChip
+													artist={artistFilter}
+													provider={artistChipProvider}
+													iconUrl={artistChipIconUrl}
+													baseUrl={localBaseUrl}
+													onremove={removeArtistFilter}
+												/>
+												<span class="min-w-0 flex-1 text-[11px] text-white/45">
+													{t('search.artistFilterHint')}
+												</span>
+											</div>
+										{/if}
+
+										{#if submittedArtist && (searching || searched || results.length > 0)}
+											<div
+												class="mt-3 flex flex-wrap items-center gap-2.5 rounded-2xl border border-fuchsia-300/15 bg-fuchsia-500/[0.05] px-3 py-2"
+											>
+												<ArtistIcon
+													name={submittedArtist}
+													provider={artistChipProvider}
+													iconUrl={artistChipIconUrl}
+													baseUrl={localBaseUrl}
+													size="sm"
+												/>
+												<div class="min-w-0 flex-1">
+													<p
+														class="text-[9.5px] font-bold tracking-[0.16em] text-fuchsia-200/80 uppercase"
+													>
+														{t('search.artistResultsEyebrow')}
+													</p>
+													<p class="truncate text-sm font-extrabold tracking-tight text-white">
+														{t('search.artistResultsTitle', { artist: submittedArtist })}
+													</p>
+												</div>
+												{#if searching && results.length === 0}
+													<span
+														class="inline-flex max-w-full min-w-0 items-center gap-1.5 text-[11px] text-white/55"
+													>
+														<LoaderCircle class="h-3.5 w-3.5 shrink-0 animate-spin" />
+														<span class="truncate">
+															{t('search.artistResultsLoading', {
+																artist: submittedArtist
+															})}
+														</span>
+													</span>
+												{:else}
+													<span
+														class="inline-flex h-6 shrink-0 items-center rounded-full border border-white/[0.08] bg-black/20 px-2 font-mono text-[10px] font-semibold text-white/65 tabular-nums"
+													>
+														{filteredResults.length === 1
+															? t('search.artistResultsCountOne')
+															: t('search.artistResultsCount', {
+																	count: filteredResults.length
+																})}
+													</span>
+												{/if}
+											</div>
+										{/if}
+
+										{#if searchRefreshedNotice}
+											<div
+												class="mt-3 flex items-start gap-2 rounded-2xl border border-sky-400/20 bg-sky-500/[0.08] px-3 py-2.5 text-xs leading-relaxed text-sky-50"
+												role="status"
+												aria-live="polite"
+											>
+												<RefreshCw class="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+												<div class="min-w-0 flex-1">
+													<p class="font-semibold">{t('search.resultsRefreshed')}</p>
+													<p class="mt-0.5 text-sky-100/75">
+														{t('search.resultsRefreshedDetail')}
+													</p>
+												</div>
+												<button
+													type="button"
+													class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-sky-100/70 transition hover:bg-sky-500/20 hover:text-white focus-visible:ring-2 focus-visible:ring-sky-300 focus-visible:outline-none"
+													onclick={() => (searchRefreshedNotice = false)}
+													aria-label={t('search.dismissNotice')}
+													title={t('search.dismissNotice')}
+												>
+													<X class="h-3.5 w-3.5" />
+												</button>
+											</div>
+										{/if}
 
 										{#if providerBannerVisible}
 											<div
@@ -5223,7 +7977,7 @@
 												<div
 													class="rounded-2xl border border-rose-400/20 bg-rose-500/[0.08] px-3 py-3 text-sm leading-relaxed text-rose-100/85 sm:px-4 sm:py-3.5"
 												>
-													<p class="font-semibold">Search failed</p>
+													<p class="font-semibold">{t('search.searchFailed')}</p>
 													<p class="mt-1 text-xs leading-relaxed text-rose-100/75">{searchError}</p>
 													<button
 														type="button"
@@ -5236,11 +7990,14 @@
 														{:else}
 															<RefreshCw class="h-3.5 w-3.5" />
 														{/if}
-														Try again
+														{t('search.tryAgain')}
 													</button>
 												</div>
 											{:else if searching && results.length === 0}
-												<div class="space-y-2 sm:space-y-2.5" aria-label="Searching">
+												<div
+													class="space-y-2 sm:space-y-2.5"
+													aria-label={t('search.searchingAria')}
+												>
 													{#each [0, 1, 2, 3, 4] as index (index)}
 														<div
 															class="flex items-center gap-2.5 rounded-2xl border border-white/[0.05] bg-white/[0.025] p-2 sm:gap-3.5 sm:p-2.5"
@@ -5270,12 +8027,10 @@
 													<h3
 														class="mt-2.5 text-[15px] font-bold tracking-tight text-white sm:mt-3 sm:text-base"
 													>
-														Find a song for the queue
+														{t('search.findTitle')}
 													</h3>
 													<p class="mt-1 max-w-sm text-xs leading-relaxed text-white/45">
-														Type a song or artist in the search bar above. Suggestions include
-														tracks from your collection, and online results load here from YouTube
-														and SoundCloud.
+														{t('search.findDetail')}
 													</p>
 													<button
 														type="button"
@@ -5283,7 +8038,7 @@
 														onclick={focusSearch}
 													>
 														<Search class="h-4 w-4" />
-														Search a track
+														{t('search.searchTrack')}
 													</button>
 												</div>
 											{:else if results.length === 0}
@@ -5291,10 +8046,15 @@
 													<div
 														class="rounded-2xl border border-dashed border-white/10 px-3 py-7 text-center sm:px-4 sm:py-10"
 													>
-														<p class="text-sm font-semibold text-white/75">No results</p>
+														<p class="text-sm font-semibold text-white/75">
+															{t('search.noResults')}
+														</p>
 														<p class="mt-1 text-xs text-white/40">
-															Nothing matched “{submittedQuery}”. Try an artist name, a song title
-															or a different vibe.
+															{#if artistFilter}
+																{t('search.artistResultsEmpty', { artist: artistFilter })}
+															{:else}
+																{t('search.noResultsDetail', { query: submittedQuery })}
+															{/if}
 														</p>
 														<button
 															type="button"
@@ -5302,7 +8062,7 @@
 															onclick={focusSearch}
 														>
 															<Search class="h-3.5 w-3.5" />
-															Edit search
+															{t('search.editSearch')}
 														</button>
 													</div>
 												{/if}
@@ -5313,175 +8073,131 @@
 													>
 														{#if searchDurationFilterEnabled && durationFilteredResults.length === 0 && results.length > 0}
 															<p class="text-sm font-semibold text-white/75">
-																No results under {normalizedSearchDurationMinutes} min
+																{t('search.noDurationResults', {
+																	minutes: normalizedSearchDurationMinutes
+																})}
 															</p>
 															<p class="mt-1 text-xs text-white/40">
-																{durationHiddenResultCount} loaded result{durationHiddenResultCount ===
-																1
-																	? ''
-																	: 's'} hidden (longer than {normalizedSearchDurationMinutes} min or
-																unknown duration). {hasMoreResults
-																	? 'Load more results or raise the limit.'
-																	: 'Raise the limit or disable the duration filter.'}
+																{t('search.durationHidden', {
+																	count: durationHiddenResultCount,
+																	s: durationHiddenResultCount === 1 ? '' : 's',
+																	minutes: normalizedSearchDurationMinutes
+																})}
+																{hasMoreResults
+																	? t('search.loadMoreOrRaise')
+																	: t('search.raiseOrDisable')}
 															</p>
 														{:else}
 															<p class="text-sm font-semibold text-white/75">
-																No {selectedProviderLabel} results loaded
+																{t('search.noProviderResults', {
+																	provider: selectedProviderLabel
+																})}
 															</p>
 															<p class="mt-1 text-xs text-white/40">
 																{hasMoreResults
-																	? 'Try another filter or load more results.'
-																	: 'Try another filter.'}
+																	? t('search.tryFilterOrLoadMore')
+																	: t('search.tryAnotherFilter')}
 															</p>
 														{/if}
 													</div>
 												{:else}
-													<ul class="space-y-2">
-														{#each filteredResults as item (item.provider + ':' + item.source_id)}
-															{const key = $derived(item.provider + ':' + item.source_id)}
-															{const itemState = $derived(trackState(item))}
-															{const busy = $derived(addingKey === key)}
-															<li
-																class="flex items-center gap-2.5 rounded-2xl border border-white/[0.05] bg-white/[0.03] p-2 transition hover:border-white/[0.09] hover:bg-white/[0.05] sm:gap-3.5 sm:p-2.5"
-															>
-																<TrackThumb
-																	baseUrl={localBaseUrl}
-																	provider={item.provider}
-																	sourceId={item.source_id}
-																	label={item.title}
-																	class="h-12 w-12 rounded-xl text-sm sm:h-[68px] sm:w-[68px] sm:rounded-2xl sm:text-lg"
-																/>
-																<div class="min-w-0 flex-1">
-																	<div class="flex min-w-0 items-start gap-2">
-																		<p
-																			class="line-clamp-2 min-w-0 flex-1 text-[13px] leading-snug font-semibold text-white/95 sm:text-sm"
-																			title={item.title}
-																		>
-																			{item.title}
-																		</p>
-																		{#if item.provider === 'local'}
-																			<SearchSourceBadges local compact class="mt-0.5" />
-																		{:else if item.cached}
-																			<SearchSourceBadges cached compact class="mt-0.5" />
-																		{/if}
-																	</div>
-																	<p
-																		class="mt-0.5 truncate text-[11px] text-white/45 sm:mt-1 sm:text-xs"
-																	>
-																		{#if item.author}{item.author} ·
-																		{/if}
-																		{item.duration_secs != null
-																			? formatDuration(item.duration_secs)
-																			: '—'}
-																		·
-																		<span class="font-semibold text-white/60">
-																			{providerLabel(item.provider)}
-																		</span>
-																	</p>
-																</div>
-																<button
-																	type="button"
-																	class={buttonClass(
-																		itemState === 'idle' ? 'primary' : 'success',
-																		'sm',
-																		'min-w-[72px]'
-																	)}
-																	disabled={addingKey != null ||
-																		itemState === 'playing' ||
-																		itemState === 'queued'}
-																	onclick={() => void addTrack(item)}
-																	aria-label={itemState === 'playing'
-																		? `${item.title} is playing`
-																		: itemState === 'queued' || itemState === 'added'
-																			? `${item.title} is already queued`
-																			: `Add ${item.title} to queue`}
-																	title={itemState === 'playing'
-																		? 'Currently playing'
-																		: itemState === 'queued' || itemState === 'added'
-																			? 'Already in the queue'
-																			: 'Add to the queue'}
+													<div class="space-y-2">
+														{#each groupedResultRows as row (row.key)}
+															{#if row.kind === 'album'}
+																{const collapsed = $derived(collapsedAlbumKeys.has(row.key))}
+																<section
+																	class="rounded-[22px] border border-white/[0.07] bg-white/[0.02] p-1.5 sm:p-2"
+																	aria-label={t('discovery.albumSection', {
+																		album: row.album
+																	})}
 																>
-																	{#if busy}
-																		<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-																	{:else if itemState !== 'idle'}
-																		<Check class="h-3.5 w-3.5" />
-																	{:else}
-																		<Plus class="h-3.5 w-3.5" />
+																	<SearchAlbumHeading
+																		album={row.album}
+																		artist={row.artist}
+																		trackCount={row.items.length}
+																		year={row.year}
+																		baseUrl={localBaseUrl}
+																		provider={row.items[0]?.provider ?? null}
+																		sourceId={row.items[0]?.source_id ?? null}
+																		bodyId={albumBodyId(row.key)}
+																		expanded={!collapsed}
+																		ontoggle={() => toggleAlbumRow(row.key)}
+																		onopenartist={openArtist}
+																		cached={Boolean(row.items[0]?.cached)}
+																		local={Boolean(
+																			row.items[0]?.local || row.items[0]?.origin === 'folder'
+																		)}
+																		origin={row.items[0]?.origin ?? null}
+																	/>
+																	{#if !collapsed}
+																		<div
+																			id={albumBodyId(row.key)}
+																			class="mt-1.5 space-y-1.5 sm:mt-2"
+																		>
+																			{#each row.items as item (resultIdentity(item))}
+																				{@render searchResultRow(item)}
+																			{/each}
+																		</div>
 																	{/if}
-																	{itemState === 'playing'
-																		? 'Playing'
-																		: itemState === 'queued'
-																			? 'Queued'
-																			: itemState === 'added'
-																				? 'Added'
-																				: 'Add'}
-																</button>
-															</li>
+																</section>
+															{:else}
+																{@render searchResultRow(row.item)}
+															{/if}
 														{/each}
-													</ul>
-												{/if}
-
-												{#if hasMoreResults}
-													<div class="mt-3 flex flex-col items-center gap-2 sm:mt-4">
-														{#if loadMoreError}
-															<p
-																class="text-center text-xs leading-relaxed text-rose-100/80"
-																role="alert"
-															>
-																Couldn't load more results: {loadMoreError}
-															</p>
-															<button
-																type="button"
-																class={buttonClass('secondary', 'sm')}
-																disabled={loadingMore}
-																onclick={() => void loadMore()}
-															>
-																{#if loadingMore}
-																	<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-																{/if}
-																{loadingMore ? 'Loading…' : 'Try again'}
-															</button>
-														{:else if searchLoadMorePaused}
-															<p class="text-center text-xs leading-relaxed text-white/45">
-																More results are available.
-															</p>
-															<button
-																type="button"
-																class={buttonClass('secondary', 'sm')}
-																disabled={loadingMore}
-																onclick={() => void loadMore()}
-															>
-																{#if loadingMore}
-																	<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-																{/if}
-																{loadingMore ? 'Loading…' : 'Load more'}
-															</button>
-														{:else if loadingMore}
-															<p
-																class="inline-flex items-center gap-2 text-xs text-white/45"
-																role="status"
-																aria-live="polite"
-															>
-																<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-																Loading more results…
-															</p>
-														{:else}
-															<p class="sr-only" role="status" aria-live="polite">
-																More results load automatically as you scroll.
-															</p>
-														{/if}
-														<div
-															bind:this={searchSentinelEl}
-															class="h-px w-full"
-															aria-hidden="true"
-														></div>
 													</div>
-												{:else if searchResultsCapped}
-													<p class="mt-3 text-center text-[11px] text-white/35 sm:mt-4">
-														Showing the first {MAX_SEARCH_RESULTS} results. Refine your search to see
-														more.
-													</p>
 												{/if}
+											{/if}
+
+											{#if hasMoreResults}
+												<div class="mt-3 flex flex-col items-center gap-2 sm:mt-4">
+													{#if loadMoreError}
+														<p
+															class="text-center text-xs leading-relaxed text-rose-100/80"
+															role="alert"
+														>
+															{t('search.loadMoreError', { error: loadMoreError })}
+														</p>
+													{:else if searchLoadMorePaused}
+														<p class="text-center text-xs leading-relaxed text-white/45">
+															{t('search.moreAvailable')}
+														</p>
+													{/if}
+													<button
+														type="button"
+														class={buttonClass('secondary', 'sm')}
+														disabled={loadingMore || searching}
+														onclick={() => void loadMore()}
+														aria-label={loadMoreError ? t('search.tryAgain') : t('search.loadMore')}
+													>
+														{#if loadingMore}
+															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+														{/if}
+														{loadingMore
+															? t('search.loadingMoreButton')
+															: loadMoreError
+																? t('search.tryAgain')
+																: t('search.loadMore')}
+													</button>
+													{#if loadingMore}
+														<p
+															class="inline-flex items-center gap-2 text-xs text-white/45"
+															role="status"
+															aria-live="polite"
+														>
+															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+															{t('search.loadingMoreStatus')}
+														</p>
+													{:else}
+														<p class="sr-only" role="status" aria-live="polite">
+															{t('search.autoScrollHint')}
+														</p>
+													{/if}
+													<div
+														bind:this={searchSentinelEl}
+														class="h-px w-full"
+														aria-hidden="true"
+													></div>
+												</div>
 											{/if}
 										</div>
 									</div>
@@ -5520,6 +8236,8 @@
 											</span>
 										</button>
 									</header>
+
+									{@render collectionPickErrorBanner('')}
 
 									{#if collectionError}
 										<div
@@ -5572,7 +8290,8 @@
 												class="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-white/50 sm:text-sm"
 											>
 												Add music folders to scan and analyze local files, or play tracks you
-												already cached from YouTube and SoundCloud. Nothing is copied or uploaded.
+												already cached from YouTube and SoundCloud. On Android, folders are read
+												directly through system storage. Nothing is copied or uploaded.
 											</p>
 											<div class="mt-5 flex flex-wrap items-center justify-center gap-2">
 												<button
@@ -5615,7 +8334,7 @@
 													<p
 														class="font-mono text-xl font-extrabold text-white tabular-nums sm:text-2xl"
 													>
-														{collectionTracks.length}
+														{collectionTotalTracks}
 													</p>
 													<p
 														class="text-[10.5px] font-semibold tracking-[0.12em] text-white/40 uppercase"
@@ -5764,7 +8483,7 @@
 														<span
 															class="inline-flex h-5 min-w-5 items-center justify-center rounded-full border border-white/[0.07] bg-white/[0.04] px-1.5 font-mono text-[10px] font-semibold text-white/55 tabular-nums"
 														>
-															{collectionTracks.length}
+															{collectionTotalTracks}
 														</span>
 													</div>
 													{#if collectionFiltersActive}
@@ -5774,7 +8493,7 @@
 															onclick={clearCollectionFilters}
 														>
 															<X class="h-3.5 w-3.5" />
-															Clear filters
+															{t('sounds.clearFilters')}
 														</button>
 													{/if}
 												</div>
@@ -5784,40 +8503,81 @@
 														class="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-white/35"
 													/>
 													<input
-														bind:value={collectionQuery}
+														value={collectionQuery}
+														oninput={collectionQueryInput}
 														type="search"
 														maxlength="160"
-														placeholder="Search title, artist, album or folder…"
+														placeholder={t('sounds.searchPlaceholder')}
 														autocomplete="off"
 														autocapitalize="none"
 														autocorrect="off"
 														spellcheck="false"
 														inputmode="search"
-														aria-label="Search Sounds library"
+														aria-label={t('sounds.searchAria')}
 														class="h-11 w-full rounded-2xl border border-white/10 bg-black/25 pr-9 pl-9 text-sm text-white placeholder:text-white/30 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
 													/>
 													{#if collectionQuery}
 														<button
 															type="button"
 															class="absolute top-1/2 right-1.5 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full text-white/45 transition hover:bg-white/[0.08] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
-															onclick={() => (collectionQuery = '')}
-															aria-label="Clear library search"
-															title="Clear search"
+															onclick={clearCollectionQuery}
+															aria-label={t('sounds.clearSearchAria')}
+															title={t('sounds.clearSearchAria')}
 														>
 															<X class="h-3.5 w-3.5" />
 														</button>
 													{/if}
 												</div>
 
-												<div class="grid grid-cols-2 gap-2 sm:gap-3 xl:grid-cols-4">
+												<div class="flex flex-wrap items-center gap-2">
+													<button
+														type="button"
+														role="switch"
+														aria-checked={collectionLikedOnly}
+														aria-label={t('sounds.likedOnlyToggle')}
+														title={t('sounds.likedOnlyToggle')}
+														class="inline-flex h-10 shrink-0 items-center gap-2 rounded-full border px-3 text-xs font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none sm:h-9 {collectionLikedOnly
+															? 'border-rose-400/35 bg-rose-500/15 text-rose-50'
+															: 'border-white/10 bg-white/[0.04] text-white/65 hover:border-white/20 hover:bg-white/[0.08] hover:text-white'}"
+														onclick={toggleCollectionLikedFilter}
+													>
+														<Heart
+															class="h-3.5 w-3.5 shrink-0 {collectionLikedOnly
+																? 'fill-current'
+																: ''}"
+														/>
+														{t('sounds.likedOnly')}
+													</button>
+													<span class="text-[11px] text-white/40">
+														{#if collectionServerLoading || collectionServerLoadingMore}
+															<span class="inline-flex items-center gap-1.5">
+																<LoaderCircle class="h-3 w-3 animate-spin" />
+																{t('sounds.updating')}
+															</span>
+														{:else}
+															{t('sounds.showing', {
+																shown: displayedCollectionTracks.length,
+																total: collectionResultTotal,
+																tracks: collectionResultTotal === 1 ? 'track' : 'tracks'
+															})}
+														{/if}
+													</span>
+												</div>
+
+												<div
+													class="grid grid-cols-2 gap-2 sm:grid-cols-3 sm:gap-3 xl:grid-cols-4"
+													role="group"
+													aria-label={t('sounds.filtersAria')}
+												>
 													<label class="block min-w-0">
 														<span
 															class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
 														>
-															Source
+															{t('sounds.source')}
 														</span>
 														<select
-															bind:value={collectionOrigin}
+															value={collectionOrigin}
+															onchange={(event) => collectionFilterSelectChange(event, 'origin')}
 															class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-[#120f1c] px-3 text-xs font-medium text-white/85 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
 														>
 															{#each COLLECTION_ORIGINS as option (option.value)}
@@ -5829,13 +8589,14 @@
 														<span
 															class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
 														>
-															Style
+															{t('sounds.style')}
 														</span>
 														<select
-															bind:value={collectionStyle}
+															value={collectionStyle}
+															onchange={(event) => collectionFilterSelectChange(event, 'style')}
 															class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-[#120f1c] px-3 text-xs font-medium text-white/85 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
 														>
-															<option value="all">All styles</option>
+															<option value="all">{t('sounds.allStyles')}</option>
 															{#each collectionStyles as style (style)}
 																<option value={style}>{styleTagLabel(style)}</option>
 															{/each}
@@ -5845,13 +8606,14 @@
 														<span
 															class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
 														>
-															Artist
+															{t('sounds.artist')}
 														</span>
 														<select
-															bind:value={collectionArtist}
+															value={collectionArtist}
+															onchange={(event) => collectionFilterSelectChange(event, 'artist')}
 															class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-[#120f1c] px-3 text-xs font-medium text-white/85 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
 														>
-															<option value="all">All artists</option>
+															<option value="all">{t('sounds.allArtists')}</option>
 															{#each collectionArtists as artist (artist)}
 																<option value={artist}>{artist}</option>
 															{/each}
@@ -5861,10 +8623,100 @@
 														<span
 															class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
 														>
-															Sort
+															{t('sounds.album')}
 														</span>
 														<select
-															bind:value={collectionSort}
+															value={collectionAlbum}
+															onchange={(event) => collectionFilterSelectChange(event, 'album')}
+															class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-[#120f1c] px-3 text-xs font-medium text-white/85 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
+														>
+															<option value="all">{t('sounds.allAlbums')}</option>
+															{#each collectionAlbums as album (album)}
+																<option value={album}>{album}</option>
+															{/each}
+														</select>
+													</label>
+													<label class="block min-w-0">
+														<span
+															class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+														>
+															{t('sounds.genre')}
+														</span>
+														<select
+															value={collectionGenre}
+															onchange={(event) => collectionFilterSelectChange(event, 'genre')}
+															class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-[#120f1c] px-3 text-xs font-medium text-white/85 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
+														>
+															<option value="all">{t('sounds.allGenres')}</option>
+															{#each collectionGenres as genre (genre)}
+																<option value={genre}>{genre}</option>
+															{/each}
+														</select>
+													</label>
+													<label class="block min-w-0">
+														<span
+															class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+														>
+															{t('sounds.format')}
+														</span>
+														<select
+															value={collectionFormat}
+															onchange={(event) => collectionFilterSelectChange(event, 'format')}
+															class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-[#120f1c] px-3 text-xs font-medium text-white/85 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
+														>
+															<option value="all">{t('sounds.allFormats')}</option>
+															{#each collectionFormats as format (format)}
+																<option value={format}>{format}</option>
+															{/each}
+														</select>
+													</label>
+													<label class="block min-w-0">
+														<span
+															class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+														>
+															{t('sounds.yearFrom')}
+														</span>
+														<input
+															value={collectionYearFrom}
+															oninput={(event) => collectionYearInput(event, 'from')}
+															type="number"
+															min="1000"
+															max="2999"
+															step="1"
+															inputmode="numeric"
+															placeholder={t('sounds.yearPlaceholder')}
+															aria-label={t('sounds.yearFrom')}
+															class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-black/25 px-3 font-mono text-xs text-white placeholder:text-white/25 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
+														/>
+													</label>
+													<label class="block min-w-0">
+														<span
+															class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+														>
+															{t('sounds.yearTo')}
+														</span>
+														<input
+															value={collectionYearTo}
+															oninput={(event) => collectionYearInput(event, 'to')}
+															type="number"
+															min="1000"
+															max="2999"
+															step="1"
+															inputmode="numeric"
+															placeholder={t('sounds.yearPlaceholder')}
+															aria-label={t('sounds.yearTo')}
+															class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-black/25 px-3 font-mono text-xs text-white placeholder:text-white/25 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
+														/>
+													</label>
+													<label class="block min-w-0">
+														<span
+															class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+														>
+															{t('sounds.sort')}
+														</span>
+														<select
+															value={collectionSort}
+															onchange={(event) => collectionFilterSelectChange(event, 'sort')}
 															class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-[#120f1c] px-3 text-xs font-medium text-white/85 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
 														>
 															{#each COLLECTION_SORTS as option (option.value)}
@@ -5873,42 +8725,116 @@
 														</select>
 													</label>
 												</div>
-												<p class="text-[11px] text-white/40">
-													Showing {filteredCollectionTracks.length} of {collectionTracks.length}
-													{collectionTracks.length === 1 ? 'track' : 'tracks'}
-												</p>
+
+												{#if collectionActiveFilterChips.length > 0}
+													<div
+														class="flex flex-wrap items-center gap-1.5"
+														role="group"
+														aria-label={t('sounds.activeFilters')}
+													>
+														{#each collectionActiveFilterChips as chip (chip.key)}
+															<button
+																type="button"
+																class="inline-flex h-8 max-w-full items-center gap-1.5 rounded-full border border-fuchsia-300/20 bg-fuchsia-500/[0.08] px-2.5 text-[11px] font-semibold text-fuchsia-100/90 transition hover:border-fuchsia-300/35 hover:bg-fuchsia-500/15 focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
+																onclick={() => removeCollectionFilter(chip.key)}
+																aria-label={t('sounds.removeFilter', { filter: chip.label })}
+																title={t('sounds.removeFilter', { filter: chip.label })}
+															>
+																<span class="max-w-[13rem] truncate">{chip.label}</span>
+																<X class="h-3 w-3 shrink-0" />
+															</button>
+														{/each}
+														<button
+															type="button"
+															class={buttonClass('ghost', 'xs')}
+															onclick={clearCollectionFilters}
+														>
+															<Eraser class="h-3.5 w-3.5" />
+															{t('sounds.clearFilters')}
+														</button>
+													</div>
+												{/if}
+
+												{#if collectionServerSupported === false}
+													<p class="text-[10.5px] leading-relaxed text-white/35">
+														{t('sounds.fallbackNotice')}
+													</p>
+												{/if}
+
+												{#if collectionServerError}
+													<div
+														role="alert"
+														class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-rose-400/25 bg-rose-500/[0.1] px-3 py-2 text-[11px] leading-relaxed text-rose-100"
+													>
+														<span class="min-w-0 flex-1">
+															{t('sounds.queryError')} · {collectionServerError}
+														</span>
+														<button
+															type="button"
+															class={buttonClass('secondary', 'xs')}
+															onclick={() => void refreshCollectionQuery()}
+														>
+															{t('sounds.retry')}
+														</button>
+													</div>
+												{/if}
 											</div>
 
-											{#if filteredCollectionTracks.length === 0}
-												<div class="px-4 py-10 text-center">
-													<span
-														class="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl border border-white/[0.07] bg-white/[0.04] text-white/35"
+											{#if displayedCollectionTracks.length === 0}
+												{#if collectionServerLoading || collectionLoading}
+													<div
+														class="space-y-2 p-3"
+														aria-busy="true"
+														aria-label="Loading library tracks"
 													>
-														<Search class="h-5 w-5" />
-													</span>
-													<p class="mt-3 text-sm font-semibold text-white/80">
-														No tracks match these filters
-													</p>
-													<p class="mx-auto mt-1 max-w-sm text-xs leading-relaxed text-white/45">
-														Try a different search, or clear the filters to see the whole library
-														again.
-													</p>
-													<button
-														type="button"
-														class={buttonClass('secondary', 'sm', 'mt-3')}
-														onclick={clearCollectionFilters}
-													>
-														Clear filters
-													</button>
-												</div>
+														{#each [0, 1, 2] as index (index)}
+															<div
+																class="flex items-center gap-3 rounded-2xl border border-white/[0.04] bg-white/[0.025] p-2.5"
+															>
+																<div class="skeleton h-12 w-12 shrink-0 rounded-2xl"></div>
+																<div class="min-w-0 flex-1 space-y-2">
+																	<div class="skeleton h-3.5 w-3/5 rounded-full"></div>
+																	<div class="skeleton h-3 w-2/5 rounded-full"></div>
+																</div>
+															</div>
+														{/each}
+													</div>
+												{:else}
+													<div class="px-4 py-10 text-center">
+														<span
+															class="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl border border-white/[0.07] bg-white/[0.04] text-white/35"
+														>
+															<Search class="h-5 w-5" />
+														</span>
+														<p class="mt-3 text-sm font-semibold text-white/80">
+															{t('sounds.noMatches')}
+														</p>
+														<p class="mx-auto mt-1 max-w-sm text-xs leading-relaxed text-white/45">
+															{t('sounds.noMatchesDetail')}
+														</p>
+														<button
+															type="button"
+															class={buttonClass('secondary', 'sm', 'mt-3')}
+															onclick={clearCollectionFilters}
+														>
+															{t('sounds.clearFilters')}
+														</button>
+													</div>
+												{/if}
 											{:else}
-												<ul class="divide-y divide-white/[0.06]">
-													{#each filteredCollectionTracks as track (track.key)}
+												<ul
+													class="divide-y divide-white/[0.06]"
+													aria-busy={collectionServerLoading || collectionServerLoadingMore}
+												>
+													{#each displayedCollectionTracks as track (track.key)}
 														{const qState = $derived(queueState(track.provider, track.source_id))}
-														{const queueBusy = $derived(
-															addingKey === `${track.provider}:${track.source_id}`
-														)}
+														{const queueBusy = $derived(qState === 'submitting')}
 														{const reanalyzing = $derived(collectionTrackBusyId === track.key)}
+														{const likeBusy = $derived(collectionLikeBusyKey === track.key)}
+														{const likedNow = $derived(trackLiked(track))}
+														{const likeCount = $derived(trackLikeCount(track))}
+														{const formatLabel = $derived(trackFormatLabel(track))}
+														{const yearValue = $derived(trackYear(track))}
 														<li
 															class="flex flex-wrap items-start gap-3 px-3 py-3 sm:flex-nowrap sm:px-4 sm:py-3.5"
 														>
@@ -5943,9 +8869,17 @@
 																<p
 																	class="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] text-white/55"
 																>
-																	<span class="truncate text-white/75">
-																		{track.artist || 'Unknown artist'}
-																	</span>
+																	{#if cleanArtist(track.artist)}
+																		<ArtistLink
+																			artist={track.artist}
+																			onopen={openArtist}
+																			class="max-w-full text-white/75"
+																		/>
+																	{:else}
+																		<span class="truncate text-white/75">
+																			{t('discovery.unknownArtist')}
+																		</span>
+																	{/if}
 																	<span aria-hidden="true" class="text-white/25">·</span>
 																	<span class="truncate">
 																		{track.origin === 'cache'
@@ -5969,6 +8903,68 @@
 																		</span>
 																	{/if}
 																</p>
+																{#if track.album || track.album_artist || track.genre || yearValue != null || track.track_number != null || formatLabel}
+																	<div
+																		class="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-white/50"
+																		aria-label={t('sounds.metadataLabel')}
+																	>
+																		{#if track.album}
+																			<span
+																				class="max-w-[14rem] truncate rounded-full border border-white/[0.06] bg-white/[0.03] px-2 py-0.5"
+																				title="{t('sounds.album')}: {track.album}"
+																			>
+																				{track.album}
+																			</span>
+																		{/if}
+																		{#if track.album_artist && track.album_artist !== track.artist}
+																			<span
+																				class="max-w-[12rem] truncate rounded-full border border-white/[0.06] bg-white/[0.03] px-2 py-0.5"
+																				title="{t(
+																					'sounds.metadataAlbumArtist'
+																				)}: {track.album_artist}"
+																			>
+																				{t('sounds.metadataAlbumArtist')}: {track.album_artist}
+																			</span>
+																		{/if}
+																		{#if yearValue != null}
+																			<span
+																				class="rounded-full border border-white/[0.06] bg-white/[0.03] px-2 py-0.5 font-mono tabular-nums"
+																				title="Year"
+																			>
+																				{yearValue}
+																			</span>
+																		{/if}
+																		{#if track.genre}
+																			<span
+																				class="max-w-[10rem] truncate rounded-full border border-white/[0.06] bg-white/[0.03] px-2 py-0.5"
+																				title="Genre: {track.genre}"
+																			>
+																				{track.genre}
+																			</span>
+																		{/if}
+																		{#if track.track_number != null}
+																			<span class="font-mono text-[10px] text-white/40">
+																				{track.disc_number != null
+																					? t('sounds.metadataDiscTrack', {
+																							disc: track.disc_number,
+																							track: track.track_number
+																						})
+																					: t('sounds.metadataTrack', {
+																							track: track.track_number
+																						})}
+																			</span>
+																		{/if}
+																		{#if formatLabel}
+																			<span
+																				class="inline-flex items-center gap-1 rounded-full border border-sky-300/15 bg-sky-500/[0.08] px-2 py-0.5 font-mono text-[10px] font-semibold text-sky-100/85 uppercase"
+																				title="Audio format"
+																			>
+																				<Tag class="h-2.5 w-2.5" />
+																				{formatLabel}
+																			</span>
+																		{/if}
+																	</div>
+																{/if}
 																<div class="mt-1.5 flex flex-wrap items-center gap-1.5">
 																	{#if track.analysis_state === 'analyzing'}
 																		<span
@@ -6052,6 +9048,32 @@
 																{/if}
 															</div>
 															<div class="ml-auto flex shrink-0 items-center gap-1.5 sm:ml-0">
+																<button
+																	type="button"
+																	class="inline-flex h-11 shrink-0 items-center justify-center gap-1.5 rounded-full border px-2.5 text-[11px] font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40 sm:h-9 {likedNow
+																		? 'border-rose-400/40 bg-rose-500/15 text-rose-100 hover:bg-rose-500/25'
+																		: 'border-white/10 bg-white/[0.04] text-white/65 hover:bg-white/[0.09] hover:text-white'}"
+																	onclick={() => void toggleCollectionTrackLike(track)}
+																	disabled={collectionLikeBusyKey !== null}
+																	aria-pressed={likedNow}
+																	aria-label={likedNow
+																		? t('sounds.unlikeAria', { title: track.title })
+																		: t('sounds.likeAria', { title: track.title })}
+																	title={likedNow
+																		? t('sounds.unlikeAria', { title: track.title })
+																		: t('sounds.likeAria', { title: track.title })}
+																>
+																	{#if likeBusy}
+																		<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+																	{:else}
+																		<Heart
+																			class="h-3.5 w-3.5 shrink-0 {likedNow ? 'fill-current' : ''}"
+																		/>
+																	{/if}
+																	<span class="font-mono text-[10px] tabular-nums">
+																		{likeCount}
+																	</span>
+																</button>
 																{#if track.origin === 'folder'}
 																	<button
 																		type="button"
@@ -6085,23 +9107,24 @@
 																	)}
 																	onclick={() => queueCollectionTrackAction(track)}
 																	disabled={!track.cached ||
-																		qState === 'playing' ||
-																		qState === 'queued' ||
-																		queueBusy}
+																		submittingKey != null ||
+																		qState !== 'idle'}
 																	title={!track.cached
-																		? 'File missing from disk'
+																		? t('queue.missingFile')
 																		: qState === 'playing'
-																			? 'Currently playing'
+																			? t('queue.playingTitle')
 																			: qState === 'queued'
-																				? 'Already in the queue'
-																				: 'Add to the party queue'}
+																				? t('queue.alreadyQueuedTitle')
+																				: t('queue.addToQueueTitle')}
 																	aria-label={qState === 'playing'
-																		? `${track.title} is playing`
+																		? t('queue.playingAria', { title: track.title })
 																		: qState === 'queued'
-																			? `${track.title} is already queued`
-																			: `Queue ${track.title}`}
+																			? t('queue.queuedAria', { title: track.title })
+																			: qState === 'submitting'
+																				? t('queue.addingAria', { title: track.title })
+																				: t('queue.addAria', { title: track.title })}
 																>
-																	{#if queueBusy}
+																	{#if queueBusy || qState === 'submitting'}
 																		<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
 																	{:else if qState === 'playing'}
 																		<Play class="h-3.5 w-3.5 fill-current" />
@@ -6110,20 +9133,52 @@
 																	{:else}
 																		<Plus class="h-3.5 w-3.5" />
 																	{/if}
-																	{queueBusy
-																		? 'Adding…'
+																	{queueBusy || qState === 'submitting'
+																		? t('queue.adding')
 																		: qState === 'playing'
-																			? 'Playing'
+																			? t('queue.playing')
 																			: qState === 'queued'
-																				? 'Queued'
-																				: !track.cached
-																					? 'Missing'
-																					: 'Queue'}
+																				? t('queue.queued')
+																				: t('queue.add')}
 																</button>
 															</div>
 														</li>
 													{/each}
 												</ul>
+											{/if}
+
+											{#if collectionHasMore}
+												<div
+													class="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] p-3 sm:p-4"
+												>
+													<button
+														type="button"
+														class={buttonClass('secondary', 'sm', 'h-11 sm:h-9')}
+														onclick={() => void loadMoreCollectionAction()}
+														disabled={collectionServerLoading || collectionServerLoadingMore}
+													>
+														{#if collectionServerLoadingMore}
+															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+															{t('sounds.loadingMore')}
+														{:else}
+															<ChevronDown class="h-3.5 w-3.5" />
+															{collectionRemainingCount > 0
+																? t('sounds.loadMoreRemaining', {
+																		remaining: collectionRemainingCount
+																	})
+																: t('sounds.loadMore')}
+														{/if}
+													</button>
+													{#if collectionServerLoadingMore}
+														<span
+															class="text-[11px] text-white/45"
+															role="status"
+															aria-live="polite"
+														>
+															{t('sounds.loadingMoreStatus')}
+														</span>
+													{/if}
+												</div>
 											{/if}
 										</section>
 									{/if}
@@ -6290,9 +9345,7 @@
 												<ol class="divide-y divide-white/[0.06]">
 													{#each filteredHistory as entry (entry.id)}
 														{const state = $derived(queueState(entry.provider, entry.source_id))}
-														{const busy = $derived(
-															addingKey === `${entry.provider}:${entry.source_id}`
-														)}
+														{const busy = $derived(state === 'submitting')}
 														{const playedLabel = $derived(
 															formatHistoryTimestamp(entry.played_at_secs)
 														)}
@@ -6330,10 +9383,12 @@
 																<p
 																	class="mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] text-white/50"
 																>
-																	{#if entry.artist?.trim()}
-																		<span class="truncate text-white/70">
-																			{entry.artist.trim()}
-																		</span>
+																	{#if cleanArtist(entry.artist)}
+																		<ArtistLink
+																			artist={entry.artist}
+																			onopen={openArtist}
+																			class="max-w-full text-white/70"
+																		/>
 																		<span aria-hidden="true" class="text-white/25">·</span>
 																	{/if}
 																	<span class="truncate">
@@ -6358,16 +9413,20 @@
 																	>
 																		{outcomeLabel}
 																	</span>
-																	<span
-																		class="inline-flex h-5 items-center gap-1 rounded-full border px-2 text-[10px] font-semibold {entry.cached
-																			? 'border-emerald-400/20 bg-emerald-500/10 text-emerald-100'
-																			: 'border-white/[0.08] bg-white/[0.04] text-white/45'}"
-																		title={entry.cached
-																			? 'Cached — available offline'
-																			: 'Not cached — needs the internet to replay'}
-																	>
-																		{entry.cached ? 'Offline ready' : 'Not cached'}
-																	</span>
+																	{#if entry.cached || entry.origin === 'folder'}
+																		<SearchSourceBadges
+																			cached={entry.cached}
+																			origin={entry.origin ?? null}
+																			local={entry.origin === 'folder'}
+																		/>
+																	{:else}
+																		<span
+																			class="inline-flex h-5 items-center gap-1 rounded-full border border-white/[0.08] bg-white/[0.04] px-2 text-[10px] font-semibold text-white/45"
+																			title={t('badges.notCachedTitle')}
+																		>
+																			{t('badges.notCached')}
+																		</span>
+																	{/if}
 																	{#if entry.liked || likeCount > 0}
 																		<span
 																			class="inline-flex h-5 items-center gap-1 rounded-full border px-2 text-[10px] font-semibold {entry.liked
@@ -6385,27 +9444,32 @@
 															<button
 																type="button"
 																class={buttonClass(
-																	state === 'idle' || state === 'added' ? 'primary' : 'success',
+																	state === 'idle' ? 'primary' : 'success',
 																	'sm',
 																	'h-11 px-3.5 sm:h-9 sm:px-3'
 																)}
-																disabled={addingKey != null ||
-																	state === 'playing' ||
-																	state === 'queued' ||
+																disabled={submittingKey != null ||
+																	state !== 'idle' ||
 																	replayBlocked}
 																onclick={() => replayHistoryEntry(entry)}
 																aria-label={replayBlocked
-																	? `${entry.title} is not cached — connect to the internet to replay`
-																	: state === 'playing' || state === 'queued'
-																		? `${entry.title} is already ${state}`
-																		: `Replay ${entry.title}`}
+																	? t('queue.notCachedOfflineAria', { title: entry.title })
+																	: state === 'submitting'
+																		? t('queue.addingAria', { title: entry.title })
+																		: state === 'playing'
+																			? t('queue.playingAria', { title: entry.title })
+																			: state === 'queued'
+																				? t('queue.queuedAria', { title: entry.title })
+																				: t('queue.replayAria', { title: entry.title })}
 																title={replayBlocked
-																	? 'Not cached — connect to the internet to replay'
-																	: state === 'playing' || state === 'queued'
-																		? 'Already in the queue'
-																		: entry.cached
-																			? 'Replay from history (offline ready)'
-																			: 'Replay from history (needs the internet)'}
+																	? t('queue.offlineReplayTitle')
+																	: state === 'playing'
+																		? t('queue.playingTitle')
+																		: state === 'queued'
+																			? t('queue.alreadyQueuedTitle')
+																			: state === 'submitting'
+																				? t('queue.adding')
+																				: t('queue.replay')}
 															>
 																{#if busy}
 																	<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
@@ -6414,13 +9478,7 @@
 																{:else}
 																	<Plus class="h-3.5 w-3.5" />
 																{/if}
-																{replayBlocked
-																	? 'Offline'
-																	: state === 'playing'
-																		? 'Playing'
-																		: state === 'queued'
-																			? 'Queued'
-																			: 'Replay'}
+																{replayStateLabel(state, replayBlocked)}
 															</button>
 														</li>
 													{/each}
@@ -6440,22 +9498,22 @@
 											Party access &amp; TV screen
 										</h2>
 										<p class="mt-1 text-xs text-white/50 sm:hidden">
-											Invite guests, control the runtime and share the TV screen.
+											Invite guests and share the TV screen. Runtime controls are in Settings.
 										</p>
 										<p class="mt-1 hidden text-sm text-white/50 sm:block">
-											Runtime controls, network status and read-only TV screen links. The guest
-											invite QR and copy button live in the left sidebar on desktop and appear below
-											on mobile.
+											Invite links, QR codes and read-only TV screen links. Runtime controls live in
+											Settings; the guest invite QR and copy button live in the left sidebar on
+											desktop and appear below on mobile.
 										</p>
 									</header>
 
 									{#if runtime?.preferred_port_fallback}
 										<div
 											role="status"
-											class="flex items-start gap-2.5 rounded-2xl border border-amber-400/25 bg-amber-400/10 px-3 py-2.5 text-amber-50/90 sm:gap-3 sm:px-3.5 sm:py-3"
+											class="flex flex-wrap items-start gap-2.5 rounded-2xl border border-amber-400/25 bg-amber-400/10 px-3 py-2.5 text-amber-50/90 sm:gap-3 sm:px-3.5 sm:py-3"
 										>
 											<TriangleExclamationPoint class="mt-0.5 h-4 w-4 shrink-0 text-amber-200" />
-											<div class="min-w-0">
+											<div class="min-w-0 flex-1">
 												<p class="text-xs font-semibold text-amber-100 sm:text-sm">
 													Preferred port unavailable — reshare the new invite link/QR
 												</p>
@@ -6464,16 +9522,23 @@
 														? `port ${runtime.info.port}`
 														: 'an alternate port'}{runtime.preferred_port
 														? ` instead of preferred port ${runtime.preferred_port}`
-														: ''}. Old links may not reach the party. Use Share / Copy link or the
-													new QR code below, and reset the preferred port if needed. The preferred
-													port will be retried on the next start.
+														: ''}. Old links may not reach the party. Share the new QR code or reset
+													the preferred port in Settings.
 												</p>
 											</div>
+											<button
+												type="button"
+												class={buttonClass('secondary', 'xs')}
+												onclick={openRuntimeSettings}
+												title="Open party runtime controls in Settings"
+											>
+												Runtime settings
+											</button>
 										</div>
 									{/if}
 
 									<div
-										class="grid grid-cols-3 gap-1 rounded-2xl border border-white/[0.07] bg-black/25 p-1 sm:hidden"
+										class="grid grid-cols-2 gap-1 rounded-2xl border border-white/[0.07] bg-black/25 p-1 sm:hidden"
 										role="group"
 										aria-label="Share sections"
 									>
@@ -6508,278 +9573,23 @@
 											</div>
 										{/if}
 
-										<!-- Runtime actions + network status -->
-										<section
-											aria-labelledby="share-runtime-title"
-											class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6 {shareMobileTab ===
-											'runtime'
-												? ''
-												: 'hidden sm:block'}"
+										<div
+											class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-3 py-2.5"
 										>
-											<div class="flex flex-wrap items-start justify-between gap-2.5 sm:gap-3">
-												<div class="min-w-0">
-													<p class={EYEBROW}>Runtime</p>
-													<h2
-														id="share-runtime-title"
-														class="mt-0.5 text-lg font-extrabold tracking-tight text-white sm:mt-1 sm:text-xl"
-													>
-														Party runtime
-													</h2>
-													<p
-														class="mt-1 max-w-lg text-[11px] leading-relaxed text-white/50 sm:mt-1.5 sm:text-xs"
-													>
-														Starting the party opens the local guest server, mDNS address and the
-														OpenTunnel internet route together. Stopping closes guest access.
-													</p>
-												</div>
-												<span
-													class="inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-semibold sm:h-8 sm:gap-2 sm:px-3 sm:text-xs {liveState ===
-													'live'
-														? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-100'
-														: liveState === 'starting'
-															? 'border-amber-300/25 bg-amber-400/10 text-amber-100'
-															: 'border-white/[0.08] bg-white/[0.04] text-white/55'}"
-												>
-													{#if liveState === 'live'}
-														<span class="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
-														Live
-													{:else if liveState === 'starting'}
-														<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-														Starting…
-													{:else}
-														<span class="h-1.5 w-1.5 rounded-full bg-white/30"></span>
-														Offline
-													{/if}
-												</span>
-											</div>
-											<div class="mt-3 flex flex-wrap items-center gap-2 sm:mt-4">
-												{#if partyActive}
-													<button
-														type="button"
-														class={buttonClass('secondary', 'md')}
-														onclick={() => (confirmRuntimeAction = 'restart')}
-														disabled={runtimeBusy !== null}
-														title="Restart the guest server and internet tunnel"
-													>
-														{#if runtimeBusy === 'restart'}
-															<LoaderCircle class="h-4 w-4 animate-spin" />
-														{:else}
-															<RotateCw class="h-4 w-4" />
-														{/if}
-														Restart party
-													</button>
-													<button
-														type="button"
-														class={buttonClass('danger', 'md')}
-														onclick={() => (confirmRuntimeAction = 'stop')}
-														disabled={runtimeBusy !== null}
-														title="Stop the party and close guest access"
-													>
-														{#if runtimeBusy === 'stop'}
-															<LoaderCircle class="h-4 w-4 animate-spin" />
-														{:else}
-															<Square class="h-3.5 w-3.5 fill-current" />
-														{/if}
-														Stop party
-													</button>
-												{:else}
-													<button
-														type="button"
-														class={buttonClass('primary', 'md')}
-														onclick={() => void startPartyAction()}
-														disabled={runtimeBusy !== null || !booted}
-														title="Start the party and open guest access"
-													>
-														{#if runtimeBusy === 'start'}
-															<LoaderCircle class="h-4 w-4 animate-spin" />
-														{:else}
-															<Power class="h-4 w-4" />
-														{/if}
-														Start party
-													</button>
-												{/if}
-											</div>
-
-											<div class="mt-3 grid gap-2 sm:mt-4 sm:grid-cols-2 sm:gap-2.5">
-												<div
-													class="flex items-start gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-3 py-2.5 sm:px-3.5"
-												>
-													<span
-														class="mt-1.5 h-2 w-2 shrink-0 rounded-full {guestInfo
-															? 'bg-emerald-400'
-															: runtime?.active
-																? 'live-dot bg-amber-400'
-																: 'bg-white/20'}"
-													></span>
-													<div class="min-w-0 flex-1">
-														<div class="flex items-center justify-between gap-2">
-															<p class="text-xs font-semibold text-white/80">Local network</p>
-															<span
-																class="text-[11px] font-semibold {guestInfo
-																	? 'text-emerald-200'
-																	: runtime?.active
-																		? 'text-amber-200'
-																		: 'text-white/35'}"
-															>
-																{guestInfo ? 'On' : runtime?.active ? 'Starting…' : 'Off'}
-															</span>
-														</div>
-														<p class="mt-0.5 truncate font-mono text-[11px] text-white/45">
-															{guestInfo
-																? guestInfo.base_url || localBaseUrl
-																: runtime?.active
-																	? 'Opening the guest server…'
-																	: 'Starts with the party.'}
-														</p>
-														{#if guestInfo?.mdns_host}
-															<p class="mt-1 truncate font-mono text-[10.5px] text-white/35">
-																mDNS · {guestInfo.mdns_host}
-															</p>
-														{/if}
-														{#if guestInfo?.mdns_error}
-															<p class="mt-1 text-[10.5px] leading-relaxed text-amber-200/70">
-																{guestInfo.mdns_error}
-															</p>
-														{/if}
-													</div>
-												</div>
-
-												<div
-													class="flex items-start gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-3 py-2.5 sm:px-3.5"
-												>
-													<span
-														class="mt-1.5 h-2 w-2 shrink-0 rounded-full {runtime?.tunnel?.active
-															? 'bg-sky-400'
-															: runtime?.tunnel?.error
-																? 'bg-amber-400'
-																: 'bg-white/20'}"
-													></span>
-													<div class="min-w-0 flex-1">
-														<div class="flex items-center justify-between gap-2">
-															<p class="text-xs font-semibold text-white/80">
-																Internet · OpenTunnel
-															</p>
-															<span
-																class="text-[11px] font-semibold {runtime?.tunnel?.active
-																	? 'text-sky-200'
-																	: runtime?.tunnel?.error
-																		? 'text-amber-200'
-																		: 'text-white/35'}"
-															>
-																{runtime?.tunnel?.active
-																	? 'Reachable'
-																	: runtime?.tunnel?.error
-																		? 'Unavailable'
-																		: 'Local only'}
-															</span>
-														</div>
-														{#if runtime?.tunnel?.active}
-															{#if publicUrl}
-																<p
-																	class="mt-0.5 font-mono text-[10.5px] leading-relaxed break-all text-sky-50/70"
-																>
-																	{publicUrl}
-																</p>
-																<p class="mt-1 text-[10px] leading-relaxed text-white/40">
-																	If this tunnel URL changes after a restart, reshare the new link
-																	or QR code. LAN links follow the bound port.
-																</p>
-															{:else}
-																<p class="mt-0.5 text-[11px] text-white/45">
-																	Assigning tunnel URL…
-																</p>
-															{/if}
-														{:else if runtime?.tunnel?.error}
-															<p class="mt-0.5 text-[10.5px] leading-relaxed text-amber-100/70">
-																{runtime.tunnel.error}
-															</p>
-														{:else}
-															<p class="mt-0.5 text-[10.5px] leading-relaxed text-white/40">
-																{runtime?.active
-																	? 'No tunnel route yet — guests on this Wi-Fi can still join.'
-																	: 'Starts with the party.'}
-															</p>
-														{/if}
-													</div>
-												</div>
-											</div>
-											{#if runtime?.error}
-												<p
-													class="mt-2.5 rounded-2xl border border-rose-400/20 bg-rose-500/[0.08] px-3 py-2.5 text-xs leading-relaxed text-rose-100/85 sm:mt-3 sm:px-3.5"
-												>
-													{runtime.error}
-												</p>
-											{/if}
-
-											<div
-												class="mt-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] p-3 sm:mt-4 sm:p-4"
+											<p class="text-[11px] leading-relaxed text-white/50">
+												Start, restart, stop, tunnel status and host access controls live in
+												Settings.
+											</p>
+											<button
+												type="button"
+												class={buttonClass('secondary', 'xs')}
+												onclick={openRuntimeSettings}
+												title="Open party runtime controls in Settings"
 											>
-												<div class="flex items-start gap-3">
-													<span
-														class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-amber-400/20 bg-amber-500/10 text-amber-100"
-													>
-														<KeyRound class="h-4 w-4" />
-													</span>
-													<div class="min-w-0">
-														<p class="text-xs font-semibold text-white/85 sm:text-sm">
-															Host access controls
-														</p>
-														<p class="mt-0.5 text-[11px] leading-relaxed text-white/45 sm:text-xs">
-															Rotate the invite link to invalidate old QR codes, revoke all guest
-															sessions, or reset the saved preferred port.
-														</p>
-													</div>
-												</div>
-												<div class="mt-3 flex flex-wrap items-center gap-2">
-													<button
-														type="button"
-														class={buttonClass('secondary', 'sm')}
-														onclick={() => (confirmHostAccessAction = 'rotate')}
-														disabled={hostActionBusy !== null}
-														title="Rotate the invite link and invalidate old links and QR codes"
-													>
-														{#if hostActionBusy === 'rotate'}
-															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-														{:else}
-															<KeyRound class="h-3.5 w-3.5" />
-														{/if}
-														Rotate invite link
-													</button>
-													<button
-														type="button"
-														class={buttonClass('danger', 'sm')}
-														onclick={() => (confirmHostAccessAction = 'revoke')}
-														disabled={hostActionBusy !== null}
-														title="Sign out every guest and require a fresh invite scan"
-													>
-														{#if hostActionBusy === 'revoke'}
-															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-														{:else}
-															<ShieldOff class="h-3.5 w-3.5" />
-														{/if}
-														Revoke guest sessions
-													</button>
-													<button
-														type="button"
-														class={buttonClass('secondary', 'sm')}
-														onclick={() => void resetPreferredPortAction()}
-														disabled={hostActionBusy !== null}
-														title="Forget the saved preferred port; the next start picks a fresh one"
-													>
-														{#if hostActionBusy === 'reset-port'}
-															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-														{:else}
-															<RotateCcw class="h-3.5 w-3.5" />
-														{/if}
-														Reset preferred port
-													</button>
-												</div>
-												<p class="mt-2 text-[10.5px] leading-relaxed text-white/40">
-													Rotating or revoking affects links and guest sessions only; the current
-													party queue and playback continue.
-												</p>
-											</div>
-										</section>
+												<Power class="h-3.5 w-3.5" />
+												Runtime settings
+											</button>
+										</div>
 
 										<!-- TV screen -->
 										<section
@@ -6841,10 +9651,10 @@
 												<div class="mt-3 space-y-2.5 sm:mt-4 sm:space-y-3">
 													{#each tvLinks as link (link.key)}
 														<div
-															class="flex flex-row items-center gap-3 rounded-2xl border border-white/[0.07] bg-white/[0.03] p-2.5 sm:gap-4 sm:p-3.5"
+															class="flex flex-col items-stretch gap-3 rounded-2xl border border-white/[0.07] bg-white/[0.03] p-2.5 sm:flex-row sm:items-center sm:gap-4 sm:p-3.5"
 														>
 															<div
-																class="qr-frame w-20 shrink-0 rounded-xl bg-white p-1.5 sm:w-24 sm:rounded-2xl sm:p-2 xl:w-28"
+																class="qr-frame mx-auto w-44 max-w-full shrink-0 rounded-2xl bg-white p-2 shadow-[0_14px_30px_-16px_rgba(0,0,0,0.85)] ring-1 ring-white/20 sm:mx-0 sm:w-48 xl:w-52"
 															>
 																{#if link.qr}
 																	{@html link.qr}
@@ -7096,8 +9906,12 @@
 																{#if row.isHost}
 																	<span
 																		class="rounded-full border border-fuchsia-300/25 bg-fuchsia-500/10 px-1.5 py-0.5 text-[10px] font-bold tracking-wider text-fuchsia-100 uppercase"
+																		aria-label={t('settings.host.badgeAria', {
+																			label: hostLabelText
+																		})}
+																		title={t('settings.host.badgeAria', { label: hostLabelText })}
 																	>
-																		Host
+																		{hostLabelText}
 																	</span>
 																{/if}
 															</div>
@@ -7154,6 +9968,104 @@
 										</p>
 									</section>
 								</div>
+							{:else if workspace === 'support'}
+								{#if SupportPageLazy}
+									<SupportPageLazy
+										onBack={returnFromFundingWorkspace}
+										onOpenContributors={openContributorsWorkspace}
+									/>
+								{:else}
+									<div
+										class="mx-auto w-full max-w-[900px] p-3 sm:p-5 lg:p-7"
+										role="status"
+										aria-live="polite"
+									>
+										<div
+											class="panel flex flex-col items-center justify-center gap-3 rounded-3xl px-4 py-10 text-center"
+										>
+											{#if supportPageLoadFailed}
+												<TriangleExclamationPoint
+													class="h-5 w-5 text-rose-200"
+													aria-hidden="true"
+												/>
+												<p class="text-sm font-semibold text-white/85">
+													Couldn't load the Support page
+												</p>
+												<div class="flex flex-wrap justify-center gap-2">
+													<button
+														type="button"
+														class={buttonClass('primary', 'sm')}
+														onclick={loadSupportPage}
+													>
+														Try again
+													</button>
+													<button
+														type="button"
+														class={buttonClass('secondary', 'sm')}
+														onclick={returnFromFundingWorkspace}
+													>
+														Back to workspace
+													</button>
+												</div>
+											{:else}
+												<LoaderCircle
+													class="h-5 w-5 animate-spin text-fuchsia-200"
+													aria-hidden="true"
+												/>
+												<p class="text-sm text-white/65">Loading Support…</p>
+											{/if}
+										</div>
+									</div>
+								{/if}
+							{:else if workspace === 'contributors'}
+								{#if ContributorsPageLazy}
+									<ContributorsPageLazy
+										onBack={returnFromFundingWorkspace}
+										onOpenSupport={openSupportWorkspace}
+									/>
+								{:else}
+									<div
+										class="mx-auto w-full max-w-[900px] p-3 sm:p-5 lg:p-7"
+										role="status"
+										aria-live="polite"
+									>
+										<div
+											class="panel flex flex-col items-center justify-center gap-3 rounded-3xl px-4 py-10 text-center"
+										>
+											{#if contributorsPageLoadFailed}
+												<TriangleExclamationPoint
+													class="h-5 w-5 text-rose-200"
+													aria-hidden="true"
+												/>
+												<p class="text-sm font-semibold text-white/85">
+													Couldn't load the Contributors page
+												</p>
+												<div class="flex flex-wrap justify-center gap-2">
+													<button
+														type="button"
+														class={buttonClass('primary', 'sm')}
+														onclick={loadContributorsPage}
+													>
+														Try again
+													</button>
+													<button
+														type="button"
+														class={buttonClass('secondary', 'sm')}
+														onclick={returnFromFundingWorkspace}
+													>
+														Back to workspace
+													</button>
+												</div>
+											{:else}
+												<LoaderCircle
+													class="h-5 w-5 animate-spin text-fuchsia-200"
+													aria-hidden="true"
+												/>
+												<p class="text-sm text-white/65">Loading Contributors…</p>
+											{/if}
+										</div>
+									</div>
+								{/if}
 							{:else}
 								<!-- =========================== SETTINGS =========================== -->
 								<div class="mx-auto w-full max-w-[900px] space-y-3 p-3 sm:space-y-5 sm:p-5 lg:p-7">
@@ -7165,9 +10077,227 @@
 											Settings
 										</h2>
 										<p class="mt-1 text-xs text-white/50 sm:text-sm">
-											Playback, notifications, audio health and recent activity.
+											Playback, runtime, notifications, audio health and recent activity.
 										</p>
 									</header>
+
+									<!-- Host identity (spec 022) -->
+									<section
+										aria-labelledby="settings-host-title"
+										class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6"
+									>
+										<div class="flex items-start gap-2.5 sm:gap-3">
+											<span class="{ICON_TILE} text-fuchsia-200">
+												<UserRound class="h-5 w-5" />
+											</span>
+											<div class="min-w-0">
+												<h3
+													id="settings-host-title"
+													class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
+												>
+													{t('settings.host.title')}
+												</h3>
+												<p class="mt-0.5 text-[11px] leading-relaxed text-white/45 sm:text-xs">
+													{t('settings.host.subtitle')}
+												</p>
+											</div>
+										</div>
+										<form
+											class="mt-3 space-y-3 sm:mt-4"
+											onsubmit={(event) => {
+												event.preventDefault();
+												void saveHostIdentityAction();
+											}}
+										>
+											<div class="grid gap-3 sm:grid-cols-2">
+												<label class="block min-w-0">
+													<span
+														class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+													>
+														{t('settings.host.nameLabel')}
+													</span>
+													<input
+														value={hostNameDraft}
+														oninput={(event) => {
+															hostNameDraft = (event.currentTarget as HTMLInputElement).value;
+															hostIdentityDirty = true;
+															hostIdentityError = null;
+														}}
+														type="text"
+														maxlength={HOST_NAME_MAX_CHARS}
+														placeholder={t('settings.host.namePlaceholder')}
+														autocomplete="off"
+														spellcheck="false"
+														aria-describedby="settings-host-name-hint"
+														class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-black/25 px-3 text-sm text-white placeholder:text-white/30 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
+													/>
+													<span
+														id="settings-host-name-hint"
+														class="mt-1 block text-[10.5px] leading-relaxed text-white/40"
+													>
+														{t('settings.host.nameHint')}
+													</span>
+												</label>
+												<label class="block min-w-0">
+													<span
+														class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+													>
+														{t('settings.host.labelLabel')}
+													</span>
+													<input
+														value={hostLabelDraft}
+														oninput={(event) => {
+															hostLabelDraft = (event.currentTarget as HTMLInputElement).value;
+															hostIdentityDirty = true;
+															hostIdentityError = null;
+														}}
+														type="text"
+														maxlength={HOST_LABEL_MAX_CHARS}
+														placeholder={t('settings.host.labelPlaceholder')}
+														autocomplete="off"
+														spellcheck="false"
+														aria-describedby="settings-host-label-hint"
+														class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-black/25 px-3 text-sm text-white placeholder:text-white/30 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
+													/>
+													<span
+														id="settings-host-label-hint"
+														class="mt-1 block text-[10.5px] leading-relaxed text-white/40"
+													>
+														{t('settings.host.labelHint')}
+													</span>
+												</label>
+											</div>
+											<div
+												class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] px-3 py-2.5"
+											>
+												<div class="flex min-w-0 flex-wrap items-center gap-2">
+													<span
+														class="text-[10px] font-semibold tracking-[0.14em] text-white/35 uppercase"
+													>
+														{t('settings.host.preview')}
+													</span>
+													<span class="truncate text-xs font-semibold text-white/80">
+														{hostNameDraft.trim() || hostDisplayName}
+													</span>
+													<span
+														class="inline-flex items-center rounded-full border border-fuchsia-300/25 bg-fuchsia-500/10 px-1.5 py-0.5 text-[10px] font-bold tracking-wider text-fuchsia-100 uppercase"
+														aria-label={t('settings.host.badgeAria', {
+															label: hostLabelDraft.trim() || 'Host'
+														})}
+													>
+														{hostLabelDraft.trim() || 'Host'}
+													</span>
+												</div>
+												<button
+													type="submit"
+													class={buttonClass('primary', 'sm', 'h-11 sm:h-9')}
+													disabled={hostIdentityBusy || !hostIdentityDirty}
+												>
+													{#if hostIdentityBusy}
+														<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+														{t('settings.host.saving')}
+													{:else}
+														<Save class="h-3.5 w-3.5" />
+														{t('settings.host.save')}
+													{/if}
+												</button>
+											</div>
+											{#if hostIdentityError}
+												<p
+													role="alert"
+													class="rounded-2xl border border-rose-400/25 bg-rose-500/[0.1] px-3 py-2 text-xs leading-relaxed text-rose-100"
+												>
+													{hostIdentityError}
+												</p>
+											{/if}
+										</form>
+									</section>
+
+									<!-- Analysis & power policy (spec 022) -->
+									<section
+										aria-labelledby="settings-analysis-title"
+										class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6"
+									>
+										<div class="flex items-start gap-2.5 sm:gap-3">
+											<span class="{ICON_TILE} text-amber-200">
+												<BatteryCharging class="h-5 w-5" />
+											</span>
+											<div class="min-w-0">
+												<h3
+													id="settings-analysis-title"
+													class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
+												>
+													{t('settings.analysis.title')}
+												</h3>
+												<p class="mt-0.5 text-[11px] leading-relaxed text-white/45 sm:text-xs">
+													{t('settings.analysis.subtitle')}
+												</p>
+											</div>
+										</div>
+										<div class="mt-3 space-y-2.5 sm:mt-4">
+											<div
+												class="flex items-start justify-between gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:p-4"
+											>
+												<div class="min-w-0">
+													<p class="text-sm font-semibold text-white/90">
+														{t('settings.analysis.pauseBattery')}
+													</p>
+													<p class="mt-0.5 text-[11px] leading-relaxed text-white/45 sm:text-xs">
+														{t('settings.analysis.pauseBatteryHint')}
+													</p>
+												</div>
+												<button
+													type="button"
+													role="switch"
+													aria-checked={pauseAnalysisOnBattery}
+													aria-label={t('settings.analysis.pauseBattery')}
+													class="relative h-7 w-12 shrink-0 rounded-full border transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 {pauseAnalysisOnBattery
+														? 'border-emerald-300/30 bg-emerald-400/30'
+														: 'border-white/10 bg-white/[0.06]'}"
+													disabled={pauseOnBatteryBusy || !appSettings}
+													onclick={togglePauseAnalysisOnBattery}
+													title={t('settings.analysis.pauseBattery')}
+												>
+													<span
+														class="absolute top-1/2 h-5 w-5 -translate-y-1/2 rounded-full bg-white shadow transition-all {pauseAnalysisOnBattery
+															? 'left-6'
+															: 'left-1'}"
+													></span>
+												</button>
+											</div>
+											<div
+												class="rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:p-4"
+												role="status"
+												aria-live="polite"
+											>
+												<div class="flex flex-wrap items-center justify-between gap-2">
+													<p
+														class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+													>
+														{t('settings.analysis.powerStatus')}
+													</p>
+													{#if powerStatusLoading}
+														<LoaderCircle class="h-3.5 w-3.5 animate-spin text-white/45" />
+													{:else if powerBatteryLabel}
+														<span class="font-mono text-[10.5px] text-white/45 tabular-nums">
+															{powerBatteryLabel}
+														</span>
+													{/if}
+												</div>
+												<p class="mt-1 text-xs leading-relaxed text-white/70">
+													{powerStatusText}
+												</p>
+												<div class="mt-2.5 border-t border-white/[0.06] pt-2.5">
+													<p class="text-xs font-semibold text-white/80">
+														{t('settings.analysis.priorityTitle')}
+													</p>
+													<p class="mt-0.5 text-[11px] leading-relaxed text-white/45">
+														{t('settings.analysis.priorityText')}
+													</p>
+												</div>
+											</div>
+										</div>
+									</section>
 
 									<!-- Playback volume + Auto-DJ -->
 									<section
@@ -7357,8 +10487,8 @@
 													Notifications
 												</h3>
 												<p class="mt-0.5 text-[11px] text-white/45 sm:text-xs">
-													Choose which party events show toasts in the Master. History stays
-													available in the notification center.
+													Choose which events can toast. Only concise actionable notices show
+													toasts; full history stays in the notification center.
 												</p>
 											</div>
 										</div>
@@ -7406,7 +10536,7 @@
 													Categories
 												</p>
 												<p class="mt-1 text-[11px] leading-relaxed text-white/45 sm:text-xs">
-													Muted categories keep history but suppress toasts.
+													Muted categories stay in history and never toast.
 													{#if notificationPreferences.master_muted}
 														<span class="text-amber-200/80">
 															Do not disturb currently mutes all toasts.
@@ -7455,14 +10585,587 @@
 										</div>
 									</section>
 
-									<!-- Audio diagnostics: collapsible on mobile, open by default on desktop -->
+									<!-- Queue auto-fill (spec 022) -->
+									<section
+										aria-labelledby="settings-autofill-title"
+										class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6"
+									>
+										<div class="flex items-start gap-2.5 sm:gap-3">
+											<span class="{ICON_TILE} text-sky-200">
+												<WandSparkles class="h-5 w-5" />
+											</span>
+											<div class="min-w-0">
+												<h3
+													id="settings-autofill-title"
+													class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
+												>
+													{t('settings.autofill.title')}
+												</h3>
+												<p class="mt-0.5 text-[11px] leading-relaxed text-white/45 sm:text-xs">
+													{t('settings.autofill.subtitle')}
+												</p>
+											</div>
+										</div>
+										<div class="mt-3 space-y-2.5 sm:mt-4">
+											<div
+												class="flex items-start justify-between gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:p-4"
+											>
+												<div class="min-w-0">
+													<p class="text-sm font-semibold text-white/90">
+														{t('settings.autofill.toggle')}
+													</p>
+													<p class="mt-0.5 text-[11px] leading-relaxed text-white/45 sm:text-xs">
+														{t('settings.autofill.toggleHint')}
+													</p>
+												</div>
+												<button
+													type="button"
+													role="switch"
+													aria-checked={autoFillEnabled}
+													aria-label={t('settings.autofill.toggle')}
+													class="relative h-7 w-12 shrink-0 rounded-full border transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 {autoFillEnabled
+														? 'border-emerald-300/30 bg-emerald-400/30'
+														: 'border-white/10 bg-white/[0.06]'}"
+													disabled={autoFillBusy || !appSettings}
+													onclick={() => void toggleAutoFillEnabledAction()}
+													title={t('settings.autofill.toggle')}
+												>
+													<span
+														class="absolute top-1/2 h-5 w-5 -translate-y-1/2 rounded-full bg-white shadow transition-all {autoFillEnabled
+															? 'left-6'
+															: 'left-1'}"
+													></span>
+												</button>
+											</div>
+											<div
+												class="rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:p-4"
+											>
+												<p class="text-[11px] leading-relaxed text-white/45">
+													{t('settings.autofill.limits')}
+												</p>
+												<div
+													class="mt-2 flex flex-wrap items-center gap-2 border-t border-white/[0.06] pt-2.5"
+													role="status"
+													aria-live="polite"
+												>
+													<span
+														class="text-[10px] font-semibold tracking-[0.14em] text-white/35 uppercase"
+													>
+														{t('settings.autofill.statusTitle')}
+													</span>
+													<span class="text-xs font-medium text-white/75">
+														{autoFillStatusText}
+													</span>
+													{#if autoFillPending || current?.auto_filled}
+														<span
+															class="inline-flex items-center gap-1 rounded-full border border-sky-300/20 bg-sky-500/10 px-2 py-0.5 text-[10px] font-semibold text-sky-100"
+														>
+															<WandSparkles class="h-2.5 w-2.5" />
+															{t('queue.autoFilledBadge')}
+														</span>
+													{/if}
+												</div>
+											</div>
+										</div>
+									</section>
+
+									<!-- Support & reminders (spec 025) -->
+									<section
+										aria-labelledby="settings-support-title"
+										class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6"
+									>
+										<div class="flex items-start gap-2.5 sm:gap-3">
+											<span class="{ICON_TILE} text-fuchsia-200">
+												<HandHeart class="h-5 w-5" />
+											</span>
+											<div class="min-w-0">
+												<h3
+													id="settings-support-title"
+													class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
+												>
+													{t('settings.support.title')}
+												</h3>
+												<p class="mt-0.5 text-[11px] leading-relaxed text-white/45 sm:text-xs">
+													{t('settings.support.subtitle')}
+												</p>
+											</div>
+										</div>
+
+										<div class="mt-3 grid gap-2 sm:mt-4 sm:grid-cols-2">
+											<button
+												type="button"
+												class="flex w-full items-start justify-between gap-3 rounded-2xl border border-white/[0.07] bg-white/[0.03] p-3 text-left transition hover:border-white/15 hover:bg-white/[0.06] focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none sm:p-4"
+												onclick={openSupportWorkspace}
+											>
+												<span class="min-w-0">
+													<span class="block text-sm font-semibold text-white/90">
+														{t('settings.support.openSupport')}
+													</span>
+													<span class="mt-0.5 block text-[11px] leading-relaxed text-white/45">
+														{t('settings.support.openSupportHint')}
+													</span>
+												</span>
+												<ExternalLink
+													class="mt-0.5 h-4 w-4 shrink-0 text-white/35"
+													aria-hidden="true"
+												/>
+											</button>
+											<button
+												type="button"
+												class="flex w-full items-start justify-between gap-3 rounded-2xl border border-white/[0.07] bg-white/[0.03] p-3 text-left transition hover:border-white/15 hover:bg-white/[0.06] focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none sm:p-4"
+												onclick={openContributorsWorkspace}
+											>
+												<span class="min-w-0">
+													<span class="block text-sm font-semibold text-white/90">
+														{t('settings.support.openContributors')}
+													</span>
+													<span class="mt-0.5 block text-[11px] leading-relaxed text-white/45">
+														{t('settings.support.openContributorsHint')}
+													</span>
+												</span>
+												<ExternalLink
+													class="mt-0.5 h-4 w-4 shrink-0 text-white/35"
+													aria-hidden="true"
+												/>
+											</button>
+										</div>
+
+										<div
+											class="mt-2.5 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:mt-3 sm:p-4"
+										>
+											<div class="flex items-start gap-2.5">
+												<span
+													class="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-fuchsia-300/20 bg-fuchsia-500/10 text-fuchsia-100"
+												>
+													<Heart class="h-4 w-4" aria-hidden="true" />
+												</span>
+												<div class="min-w-0">
+													<p class="text-sm font-semibold text-white/90">
+														{t('settings.support.remindersTitle')}
+													</p>
+													<p class="mt-0.5 text-[11px] leading-relaxed text-white/45 sm:text-xs">
+														{t('settings.support.remindersHint')}
+													</p>
+												</div>
+											</div>
+
+											<div
+												class="mt-3 flex items-center justify-between gap-3 border-t border-white/[0.06] pt-2.5"
+											>
+												<div class="min-w-0">
+													<p class="text-xs font-semibold text-white/85">
+														{t('settings.support.optOutToggle')}
+													</p>
+													<p class="mt-0.5 text-[10.5px] leading-relaxed text-white/40">
+														{t('settings.support.optOutHint')}
+													</p>
+												</div>
+												<button
+													type="button"
+													role="switch"
+													aria-checked={supportOptOut}
+													aria-label={t('settings.support.optOutToggle')}
+													class="relative h-7 w-12 shrink-0 rounded-full border transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 {supportOptOut
+														? 'border-emerald-300/30 bg-emerald-400/30'
+														: 'border-white/10 bg-white/[0.06]'}"
+													disabled={supportOptOutBusy || !supportRemindersAvailable}
+													onclick={() => void updateSupportOptOut(!supportOptOut)}
+													title={t('settings.support.optOutToggle')}
+												>
+													<span
+														class="absolute top-1/2 h-5 w-5 -translate-y-1/2 rounded-full bg-white shadow transition-all {supportOptOut
+															? 'left-6'
+															: 'left-1'}"
+													></span>
+												</button>
+											</div>
+
+											<div
+												class="mt-2.5 flex items-start gap-2 border-t border-white/[0.06] pt-2.5"
+											>
+												<ShieldCheck
+													class="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-200/70"
+													aria-hidden="true"
+												/>
+												<div class="min-w-0">
+													<p
+														class="text-xs font-medium text-white/75"
+														role="status"
+														aria-live="polite"
+													>
+														{supportReminderStatusText}
+													</p>
+													<p class="mt-0.5 text-[10.5px] leading-relaxed text-white/40">
+														{t('settings.support.privacyNote')}
+													</p>
+												</div>
+											</div>
+											{#if supportOptOutError}
+												<p role="alert" class="mt-2 text-[11px] leading-relaxed text-rose-100/80">
+													{supportOptOutError}
+												</p>
+											{/if}
+										</div>
+									</section>
+
+									<!-- Storage, cache and data export/import (spec 022) -->
+									<section
+										aria-labelledby="settings-storage-title"
+										class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6"
+									>
+										<div class="flex flex-wrap items-start justify-between gap-3">
+											<div class="flex min-w-0 items-start gap-2.5 sm:gap-3">
+												<span class="{ICON_TILE} text-emerald-200">
+													<Database class="h-5 w-5" />
+												</span>
+												<div class="min-w-0">
+													<h3
+														id="settings-storage-title"
+														class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
+													>
+														{t('settings.storage.title')}
+													</h3>
+													<p class="mt-0.5 text-[11px] leading-relaxed text-white/45 sm:text-xs">
+														{t('settings.storage.subtitle')}
+													</p>
+												</div>
+											</div>
+											<button
+												type="button"
+												class={buttonClass('secondary', 'sm', 'h-10 shrink-0')}
+												onclick={() => void loadStorageStats()}
+												disabled={storageLoading || storageSupported === false}
+												title={t('settings.storage.refresh')}
+											>
+												{#if storageLoading}
+													<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+													{t('settings.storage.refreshing')}
+												{:else}
+													<RefreshCw class="h-3.5 w-3.5" />
+													{t('settings.storage.refresh')}
+												{/if}
+											</button>
+										</div>
+
+										{#if storageSupported === false}
+											<p
+												class="mt-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] px-3 py-3 text-xs leading-relaxed text-white/50 sm:mt-4"
+											>
+												{t('settings.storage.unavailable')}
+											</p>
+										{:else}
+											{#if storageError}
+												<div
+													role="alert"
+													class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-rose-400/25 bg-rose-500/[0.1] px-3 py-2.5 text-xs leading-relaxed text-rose-100 sm:mt-4"
+												>
+													<span class="min-w-0 flex-1">
+														{t('settings.storage.error')} · {storageError}
+													</span>
+													<button
+														type="button"
+														class={buttonClass('secondary', 'xs')}
+														onclick={() => void loadStorageStats()}
+													>
+														{t('sounds.retry')}
+													</button>
+												</div>
+											{/if}
+											{#if storageStats}
+												<div
+													class="mt-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:mt-4 sm:p-4"
+												>
+													<p
+														class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+													>
+														{t('settings.storage.breakdown')}
+													</p>
+													<dl class="mt-2 divide-y divide-white/[0.05]">
+														<div class="flex items-center justify-between gap-3 py-2">
+															<dt class="text-xs font-semibold text-white/80">
+																{t('settings.storage.total')}
+															</dt>
+															<dd
+																class="font-mono text-xs font-semibold text-white/90 tabular-nums"
+															>
+																{formatByteSize(storageStats.totalBytes, '0 B')}
+															</dd>
+														</div>
+														{#if storageStats.freeBytes != null}
+															<div class="flex items-center justify-between gap-3 py-2">
+																<dt class="text-xs text-white/55">
+																	{t('settings.storage.free')}
+																</dt>
+																<dd class="font-mono text-xs text-white/70 tabular-nums">
+																	{formatByteSize(storageStats.freeBytes, '—')}
+																</dd>
+															</div>
+														{/if}
+														{#each storageStats.categories as category (category.key)}
+															<div class="flex items-start justify-between gap-3 py-2">
+																<dt class="min-w-0">
+																	<span class="block text-xs text-white/70">
+																		{category.label}
+																	</span>
+																	{#if category.detail}
+																		<span class="mt-0.5 block text-[10px] text-white/35">
+																			{category.detail}
+																		</span>
+																	{/if}
+																</dt>
+																<dd class="shrink-0 font-mono text-xs text-white/70 tabular-nums">
+																	{formatByteSize(category.bytes, '0 B')}
+																</dd>
+															</div>
+														{/each}
+													</dl>
+												</div>
+
+												<div
+													class="mt-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:p-4"
+												>
+													<div class="flex items-start gap-2.5">
+														<span
+															class="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-amber-300/20 bg-amber-400/10 text-amber-100"
+														>
+															<Eraser class="h-4 w-4" />
+														</span>
+														<div class="min-w-0">
+															<p class="text-sm font-semibold text-white/90">
+																{t('settings.storage.clearTitle')}
+															</p>
+															<p class="mt-0.5 text-[11px] leading-relaxed text-white/45">
+																{t('settings.storage.clearHint')}
+															</p>
+														</div>
+													</div>
+													<div class="mt-3 grid gap-2 sm:grid-cols-2">
+														{#each CACHE_CLEAR_SCOPES as scope (scope)}
+															<button
+																type="button"
+																class="flex w-full items-start justify-between gap-2 rounded-2xl border border-white/[0.07] bg-white/[0.03] px-3 py-2.5 text-left transition hover:border-white/15 hover:bg-white/[0.06] focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-45"
+																onclick={() => openClearCacheConfirm(scope)}
+																disabled={storageClearBusy !== null ||
+																	storageExportBusy ||
+																	storageImportBusy}
+															>
+																<span class="min-w-0">
+																	<span class="block text-xs font-semibold text-white/85">
+																		{t(CACHE_SCOPE_LABEL_KEYS[scope])}
+																	</span>
+																	<span
+																		class="mt-0.5 block text-[10.5px] leading-relaxed text-white/40"
+																	>
+																		{t(CACHE_SCOPE_HINT_KEYS[scope])}
+																	</span>
+																</span>
+																{#if storageClearBusy === scope}
+																	<LoaderCircle
+																		class="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-amber-200"
+																	/>
+																{:else}
+																	<Eraser class="mt-0.5 h-3.5 w-3.5 shrink-0 text-white/35" />
+																{/if}
+															</button>
+														{/each}
+													</div>
+												</div>
+
+												<div class="mt-3 grid gap-2.5 sm:grid-cols-2">
+													<div
+														class="rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:p-4"
+													>
+														<div class="flex items-start gap-2.5">
+															<span
+																class="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-sky-300/20 bg-sky-500/10 text-sky-100"
+															>
+																<FileDown class="h-4 w-4" />
+															</span>
+															<div class="min-w-0">
+																<p class="text-sm font-semibold text-white/90">
+																	{t('settings.storage.exportTitle')}
+																</p>
+																<p class="mt-0.5 text-[11px] leading-relaxed text-white/45">
+																	{t('settings.storage.exportHint')}
+																</p>
+															</div>
+														</div>
+														<label
+															class="mt-3 flex items-start gap-2 text-[11px] leading-relaxed text-white/55"
+														>
+															<input
+																type="checkbox"
+																class="mt-0.5 h-4 w-4 shrink-0 accent-fuchsia-500"
+																checked={storageExportIncludePaths}
+																disabled={storageExportBusy || storageImportBusy}
+																onchange={(event) => {
+																	storageExportIncludePaths = (
+																		event.currentTarget as HTMLInputElement
+																	).checked;
+																}}
+															/>
+															<span>
+																<span class="block font-semibold text-white/75">
+																	{t('settings.storage.includePaths')}
+																</span>
+																{t('settings.storage.includePathsHint')}
+															</span>
+														</label>
+														<button
+															type="button"
+															class={buttonClass('secondary', 'sm', 'mt-3 h-11 w-full sm:h-9')}
+															onclick={() => void exportLibraryAction()}
+															disabled={storageExportBusy || storageImportBusy}
+														>
+															{#if storageExportBusy}
+																<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+																{t('settings.storage.exporting')}
+															{:else}
+																<FileDown class="h-3.5 w-3.5" />
+																{t('settings.storage.exportAction')}
+															{/if}
+														</button>
+													</div>
+													<div
+														class="rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:p-4"
+													>
+														<div class="flex items-start gap-2.5">
+															<span
+																class="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-fuchsia-300/20 bg-fuchsia-500/10 text-fuchsia-100"
+															>
+																<FileUp class="h-4 w-4" />
+															</span>
+															<div class="min-w-0">
+																<p class="text-sm font-semibold text-white/90">
+																	{t('settings.storage.importTitle')}
+																</p>
+																<p class="mt-0.5 text-[11px] leading-relaxed text-white/45">
+																	{t('settings.storage.importHint')}
+																</p>
+															</div>
+														</div>
+														<div class="mt-3 flex flex-wrap items-center gap-2">
+															<button
+																type="button"
+																class={buttonClass('secondary', 'sm', 'h-11 flex-1 sm:h-9')}
+																onclick={() => openImportConfirm('merge')}
+																disabled={storageImportBusy || storageExportBusy}
+															>
+																{#if storageImportBusy}
+																	<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+																	{t('settings.storage.importing')}
+																{:else}
+																	<FileUp class="h-3.5 w-3.5" />
+																	{t('settings.storage.importMerge')}
+																{/if}
+															</button>
+															<button
+																type="button"
+																class={buttonClass('danger', 'sm', 'h-11 flex-1 sm:h-9')}
+																onclick={() => openImportConfirm('replace')}
+																disabled={storageImportBusy || storageExportBusy}
+															>
+																<FileUp class="h-3.5 w-3.5" />
+																{t('settings.storage.importReplace')}
+															</button>
+														</div>
+													</div>
+												</div>
+											{:else if storageLoading}
+												<div
+													class="mt-3 space-y-2 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:mt-4 sm:p-4"
+													aria-busy="true"
+													aria-label={t('settings.storage.loading')}
+												>
+													<p class="text-xs text-white/45">{t('settings.storage.loading')}</p>
+													<div class="skeleton h-4 w-2/3 rounded-full"></div>
+													<div class="skeleton h-4 w-1/2 rounded-full"></div>
+												</div>
+											{:else}
+												<div
+													class="mt-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:mt-4 sm:p-4"
+												>
+													<p class="text-xs leading-relaxed text-white/45">
+														{t('settings.storage.loading')}
+													</p>
+												</div>
+											{/if}
+										{/if}
+									</section>
+
+									<!-- Party runtime (moved from Share) -->
 									<details
+										bind:open={runtimeOpen}
+										bind:this={runtimePanelEl}
 										class="panel group rounded-3xl sm:rounded-[28px]"
-										aria-labelledby="settings-audio-title"
-										open={isDesktop}
+										aria-labelledby="settings-runtime-title"
 									>
 										<summary
 											class="flex cursor-pointer list-none items-center gap-2.5 rounded-3xl p-3.5 pb-2.5 select-none sm:gap-3 sm:rounded-[28px] sm:p-5 sm:pb-3 lg:px-6 lg:pt-6 lg:pb-4 [&::-webkit-details-marker]:hidden"
+											aria-expanded={runtimeOpen}
+											aria-controls="settings-runtime-body"
+										>
+											<span class="{ICON_TILE} text-amber-200">
+												<Power class="h-5 w-5" />
+											</span>
+											<div class="min-w-0 flex-1">
+												<h3
+													id="settings-runtime-title"
+													class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
+												>
+													Party runtime
+												</h3>
+												<p class="mt-0.5 text-[11px] text-white/45 sm:text-xs">
+													Start, restart or stop the guest server, tunnel and invite access.
+												</p>
+											</div>
+											<span
+												class="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full border px-2 text-[10px] font-semibold sm:h-7 sm:gap-2 sm:px-2.5 sm:text-[11px] {liveState ===
+												'live'
+													? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-100'
+													: liveState === 'starting'
+														? 'border-amber-300/25 bg-amber-400/10 text-amber-100'
+														: 'border-white/[0.08] bg-white/[0.04] text-white/55'}"
+											>
+												{#if liveState === 'live'}
+													<span class="live-dot h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+													Live
+												{:else if liveState === 'starting'}
+													<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+													Starting…
+												{:else}
+													<span class="h-1.5 w-1.5 rounded-full bg-white/30"></span>
+													Offline
+												{/if}
+											</span>
+											<ChevronDown
+												class="h-4 w-4 shrink-0 text-white/40 transition {runtimeOpen
+													? 'rotate-180'
+													: ''}"
+											/>
+										</summary>
+										<div
+											id="settings-runtime-body"
+											class="space-y-3 px-3.5 pb-3.5 sm:px-5 sm:pb-5 lg:px-6 lg:pb-6"
+										>
+											<p class="text-[11px] leading-relaxed text-white/50 sm:text-xs">
+												Starting the party opens the local guest server, mDNS address and the
+												OpenTunnel internet route together. Stopping closes guest access.
+											</p>
+											{@render runtimePanelContent()}
+										</div>
+									</details>
+
+									<!-- Audio diagnostics: collapsible on mobile, open by default on desktop -->
+									<details
+										bind:open={audioOpen}
+										class="panel group rounded-3xl sm:rounded-[28px]"
+										aria-labelledby="settings-audio-title"
+									>
+										<summary
+											class="flex cursor-pointer list-none items-center gap-2.5 rounded-3xl p-3.5 pb-2.5 select-none sm:gap-3 sm:rounded-[28px] sm:p-5 sm:pb-3 lg:px-6 lg:pt-6 lg:pb-4 [&::-webkit-details-marker]:hidden"
+											aria-expanded={audioOpen}
+											aria-controls="settings-audio-body"
 										>
 											<span class="{ICON_TILE} text-sky-200">
 												<Activity class="h-5 w-5" />
@@ -7479,10 +11182,15 @@
 												</p>
 											</div>
 											<ChevronDown
-												class="h-4 w-4 shrink-0 text-white/40 transition group-open:rotate-180"
+												class="h-4 w-4 shrink-0 text-white/40 transition {audioOpen
+													? 'rotate-180'
+													: ''}"
 											/>
 										</summary>
-										<div class="px-3.5 pb-3.5 sm:px-5 sm:pb-5 lg:px-6 lg:pb-6">
+										<div
+											id="settings-audio-body"
+											class="px-3.5 pb-3.5 sm:px-5 sm:pb-5 lg:px-6 lg:pb-6"
+										>
 											<dl class="grid grid-cols-2 gap-2 sm:gap-2.5 xl:grid-cols-4">
 												<div
 													class="rounded-2xl border border-white/[0.06] bg-white/[0.03] px-3 py-2.5 sm:px-3.5 sm:py-3"
@@ -7586,12 +11294,14 @@
 
 									<!-- Audit activity log: collapsible on mobile, open by default on desktop -->
 									<details
+										bind:open={auditOpen}
 										class="panel group rounded-3xl sm:rounded-[28px]"
 										aria-labelledby="settings-audit-title"
-										open={isDesktop}
 									>
 										<summary
 											class="flex cursor-pointer list-none items-center gap-2.5 rounded-3xl p-3.5 pb-2.5 select-none sm:gap-3 sm:rounded-[28px] sm:p-5 sm:pb-3 lg:px-6 lg:pt-6 lg:pb-4 [&::-webkit-details-marker]:hidden"
+											aria-expanded={auditOpen}
+											aria-controls="settings-audit-body"
 										>
 											<span class="{ICON_TILE} text-violet-200">
 												<ScrollText class="h-5 w-5" />
@@ -7613,10 +11323,15 @@
 												{auditEntries.length}
 											</span>
 											<ChevronDown
-												class="h-4 w-4 shrink-0 text-white/40 transition group-open:rotate-180"
+												class="h-4 w-4 shrink-0 text-white/40 transition {auditOpen
+													? 'rotate-180'
+													: ''}"
 											/>
 										</summary>
-										<div class="px-3.5 pb-3.5 sm:px-5 sm:pb-5 lg:px-6 lg:pb-6">
+										<div
+											id="settings-audit-body"
+											class="px-3.5 pb-3.5 sm:px-5 sm:pb-5 lg:px-6 lg:pb-6"
+										>
 											{#if auditEntries.length === 0}
 												<div
 													class="rounded-2xl border border-dashed border-white/10 px-3 py-4 text-center text-xs text-white/40 sm:px-4 sm:py-5"
@@ -7765,8 +11480,9 @@
 											{:else if updateStatus}
 												<p class="text-sm font-semibold text-emerald-100">You're up to date</p>
 												<p class="mt-0.5 text-xs leading-relaxed text-white/50">
-													Party Player v{updateStatus.latest_version ??
-														updateStatus.current_version} is the latest release.
+													Party Player {formatVersionLabel(
+														updateStatus.latest_version ?? updateStatus.current_version
+													)} is the latest release.
 													{#if updateLastCheckedAt}
 														Last checked {formatUpdateCheckTime(updateLastCheckedAt)}.
 													{/if}
@@ -7775,7 +11491,7 @@
 												<p class="text-xs text-white/50">Checking GitHub for the latest release…</p>
 											{:else}
 												<p class="text-xs text-white/50">
-													Not checked yet. Automatic checks run at most once a day.
+													Not checked yet. Automatic checks run on every launch.
 												</p>
 											{/if}
 										</div>
@@ -7798,25 +11514,36 @@
 											</span>
 										</div>
 										<div
-											class="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-white/45"
+											class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-white/45"
 										>
 											<a
 												href="https://github.com/oOpen/party-player"
 												target="_blank"
 												rel="noopener noreferrer"
-												class="font-semibold text-fuchsia-200 underline decoration-fuchsia-300/30 underline-offset-2 transition hover:text-fuchsia-100"
+												class="inline-flex items-center gap-1 font-semibold text-fuchsia-200 underline decoration-fuchsia-300/30 underline-offset-2 transition hover:text-fuchsia-100"
 											>
-												Source code
+												<ExternalLink class="h-3 w-3" />
+												GitHub repository
 											</a>
 											<span aria-hidden="true">·</span>
 											<span>AGPL-3.0-or-later</span>
 											{#if appInfo}
 												<span aria-hidden="true">·</span>
 												<span class="font-mono text-white/40">
-													v{appInfo.version} · {appInfo.target}
+													{formatVersionLabel(appInfo.version)} · {appInfo.target}
 												</span>
 											{:else}
 												<span class="skeleton h-4 w-24 rounded-full"></span>
+											{/if}
+											{#if devBranchLabel}
+												<span aria-hidden="true">·</span>
+												<span
+													class="inline-flex max-w-full items-center gap-1 truncate rounded-full border border-fuchsia-300/25 bg-fuchsia-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-fuchsia-100"
+													title="Development build branch"
+												>
+													<GitBranch class="h-3 w-3 shrink-0" />
+													<span class="truncate">{devBranchLabel}</span>
+												</span>
 											{/if}
 										</div>
 									</section>
@@ -7870,16 +11597,52 @@
 														<p
 															class="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] leading-snug text-white/65"
 														>
+															{#if cleanArtist(current.artist)}
+																<ArtistLink
+																	artist={current.artist}
+																	onopen={openArtist}
+																	class="max-w-full min-w-0 text-white/85"
+																/>
+																<span class="text-white/30" aria-hidden="true">·</span>
+															{/if}
 															<span class="min-w-0 truncate">
-																Proposed by
+																{current.auto_filled ? 'Auto-filled by' : 'Proposed by'}
 																<span class="font-semibold text-white/85">
 																	{current.display_name ?? 'a guest'}
 																</span>
 															</span>
+															{#if currentIsHost}
+																<span
+																	class="shrink-0 rounded-full border border-fuchsia-300/25 bg-fuchsia-500/10 px-1.5 py-0.5 text-[9.5px] font-bold tracking-wider text-fuchsia-100 uppercase"
+																	aria-label={t('settings.host.badgeAria', {
+																		label: hostLabelText
+																	})}
+																>
+																	{hostLabelText}
+																</span>
+															{/if}
+															{#if current.auto_filled}
+																<span
+																	class="inline-flex shrink-0 items-center gap-1 rounded-full border border-sky-300/20 bg-sky-500/10 px-1.5 py-0.5 text-[9.5px] font-bold tracking-wide text-sky-100 uppercase"
+																	title={t('queue.autoFilledTitle')}
+																>
+																	<WandSparkles class="h-2.5 w-2.5" />
+																	{t('queue.autoFilledBadge')}
+																</span>
+															{/if}
 															<span class="text-white/30" aria-hidden="true">·</span>
 															<span class="shrink-0">{providerLabel(current.provider)}</span>
 															<span class="text-white/30" aria-hidden="true">·</span>
 															<span class="shrink-0">Round {current.round}</span>
+															{#if current.cached || current.origin}
+																<span class="text-white/30" aria-hidden="true">·</span>
+																<SearchSourceBadges
+																	cached={Boolean(current.cached)}
+																	origin={current.origin ?? null}
+																	local={current.origin === 'folder'}
+																	compact
+																/>
+															{/if}
 															<span class="text-white/30" aria-hidden="true">·</span>
 															<span
 																class={audioState === 'playing'
@@ -8171,7 +11934,7 @@
 						{:else if current}
 							<!-- Compact mobile Now Playing dock; advanced controls live in the expanded sheet -->
 							<div
-								class="sticky bottom-0 z-20 border-t border-white/[0.07] bg-[#090711]/95 px-3 pt-2 pb-2 backdrop-blur-xl"
+								class="sticky bottom-0 z-20 border-t border-white/[0.07] bg-[#090711]/95 px-3 pt-2 pb-2"
 							>
 								{@render playbackErrorBanner('mb-2')}
 								<section aria-label="Now playing" class="relative flex flex-col gap-2">
@@ -8200,16 +11963,43 @@
 												{current.title}
 											</p>
 											<p
-												class="mt-0.5 truncate text-[11px] leading-tight text-white/65 max-[349px]:hidden"
+												class="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] leading-tight text-white/65"
 											>
+												{#if cleanArtist(current.artist)}
+													<ArtistLink
+														artist={current.artist}
+														onopen={openArtist}
+														class="max-w-full text-white/80"
+													/>
+													<span aria-hidden="true" class="text-white/30">·</span>
+												{/if}
 												{#if audioState === 'loading'}
 													{preparingLabel}
 												{:else}
-													{current.display_name ?? 'a guest'}<span
-														class="hidden min-[380px]:inline"
-													>
-														· {providerLabel(current.provider)}
+													<span class="truncate">
+														{current.display_name ?? 'a guest'}<span
+															class="hidden min-[380px]:inline"
+														>
+															· {providerLabel(current.provider)}
+														</span>
 													</span>
+												{/if}
+												{#if current.auto_filled}
+													<span
+														class="inline-flex shrink-0 items-center gap-1 rounded-full border border-sky-300/20 bg-sky-500/10 px-1.5 py-0.5 text-[9px] font-bold tracking-wide text-sky-100 uppercase"
+														title={t('queue.autoFilledTitle')}
+													>
+														<WandSparkles class="h-2.5 w-2.5" />
+														{t('queue.autoFilledBadge')}
+													</span>
+												{/if}
+												{#if current.cached || current.origin}
+													<SearchSourceBadges
+														cached={Boolean(current.cached)}
+														origin={current.origin ?? null}
+														local={current.origin === 'folder'}
+														compact
+													/>
 												{/if}
 											</p>
 										</div>
@@ -8365,6 +12155,15 @@
 								{queueDurationLabel}
 							</span>
 						{/if}
+						{#if autoFillPending}
+							<span
+								class="inline-flex h-6 items-center gap-1 rounded-full border border-sky-300/20 bg-sky-500/10 px-2 text-[10.5px] font-semibold text-sky-100"
+								title={t('queue.autoFilledTitle')}
+							>
+								<WandSparkles class="h-3 w-3" />
+								{t('queue.autoFillPendingChip')}
+							</span>
+						{/if}
 						<p
 							class="cursor-help text-[11.5px] leading-relaxed text-white/55"
 							title={fairnessTooltip}
@@ -8403,10 +12202,18 @@
 							>
 								<ListMusic class="h-5 w-5" />
 							</span>
-							<p class="mt-3 text-sm font-semibold text-white/80">The queue is empty</p>
+							<p class="mt-3 text-sm font-semibold text-white/80">{t('queue.emptyTitle')}</p>
 							<p class="mt-1 max-w-[240px] text-xs leading-relaxed text-white/45">
-								Guests can propose from their phone, or search a track yourself. It starts
-								automatically once it's first in line.
+								{t('queue.emptyDetail')}
+							</p>
+							<p
+								class="mt-2 max-w-[260px] text-[11px] leading-relaxed {autoFillEnabled
+									? 'text-sky-200/75'
+									: 'text-white/40'}"
+								role="status"
+								aria-live="polite"
+							>
+								{autoFillEnabled ? t('queue.emptyAutoFillOn') : t('queue.emptyAutoFillOff')}
 							</p>
 							<button
 								type="button"
@@ -8463,11 +12270,49 @@
 											>
 												{proposal.title}
 											</p>
-											<p class="mt-1 flex min-w-0 items-center gap-1.5 text-[11.5px] text-white/60">
+											{#if cleanArtist(proposal.artist) || proposal.cached || proposal.origin}
+												<div
+													class="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-white/55"
+												>
+													{#if cleanArtist(proposal.artist)}
+														<ArtistLink
+															artist={proposal.artist}
+															onopen={openArtist}
+															class="max-w-full text-white/70"
+														/>
+													{/if}
+													<SearchSourceBadges
+														cached={Boolean(proposal.cached)}
+														origin={proposal.origin ?? null}
+														local={proposal.origin === 'folder'}
+														compact
+													/>
+												</div>
+											{/if}
+											<p
+												class="mt-1 flex min-w-0 flex-wrap items-center gap-1.5 text-[11.5px] text-white/60"
+											>
 												<span class="shrink-0 font-mono text-[10px] text-white/45 tabular-nums">
 													{String(itemIndex + 1).padStart(2, '0')}
 												</span>
 												<span class="truncate">{proposal.display_name}</span>
+												{#if proposal.auto_filled}
+													<span
+														class="inline-flex shrink-0 items-center gap-1 rounded-full border border-sky-300/20 bg-sky-500/10 px-1.5 py-0.5 text-[9px] font-bold tracking-wide text-sky-100 uppercase"
+														title={t('queue.autoFilledTitle')}
+													>
+														<WandSparkles class="h-2.5 w-2.5" />
+														{t('queue.autoFilledBadge')}
+													</span>
+												{/if}
+												{#if proposal.participant === 'host' || proposal.participant === hostParticipantId}
+													<span
+														class="shrink-0 rounded-full border border-fuchsia-300/25 bg-fuchsia-500/10 px-1.5 py-0.5 text-[9px] font-bold tracking-wider text-fuchsia-100 uppercase"
+														aria-label={t('settings.host.badgeAria', { label: hostLabelText })}
+													>
+														{hostLabelText}
+													</span>
+												{/if}
 												{#if groupIndex === 0 && itemIndex === 0}
 													<span
 														class="ml-auto inline-flex shrink-0 items-center gap-1 text-[10px] font-bold tracking-[0.12em] text-fuchsia-200 uppercase"
@@ -8496,6 +12341,8 @@
 												<button
 													type="button"
 													class="mt-1.5 flex max-w-full min-w-0 items-center gap-1 rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] font-semibold text-white/65 transition hover:border-fuchsia-300/25 hover:bg-fuchsia-500/10 hover:text-fuchsia-100 focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
+													onpointerenter={loadTransitionSheet}
+													onfocus={loadTransitionSheet}
 													onclick={openTransitionSheet}
 													aria-label="Change transition mix for the next track"
 													title="Change transition mix"
@@ -8510,8 +12357,12 @@
 											class="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/10 bg-black/20 text-white/55 transition after:absolute after:-inset-1 after:content-[''] hover:border-rose-400/30 hover:bg-rose-500/15 hover:text-rose-100 focus-visible:ring-2 focus-visible:ring-rose-400/70 focus-visible:outline-none disabled:opacity-40 sm:h-8 sm:w-8"
 											onclick={() => void removePendingProposalAction(proposal)}
 											disabled={removingProposalId !== null}
-											aria-label="Remove {proposal.title} from the queue"
-											title="Remove from queue (host moderation)"
+											aria-label={proposal.auto_filled
+												? t('queue.autoFilledRemoveAria', { title: proposal.title })
+												: `Remove ${proposal.title} from the queue`}
+											title={proposal.auto_filled
+												? t('queue.autoFilledTitle')
+												: 'Remove from queue (host moderation)'}
 										>
 											{#if removingProposalId === proposal.proposal_id}
 												<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
@@ -8535,8 +12386,8 @@
 			style="padding-bottom: max(0.25rem, env(safe-area-inset-bottom));"
 			aria-label="Workspaces"
 		>
-			<ul class="grid grid-cols-6 gap-0.5 sm:gap-1">
-				{#each NAV_ITEMS as item (item.id)}
+			<ul class="grid grid-cols-7 gap-0.5 sm:gap-1">
+				{#each MOBILE_NAV_ITEMS as item (item.id)}
 					{const Icon = $derived(item.icon)}
 					<li>
 						<button
@@ -8546,6 +12397,8 @@
 								? 'bg-white/[0.08] text-white ring-1 ring-white/10'
 								: 'text-white/55 hover:bg-white/[0.05] hover:text-white'}"
 							aria-current={workspace === item.id ? 'page' : undefined}
+							onpointerenter={() => prefetchWorkspace(item.id)}
+							onfocus={() => prefetchWorkspace(item.id)}
 							onclick={() => selectWorkspace(item.id)}
 						>
 							<span
@@ -8666,6 +12519,8 @@
 					</button>
 				</div>
 
+				{@render collectionPickErrorBanner('')}
+
 				{#if collectionPathOpen}
 					<form
 						class="rounded-2xl border border-white/[0.07] bg-black/15 p-3"
@@ -8720,7 +12575,8 @@
 						</span>
 						<p class="mt-3 text-sm font-semibold text-white/80">No music folders yet</p>
 						<p class="mx-auto mt-1 max-w-sm text-xs leading-relaxed text-white/45">
-							Add folders to scan and analyze local audio files. Folder paths stay on this device.
+							Add folders to scan and analyze local audio files. On Android, pick a folder through
+							system storage; nothing is copied, and paths stay on this device.
 						</p>
 					</div>
 				{:else}
@@ -8758,10 +12614,21 @@
 										</div>
 										<p
 											class="mt-0.5 truncate font-mono text-[10.5px] text-white/40"
-											title={folder.path}
+											title={folder.location_kind === 'tree' ? folder.name : folder.path}
 										>
-											{folder.path}
+											{#if folder.location_kind === 'tree'}
+												Android storage · managed by system
+											{:else if folder.path && !/^content:\/\//i.test(folder.path)}
+												{folder.path}
+											{:else}
+												Managed by Android storage
+											{/if}
 										</p>
+										{#if !folder.available}
+											<p class="mt-1 text-[11px] leading-relaxed text-rose-100/75">
+												Folder access is unavailable. Re-authorize it or remove it from Sounds.
+											</p>
+										{/if}
 										<div
 											class="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[10.5px] text-white/50"
 										>
@@ -8786,6 +12653,18 @@
 										</div>
 									</div>
 									<div class="ml-auto flex shrink-0 items-center gap-1 sm:ml-0">
+										{#if !folder.available}
+											<button
+												type="button"
+												class={buttonClass('secondary', 'iconSm', 'h-11 w-11 sm:h-9 sm:w-9')}
+												onclick={() => void pickCollectionFoldersAction()}
+												disabled={folderBusy || collectionPickBusy}
+												title="Re-authorize folder access"
+												aria-label="Re-authorize {folder.name}"
+											>
+												<KeyRound class="h-4 w-4" />
+											</button>
+										{/if}
 										<button
 											type="button"
 											class={buttonClass('ghost', 'iconSm', 'h-11 w-11 sm:h-9 sm:w-9')}
@@ -8830,7 +12709,8 @@
 			<p
 				class="shrink-0 border-t border-white/[0.07] px-4 py-2.5 text-[11px] leading-relaxed text-white/40"
 			>
-				Removing a folder only updates the library; your files on disk are untouched.
+				On Android, folders are read directly through system storage without copying. Removing a
+				folder only updates the library; your files on disk are untouched.
 			</p>
 		</div>
 	</div>
@@ -8842,7 +12722,7 @@
 		<button
 			type="button"
 			class="absolute inset-0 cursor-default bg-black/75"
-			onclick={closeExpandedNowPlaying}
+			onclick={() => closeExpandedNowPlaying()}
 			aria-label="Close now playing"
 		></button>
 		<div
@@ -8860,7 +12740,7 @@
 			/>
 			<div class="relative z-10 flex min-h-0 flex-1 flex-col">
 				<div
-					class="z-20 flex shrink-0 items-start justify-between gap-2 border-b border-white/[0.07] bg-[#0c0916]/90 px-3.5 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 backdrop-blur-xl sm:gap-3 sm:border-b-0 sm:bg-transparent sm:px-7 sm:pt-5 sm:pb-0 sm:backdrop-blur-none"
+					class="z-20 flex shrink-0 items-start justify-between gap-2 border-b border-white/[0.07] bg-[#0c0916]/90 px-3.5 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 sm:gap-3 sm:border-b-0 sm:bg-transparent sm:px-7 sm:pt-5 sm:pb-0"
 				>
 					<div class="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
 						<span
@@ -8884,7 +12764,7 @@
 						bind:this={expandedCloseEl}
 						type="button"
 						class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.06] text-white/75 transition hover:bg-white/[0.12] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none sm:h-11 sm:w-11"
-						onclick={closeExpandedNowPlaying}
+						onclick={() => closeExpandedNowPlaying()}
 						aria-label="Close now playing"
 						title="Close (Escape)"
 					>
@@ -8914,16 +12794,51 @@
 							>
 								{current.title}
 							</h2>
+							{#if cleanArtist(current.artist) || current.cached || current.origin}
+								<div
+									class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs sm:mt-2 sm:text-sm"
+								>
+									{#if cleanArtist(current.artist)}
+										<ArtistLink
+											artist={current.artist}
+											onopen={openArtist}
+											class="max-w-full font-semibold text-white/90"
+										/>
+									{/if}
+									<SearchSourceBadges
+										cached={Boolean(current.cached)}
+										origin={current.origin ?? null}
+										local={current.origin === 'folder'}
+									/>
+								</div>
+							{/if}
 							<div
 								class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-white/55 sm:mt-2 sm:gap-x-2.5 sm:gap-y-1.5 sm:text-sm"
 							>
 								<Avatar name={current.display_name ?? current.participant ?? 'Guest'} size="sm" />
 								<span>
-									Proposed by
+									{current.auto_filled ? 'Auto-filled by' : 'Proposed by'}
 									<span class="font-semibold text-white/90">
 										{current.display_name ?? 'a guest'}
 									</span>
 								</span>
+								{#if currentIsHost}
+									<span
+										class="rounded-full border border-fuchsia-300/25 bg-fuchsia-500/10 px-1.5 py-0.5 text-[10px] font-bold tracking-wider text-fuchsia-100 uppercase"
+										aria-label={t('settings.host.badgeAria', { label: hostLabelText })}
+									>
+										{hostLabelText}
+									</span>
+								{/if}
+								{#if current.auto_filled}
+									<span
+										class="inline-flex items-center gap-1 rounded-full border border-sky-300/20 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-sky-100 uppercase"
+										title={t('queue.autoFilledTitle')}
+									>
+										<WandSparkles class="h-2.5 w-2.5" />
+										{t('queue.autoFilledBadge')}
+									</span>
+								{/if}
 							</div>
 							<TrackStatusBadges
 								insight={currentInsight}
@@ -9176,17 +13091,6 @@
 								{/if}
 								Auto-DJ {autoDjEnabled ? 'On' : 'Off'}
 							</button>
-
-							<button
-								type="button"
-								class={buttonClass('secondary', 'lg', 'h-11 px-3.5 text-[13px] sm:hidden')}
-								onclick={scrollToLyrics}
-								aria-label="Show lyrics"
-								title="Jump to lyrics"
-							>
-								<Captions class="h-4 w-4" />
-								Lyrics
-							</button>
 						</div>
 
 						{@render skipVoteStatus(false)}
@@ -9201,34 +13105,57 @@
 					<section
 						bind:this={lyricsPanelEl}
 						aria-labelledby="expanded-lyrics-title"
-						class="flex h-[min(44dvh,380px)] min-h-[220px] shrink-0 scroll-mt-16 flex-col rounded-2xl border border-white/[0.08] bg-white/[0.035] p-3.5 sm:h-[min(40dvh,380px)] sm:p-4"
+						class="shrink-0 scroll-mt-16 rounded-2xl border border-white/[0.08] bg-white/[0.035] p-3.5 sm:p-4"
 					>
-						<div class="flex shrink-0 flex-wrap items-center justify-between gap-3">
-							<div class="flex items-center gap-2.5">
+						<div class="flex shrink-0 flex-wrap items-center justify-between gap-2">
+							<button
+								type="button"
+								id="expanded-lyrics-toggle"
+								class="flex min-w-0 flex-1 items-center gap-2.5 rounded-xl text-left focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
+								onclick={toggleLyricsExpanded}
+								aria-expanded={lyricsExpanded}
+								aria-controls="expanded-lyrics-body"
+								title={lyricsExpanded ? 'Collapse lyrics' : 'Expand lyrics'}
+							>
 								<span
-									class="flex h-9 w-9 items-center justify-center rounded-xl border border-fuchsia-300/20 bg-fuchsia-500/10 text-fuchsia-100"
+									class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-fuchsia-300/20 bg-fuchsia-500/10 text-fuchsia-100"
 								>
 									<Captions class="h-4 w-4" />
 								</span>
-								<div>
-									<h3
+								<span class="min-w-0 flex-1">
+									<span
 										id="expanded-lyrics-title"
-										class="text-sm font-extrabold tracking-tight text-white"
+										class="block text-sm font-extrabold tracking-tight text-white"
 									>
 										Lyrics
-									</h3>
-									<p class="mt-0.5 text-[11px] text-white/60">
-										{#if lyrics?.status === 'synced'}
+									</span>
+									<span class="mt-0.5 block truncate text-[11px] text-white/60">
+										{#if lyricsLoading && lyricsExpanded}
+											Looking up lyrics…
+										{:else if lyricsError && lyricsExpanded}
+											Lyrics unavailable
+										{:else if lyrics?.status === 'synced'}
 											Synchronized lyrics — click a line to seek
 										{:else if lyrics?.status === 'plain'}
 											Plain lyrics
+										{:else if lyrics?.status === 'instrumental'}
+											Instrumental — no lyrics
+										{:else if lyrics?.status === 'not_found'}
+											No lyrics found
+										{:else if !lyricsExpanded}
+											Expand to show lyrics
 										{:else}
 											Powered by {lyrics?.source ?? 'LRCLIB'}
 										{/if}
-									</p>
-								</div>
-							</div>
-							{#if lyrics?.status === 'synced' || lyrics?.status === 'plain'}
+									</span>
+								</span>
+								<ChevronDown
+									class="h-4 w-4 shrink-0 text-white/45 transition {lyricsExpanded
+										? 'rotate-180'
+										: ''}"
+								/>
+							</button>
+							{#if lyricsExpanded && (lyrics?.status === 'synced' || lyrics?.status === 'plain')}
 								<button
 									type="button"
 									class="flex h-10 w-10 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/65 transition hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-40 sm:h-8 sm:w-8"
@@ -9242,7 +13169,15 @@
 							{/if}
 						</div>
 
-						<div class="mt-2.5 flex min-h-0 flex-1 flex-col sm:mt-3">
+						<div
+							id="expanded-lyrics-body"
+							class="mt-2.5 min-h-0 flex-col sm:mt-3 {lyricsExpanded
+								? 'flex'
+								: 'hidden'} {lyricsExpanded &&
+							(lyrics?.status === 'synced' || lyrics?.status === 'plain' || lyricsLoading)
+								? 'h-[min(44dvh,380px)] min-h-[220px] sm:h-[min(40dvh,380px)]'
+								: ''}"
+						>
 							{#if lyricsLoading}
 								<div class="flex flex-1 items-center justify-center gap-2 text-sm text-white/60">
 									<LoaderCircle class="h-4 w-4 animate-spin text-fuchsia-200" />
@@ -9250,7 +13185,7 @@
 								</div>
 							{:else if lyricsError}
 								<div
-									class="flex flex-1 flex-col items-center justify-center gap-3 px-2 text-center"
+									class="flex flex-1 flex-col items-center justify-center gap-3 px-2 py-4 text-center"
 								>
 									<p class="text-sm text-white/60">Lyrics unavailable right now.</p>
 									<button
@@ -9262,13 +13197,13 @@
 									</button>
 								</div>
 							{:else if lyrics?.status === 'instrumental'}
-								<div class="flex flex-1 items-center justify-center px-2 text-center">
+								<div class="flex flex-1 items-center justify-center px-2 py-4 text-center">
 									<p class="text-sm text-white/60">
 										This track is instrumental — no lyrics to display.
 									</p>
 								</div>
 							{:else if lyrics?.status === 'not_found'}
-								<div class="flex flex-1 items-center justify-center px-2 text-center">
+								<div class="flex flex-1 items-center justify-center px-2 py-4 text-center">
 									<p class="text-sm text-white/60">No lyrics found for this track.</p>
 								</div>
 							{:else if lyrics?.status === 'synced'}
@@ -9326,7 +13261,7 @@
 									{/each}
 								</div>
 							{:else}
-								<div class="flex flex-1 items-center justify-center px-2 text-center">
+								<div class="flex flex-1 items-center justify-center px-2 py-4 text-center">
 									<p class="text-sm text-white/50">
 										Lyrics will appear here when a track is playing.
 									</p>
@@ -9334,7 +13269,7 @@
 							{/if}
 						</div>
 
-						{#if lyrics?.status === 'synced' || lyrics?.status === 'plain'}
+						{#if lyricsExpanded && (lyrics?.status === 'synced' || lyrics?.status === 'plain')}
 							<p
 								class="mt-2.5 shrink-0 border-t border-white/[0.06] pt-2.5 text-[11px] text-white/55"
 							>
@@ -9353,29 +13288,114 @@
 {/if}
 
 {#if transitionSheetOpen}
-	<TransitionSheet
-		options={transitionOptions}
-		loading={transitionOptionsLoading}
-		error={transitionOptionsError}
-		saving={transitionSaving}
-		onclose={closeTransitionSheet}
-		onretry={() => void loadTransitionOptions()}
-		onselect={(style) => void selectTransitionOverride(style)}
-		{autoDjEnabled}
-		autoDjBusy={settingsBusy}
-		ontoggleautodj={toggleAutoDj}
-	/>
+	{#if TransitionSheetLazy}
+		<TransitionSheetLazy
+			options={transitionOptions}
+			loading={transitionOptionsLoading}
+			error={transitionOptionsError}
+			saving={transitionSaving}
+			onclose={closeTransitionSheet}
+			onretry={() => void loadTransitionOptions()}
+			onselect={(style: string | null) => void selectTransitionOverride(style)}
+			{autoDjEnabled}
+			autoDjBusy={settingsBusy}
+			ontoggleautodj={toggleAutoDj}
+			mixMode={appSettings?.mix_mode ?? 'balanced'}
+			mixModeBusy={settingsBusy}
+			onselectmixmode={(mode: AutoDjMixMode) => void changeMixMode(mode)}
+		/>
+	{:else}
+		<div class="fixed inset-0 z-[75] flex items-end justify-center sm:items-center sm:p-4">
+			<button
+				type="button"
+				class="absolute inset-0 cursor-default bg-black/75"
+				onclick={closeTransitionSheet}
+				aria-label="Close transition options"
+			></button>
+			<div
+				class="relative flex w-full max-w-lg flex-col items-center gap-3 rounded-t-[28px] border border-white/12 bg-[#0c0916] px-6 py-8 text-center shadow-[0_45px_100px_-35px_rgba(0,0,0,0.98)] sm:rounded-[28px]"
+				role="status"
+				aria-live="polite"
+			>
+				{#if transitionSheetLoadFailed}
+					<TriangleExclamationPoint class="h-5 w-5 text-rose-200" aria-hidden="true" />
+					<p class="text-sm font-semibold text-white/85">Couldn't load transition options</p>
+					<div class="flex flex-wrap justify-center gap-2">
+						<button
+							type="button"
+							class={buttonClass('primary', 'sm')}
+							onclick={loadTransitionSheet}
+						>
+							Try again
+						</button>
+						<button
+							type="button"
+							class={buttonClass('secondary', 'sm')}
+							onclick={closeTransitionSheet}
+						>
+							Close
+						</button>
+					</div>
+				{:else}
+					<LoaderCircle class="h-5 w-5 animate-spin text-fuchsia-200" aria-hidden="true" />
+					<p class="text-sm text-white/65">Loading transition options…</p>
+				{/if}
+			</div>
+		</div>
+	{/if}
 {/if}
 
 {#if notificationCenterOpen}
-	<NotificationCenter
-		notificationState={notifications}
-		actionBusy={notificationActionBusy}
-		onclose={closeNotificationCenter}
-		onmarkread={(id) => void markNotificationReadAction(id)}
-		onmarkallread={() => void markAllNotificationsReadAction()}
-		onclear={() => void clearNotificationsAction()}
-	/>
+	{#if NotificationCenterLazy}
+		<NotificationCenterLazy
+			notificationState={notifications}
+			actionBusy={notificationActionBusy}
+			onclose={closeNotificationCenter}
+			onmarkread={(id: string) => void markNotificationReadAction(id)}
+			onmarkallread={() => void markAllNotificationsReadAction()}
+			onclear={() => void clearNotificationsAction()}
+		/>
+	{:else}
+		<div
+			class="fixed inset-0 z-[75] flex items-start justify-center p-2 pt-[calc(env(safe-area-inset-top)+0.5rem)] sm:justify-end sm:p-4 sm:pt-20 sm:pr-4"
+		>
+			<button
+				type="button"
+				class="absolute inset-0 cursor-default bg-black/70"
+				onclick={closeNotificationCenter}
+				aria-label="Close notifications"
+			></button>
+			<div
+				class="relative flex w-full max-w-[430px] flex-col items-center gap-3 rounded-[26px] border border-white/10 bg-[#14101f] px-6 py-8 text-center shadow-[0_40px_90px_-30px_rgba(0,0,0,0.95)]"
+				role="status"
+				aria-live="polite"
+			>
+				{#if notificationCenterLoadFailed}
+					<TriangleExclamationPoint class="h-5 w-5 text-rose-200" aria-hidden="true" />
+					<p class="text-sm font-semibold text-white/85">Couldn't load notifications</p>
+					<div class="flex flex-wrap justify-center gap-2">
+						<button
+							type="button"
+							class={buttonClass('primary', 'sm')}
+							onclick={loadNotificationCenter}
+						>
+							Try again
+						</button>
+						<button
+							type="button"
+							class={buttonClass('secondary', 'sm')}
+							onclick={closeNotificationCenter}
+						>
+							Close
+						</button>
+					</div>
+				{:else}
+					<LoaderCircle class="h-5 w-5 animate-spin text-fuchsia-200" aria-hidden="true" />
+					<p class="text-sm text-white/65">Loading notifications…</p>
+				{/if}
+			</div>
+		</div>
+	{/if}
 {/if}
 
 <Toasts />
@@ -9447,6 +13467,38 @@
 		onconfirm={() => void confirmHostAccessActionNow()}
 		oncancel={() => {
 			if (!hostActionBusy) confirmHostAccessAction = null;
+		}}
+	/>
+{/if}
+
+{#if confirmClearScope}
+	<ConfirmDialog
+		title={t('settings.storage.clearConfirmTitle', {
+			scope: t(CACHE_SCOPE_LABEL_KEYS[confirmClearScope])
+		})}
+		message="{t(CACHE_SCOPE_HINT_KEYS[confirmClearScope])} {t('settings.storage.clearHint')}"
+		confirmLabel={t('settings.storage.clearConfirmAction')}
+		busy={storageClearBusy !== null}
+		onconfirm={() => void confirmClearCacheAction()}
+		oncancel={() => {
+			if (storageClearBusy === null) confirmClearScope = null;
+		}}
+	/>
+{/if}
+
+{#if confirmImportMode}
+	<ConfirmDialog
+		title={confirmImportMode === 'replace'
+			? t('settings.storage.importReplaceConfirmTitle')
+			: t('settings.storage.importMergeConfirmTitle')}
+		message={confirmImportMode === 'replace'
+			? t('settings.storage.importReplaceConfirmMessage')
+			: t('settings.storage.importMergeConfirmMessage')}
+		confirmLabel={t('settings.storage.importConfirmAction')}
+		busy={storageImportBusy}
+		onconfirm={() => void confirmImportAction()}
+		oncancel={() => {
+			if (!storageImportBusy) confirmImportMode = null;
 		}}
 	/>
 {/if}

@@ -15,8 +15,151 @@
 //! - [`TransitionStyle::LongBlend`] — extended equal-power blend (8 or 16 bars, no effects);
 //! - [`TransitionStyle::EchoOut`] — outgoing echo tail over two beats.
 
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
 use crate::autodj::AutoDjProfile::{Off, Smooth};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// Algorithm version for the pure transition/DSP renderer and control curves.
+pub const DSP_ALGORITHM_VERSION: u32 = 2;
+/// Algorithm version for transition effects (delay, reverb, saturation, riser, filters).
+pub const EFFECTS_VERSION: u32 = 2;
+/// Algorithm version for the EBU R128 loudness and true-peak measurement.
+pub const LOUDNESS_ALGORITHM_VERSION: u32 = 1;
+/// Algorithm version for the deterministic Auto-DJ planner/scoring model.
+pub const DIRECTOR_ALGORITHM_VERSION: u32 = 2;
+/// Algorithm version for normalized-gain calculation and cache keys.
+pub const GAIN_ALGORITHM_VERSION: u32 = 1;
+/// Schema version for optional persisted loudness/gain cache files.
+pub const GAIN_CACHE_SCHEMA_VERSION: u32 = 1;
+/// Schema version for plan/automation cache keys.
+pub const PLAN_CACHE_SCHEMA_VERSION: u32 = 1;
+/// Default bounded plan-cache capacity.
+pub const PLAN_CACHE_DEFAULT_CAPACITY: usize = 256;
+
+/// Documented sanitization bounds for additive transition effects.
+pub const DELAY_MIN_SECS: f32 = 0.05;
+/// Maximum feedback delay length in seconds.
+pub const DELAY_MAX_SECS: f32 = 2.0;
+/// Default feedback delay length in seconds.
+pub const DELAY_DEFAULT_SECS: f32 = 0.25;
+/// Maximum delay feedback amount.
+pub const DELAY_MAX_FEEDBACK: f32 = 0.9;
+/// Default delay feedback amount.
+pub const DELAY_DEFAULT_FEEDBACK: f32 = 0.35;
+/// Default delay wet mix.
+pub const DELAY_DEFAULT_WET_MIX: f32 = 0.35;
+/// Minimum delay damping cutoff in Hz.
+pub const DELAY_MIN_DAMPING_HZ: f32 = 200.0;
+/// Maximum delay damping cutoff in Hz.
+pub const DELAY_MAX_DAMPING_HZ: f32 = 20_000.0;
+/// Default delay damping cutoff in Hz.
+pub const DELAY_DEFAULT_DAMPING_HZ: f32 = 8_000.0;
+/// Default reverb room size (0..=1).
+pub const REVERB_DEFAULT_ROOM_SIZE: f32 = 0.5;
+/// Default reverb damping (0..=1).
+pub const REVERB_DEFAULT_DAMPING: f32 = 0.4;
+/// Default reverb wet mix.
+pub const REVERB_DEFAULT_WET_MIX: f32 = 0.25;
+/// Minimum bounded reverb tail in seconds.
+pub const REVERB_MIN_TAIL_SECS: f32 = 0.1;
+/// Maximum bounded reverb tail in seconds.
+pub const REVERB_MAX_TAIL_SECS: f32 = 4.0;
+/// Default reverb tail in seconds.
+pub const REVERB_DEFAULT_TAIL_SECS: f32 = 1.5;
+/// Maximum saturation drive in dB.
+pub const SATURATION_MAX_DRIVE_DB: f32 = 18.0;
+/// Default saturation drive in dB.
+pub const SATURATION_DEFAULT_DRIVE_DB: f32 = 6.0;
+/// Default saturation dry/wet mix.
+pub const SATURATION_DEFAULT_MIX: f32 = 0.3;
+/// Minimum riser duration in seconds.
+pub const RISER_MIN_DURATION_SECS: f32 = 0.1;
+/// Maximum riser duration in seconds.
+pub const RISER_MAX_DURATION_SECS: f32 = 8.0;
+/// Default riser duration in seconds.
+pub const RISER_DEFAULT_DURATION_SECS: f32 = 2.0;
+/// Minimum riser sweep frequency in Hz.
+pub const RISER_MIN_HZ: f32 = 50.0;
+/// Maximum riser sweep frequency in Hz.
+pub const RISER_MAX_HZ: f32 = 16_000.0;
+/// Default riser start frequency in Hz.
+pub const RISER_DEFAULT_START_HZ: f32 = 250.0;
+/// Default riser end frequency in Hz.
+pub const RISER_DEFAULT_END_HZ: f32 = 6_000.0;
+/// Minimum riser gain in dB.
+pub const RISER_MIN_GAIN_DB: f32 = -36.0;
+/// Maximum riser gain in dB.
+pub const RISER_MAX_GAIN_DB: f32 = 0.0;
+/// Default riser gain in dB.
+pub const RISER_DEFAULT_GAIN_DB: f32 = -10.0;
+/// Default riser deterministic seed.
+pub const RISER_DEFAULT_SEED: u32 = 0x5EED_1234;
+/// Minimum resonant filter Q.
+pub const FILTER_MIN_Q: f32 = 0.5;
+/// Maximum resonant filter Q.
+pub const FILTER_MAX_Q: f32 = 8.0;
+/// Butterworth / legacy default filter Q.
+pub const FILTER_DEFAULT_Q: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+fn default_delay_secs() -> f32 {
+    DELAY_DEFAULT_SECS
+}
+fn default_delay_feedback() -> f32 {
+    DELAY_DEFAULT_FEEDBACK
+}
+fn default_delay_wet_mix() -> f32 {
+    DELAY_DEFAULT_WET_MIX
+}
+fn default_delay_damping_hz() -> f32 {
+    DELAY_DEFAULT_DAMPING_HZ
+}
+fn default_reverb_room_size() -> f32 {
+    REVERB_DEFAULT_ROOM_SIZE
+}
+fn default_reverb_damping() -> f32 {
+    REVERB_DEFAULT_DAMPING
+}
+fn default_reverb_wet_mix() -> f32 {
+    REVERB_DEFAULT_WET_MIX
+}
+fn default_reverb_tail_secs() -> f32 {
+    REVERB_DEFAULT_TAIL_SECS
+}
+fn default_saturation_drive_db() -> f32 {
+    SATURATION_DEFAULT_DRIVE_DB
+}
+fn default_saturation_mix() -> f32 {
+    SATURATION_DEFAULT_MIX
+}
+fn default_riser_duration_secs() -> f32 {
+    RISER_DEFAULT_DURATION_SECS
+}
+fn default_riser_start_hz() -> f32 {
+    RISER_DEFAULT_START_HZ
+}
+fn default_riser_end_hz() -> f32 {
+    RISER_DEFAULT_END_HZ
+}
+fn default_riser_gain_db() -> f32 {
+    RISER_DEFAULT_GAIN_DB
+}
+fn default_riser_seed() -> u32 {
+    RISER_DEFAULT_SEED
+}
+fn default_filter_q() -> f32 {
+    FILTER_DEFAULT_Q
+}
+
+/// Clamps a finite-or-default effect parameter into `[min, max]`.
+fn clamp_or(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
+    }
+}
 
 /// Default fade-in duration for incoming tracks (seconds).
 pub const DEFAULT_FADE_IN_SECS: f64 = 1.5;
@@ -127,7 +270,7 @@ pub const LONG_BLEND_MAX_OVERLAP_SECS: f64 = 48.0;
 const EPSILON: f64 = 1e-9;
 
 /// Auto-DJ aggressiveness profile selected by the host.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AutoDjProfile {
     /// Always use sequential fades; no beat-aligned or overlapping transition.
@@ -138,6 +281,199 @@ pub enum AutoDjProfile {
     #[default]
     Smart,
 }
+
+/// Mix-mode flavour for Smart Auto-DJ. `Off` and `Smooth` ignore this setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoDjMixMode {
+    /// Default: effect recipes gated conservatively when musical fit supports them.
+    #[default]
+    Balanced,
+    /// Prefer higher-impact effect recipes when all safety gates pass.
+    Bold,
+}
+
+impl AutoDjMixMode {
+    /// Stable snake_case key matching the serde representation.
+    #[must_use]
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::Bold => "bold",
+        }
+    }
+
+    /// Parses a mode key; unknown or invalid values fall back to [`Self::Balanced`].
+    #[must_use]
+    pub fn from_key(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "bold" => Self::Bold,
+            _ => Self::Balanced,
+        }
+    }
+
+    /// Human-readable label (English source locale).
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Balanced => "Balanced",
+            Self::Bold => "Bold",
+        }
+    }
+}
+
+struct AutoDjMixModeVisitor;
+
+impl<'de> serde::de::Visitor<'de> for AutoDjMixModeVisitor {
+    type Value = AutoDjMixMode;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a mix mode string")
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(AutoDjMixMode::from_key(value))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(AutoDjMixMode::from_key(&value))
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(AutoDjMixMode::Balanced)
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(AutoDjMixMode::Balanced)
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(AutoDjMixMode::Balanced)
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(AutoDjMixMode::Balanced)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(AutoDjMixMode::Balanced)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(AutoDjMixMode::Balanced)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        AutoDjMixMode::deserialize(deserializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for AutoDjMixMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(AutoDjMixModeVisitor)
+    }
+}
+
+/// Where the effective mix mode came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MixModeSource {
+    /// Profile ignores mode or legacy/default settings were used.
+    #[default]
+    Default,
+    /// Party-level Auto-DJ mix-mode setting.
+    PartySetting,
+    /// Per-handoff manual mode override.
+    ForcedOverride,
+}
+
+impl MixModeSource {
+    /// Stable snake_case key.
+    #[must_use]
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::PartySetting => "party_setting",
+            Self::ForcedOverride => "forced_override",
+        }
+    }
+}
+
+/// One deterministic score component used to explain candidate ranking.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScoreComponent {
+    /// Stable component name (for example `bpm`, `energy`, `novelty`, `bold_impact`).
+    pub name: String,
+    /// Integer score delta contributed by this component.
+    pub delta: i32,
+}
+
+/// Bounded recent-transition history used for deterministic novelty scoring.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TransitionHistory {
+    /// Recently played transition styles, oldest first.
+    #[serde(default)]
+    pub recent_styles: Vec<TransitionStyle>,
+    /// Recently played recipe identifiers, oldest first.
+    #[serde(default)]
+    pub recent_recipes: Vec<String>,
+}
+
+impl TransitionHistory {
+    /// Keeps only the most recent [`MAX_RECENT_TRANSITIONS`] entries.
+    #[must_use]
+    pub fn bounded(mut self) -> Self {
+        const MAX: usize = MAX_RECENT_TRANSITIONS;
+        if self.recent_styles.len() > MAX {
+            let excess = self.recent_styles.len() - MAX;
+            self.recent_styles.drain(..excess);
+        }
+        if self.recent_recipes.len() > MAX {
+            let excess = self.recent_recipes.len() - MAX;
+            self.recent_recipes.drain(..excess);
+        }
+        self
+    }
+}
+
+/// Maximum number of history entries considered by novelty scoring.
+pub const MAX_RECENT_TRANSITIONS: usize = 8;
+/// Bold mode score bonus applied to high-impact recipes when all gates pass.
+pub const BOLD_IMPACT_BONUS: i32 = 8;
+/// Score penalty per occurrence of the same style in recent history.
+pub const HISTORY_STYLE_PENALTY: i32 = 4;
+/// Score penalty for repeating the exact same recipe identifier.
+pub const HISTORY_RECIPE_PENALTY: i32 = 3;
 
 fn default_max_bpm_drift_secs() -> f64 {
     DEFAULT_MAX_BPM_DRIFT_SECS
@@ -176,6 +512,9 @@ pub struct AutoDjSettings {
     /// (default 0.35).
     #[serde(default = "default_vocal_overlap_threshold")]
     pub vocal_overlap_threshold: f32,
+    /// Smart mix-mode flavour (default [`AutoDjMixMode::Balanced`]); ignored by Off/Smooth.
+    #[serde(default)]
+    pub mix_mode: AutoDjMixMode,
 }
 
 impl Default for AutoDjSettings {
@@ -192,7 +531,37 @@ impl Default for AutoDjSettings {
             max_early_cut_secs: DEFAULT_MAX_EARLY_CUT_SECS,
             max_bpm_drift_secs: DEFAULT_MAX_BPM_DRIFT_SECS,
             vocal_overlap_threshold: DEFAULT_VOCAL_OVERLAP_THRESHOLD,
+            mix_mode: AutoDjMixMode::Balanced,
         }
+    }
+}
+
+impl AutoDjSettings {
+    /// Deterministic settings fingerprint for cache keys (includes mix mode/profile).
+    #[must_use]
+    pub fn fingerprint(&self) -> u64 {
+        let resolved = Resolved::from_settings(self);
+        let mut hasher = StableHasher::new();
+        hasher.write_u8(match resolved.profile {
+            AutoDjProfile::Off => 0,
+            AutoDjProfile::Smooth => 1,
+            AutoDjProfile::Smart => 2,
+        });
+        hasher.write_u8(u8::from(resolved.intro_cut_enabled));
+        hasher.write_u64(u64::from(resolved.bars));
+        hasher.write_f64(resolved.tolerance_pct);
+        hasher.write_f64(resolved.fade_in);
+        hasher.write_f64(resolved.fade_out);
+        hasher.write_f64(resolved.min_grid_confidence);
+        hasher.write_f64(resolved.min_intro_confidence);
+        hasher.write_f64(resolved.max_early_cut);
+        hasher.write_f64(resolved.max_bpm_drift_secs);
+        hasher.write_f64(resolved.vocal_overlap_threshold);
+        hasher.write_u8(match resolved.mix_mode {
+            AutoDjMixMode::Balanced => 0,
+            AutoDjMixMode::Bold => 1,
+        });
+        hasher.finish()
     }
 }
 
@@ -252,8 +621,119 @@ pub struct TrackAnalysis {
     pub bpm_alternates: Vec<f64>,
 }
 
+impl TrackAnalysis {
+    /// Deterministic fingerprint of all analysis fields affecting transition planning.
+    ///
+    /// Used by [`PlanCacheKey`] so any analysis update invalidates cached plans.
+    #[must_use]
+    pub fn fingerprint(&self) -> u64 {
+        let mut hasher = StableHasher::new();
+        hasher.write_f64(self.duration_secs);
+        match &self.grid {
+            Some(grid) => {
+                hasher.write_u8(1);
+                hasher.write_f64(grid.bpm);
+                hasher.write_f64(grid.confidence);
+                hasher.write_usize(grid.beats.len());
+                for beat in &grid.beats {
+                    hasher.write_f64(*beat);
+                }
+                hasher.write_usize(grid.downbeats.len());
+                for downbeat in &grid.downbeats {
+                    hasher.write_f64(*downbeat);
+                }
+            }
+            None => hasher.write_u8(0),
+        }
+        match self.intro_cue {
+            Some(cue) => {
+                hasher.write_u8(1);
+                hasher.write_f64(cue.time_secs);
+                hasher.write_f64(cue.confidence);
+            }
+            None => hasher.write_u8(0),
+        }
+        match self.outro_cue {
+            Some(cue) => {
+                hasher.write_u8(1);
+                hasher.write_f64(cue.time_secs);
+                hasher.write_f64(cue.confidence);
+            }
+            None => hasher.write_u8(0),
+        }
+        hasher.write_f32(self.intro_energy);
+        hasher.write_f32(self.outro_energy);
+        hasher.write_f32(self.low_band_energy);
+        hasher.write_f32(self.vocal_score);
+        match &self.key_camelot {
+            Some(key) => {
+                hasher.write_u8(1);
+                hasher.write_bytes(key.as_bytes());
+            }
+            None => hasher.write_u8(0),
+        }
+        hasher.write_f32(self.key_confidence);
+        hasher.write_usize(self.bpm_alternates.len());
+        for alternate in &self.bpm_alternates {
+            hasher.write_f64(*alternate);
+        }
+        hasher.finish()
+    }
+}
+
+/// Small deterministic FNV-1a hasher used for cache keys/fingerprints (no random seed).
+#[derive(Clone, Debug)]
+struct StableHasher(u64);
+
+impl StableHasher {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 ^= u64::from(*byte);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.write_bytes(&[value]);
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.write_bytes(&value.to_le_bytes());
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+
+    fn write_f32(&mut self, value: f32) {
+        let normalized = if value.is_finite() {
+            if value == 0.0 { 0.0_f32 } else { value }
+        } else {
+            0.0_f32
+        };
+        self.write_bytes(&normalized.to_bits().to_le_bytes());
+    }
+
+    fn write_f64(&mut self, value: f64) {
+        let normalized = if value.is_finite() {
+            if value == 0.0 { 0.0_f64 } else { value }
+        } else {
+            0.0_f64
+        };
+        self.write_bytes(&normalized.to_bits().to_le_bytes());
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 /// Strategy selected for one transition.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransitionStyle {
     /// Sequential timed fade-out then fade-in (always feasible).
@@ -272,11 +752,15 @@ pub enum TransitionStyle {
     LongBlend,
     /// Outgoing echo tail transitioning into the incoming track's intro cue.
     EchoOut,
+    /// Equal-power blend with a deterministic reverb send/tail (appended additively).
+    ReverbBlend,
+    /// Filter/riser build into an energetic incoming intro (appended additively).
+    RiserBuild,
 }
 
 impl TransitionStyle {
     /// Stable UI order of all transition styles.
-    pub const ALL: [TransitionStyle; 8] = [
+    pub const ALL: [TransitionStyle; 10] = [
         TransitionStyle::FadeOutIn,
         TransitionStyle::BeatAlignedFade,
         TransitionStyle::CrossfadeBarAligned,
@@ -285,6 +769,8 @@ impl TransitionStyle {
         TransitionStyle::DownbeatCut,
         TransitionStyle::LongBlend,
         TransitionStyle::EchoOut,
+        TransitionStyle::ReverbBlend,
+        TransitionStyle::RiserBuild,
     ];
 
     /// Stable snake_case key matching the serde representation.
@@ -299,6 +785,8 @@ impl TransitionStyle {
             Self::DownbeatCut => "downbeat_cut",
             Self::LongBlend => "long_blend",
             Self::EchoOut => "echo_out",
+            Self::ReverbBlend => "reverb_blend",
+            Self::RiserBuild => "riser_build",
         }
     }
 
@@ -314,6 +802,8 @@ impl TransitionStyle {
             "downbeat_cut" => Some(Self::DownbeatCut),
             "long_blend" => Some(Self::LongBlend),
             "echo_out" => Some(Self::EchoOut),
+            "reverb_blend" => Some(Self::ReverbBlend),
+            "riser_build" => Some(Self::RiserBuild),
             _ => None,
         }
     }
@@ -330,6 +820,8 @@ impl TransitionStyle {
             Self::DownbeatCut => "Downbeat cut",
             Self::LongBlend => "Long blend",
             Self::EchoOut => "Echo out",
+            Self::ReverbBlend => "Reverb blend",
+            Self::RiserBuild => "Riser build",
         }
     }
 }
@@ -370,6 +862,353 @@ pub enum TransitionEffect {
         /// Wet mix amount.
         wet_mix: f32,
     },
+    /// General feedback delay (optionally ping-pong and damped) over the transition window.
+    Delay {
+        /// Delay time in seconds (`0.05..=2.0`).
+        #[serde(default = "default_delay_secs")]
+        delay_secs: f32,
+        /// Feedback amount (`0.0..=0.9`).
+        #[serde(default = "default_delay_feedback")]
+        feedback: f32,
+        /// Wet mix (`0.0..=1.0`).
+        #[serde(default = "default_delay_wet_mix")]
+        wet_mix: f32,
+        /// Cross-feed delay repeats between stereo channels.
+        #[serde(default)]
+        ping_pong: bool,
+        /// One-pole damping cutoff in Hz (`200..=20000`).
+        #[serde(default = "default_delay_damping_hz")]
+        damping_hz: f32,
+    },
+    /// Deterministic comb/allpass reverb send with a bounded tail.
+    Reverb {
+        /// Room size (`0.0..=1.0`).
+        #[serde(default = "default_reverb_room_size")]
+        room_size: f32,
+        /// High-frequency damping (`0.0..=1.0`).
+        #[serde(default = "default_reverb_damping")]
+        damping: f32,
+        /// Wet mix (`0.0..=1.0`).
+        #[serde(default = "default_reverb_wet_mix")]
+        wet_mix: f32,
+        /// Bounded tail duration in seconds (`0.1..=4.0`).
+        #[serde(default = "default_reverb_tail_secs")]
+        tail_secs: f32,
+    },
+    /// Soft-clip harmonic saturation with optional fixed 2x oversampling.
+    Saturation {
+        /// Drive in dB (`0.0..=18.0`).
+        #[serde(default = "default_saturation_drive_db")]
+        drive_db: f32,
+        /// Dry/wet mix (`0.0..=1.0`).
+        #[serde(default = "default_saturation_mix")]
+        mix: f32,
+        /// Use the fixed 2x oversampled waveshaper path.
+        #[serde(default)]
+        oversample: bool,
+    },
+    /// Deterministic oscillator/noise band sweep riser.
+    Riser {
+        /// Duration in seconds (`0.1..=8.0`).
+        #[serde(default = "default_riser_duration_secs")]
+        duration_secs: f32,
+        /// Starting sweep frequency in Hz.
+        #[serde(default = "default_riser_start_hz")]
+        start_hz: f32,
+        /// Ending sweep frequency in Hz.
+        #[serde(default = "default_riser_end_hz")]
+        end_hz: f32,
+        /// Output gain in dB (`-36..=0`).
+        #[serde(default = "default_riser_gain_db")]
+        gain_db: f32,
+        /// Deterministic PRNG seed.
+        #[serde(default = "default_riser_seed")]
+        seed: u32,
+    },
+    /// Resonant low-pass sweep on the outgoing deck (additive variant preserving legacy fields).
+    ResonantFilterSweep {
+        /// Starting low-pass cutoff in Hz.
+        low_pass_start_hz: u32,
+        /// Ending low-pass cutoff in Hz.
+        low_pass_end_hz: u32,
+        /// Filter resonance Q (`0.5..=8.0`).
+        #[serde(default = "default_filter_q")]
+        resonance_q: f32,
+    },
+    /// Resonant high-pass sweep on the incoming deck (additive variant preserving legacy fields).
+    ResonantHighPassIn {
+        /// Starting high-pass cutoff in Hz.
+        high_pass_start_hz: u32,
+        /// Ending high-pass cutoff in Hz.
+        high_pass_end_hz: u32,
+        /// Filter resonance Q (`0.5..=8.0`).
+        #[serde(default = "default_filter_q")]
+        resonance_q: f32,
+    },
+}
+
+impl TransitionEffect {
+    /// Returns a deterministically sanitized copy with all parameters in documented ranges.
+    ///
+    /// Invalid/non-finite numbers resolve to documented defaults; unknown variants cannot be
+    /// constructed by callers. No input can panic.
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        match self {
+            Self::BassSwap {
+                low_shelf_hz,
+                cut_db,
+                swap_at_fraction,
+            } => Self::BassSwap {
+                low_shelf_hz: if low_shelf_hz.is_finite() && *low_shelf_hz > 0.0 {
+                    (*low_shelf_hz).clamp(10.0, 24_000.0)
+                } else {
+                    BASS_SWAP_LOW_SHELF_HZ
+                },
+                cut_db: if cut_db.is_finite() {
+                    (*cut_db).clamp(-60.0, 24.0)
+                } else {
+                    BASS_SWAP_CUT_DB
+                },
+                swap_at_fraction: if swap_at_fraction.is_finite() {
+                    (*swap_at_fraction).clamp(0.0, 1.0)
+                } else {
+                    BASS_SWAP_AT_FRACTION
+                },
+            },
+            Self::FilterSweep {
+                low_pass_start_hz,
+                low_pass_end_hz,
+            } => Self::FilterSweep {
+                low_pass_start_hz: if *low_pass_start_hz == 0 {
+                    FILTER_SWEEP_START_HZ
+                } else {
+                    (*low_pass_start_hz).clamp(10, 24_000)
+                },
+                low_pass_end_hz: if *low_pass_end_hz == 0 {
+                    FILTER_SWEEP_END_HZ
+                } else {
+                    (*low_pass_end_hz).clamp(10, 24_000)
+                },
+            },
+            Self::HighPassIn {
+                high_pass_start_hz,
+                high_pass_end_hz,
+            } => Self::HighPassIn {
+                high_pass_start_hz: if *high_pass_start_hz == 0 {
+                    HIGH_PASS_IN_START_HZ
+                } else {
+                    (*high_pass_start_hz).clamp(10, 24_000)
+                },
+                high_pass_end_hz: if *high_pass_end_hz == 0 {
+                    HIGH_PASS_IN_END_HZ
+                } else {
+                    (*high_pass_end_hz).clamp(10, 24_000)
+                },
+            },
+            Self::EchoOut {
+                delay_secs,
+                feedback,
+                wet_mix,
+            } => Self::EchoOut {
+                delay_secs: clamp_or(*delay_secs, 0.05, 2.0, 0.25),
+                feedback: clamp_or(*feedback, 0.0, DELAY_MAX_FEEDBACK, DELAY_DEFAULT_FEEDBACK),
+                wet_mix: clamp_or(*wet_mix, 0.0, 1.0, DELAY_DEFAULT_WET_MIX),
+            },
+            Self::Delay {
+                delay_secs,
+                feedback,
+                wet_mix,
+                ping_pong,
+                damping_hz,
+            } => Self::Delay {
+                delay_secs: clamp_or(
+                    *delay_secs,
+                    DELAY_MIN_SECS,
+                    DELAY_MAX_SECS,
+                    DELAY_DEFAULT_SECS,
+                ),
+                feedback: clamp_or(*feedback, 0.0, DELAY_MAX_FEEDBACK, DELAY_DEFAULT_FEEDBACK),
+                wet_mix: clamp_or(*wet_mix, 0.0, 1.0, DELAY_DEFAULT_WET_MIX),
+                ping_pong: *ping_pong,
+                damping_hz: clamp_or(
+                    *damping_hz,
+                    DELAY_MIN_DAMPING_HZ,
+                    DELAY_MAX_DAMPING_HZ,
+                    DELAY_DEFAULT_DAMPING_HZ,
+                ),
+            },
+            Self::Reverb {
+                room_size,
+                damping,
+                wet_mix,
+                tail_secs,
+            } => Self::Reverb {
+                room_size: clamp_or(*room_size, 0.0, 1.0, REVERB_DEFAULT_ROOM_SIZE),
+                damping: clamp_or(*damping, 0.0, 1.0, REVERB_DEFAULT_DAMPING),
+                wet_mix: clamp_or(*wet_mix, 0.0, 1.0, REVERB_DEFAULT_WET_MIX),
+                tail_secs: clamp_or(
+                    *tail_secs,
+                    REVERB_MIN_TAIL_SECS,
+                    REVERB_MAX_TAIL_SECS,
+                    REVERB_DEFAULT_TAIL_SECS,
+                ),
+            },
+            Self::Saturation {
+                drive_db,
+                mix,
+                oversample,
+            } => Self::Saturation {
+                drive_db: clamp_or(
+                    *drive_db,
+                    0.0,
+                    SATURATION_MAX_DRIVE_DB,
+                    SATURATION_DEFAULT_DRIVE_DB,
+                ),
+                mix: clamp_or(*mix, 0.0, 1.0, SATURATION_DEFAULT_MIX),
+                oversample: *oversample,
+            },
+            Self::Riser {
+                duration_secs,
+                start_hz,
+                end_hz,
+                gain_db,
+                seed,
+            } => Self::Riser {
+                duration_secs: clamp_or(
+                    *duration_secs,
+                    RISER_MIN_DURATION_SECS,
+                    RISER_MAX_DURATION_SECS,
+                    RISER_DEFAULT_DURATION_SECS,
+                ),
+                start_hz: clamp_or(
+                    *start_hz,
+                    RISER_MIN_HZ,
+                    RISER_MAX_HZ,
+                    RISER_DEFAULT_START_HZ,
+                ),
+                end_hz: clamp_or(*end_hz, RISER_MIN_HZ, RISER_MAX_HZ, RISER_DEFAULT_END_HZ),
+                gain_db: clamp_or(
+                    *gain_db,
+                    RISER_MIN_GAIN_DB,
+                    RISER_MAX_GAIN_DB,
+                    RISER_DEFAULT_GAIN_DB,
+                ),
+                seed: *seed,
+            },
+            Self::ResonantFilterSweep {
+                low_pass_start_hz,
+                low_pass_end_hz,
+                resonance_q,
+            } => Self::ResonantFilterSweep {
+                low_pass_start_hz: if *low_pass_start_hz == 0 {
+                    FILTER_SWEEP_START_HZ
+                } else {
+                    (*low_pass_start_hz).clamp(10, 24_000)
+                },
+                low_pass_end_hz: if *low_pass_end_hz == 0 {
+                    FILTER_SWEEP_END_HZ
+                } else {
+                    (*low_pass_end_hz).clamp(10, 24_000)
+                },
+                resonance_q: clamp_or(*resonance_q, FILTER_MIN_Q, FILTER_MAX_Q, FILTER_DEFAULT_Q),
+            },
+            Self::ResonantHighPassIn {
+                high_pass_start_hz,
+                high_pass_end_hz,
+                resonance_q,
+            } => Self::ResonantHighPassIn {
+                high_pass_start_hz: if *high_pass_start_hz == 0 {
+                    HIGH_PASS_IN_START_HZ
+                } else {
+                    (*high_pass_start_hz).clamp(10, 24_000)
+                },
+                high_pass_end_hz: if *high_pass_end_hz == 0 {
+                    HIGH_PASS_IN_END_HZ
+                } else {
+                    (*high_pass_end_hz).clamp(10, 24_000)
+                },
+                resonance_q: clamp_or(*resonance_q, FILTER_MIN_Q, FILTER_MAX_Q, FILTER_DEFAULT_Q),
+            },
+        }
+    }
+
+    /// Short human-readable summary used in decision reasons.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        match self.sanitized() {
+            Self::BassSwap {
+                low_shelf_hz,
+                cut_db,
+                swap_at_fraction,
+            } => format!(
+                "bass swap {low_shelf_hz:.0} Hz {cut_db:.1} dB at {:.2}",
+                swap_at_fraction
+            ),
+            Self::FilterSweep {
+                low_pass_start_hz,
+                low_pass_end_hz,
+            } => format!("filter sweep {low_pass_start_hz}->{low_pass_end_hz} Hz"),
+            Self::HighPassIn {
+                high_pass_start_hz,
+                high_pass_end_hz,
+            } => format!("high-pass in {high_pass_start_hz}->{high_pass_end_hz} Hz"),
+            Self::EchoOut {
+                delay_secs,
+                feedback,
+                wet_mix,
+            } => format!("echo {delay_secs:.2}s fb {feedback:.2} wet {wet_mix:.2}"),
+            Self::Delay {
+                delay_secs,
+                feedback,
+                wet_mix,
+                ping_pong,
+                damping_hz,
+            } => format!(
+                "delay {delay_secs:.2}s fb {feedback:.2} wet {wet_mix:.2}{} damping {damping_hz:.0} Hz",
+                if ping_pong { " ping-pong" } else { "" }
+            ),
+            Self::Reverb {
+                room_size,
+                damping,
+                wet_mix,
+                tail_secs,
+            } => format!(
+                "reverb room {room_size:.2} damping {damping:.2} wet {wet_mix:.2} tail {tail_secs:.2}s"
+            ),
+            Self::Saturation {
+                drive_db,
+                mix,
+                oversample,
+            } => format!(
+                "saturation {drive_db:.1} dB mix {mix:.2}{}",
+                if oversample { " 2x" } else { "" }
+            ),
+            Self::Riser {
+                duration_secs,
+                start_hz,
+                end_hz,
+                gain_db,
+                seed,
+            } => format!(
+                "riser {duration_secs:.2}s {start_hz:.0}->{end_hz:.0} Hz {gain_db:.1} dB seed {seed:#x}"
+            ),
+            Self::ResonantFilterSweep {
+                low_pass_start_hz,
+                low_pass_end_hz,
+                resonance_q,
+            } => format!(
+                "resonant filter sweep {low_pass_start_hz}->{low_pass_end_hz} Hz Q {resonance_q:.2}"
+            ),
+            Self::ResonantHighPassIn {
+                high_pass_start_hz,
+                high_pass_end_hz,
+                resonance_q,
+            } => format!(
+                "resonant high-pass {high_pass_start_hz}->{high_pass_end_hz} Hz Q {resonance_q:.2}"
+            ),
+        }
+    }
 }
 
 /// Complete, explainable Auto-DJ decision for one pair of tracks.
@@ -402,6 +1241,18 @@ pub struct TransitionDecision {
     pub score: i32,
     /// Human-readable explanation of the decision.
     pub reasons: Vec<String>,
+    /// Effective mix mode used to build this decision (additive, serde defaulted).
+    #[serde(default)]
+    pub effective_mix_mode: AutoDjMixMode,
+    /// Source of the effective mix mode (additive, serde defaulted).
+    #[serde(default)]
+    pub mode_source: MixModeSource,
+    /// Selected recipe identifier for explainability/novelty scoring.
+    #[serde(default)]
+    pub recipe: Option<String>,
+    /// Deterministic score breakdown (sum matches `score` for available candidates).
+    #[serde(default)]
+    pub score_components: Vec<ScoreComponent>,
 }
 
 /// Availability and score of one transition style for a given track pair.
@@ -417,6 +1268,15 @@ pub struct TransitionOption {
     pub reason: Option<String>,
     /// Candidate score for available options; `None` when unavailable.
     pub score: Option<i32>,
+    /// Effects attached to the best candidate for this style (additive defaulted).
+    #[serde(default)]
+    pub effects: Vec<TransitionEffect>,
+    /// Score breakdown for the best candidate (additive defaulted).
+    #[serde(default)]
+    pub score_components: Vec<ScoreComponent>,
+    /// Recipe identifier for the best candidate (additive defaulted).
+    #[serde(default)]
+    pub recipe: Option<String>,
 }
 
 /// Full plan including the selected decision, per-style options and manual override echo.
@@ -428,6 +1288,28 @@ pub struct TransitionPlan {
     pub options: Vec<TransitionOption>,
     /// Style requested by the host, if any.
     pub forced_style: Option<TransitionStyle>,
+    /// Per-handoff mix-mode override requested by the host, if any.
+    #[serde(default)]
+    pub forced_mode: Option<AutoDjMixMode>,
+    /// Effective mix mode resolved for this plan.
+    #[serde(default)]
+    pub effective_mix_mode: AutoDjMixMode,
+    /// Source of the effective mix mode.
+    #[serde(default)]
+    pub mode_source: MixModeSource,
+}
+
+/// Full planner options preserving backwards-compatible wrapper functions.
+#[derive(Clone, Debug, Default)]
+pub struct TransitionPlanOptions {
+    /// Per-handoff forced style (highest precedence).
+    pub forced_style: Option<TransitionStyle>,
+    /// Per-handoff mix-mode override.
+    pub forced_mode: Option<AutoDjMixMode>,
+    /// Current outgoing playback position in seconds (future-safety).
+    pub position_secs: Option<f64>,
+    /// Bounded recent-transition history for novelty scoring.
+    pub history: TransitionHistory,
 }
 
 /// Pure Auto-DJ transition planner.
@@ -447,6 +1329,8 @@ struct Resolved {
     max_early_cut: f64,
     max_bpm_drift_secs: f64,
     vocal_overlap_threshold: f64,
+    mix_mode: AutoDjMixMode,
+    mode_source: MixModeSource,
 }
 
 impl Resolved {
@@ -465,6 +1349,7 @@ impl Resolved {
                 fallback
             }
         };
+        let smart = settings.profile == AutoDjProfile::Smart;
         Self {
             profile: settings.profile,
             intro_cut_enabled: settings.intro_cut_enabled,
@@ -493,6 +1378,34 @@ impl Resolved {
                 f64::from(DEFAULT_VOCAL_OVERLAP_THRESHOLD),
             )
             .clamp(0.0, 1.0),
+            mix_mode: if smart {
+                settings.mix_mode
+            } else {
+                AutoDjMixMode::Balanced
+            },
+            mode_source: if smart {
+                MixModeSource::PartySetting
+            } else {
+                MixModeSource::Default
+            },
+        }
+    }
+
+    fn with_forced_mode(mut self, forced_mode: Option<AutoDjMixMode>) -> Self {
+        if self.profile == AutoDjProfile::Smart
+            && let Some(mode) = forced_mode
+        {
+            self.mix_mode = mode;
+            self.mode_source = MixModeSource::ForcedOverride;
+        }
+        self
+    }
+
+    fn profile_label(&self) -> &'static str {
+        match self.profile {
+            AutoDjProfile::Off => "off",
+            AutoDjProfile::Smooth => "smooth",
+            AutoDjProfile::Smart => "smart",
         }
     }
 }
@@ -601,10 +1514,77 @@ impl AutoDjDirector {
         forced_style: Option<TransitionStyle>,
         position_secs: Option<f64>,
     ) -> TransitionPlan {
-        let resolved = Resolved::from_settings(settings);
+        Self::plan_with_options_at_position_mode(
+            outgoing,
+            incoming,
+            settings,
+            forced_style,
+            None,
+            position_secs,
+        )
+    }
+
+    /// Like [`Self::plan_with_options_at_position`] with an additive per-handoff mix-mode
+    /// override. Precedence is forced style > forced mode > party setting; Off/Smooth ignore
+    /// both mode inputs and always resolve to Balanced with no effects/new styles.
+    #[must_use]
+    pub fn plan_with_options_at_position_mode(
+        outgoing: &TrackAnalysis,
+        incoming: &TrackAnalysis,
+        settings: &AutoDjSettings,
+        forced_style: Option<TransitionStyle>,
+        forced_mode: Option<AutoDjMixMode>,
+        position_secs: Option<f64>,
+    ) -> TransitionPlan {
+        Self::plan_with_full_options(
+            outgoing,
+            incoming,
+            settings,
+            &TransitionPlanOptions {
+                forced_style,
+                forced_mode,
+                position_secs,
+                history: TransitionHistory::default(),
+            },
+        )
+    }
+
+    /// Alias for [`Self::plan_with_options_at_position_mode`] used by host integrations.
+    #[must_use]
+    pub fn plan_with_mode_override_at_position(
+        outgoing: &TrackAnalysis,
+        incoming: &TrackAnalysis,
+        settings: &AutoDjSettings,
+        forced_style: Option<TransitionStyle>,
+        forced_mode: Option<AutoDjMixMode>,
+        position_secs: Option<f64>,
+    ) -> TransitionPlan {
+        Self::plan_with_options_at_position_mode(
+            outgoing,
+            incoming,
+            settings,
+            forced_style,
+            forced_mode,
+            position_secs,
+        )
+    }
+
+    /// Full deterministic planner entry point with optional style/mode overrides, future
+    /// position and recent transition history for novelty scoring.
+    #[must_use]
+    pub fn plan_with_full_options(
+        outgoing: &TrackAnalysis,
+        incoming: &TrackAnalysis,
+        settings: &AutoDjSettings,
+        options: &TransitionPlanOptions,
+    ) -> TransitionPlan {
+        let resolved = Resolved::from_settings(settings).with_forced_mode(options.forced_mode);
+        let forced_style = options.forced_style;
+        let history = options.history.clone().bounded();
         let duration_out = valid_duration(outgoing.duration_secs);
         let (incoming_start, cue_reason) = effective_incoming_start(incoming, &resolved);
-        let future_floor = position_secs
+        let future_floor = options
+            .position_secs
             .filter(|value| value.is_finite() && *value >= 0.0)
             .map(|value| value + FUTURE_HANDOFF_MARGIN_SECS);
 
@@ -682,22 +1662,44 @@ impl AutoDjDirector {
                         &cue_reason,
                         future_floor,
                     ),
+                    TransitionStyle::ReverbBlend => match &crossfade_context {
+                        Ok(context) => context.reverb_blend(&resolved),
+                        Err(reason) => Err(reason.clone()),
+                    },
+                    TransitionStyle::RiserBuild => match &crossfade_context {
+                        Ok(context) => context.riser_build(outgoing, incoming, &resolved),
+                        Err(reason) => Err(reason.clone()),
+                    },
                 }
             };
+            let outcome = outcome.map(|mut candidate| {
+                finalize_candidate(
+                    &mut candidate,
+                    style,
+                    &resolved,
+                    outgoing,
+                    incoming,
+                    &history,
+                );
+                candidate
+            });
             outcomes.push((style, outcome));
         }
 
-        let mut options = Vec::with_capacity(TransitionStyle::ALL.len());
+        let mut options_out = Vec::with_capacity(TransitionStyle::ALL.len());
         let mut best: Option<&Candidate> = None;
         for (style, outcome) in &outcomes {
             match outcome {
                 Ok(candidate) => {
-                    options.push(TransitionOption {
+                    options_out.push(TransitionOption {
                         style: *style,
                         label: style.label().to_owned(),
                         available: true,
                         reason: Some(candidate.decision.reasons.join("; ")),
                         score: Some(candidate.decision.score),
+                        effects: candidate.decision.effects.clone(),
+                        score_components: candidate.decision.score_components.clone(),
+                        recipe: candidate.decision.recipe.clone(),
                     });
                     let replace = match best {
                         None => true,
@@ -711,12 +1713,15 @@ impl AutoDjDirector {
                     }
                 }
                 Err(reason) => {
-                    options.push(TransitionOption {
+                    options_out.push(TransitionOption {
                         style: *style,
                         label: style.label().to_owned(),
                         available: false,
                         reason: Some(reason.clone()),
                         score: None,
+                        effects: Vec::new(),
+                        score_components: Vec::new(),
+                        recipe: None,
                     });
                 }
             }
@@ -740,6 +1745,17 @@ impl AutoDjDirector {
                             style.label()
                         ),
                     );
+                    if resolved.profile == AutoDjProfile::Smart
+                        && let Some(mode) = options.forced_mode
+                    {
+                        decision.reasons.insert(
+                            1,
+                            format!(
+                                "Manual mode override: {} (style override takes precedence)",
+                                mode.label()
+                            ),
+                        );
+                    }
                 }
                 Some((_, Err(reason))) => {
                     decision
@@ -756,12 +1772,25 @@ impl AutoDjDirector {
                     );
                 }
             }
+        } else if resolved.profile == AutoDjProfile::Smart
+            && let Some(mode) = options.forced_mode
+        {
+            decision.reasons.insert(
+                0,
+                format!(
+                    "Manual mode override: {} (per-handoff override)",
+                    mode.label()
+                ),
+            );
         }
 
         TransitionPlan {
             decision,
-            options,
+            options: options_out,
             forced_style,
+            forced_mode: options.forced_mode,
+            effective_mix_mode: resolved.mix_mode,
+            mode_source: resolved.mode_source,
         }
     }
 }
@@ -781,6 +1810,316 @@ fn style_supported(profile: AutoDjProfile, style: TransitionStyle) -> Result<(),
         }
         _ => Ok(()),
     }
+}
+
+fn deterministic_riser_seed(outgoing: &TrackAnalysis, incoming: &TrackAnalysis, salt: u32) -> u32 {
+    let value = outgoing.fingerprint() ^ incoming.fingerprint().rotate_left(17) ^ u64::from(salt);
+    let seed = (value ^ (value >> 32)) as u32;
+    if seed == 0 { RISER_DEFAULT_SEED } else { seed }
+}
+
+fn finalize_candidate(
+    candidate: &mut Candidate,
+    style: TransitionStyle,
+    resolved: &Resolved,
+    outgoing: &TrackAnalysis,
+    incoming: &TrackAnalysis,
+    history: &TransitionHistory,
+) {
+    let decision = &mut candidate.decision;
+    decision.effective_mix_mode = resolved.mix_mode;
+    decision.mode_source = resolved.mode_source;
+    decision.effects = decision
+        .effects
+        .iter()
+        .map(TransitionEffect::sanitized)
+        .collect();
+
+    if decision.score_components.is_empty() {
+        let base = decision.score;
+        decision.score_components.push(ScoreComponent {
+            name: "base_score".to_owned(),
+            delta: base,
+        });
+    }
+
+    let smart = resolved.profile == AutoDjProfile::Smart;
+    if smart && resolved.mix_mode == AutoDjMixMode::Bold {
+        let mut bonus = 0_i32;
+        let recipe;
+        match style {
+            TransitionStyle::FadeOutIn => {
+                recipe = "balanced_fade_out_in".to_owned();
+            }
+            TransitionStyle::BeatAlignedFade => {
+                if !decision
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, TransitionEffect::Saturation { .. }))
+                {
+                    decision.effects.push(TransitionEffect::Saturation {
+                        drive_db: 3.0,
+                        mix: 0.15,
+                        oversample: false,
+                    });
+                }
+                bonus = 3;
+                recipe = "bold_beat_aligned_saturation".to_owned();
+            }
+            TransitionStyle::CrossfadeBarAligned => {
+                if !decision
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, TransitionEffect::Saturation { .. }))
+                {
+                    decision.effects.push(TransitionEffect::Saturation {
+                        drive_db: 3.0,
+                        mix: 0.12,
+                        oversample: false,
+                    });
+                }
+                bonus = 2;
+                recipe = "bold_crossfade_lift".to_owned();
+            }
+            TransitionStyle::BassSwapCrossfade => {
+                if !decision
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, TransitionEffect::Saturation { .. }))
+                {
+                    decision.effects.push(TransitionEffect::Saturation {
+                        drive_db: 4.5,
+                        mix: 0.25,
+                        oversample: true,
+                    });
+                }
+                bonus = BOLD_IMPACT_BONUS;
+                recipe = "bold_bass_swap_saturation".to_owned();
+            }
+            TransitionStyle::FilterSweepCrossfade => {
+                let mut converted = Vec::with_capacity(decision.effects.len() + 1);
+                let mut has_resonant = false;
+                for effect in decision.effects.drain(..) {
+                    match effect {
+                        TransitionEffect::FilterSweep {
+                            low_pass_start_hz,
+                            low_pass_end_hz,
+                        } => {
+                            has_resonant = true;
+                            converted.push(TransitionEffect::ResonantFilterSweep {
+                                low_pass_start_hz,
+                                low_pass_end_hz,
+                                resonance_q: 2.5,
+                            });
+                        }
+                        other => converted.push(other),
+                    }
+                }
+                if !has_resonant {
+                    converted.push(TransitionEffect::ResonantFilterSweep {
+                        low_pass_start_hz: FILTER_SWEEP_START_HZ,
+                        low_pass_end_hz: FILTER_SWEEP_END_HZ,
+                        resonance_q: 2.5,
+                    });
+                }
+                converted.push(TransitionEffect::Riser {
+                    duration_secs: decision.overlap_secs.clamp(0.1, 8.0) as f32,
+                    start_hz: 180.0,
+                    end_hz: 5_000.0,
+                    gain_db: -12.0,
+                    seed: deterministic_riser_seed(outgoing, incoming, 0x23_01),
+                });
+                decision.effects = converted;
+                bonus = BOLD_IMPACT_BONUS + 2;
+                recipe = "bold_resonant_filter_riser".to_owned();
+            }
+            TransitionStyle::DownbeatCut => {
+                if !decision
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, TransitionEffect::Saturation { .. }))
+                {
+                    decision.effects.push(TransitionEffect::Saturation {
+                        drive_db: 4.0,
+                        mix: 0.2,
+                        oversample: true,
+                    });
+                }
+                decision.effects.push(TransitionEffect::Riser {
+                    duration_secs: (decision.outgoing_end_secs - decision.outgoing_start_secs)
+                        .clamp(0.1, 8.0) as f32,
+                    start_hz: 300.0,
+                    end_hz: 6_000.0,
+                    gain_db: -14.0,
+                    seed: deterministic_riser_seed(outgoing, incoming, 0x23_02),
+                });
+                bonus = BOLD_IMPACT_BONUS;
+                recipe = "bold_downbeat_cut_saturation_riser".to_owned();
+            }
+            TransitionStyle::LongBlend => {
+                if !decision
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, TransitionEffect::Reverb { .. }))
+                {
+                    decision.effects.push(TransitionEffect::Reverb {
+                        room_size: 0.6,
+                        damping: 0.45,
+                        wet_mix: 0.2,
+                        tail_secs: 2.0,
+                    });
+                }
+                bonus = 4;
+                recipe = "bold_long_blend_reverb".to_owned();
+            }
+            TransitionStyle::EchoOut => {
+                let echo_params = decision.effects.iter().find_map(|effect| match effect {
+                    TransitionEffect::EchoOut {
+                        delay_secs,
+                        feedback,
+                        wet_mix,
+                    } => Some((*delay_secs, *feedback, *wet_mix)),
+                    _ => None,
+                });
+                if let Some((delay_secs, feedback, _)) = echo_params {
+                    decision.effects.push(TransitionEffect::Delay {
+                        delay_secs,
+                        feedback: (feedback + 0.1).clamp(0.0, DELAY_MAX_FEEDBACK),
+                        wet_mix: 0.28,
+                        ping_pong: true,
+                        damping_hz: 6_000.0,
+                    });
+                    decision.effects.push(TransitionEffect::Reverb {
+                        room_size: 0.52,
+                        damping: 0.4,
+                        wet_mix: 0.2,
+                        tail_secs: 1.2,
+                    });
+                }
+                bonus = BOLD_IMPACT_BONUS;
+                recipe = "bold_echo_delay_reverb".to_owned();
+            }
+            TransitionStyle::ReverbBlend => {
+                if !decision
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, TransitionEffect::Delay { .. }))
+                {
+                    decision.effects.push(TransitionEffect::Delay {
+                        delay_secs: 0.3,
+                        feedback: 0.42,
+                        wet_mix: 0.22,
+                        ping_pong: true,
+                        damping_hz: 6_500.0,
+                    });
+                }
+                bonus = BOLD_IMPACT_BONUS + 2;
+                recipe = "bold_reverb_blend_delay".to_owned();
+            }
+            TransitionStyle::RiserBuild => {
+                if !decision
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, TransitionEffect::Saturation { .. }))
+                {
+                    decision.effects.push(TransitionEffect::Saturation {
+                        drive_db: 5.0,
+                        mix: 0.22,
+                        oversample: true,
+                    });
+                }
+                bonus = BOLD_IMPACT_BONUS + 4;
+                recipe = "bold_riser_build_saturation".to_owned();
+            }
+        }
+        if bonus > 0 {
+            decision.score = decision.score.saturating_add(bonus);
+            decision.score_components.push(ScoreComponent {
+                name: "bold_impact".to_owned(),
+                delta: bonus,
+            });
+        }
+        decision.recipe = Some(recipe);
+    } else {
+        decision.recipe = Some(format!(
+            "{}_{}",
+            if smart {
+                resolved.mix_mode.as_key()
+            } else {
+                resolved.profile_label()
+            },
+            style.as_key()
+        ));
+    }
+
+    // Deterministic novelty/diversity penalty from the bounded recent history.
+    let style_repeats = history
+        .recent_styles
+        .iter()
+        .filter(|recent| **recent == style)
+        .count() as i32;
+    let recipe_repeats = decision
+        .recipe
+        .as_ref()
+        .is_some_and(|recipe| history.recent_recipes.iter().any(|recent| recent == recipe));
+    let penalty = style_repeats.saturating_mul(HISTORY_STYLE_PENALTY)
+        + if recipe_repeats {
+            HISTORY_RECIPE_PENALTY
+        } else {
+            0
+        };
+    if penalty > 0 {
+        let previous = decision.score;
+        decision.score = (previous - penalty).max(0);
+        let applied = previous - decision.score;
+        decision.score_components.push(ScoreComponent {
+            name: "history_novelty".to_owned(),
+            delta: -applied,
+        });
+    }
+
+    // Keep explainability concise but complete: mode, recipe, effects and score breakdown.
+    let mode_note = if smart {
+        format!(
+            "mix mode {} (source {})",
+            resolved.mix_mode.label(),
+            resolved.mode_source.as_key()
+        )
+    } else {
+        format!(
+            "mix mode Balanced ignored by {} profile (source {})",
+            resolved.profile_label(),
+            resolved.mode_source.as_key()
+        )
+    };
+    let effects_text = if decision.effects.is_empty() {
+        "none".to_owned()
+    } else {
+        decision
+            .effects
+            .iter()
+            .map(TransitionEffect::summary)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let recipe = decision.recipe.as_deref().unwrap_or("none");
+    decision.reasons.push(format!(
+        "{mode_note}; recipe {recipe}; effects: {effects_text}"
+    ));
+    let components_text = decision
+        .score_components
+        .iter()
+        .map(|component| {
+            let name = component.name.as_str();
+            let delta = component.delta;
+            format!("{name}={delta:+}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    decision.reasons.push(format!(
+        "score breakdown: {components_text} (total {})",
+        decision.score
+    ));
 }
 
 fn valid_duration(duration: f64) -> f64 {
@@ -949,6 +2288,10 @@ fn fade_out_in(
             "fallback timed fades: fade-out {:.2}s then fade-in {:.2}s{intro_note}",
             actual_fade_out, resolved.fade_in
         )],
+        effective_mix_mode: AutoDjMixMode::Balanced,
+        mode_source: MixModeSource::Default,
+        recipe: None,
+        score_components: Vec::new(),
     }
 }
 
@@ -1529,6 +2872,10 @@ fn beat_aligned_fade(
             effects: Vec::new(),
             score,
             reasons,
+            effective_mix_mode: AutoDjMixMode::Balanced,
+            mode_source: MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         },
         priority: 1,
     })
@@ -1772,6 +3119,10 @@ impl CrossfadeContext {
             effects,
             score: (self.base_score + extra_score).max(0),
             reasons,
+            effective_mix_mode: AutoDjMixMode::Balanced,
+            mode_source: MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         }
     }
 
@@ -1855,6 +3206,84 @@ impl CrossfadeContext {
                 ],
             ),
             priority: 3,
+        })
+    }
+
+    fn reverb_blend(&self, _resolved: &Resolved) -> Result<Candidate, String> {
+        self.check_overlap_gates("reverb blend")?;
+        let extra_score = 4;
+        Ok(Candidate {
+            decision: self.decision(
+                TransitionStyle::ReverbBlend,
+                vec![TransitionEffect::Reverb {
+                    room_size: 0.55,
+                    damping: 0.4,
+                    wet_mix: 0.28,
+                    tail_secs: 1.5,
+                }],
+                extra_score,
+                &["reverb blend: equal-power crossfade with deterministic reverb send".to_owned()],
+            ),
+            priority: 8,
+        })
+    }
+
+    fn riser_build(
+        &self,
+        outgoing: &TrackAnalysis,
+        incoming: &TrackAnalysis,
+        _resolved: &Resolved,
+    ) -> Result<Candidate, String> {
+        self.check_overlap_gates("riser build")?;
+        let outro_energy = clamp01(outgoing.outro_energy);
+        let intro_energy = clamp01(incoming.intro_energy);
+        if outro_energy < ENERGETIC_OUTRO_THRESHOLD {
+            return Err(format!(
+                "requires energetic outgoing outro ({:.2} < {:.2})",
+                outro_energy, ENERGETIC_OUTRO_THRESHOLD
+            ));
+        }
+        if intro_energy < ENERGETIC_INTRO_THRESHOLD {
+            return Err(format!(
+                "requires energetic incoming intro ({:.2} < {:.2})",
+                intro_energy, ENERGETIC_INTRO_THRESHOLD
+            ));
+        }
+        if self.both_vocal {
+            return Err(format!(
+                "both tracks vocal-heavy ({:.2}, {:.2} >= {:.2}); riser build disallowed",
+                self.outgoing_vocal, self.incoming_vocal, self.vocal_threshold
+            ));
+        }
+        let duration_secs = self.crossfade_secs.clamp(0.1, 8.0) as f32;
+        Ok(Candidate {
+            decision: self.decision(
+                TransitionStyle::RiserBuild,
+                vec![
+                    TransitionEffect::Riser {
+                        duration_secs,
+                        start_hz: 200.0,
+                        end_hz: 6_000.0,
+                        gain_db: -11.0,
+                        seed: deterministic_riser_seed(outgoing, incoming, 0x23_10),
+                    },
+                    TransitionEffect::HighPassIn {
+                        high_pass_start_hz: HIGH_PASS_IN_START_HZ,
+                        high_pass_end_hz: HIGH_PASS_IN_END_HZ,
+                    },
+                ],
+                1,
+                &[
+                    format!(
+                        "energetic outro ({outro_energy:.2}) and intro ({intro_energy:.2}) allow riser build"
+                    ),
+                    format!(
+                        "riser sweep {:.1}s + incoming high-pass build",
+                        duration_secs
+                    ),
+                ],
+            ),
+            priority: 9,
         })
     }
 }
@@ -1946,6 +3375,10 @@ fn downbeat_cut(
             effects: Vec::new(),
             score,
             reasons,
+            effective_mix_mode: AutoDjMixMode::Balanced,
+            mode_source: MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         },
         priority: 4,
     })
@@ -2036,6 +3469,10 @@ fn echo_out(
             }],
             score,
             reasons,
+            effective_mix_mode: AutoDjMixMode::Balanced,
+            mode_source: MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         },
         priority: 7,
     })
@@ -2210,6 +3647,10 @@ fn long_blend(
             effects: Vec::new(),
             score,
             reasons,
+            effective_mix_mode: AutoDjMixMode::Balanced,
+            mode_source: MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         };
         let replace = match &best {
             None => true,
@@ -2255,6 +3696,315 @@ fn long_blend(
             } else {
                 Err("long blend is not feasible for these tracks".to_owned())
             }
+        }
+    }
+}
+
+/// Deterministic cache key for one planned transition.
+///
+/// Includes both track identities/content digests, both analysis fingerprints, analysis/model
+/// versions, resolved settings, mix mode/overrides and the planner algorithm version.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PlanCacheKey {
+    /// Stable outgoing track identity (provider/source or local id).
+    pub outgoing_track_key: String,
+    /// Stable incoming track identity.
+    pub incoming_track_key: String,
+    /// Outgoing file/content digest (for example sha256 or mtime/size token).
+    pub outgoing_content_digest: String,
+    /// Incoming file/content digest.
+    pub incoming_content_digest: String,
+    /// Outgoing file size in bytes (0 when unknown).
+    pub outgoing_file_size: u64,
+    /// Incoming file size in bytes (0 when unknown).
+    pub incoming_file_size: u64,
+    /// Deterministic fingerprint of the outgoing analysis affecting planning.
+    pub outgoing_analysis: u64,
+    /// Deterministic fingerprint of the incoming analysis affecting planning.
+    pub incoming_analysis: u64,
+    /// Analysis sidecar schema version.
+    pub analysis_version: u32,
+    /// Analysis models/version tag.
+    pub models_version: String,
+    /// Fingerprint of the resolved Auto-DJ settings/profile/mode.
+    pub settings_fingerprint: u64,
+    /// Resolved Auto-DJ profile.
+    pub profile: AutoDjProfile,
+    /// Effective mix mode used for planning.
+    pub effective_mix_mode: AutoDjMixMode,
+    /// Forced per-handoff style, if any.
+    pub forced_style: Option<TransitionStyle>,
+    /// Forced per-handoff mode, if any.
+    pub forced_mode: Option<AutoDjMixMode>,
+    /// Planner algorithm version (`DIRECTOR_ALGORITHM_VERSION`).
+    pub director_version: u32,
+    /// Cache key schema version.
+    pub schema_version: u32,
+}
+
+impl PlanCacheKey {
+    /// Builds a cache key from track keys, analyses, resolved settings and overrides.
+    #[must_use]
+    pub fn new(
+        outgoing_track_key: impl Into<String>,
+        incoming_track_key: impl Into<String>,
+        outgoing: &TrackAnalysis,
+        incoming: &TrackAnalysis,
+        settings: &AutoDjSettings,
+        forced_style: Option<TransitionStyle>,
+        forced_mode: Option<AutoDjMixMode>,
+    ) -> Self {
+        let resolved = Resolved::from_settings(settings).with_forced_mode(forced_mode);
+        Self {
+            outgoing_track_key: outgoing_track_key.into(),
+            incoming_track_key: incoming_track_key.into(),
+            outgoing_content_digest: String::new(),
+            incoming_content_digest: String::new(),
+            outgoing_file_size: 0,
+            incoming_file_size: 0,
+            outgoing_analysis: outgoing.fingerprint(),
+            incoming_analysis: incoming.fingerprint(),
+            analysis_version: 2,
+            models_version: String::new(),
+            settings_fingerprint: settings.fingerprint(),
+            profile: settings.profile,
+            effective_mix_mode: resolved.mix_mode,
+            forced_style,
+            forced_mode,
+            director_version: DIRECTOR_ALGORITHM_VERSION,
+            schema_version: PLAN_CACHE_SCHEMA_VERSION,
+        }
+    }
+
+    /// Adds caller-supplied content/size identity to the key.
+    #[must_use]
+    pub fn with_content(
+        mut self,
+        outgoing_digest: impl Into<String>,
+        outgoing_file_size: u64,
+        incoming_digest: impl Into<String>,
+        incoming_file_size: u64,
+    ) -> Self {
+        self.outgoing_content_digest = outgoing_digest.into();
+        self.incoming_content_digest = incoming_digest.into();
+        self.outgoing_file_size = outgoing_file_size;
+        self.incoming_file_size = incoming_file_size;
+        self
+    }
+
+    /// Adds analysis schema/models versions to the key.
+    #[must_use]
+    pub fn with_analysis_versions(
+        mut self,
+        analysis_version: u32,
+        models_version: impl Into<String>,
+    ) -> Self {
+        self.analysis_version = analysis_version;
+        self.models_version = models_version.into();
+        self
+    }
+}
+
+/// Deterministic bounded LRU cache for transition plans.
+#[derive(Debug)]
+pub struct PlanCache {
+    inner: Mutex<PlanCacheInner>,
+    capacity: usize,
+}
+
+#[derive(Debug)]
+struct PlanCacheInner {
+    entries: HashMap<PlanCacheKey, Arc<TransitionPlan>>,
+    order: VecDeque<PlanCacheKey>,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+/// Snapshot of plan-cache diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlanCacheStats {
+    /// Successful cache lookups.
+    pub hits: u64,
+    /// Failed cache lookups.
+    pub misses: u64,
+    /// Entries evicted by the bounded LRU.
+    pub evictions: u64,
+    /// Current number of entries.
+    pub entries: usize,
+    /// Maximum entries.
+    pub capacity: usize,
+}
+
+impl Default for PlanCache {
+    fn default() -> Self {
+        Self::new(PLAN_CACHE_DEFAULT_CAPACITY)
+    }
+}
+
+impl PlanCache {
+    /// Creates a bounded LRU plan cache (capacity is clamped to at least 1).
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            inner: Mutex::new(PlanCacheInner {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+                hits: 0,
+                misses: 0,
+                evictions: 0,
+            }),
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// Returns a cached plan and updates LRU order/hit counters.
+    pub fn get(&self, key: &PlanCacheKey) -> Option<Arc<TransitionPlan>> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let value = inner.entries.get(key).cloned();
+        match value {
+            Some(plan) => {
+                inner.hits = inner.hits.saturating_add(1);
+                if let Some(index) = inner.order.iter().position(|entry| entry == key) {
+                    inner.order.remove(index);
+                }
+                inner.order.push_back(key.clone());
+                Some(plan)
+            }
+            None => {
+                inner.misses = inner.misses.saturating_add(1);
+                None
+            }
+        }
+    }
+
+    /// Inserts a plan, evicting the least-recently-used entry beyond capacity.
+    pub fn insert(&self, key: PlanCacheKey, plan: Arc<TransitionPlan>) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.entries.contains_key(&key) {
+            if let Some(index) = inner.order.iter().position(|entry| entry == &key) {
+                inner.order.remove(index);
+            }
+        } else {
+            while inner.entries.len() >= self.capacity {
+                let Some(oldest) = inner.order.pop_front() else {
+                    break;
+                };
+                if inner.entries.remove(&oldest).is_some() {
+                    inner.evictions = inner.evictions.saturating_add(1);
+                }
+            }
+        }
+        inner.entries.insert(key.clone(), plan);
+        inner.order.push_back(key);
+    }
+
+    /// Returns a cached plan or computes and stores it; deterministic hit/miss counters.
+    pub fn get_or_insert_with<F>(&self, key: PlanCacheKey, compute: F) -> Arc<TransitionPlan>
+    where
+        F: FnOnce() -> TransitionPlan,
+    {
+        if let Some(plan) = self.get(&key) {
+            return plan;
+        }
+        let plan = Arc::new(compute());
+        // Store without double-counting the miss recorded by `get`.
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = inner.entries.get(&key) {
+            return Arc::clone(existing);
+        }
+        if inner.entries.contains_key(&key) {
+            if let Some(index) = inner.order.iter().position(|entry| entry == &key) {
+                inner.order.remove(index);
+            }
+        } else {
+            while inner.entries.len() >= self.capacity {
+                let Some(oldest) = inner.order.pop_front() else {
+                    break;
+                };
+                if inner.entries.remove(&oldest).is_some() {
+                    inner.evictions = inner.evictions.saturating_add(1);
+                }
+            }
+        }
+        inner.entries.insert(key.clone(), Arc::clone(&plan));
+        inner.order.push_back(key);
+        plan
+    }
+
+    /// Plans a pair through the cache (convenience wrapper with track-key + content identity).
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_cached(
+        &self,
+        outgoing_track_key: &str,
+        incoming_track_key: &str,
+        outgoing: &TrackAnalysis,
+        incoming: &TrackAnalysis,
+        settings: &AutoDjSettings,
+        options: &TransitionPlanOptions,
+    ) -> Arc<TransitionPlan> {
+        let key = PlanCacheKey::new(
+            outgoing_track_key,
+            incoming_track_key,
+            outgoing,
+            incoming,
+            settings,
+            options.forced_style,
+            options.forced_mode,
+        );
+        self.get_or_insert_with(key, || {
+            AutoDjDirector::plan_with_full_options(outgoing, incoming, settings, options)
+        })
+    }
+
+    /// Clears all entries (for example on queue/seek lifecycle changes).
+    pub fn clear(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.entries.clear();
+        inner.order.clear();
+    }
+
+    /// Number of cached entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.entries.len()
+    }
+
+    /// Whether the cache is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns a deterministic snapshot of hit/miss/eviction counters.
+    #[must_use]
+    pub fn stats(&self) -> PlanCacheStats {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        PlanCacheStats {
+            hits: inner.hits,
+            misses: inner.misses,
+            evictions: inner.evictions,
+            entries: inner.entries.len(),
+            capacity: self.capacity,
         }
     }
 }
@@ -2376,6 +4126,8 @@ mod tests {
             (TransitionStyle::DownbeatCut, "downbeat_cut", "Downbeat cut"),
             (TransitionStyle::LongBlend, "long_blend", "Long blend"),
             (TransitionStyle::EchoOut, "echo_out", "Echo out"),
+            (TransitionStyle::ReverbBlend, "reverb_blend", "Reverb blend"),
+            (TransitionStyle::RiserBuild, "riser_build", "Riser build"),
         ];
         assert_eq!(TransitionStyle::ALL.len(), expected.len());
         for (style, key, label) in expected {
@@ -2665,6 +4417,7 @@ mod tests {
             max_early_cut_secs: f64::NAN,
             max_bpm_drift_secs: f64::NAN,
             vocal_overlap_threshold: f32::NAN,
+            mix_mode: AutoDjMixMode::Balanced,
         };
         let decision = AutoDjDirector::plan(&outgoing(), &incoming(), &settings);
         assert!(decision.score >= 0);
@@ -2818,6 +4571,7 @@ mod tests {
             parsed.vocal_overlap_threshold,
             DEFAULT_VOCAL_OVERLAP_THRESHOLD
         );
+        assert_eq!(parsed.mix_mode, AutoDjMixMode::Balanced);
     }
 
     #[test]
@@ -3613,5 +5367,489 @@ mod tests {
             AutoDjDirector::plan_with_options_at_position(&out, &inc, &settings, None, Some(218.8));
         assert!(near_end.decision.outgoing_start_secs >= 218.8);
         assert!(near_end.decision.outgoing_start_secs <= 219.0 + EPSILON);
+    }
+
+    #[test]
+    fn balanced_and_bold_modes_select_distinct_recipes_with_explainable_scores() {
+        let out = outgoing();
+        let inc = incoming();
+        let balanced_settings = AutoDjSettings::default();
+        let balanced = AutoDjDirector::plan_with_options(&out, &inc, &balanced_settings, None);
+        assert_eq!(balanced.effective_mix_mode, AutoDjMixMode::Balanced);
+        assert_eq!(balanced.mode_source, MixModeSource::PartySetting);
+        assert_eq!(
+            balanced.decision.effective_mix_mode,
+            AutoDjMixMode::Balanced
+        );
+        assert_eq!(
+            balanced.decision.effects,
+            vec![TransitionEffect::BassSwap {
+                low_shelf_hz: BASS_SWAP_LOW_SHELF_HZ,
+                cut_db: BASS_SWAP_CUT_DB,
+                swap_at_fraction: BASS_SWAP_AT_FRACTION,
+            }]
+        );
+
+        let bold_settings = AutoDjSettings {
+            mix_mode: AutoDjMixMode::Bold,
+            ..AutoDjSettings::default()
+        };
+        let bold = AutoDjDirector::plan_with_options(&out, &inc, &bold_settings, None);
+        assert_eq!(bold.effective_mix_mode, AutoDjMixMode::Bold);
+        assert_eq!(bold.mode_source, MixModeSource::PartySetting);
+        assert_eq!(bold.decision.style, TransitionStyle::BassSwapCrossfade);
+        assert!(
+            bold.decision
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, TransitionEffect::Saturation { .. })),
+            "bold bass-swap recipe must add saturation: {:?}",
+            bold.decision.effects
+        );
+        assert!(bold.decision.score > balanced.decision.score);
+        assert!(
+            bold.decision
+                .recipe
+                .as_deref()
+                .is_some_and(|r| r.contains("bold"))
+        );
+        for decision in [&balanced.decision, &bold.decision] {
+            let sum: i32 = decision
+                .score_components
+                .iter()
+                .map(|component| component.delta)
+                .sum();
+            assert_eq!(sum, decision.score, "score components must sum to score");
+            assert!(!decision.score_components.is_empty());
+            assert!(
+                decision
+                    .reasons
+                    .iter()
+                    .any(|reason| reason.contains("mix mode"))
+            );
+            assert!(
+                decision
+                    .reasons
+                    .iter()
+                    .any(|reason| reason.contains("effects:"))
+            );
+        }
+
+        // Per-handoff mode override beats the party setting but forced style wins selection.
+        let forced_mode = AutoDjDirector::plan_with_options_at_position_mode(
+            &out,
+            &inc,
+            &balanced_settings,
+            None,
+            Some(AutoDjMixMode::Bold),
+            None,
+        );
+        assert_eq!(forced_mode.effective_mix_mode, AutoDjMixMode::Bold);
+        assert_eq!(forced_mode.mode_source, MixModeSource::ForcedOverride);
+        assert_eq!(forced_mode.forced_mode, Some(AutoDjMixMode::Bold));
+        assert!(forced_mode.decision.reasons[0].contains("Manual mode override"));
+
+        let forced_style = AutoDjDirector::plan_with_options_at_position_mode(
+            &out,
+            &inc,
+            &bold_settings,
+            Some(TransitionStyle::EchoOut),
+            Some(AutoDjMixMode::Bold),
+            None,
+        );
+        assert_eq!(forced_style.decision.style, TransitionStyle::EchoOut);
+        assert!(forced_style.decision.reasons[0].contains("Manual selection"));
+
+        // Smooth and Off ignore mix mode and never enable effects/new styles.
+        for profile in [AutoDjProfile::Smooth, AutoDjProfile::Off] {
+            let settings = AutoDjSettings {
+                profile,
+                mix_mode: AutoDjMixMode::Bold,
+                ..AutoDjSettings::default()
+            };
+            let plan = AutoDjDirector::plan_with_options_at_position_mode(
+                &out,
+                &inc,
+                &settings,
+                None,
+                Some(AutoDjMixMode::Bold),
+                None,
+            );
+            assert_eq!(plan.effective_mix_mode, AutoDjMixMode::Balanced);
+            assert_eq!(plan.mode_source, MixModeSource::Default);
+            assert!(plan.decision.effects.is_empty());
+            assert!(matches!(
+                plan.decision.style,
+                TransitionStyle::FadeOutIn
+                    | TransitionStyle::BeatAlignedFade
+                    | TransitionStyle::CrossfadeBarAligned
+            ));
+        }
+    }
+
+    #[test]
+    fn new_effect_variants_and_legacy_json_compatibility() {
+        let legacy_decision_json = r#"{
+            "style": "bass_swap_crossfade",
+            "outgoing_start_secs": 10.0,
+            "outgoing_end_secs": 12.0,
+            "incoming_play_at_secs": 10.0,
+            "incoming_start_secs": 0.0,
+            "overlap_secs": 2.0,
+            "fade_in_secs": 2.0,
+            "fade_out_secs": 2.0,
+            "crossfade_bars": 1,
+            "effects": [
+                {"type": "bass_swap", "low_shelf_hz": 200.0, "cut_db": -12.0, "swap_at_fraction": 0.5},
+                {"type": "filter_sweep", "low_pass_start_hz": 20000, "low_pass_end_hz": 1000},
+                {"type": "high_pass_in", "high_pass_start_hz": 1200, "high_pass_end_hz": 20},
+                {"type": "echo_out", "delay_secs": 0.5, "feedback": 0.35, "wet_mix": 0.45}
+            ],
+            "score": 42,
+            "reasons": ["legacy"]
+        }"#;
+        let parsed: TransitionDecision =
+            serde_json::from_str(legacy_decision_json).expect("legacy decision parses");
+        assert_eq!(parsed.style, TransitionStyle::BassSwapCrossfade);
+        assert_eq!(parsed.effects.len(), 4);
+        assert_eq!(parsed.effective_mix_mode, AutoDjMixMode::Balanced);
+        assert_eq!(parsed.mode_source, MixModeSource::Default);
+        assert_eq!(parsed.recipe, None);
+        assert!(parsed.score_components.is_empty());
+
+        let new_effects = vec![
+            TransitionEffect::Delay {
+                delay_secs: f32::NAN,
+                feedback: f32::INFINITY,
+                wet_mix: -1.0,
+                ping_pong: true,
+                damping_hz: 0.0,
+            },
+            TransitionEffect::Reverb {
+                room_size: 9.0,
+                damping: -2.0,
+                wet_mix: 4.0,
+                tail_secs: 99.0,
+            },
+            TransitionEffect::Saturation {
+                drive_db: 99.0,
+                mix: 2.0,
+                oversample: true,
+            },
+            TransitionEffect::Riser {
+                duration_secs: 99.0,
+                start_hz: -1.0,
+                end_hz: 1_000_000.0,
+                gain_db: 20.0,
+                seed: 7,
+            },
+            TransitionEffect::ResonantFilterSweep {
+                low_pass_start_hz: 0,
+                low_pass_end_hz: u32::MAX,
+                resonance_q: 99.0,
+            },
+            TransitionEffect::ResonantHighPassIn {
+                high_pass_start_hz: 0,
+                high_pass_end_hz: u32::MAX,
+                resonance_q: 0.0,
+            },
+        ];
+        for effect in new_effects {
+            let sanitized = effect.sanitized();
+            let json = serde_json::to_string(&sanitized).expect("serialize effect");
+            let back: TransitionEffect = serde_json::from_str(&json).expect("round-trip effect");
+            assert_eq!(back, sanitized);
+            assert!(!sanitized.summary().is_empty());
+            match sanitized {
+                TransitionEffect::Delay {
+                    delay_secs,
+                    feedback,
+                    wet_mix,
+                    damping_hz,
+                    ..
+                } => {
+                    assert!((DELAY_MIN_SECS..=DELAY_MAX_SECS).contains(&delay_secs));
+                    assert!((0.0..=DELAY_MAX_FEEDBACK).contains(&feedback));
+                    assert!((0.0..=1.0).contains(&wet_mix));
+                    assert!((DELAY_MIN_DAMPING_HZ..=DELAY_MAX_DAMPING_HZ).contains(&damping_hz));
+                }
+                TransitionEffect::Reverb {
+                    room_size,
+                    damping,
+                    wet_mix,
+                    tail_secs,
+                } => {
+                    assert!((0.0..=1.0).contains(&room_size));
+                    assert!((0.0..=1.0).contains(&damping));
+                    assert!((0.0..=1.0).contains(&wet_mix));
+                    assert!((REVERB_MIN_TAIL_SECS..=REVERB_MAX_TAIL_SECS).contains(&tail_secs));
+                }
+                TransitionEffect::Saturation { drive_db, mix, .. } => {
+                    assert!((0.0..=SATURATION_MAX_DRIVE_DB).contains(&drive_db));
+                    assert!((0.0..=1.0).contains(&mix));
+                }
+                TransitionEffect::Riser {
+                    duration_secs,
+                    start_hz,
+                    end_hz,
+                    gain_db,
+                    ..
+                } => {
+                    assert!(
+                        (RISER_MIN_DURATION_SECS..=RISER_MAX_DURATION_SECS)
+                            .contains(&duration_secs)
+                    );
+                    assert!((RISER_MIN_HZ..=RISER_MAX_HZ).contains(&start_hz));
+                    assert!((RISER_MIN_HZ..=RISER_MAX_HZ).contains(&end_hz));
+                    assert!((RISER_MIN_GAIN_DB..=RISER_MAX_GAIN_DB).contains(&gain_db));
+                }
+                TransitionEffect::ResonantFilterSweep {
+                    low_pass_start_hz,
+                    low_pass_end_hz,
+                    resonance_q,
+                } => {
+                    assert!((10..=24_000).contains(&low_pass_start_hz));
+                    assert!((10..=24_000).contains(&low_pass_end_hz));
+                    assert!((FILTER_MIN_Q..=FILTER_MAX_Q).contains(&resonance_q));
+                }
+                TransitionEffect::ResonantHighPassIn { resonance_q, .. } => {
+                    assert!((FILTER_MIN_Q..=FILTER_MAX_Q).contains(&resonance_q));
+                }
+                _ => {}
+            }
+        }
+
+        // Partial additive effect JSON fields default safely.
+        let partial: TransitionEffect =
+            serde_json::from_str(r#"{"type":"delay","delay_secs":0.4,"wet_mix":0.5}"#)
+                .expect("partial delay");
+        assert_eq!(
+            partial,
+            TransitionEffect::Delay {
+                delay_secs: 0.4,
+                feedback: DELAY_DEFAULT_FEEDBACK,
+                wet_mix: 0.5,
+                ping_pong: false,
+                damping_hz: DELAY_DEFAULT_DAMPING_HZ,
+            }
+        );
+    }
+
+    #[test]
+    fn new_styles_are_available_in_smart_and_rejected_in_smooth_off() {
+        let out = outgoing();
+        let inc = incoming();
+        let smart = AutoDjDirector::plan_with_options(&out, &inc, &AutoDjSettings::default(), None);
+        for style in [TransitionStyle::ReverbBlend, TransitionStyle::RiserBuild] {
+            let entry = option(&smart, style);
+            assert!(entry.available, "{style:?} should be available in Smart");
+            assert!(entry.score.is_some());
+            assert!(!entry.effects.is_empty());
+        }
+        let smooth = AutoDjDirector::plan_with_options(&out, &inc, &smooth_settings(), None);
+        for style in [TransitionStyle::ReverbBlend, TransitionStyle::RiserBuild] {
+            let entry = option(&smooth, style);
+            assert!(!entry.available);
+            assert_eq!(entry.reason.as_deref(), Some("Requires Smart Auto-DJ"));
+        }
+        let off = AutoDjDirector::plan_with_options(
+            &out,
+            &inc,
+            &AutoDjSettings {
+                profile: Off,
+                ..AutoDjSettings::default()
+            },
+            None,
+        );
+        assert!(!option(&off, TransitionStyle::ReverbBlend).available);
+        assert!(!option(&off, TransitionStyle::RiserBuild).available);
+    }
+
+    #[test]
+    fn plan_cache_is_bounded_deterministic_and_invalidates_on_analysis_changes() {
+        let out = outgoing();
+        let inc = incoming();
+        let settings = AutoDjSettings::default();
+        let options = TransitionPlanOptions::default();
+        let cache = PlanCache::new(2);
+        let key_a = PlanCacheKey::new("out", "in", &out, &inc, &settings, None, None)
+            .with_content("digest-out", 100, "digest-in", 200)
+            .with_analysis_versions(2, "models-v1");
+        let plan_a = cache.get_or_insert_with(key_a.clone(), || {
+            AutoDjDirector::plan_with_full_options(&out, &inc, &settings, &options)
+        });
+        assert_eq!(cache.stats().misses, 1);
+        assert_eq!(cache.stats().hits, 0);
+        let plan_a_hit =
+            cache.get_or_insert_with(key_a.clone(), || panic!("cache hit must not recompute"));
+        assert_eq!(plan_a, plan_a_hit);
+        assert_eq!(cache.stats().hits, 1);
+        assert_eq!(cache.len(), 1);
+
+        // Analysis change produces a different key/fingerprint and cache miss.
+        let mut changed = inc.clone();
+        changed.outro_energy = 0.99;
+        let key_b = PlanCacheKey::new("out", "in", &out, &changed, &settings, None, None);
+        assert_ne!(key_a.incoming_analysis, key_b.incoming_analysis);
+        assert!(cache.get(&key_b).is_none());
+        cache.insert(key_b.clone(), Arc::new(plan_a.as_ref().clone()));
+
+        // Settings/override changes produce different keys.
+        let bold = AutoDjSettings {
+            mix_mode: AutoDjMixMode::Bold,
+            ..AutoDjSettings::default()
+        };
+        let key_c = PlanCacheKey::new("out", "in", &out, &inc, &bold, None, None);
+        assert_ne!(key_a.settings_fingerprint, key_c.settings_fingerprint);
+        cache.insert(key_c.clone(), Arc::new(plan_a.as_ref().clone()));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.stats().evictions, 1, "capacity 2 must evict LRU");
+
+        // Recently used key_b survives; key_c was newest; inserting key_a evicts key_b.
+        cache.insert(key_a.clone(), Arc::new(plan_a.as_ref().clone()));
+        assert!(cache.get(&key_a).is_some());
+        assert!(cache.get(&key_c).is_some());
+        assert!(cache.get(&key_b).is_none());
+        let stats = cache.stats();
+        assert_eq!(stats.entries, 2);
+        assert_eq!(stats.capacity, 2);
+        cache.clear();
+        assert!(cache.is_empty());
+
+        // Convenience pair planning returns deterministic cached plans.
+        let cached = PlanCache::default();
+        let first = cached.plan_cached("out", "in", &out, &inc, &settings, &options);
+        let second = cached.plan_cached("out", "in", &out, &inc, &settings, &options);
+        assert_eq!(first, second);
+        let stats = cached.stats();
+        assert_eq!(stats.hits, 1);
+        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.entries, 1);
+    }
+
+    #[test]
+    fn history_novelty_penalizes_repeated_recipe_deterministically() {
+        let out = outgoing();
+        let inc = incoming();
+        let settings = AutoDjSettings::default();
+        let fresh_options = TransitionPlanOptions::default();
+        let fresh = AutoDjDirector::plan_with_full_options(&out, &inc, &settings, &fresh_options);
+        let repeated_options = TransitionPlanOptions {
+            history: TransitionHistory {
+                recent_styles: vec![fresh.decision.style],
+                recent_recipes: fresh.decision.recipe.iter().cloned().collect(),
+            },
+            ..TransitionPlanOptions::default()
+        };
+        let repeated =
+            AutoDjDirector::plan_with_full_options(&out, &inc, &settings, &repeated_options);
+        let diversified = repeated.decision.style != fresh.decision.style
+            || repeated.decision.recipe != fresh.decision.recipe;
+        assert!(diversified || repeated.decision.score < fresh.decision.score);
+        assert!(
+            diversified
+                || repeated
+                    .decision
+                    .score_components
+                    .iter()
+                    .any(|component| component.name == "history_novelty" && component.delta < 0)
+        );
+        assert!(
+            repeated.decision.score <= fresh.decision.score,
+            "history must not increase score"
+        );
+        if !diversified {
+            assert!(
+                repeated
+                    .decision
+                    .score_components
+                    .iter()
+                    .any(|component| component.name == "history_novelty" && component.delta < 0)
+            );
+        }
+        for decision in [&fresh.decision, &repeated.decision] {
+            let sum: i32 = decision
+                .score_components
+                .iter()
+                .map(|component| component.delta)
+                .sum();
+            assert_eq!(sum, decision.score);
+        }
+        // History is deterministic across repeated calls.
+        let repeated_again =
+            AutoDjDirector::plan_with_full_options(&out, &inc, &settings, &repeated_options);
+        assert_eq!(repeated, repeated_again);
+    }
+
+    #[test]
+    fn bold_recipe_variants_cover_resonant_filter_riser_echo_reverb_and_long_blend() {
+        // Energetic pair without bass allows filter/riser recipes.
+        let mut out = outgoing();
+        out.low_band_energy = 0.1;
+        out.outro_energy = 0.9;
+        let mut inc = incoming();
+        inc.low_band_energy = 0.1;
+        inc.intro_energy = 0.8;
+        let bold = AutoDjSettings {
+            mix_mode: AutoDjMixMode::Bold,
+            crossfade_bars: 1,
+            ..AutoDjSettings::default()
+        };
+        let plan = AutoDjDirector::plan_with_options(&out, &inc, &bold, None);
+        assert!(
+            plan.decision
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, TransitionEffect::Riser { .. }))
+                || plan
+                    .decision
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, TransitionEffect::Saturation { .. })),
+            "bold energetic pair must carry bold effects: {:?}",
+            plan.decision.effects
+        );
+        assert!(
+            plan.decision
+                .reasons
+                .iter()
+                .any(|reason| { reason.contains("recipe") && reason.contains("bold") })
+        );
+
+        // Forced EchoOut in Bold adds ping-pong Delay + Reverb.
+        let echo_plan =
+            AutoDjDirector::plan_with_options(&out, &inc, &bold, Some(TransitionStyle::EchoOut));
+        assert!(echo_plan.decision.effects.iter().any(|effect| matches!(
+            effect,
+            TransitionEffect::Delay {
+                ping_pong: true,
+                ..
+            }
+        )));
+        assert!(
+            echo_plan
+                .decision
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, TransitionEffect::Reverb { .. }))
+        );
+
+        // Forced LongBlend in Bold adds a bounded reverb when the blend gates pass.
+        let mut blend_incoming = inc.clone();
+        blend_incoming.grid = Some(make_grid(120.0, 180.0, 0.9));
+        let blend_plan = AutoDjDirector::plan_with_options(
+            &out,
+            &blend_incoming,
+            &bold,
+            Some(TransitionStyle::LongBlend),
+        );
+        assert_eq!(blend_plan.decision.style, TransitionStyle::LongBlend);
+        assert!(
+            blend_plan
+                .decision
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, TransitionEffect::Reverb { .. }))
+        );
     }
 }

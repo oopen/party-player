@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.101"
 authors = ["party-player contributors"]
@@ -53,7 +53,7 @@ getrandom = "0.4.4"
 chrono = { version = "=0.4.46", features = ["serde"] }
 futures-util = "0.3.34"
 tokio-tungstenite = "0.30.0"
-symphonia = { version = "=0.6.1", default-features = false, features = ["mkv", "ogg"] }
+symphonia = { version = "=0.6.1", default-features = false, features = ["aac", "adpcm", "alac", "caf", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 opus-decoder = "=0.1.1"
 biquad = "=0.6.0"
 rayon = "1.12.0"
@@ -182,3 +182,8 @@ opt-level = 3
 
 [profile.dev.package.rayon-core]
 opt-level = 3
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1

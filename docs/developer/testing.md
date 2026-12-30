@@ -5,14 +5,16 @@ Use [`just`](../../justfile) for all checks. Run local test/build commands seque
 ## Core commands
 
 ```bash
-just check-all     # fmt, clippy, JS checks, scripts, docs, versions, offline tests
-just test-all      # Rust + JavaScript tests
-just check-rust    # cargo fmt --check + clippy -D warnings
-just test-rust     # cargo test --workspace + rodio feature tests
-just check-js      # Prettier check + svelte-check
-just test-js       # pnpm workspace tests
-just check-scripts # bash -n + node --check
-just check-docs    # links, forbidden paths, secret patterns
+just check-all      # fmt, clippy, JS checks, scripts, funding, docs, versions, workflows, web build, offline tests
+just test-all       # Rust + JavaScript tests
+just check-rust     # cargo fmt --check + clippy -D warnings
+just test-rust      # cargo test --workspace + rodio feature tests
+just check-js       # workspace Prettier + svelte-check/tsc across packages and apps
+just test-js        # funding Node tests + Vitest suites across workspace apps/packages
+just check-web-build # strict CSP/assets/PWA/budgets for Master + Guest/TV outputs
+just check-funding  # funding config/supporter snapshots privacy and URL rules
+just check-scripts  # bash -n + node --check
+just check-docs     # links, forbidden paths, secret patterns
 just check-versions
 ```
 
@@ -53,21 +55,31 @@ just test-rust-live innertube_live
 ## JavaScript and frontend checks
 
 `just env-js` installs the pnpm workspace from the frozen lockfile. `just check-js` runs
-Prettier and Svelte type checking for `apps/master`; `just test-js` runs workspace test
-scripts; `just build-web` verifies the production SvelteKit build. There is no committed
-Playwright test suite; UI behavior changes should be checked locally with `just dev-native`
-and, when practical, ad-hoc Playwright captures at 320/390/1024/1440 px before updating
-documentation screenshots.
+Prettier and type checking across `packages/shared`, `packages/ui`, `apps/master` and
+`apps/guest`; `just test-js` runs Node `node:test` funding tests plus Vitest suites
+(shared search/i18n/protocol/helpers, UI primitives/overlays/axe accessibility/toasts/
+virtual list, Guest/TV PWA helpers, Master funding/shared helpers). `just build-web`
+builds Master + Guest/TV and `just check-web-build` enforces strict CSP/no-inline rules
+for Guest/TV, PWA/service-worker integrity and gzip budgets; `just check-all` requires
+built outputs, so run `just build-web` before it on a fresh checkout. There is no committed
+Playwright browser suite; UI behavior changes should be checked locally with
+`just dev-native` and, when practical, manual captures at 320/390/1024/1440 px plus the
+manual phone/TV checklist (guest PWA on HTTPS, reduced motion, safe areas).
 
 ## CI
 
-The CI workflow runs three jobs:
+The CI workflow runs a docs-only classifier plus a shared web build and fans artifacts
+out to the validation jobs:
 
-- **rust** — `just env-linux-deps`, `just build-web`, `just check-rust`,
-  `just test-rust`;
-- **js** — `just check-js`, `just test-js`, `just build-web`, `just check-scripts`,
-  `just check-versions`, `just check-docs`;
-- **tauri** — `just env-linux-deps`, `just build-tauri-debug`.
+- **changes** — conservative PR docs-only classifier;
+- **web** — `just build-web` once, uploading `master-frontend` and `guest-web` artifacts;
+- **rust** — downloads both web artifacts, then `just env-linux-deps`, `just check-rust`,
+  `just test-rust` (party-server embeds `build/guest` at compile time);
+- **js** — downloads both artifacts and runs `just check-js`, `just test-js`,
+  `just check-web-build`, `just check-scripts`, `just check-funding`,
+  `just check-versions`, `just check-docs`, `just check-workflows`;
+- **tauri** — downloads both artifacts and runs `just build-tauri-debug` with
+  `PARTY_PREBUILT_WEB=1`.
 
 CI uses the same recipes as local development. If a check changes, update the
 `justfile`, this document and the workflow together.

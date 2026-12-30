@@ -3,6 +3,8 @@
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::discovery::QualityInfo;
+
 /// Maximum length, in Unicode scalar values, of a trimmed search query.
 pub const MAX_QUERY_CHARS: usize = 200;
 
@@ -118,6 +120,18 @@ pub struct SearchResult {
     pub url: Option<String>,
     /// Upstream thumbnail/artwork URL when known (validated by the thumbnail proxy).
     pub thumbnail_url: Option<String>,
+    /// Canonical artist name when the provider exposes one (authors remain in `author`).
+    pub artist: Option<String>,
+    /// Album name only when structured provider/host metadata actually supplies it.
+    pub album: Option<String>,
+    /// Album artist metadata when supplied.
+    pub album_artist: Option<String>,
+    /// Track number metadata when supplied.
+    pub track_number: Option<u32>,
+    /// Release year metadata when supplied.
+    pub year: Option<u32>,
+    /// Immediate quality hint derived from the provider search payload without extra requests.
+    pub quality_hint: Option<QualityInfo>,
 }
 
 /// Authoritative track metadata resolved from a provider for a known source id.

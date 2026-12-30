@@ -16,9 +16,11 @@ use party_core::events::{DomainEvent, DomainEventKind, REMOVAL_REASON_OFFLINE_GR
 use party_node::{PartyService, PartySnapshot, PlaybackOutcome};
 use party_server::{
     GUEST_PROTOCOL_VERSION, GuestInviteView, GuestLyrics, GuestLyricsLine, GuestLyricsProvider,
-    GuestPlaybackView, GuestPresence, GuestSearchItem, GuestSearchPage, GuestSearchProvider,
+    GuestPlaybackView, GuestPresence, GuestQualityInfo, GuestQualityItem, GuestQualityResult,
+    GuestQualityTier, GuestSearchItem, GuestSearchPage, GuestSearchProvider, GuestSearchSource,
     GuestServer, GuestServerConfig, GuestServerHandle, GuestServerInfo, GuestServerTimings,
-    GuestThumbnail, GuestThumbnailProvider, GuestWaveformView, SharedParty, qr_svg,
+    GuestSuggestion, GuestThumbnail, GuestThumbnailProvider, GuestTrackBadges, GuestWaveformView,
+    SharedParty, qr_svg,
 };
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -265,6 +267,38 @@ impl TestServer {
         self.post_search_raw(cookie, &body.to_string())
     }
 
+    fn post_quality_raw(
+        &self,
+        cookie: Option<&str>,
+        body: &str,
+    ) -> ureq::http::Response<ureq::Body> {
+        let mut request = self
+            .agent
+            .post(&self.url("/api/quality"))
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json");
+        if let Some(cookie) = cookie {
+            request = request.header("Cookie", cookie);
+        }
+        request.send(body).expect("POST /api/quality")
+    }
+
+    fn post_quality(&self, cookie: Option<&str>, body: &Value) -> ureq::http::Response<ureq::Body> {
+        self.post_quality_raw(cookie, &body.to_string())
+    }
+
+    fn get_with_cookie(
+        &self,
+        path: &str,
+        cookie: Option<&str>,
+    ) -> ureq::http::Response<ureq::Body> {
+        let mut request = self.agent.get(&self.url(path));
+        if let Some(cookie) = cookie {
+            request = request.header("Cookie", cookie);
+        }
+        request.call().expect("GET endpoint")
+    }
+
     fn lyrics_current(&self, cookie: Option<&str>) -> ureq::http::Response<ureq::Body> {
         let mut request = self.agent.get(&self.url("/api/lyrics/current"));
         if let Some(cookie) = cookie {
@@ -328,10 +362,12 @@ fn sample_item(
         provider: "youtube".to_owned(),
         source_id: source_id.to_owned(),
         title: title.to_owned(),
-        author: author.map(str::to_owned),
+        artist: author.map(str::to_owned),
         duration_secs,
         thumbnail_url: None,
         cached: false,
+        merge_key: format!("youtube:{source_id}"),
+        ..GuestSearchItem::default()
     }
 }
 
@@ -680,209 +716,474 @@ fn invite_info_contains_urls_qr_and_token_fragment() {
     assert_eq!(info.mdns_error, None);
 }
 
-#[test]
-fn guest_page_is_embedded_self_contained_and_hardened() {
-    let server = TestServer::start();
+const EXPECTED_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ws: wss:; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
-    for path in ["/", "/join"] {
-        let mut response = server
-            .agent
-            .get(&server.url(path))
-            .call()
-            .expect("GET page");
-        assert_eq!(response.status(), 200);
-        let headers = response.headers().clone();
-        let content_type = headers
-            .get("content-type")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
-        assert!(
-            content_type.starts_with("text/html"),
-            "content type: {content_type}"
-        );
-        let csp = headers
-            .get("content-security-policy")
-            .and_then(|value| value.to_str().ok())
-            .expect("CSP header");
-        assert!(csp.contains("default-src 'none'"));
-        assert!(csp.contains("connect-src 'self'"));
-        assert!(!csp.contains("http:") && !csp.contains("https:"));
-        assert_eq!(
-            headers
-                .get("x-content-type-options")
-                .and_then(|value| value.to_str().ok()),
-            Some("nosniff")
-        );
-        assert_eq!(
-            headers
-                .get("referrer-policy")
-                .and_then(|value| value.to_str().ok()),
-            Some("no-referrer")
-        );
-        assert_eq!(
-            headers
-                .get("cache-control")
-                .and_then(|value| value.to_str().ok()),
-            Some("no-store")
-        );
-        assert!(headers.get("access-control-allow-origin").is_none());
+fn header_value(response: &ureq::http::Response<ureq::Body>, name: &str) -> String {
+    response
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned()
+}
 
-        let body = response.body_mut().read_to_string().expect("page body");
-        assert!(body.contains("<!doctype html>"));
-        assert!(
-            body.contains("location.hash"),
-            "reads the invite token from the fragment"
-        );
-        assert!(body.contains("t="));
-        assert!(body.contains("/api/session"));
-        assert!(body.contains("/api/state"));
-        assert!(body.contains("/api/me"));
-        assert!(body.contains("fetchMe"));
-        assert!(body.contains("restoreSessionIdentity"));
-        assert!(body.contains("/api/playback"));
-        assert!(body.contains("/api/presence"));
-        assert!(body.contains("/api/search"));
-        assert!(body.contains("/ws"));
-        assert!(body.contains("id=\"join-form\""));
-        assert!(body.contains("id=\"search-form\""));
-        assert!(body.contains("id=\"search-results\""));
-        assert!(!body.contains("id=\"propose-form\""));
-        assert!(!body.contains("Or add manually"));
-        assert!(body.contains("id=\"skip-card\""));
-        assert!(body.contains("id=\"player-bar\""));
-        assert!(body.contains("id=\"player-sheet\""));
-        assert!(body.contains("id=\"bottom-dock\""));
-        assert!(body.contains("id=\"bar-likes\""));
-        assert!(body.contains("id=\"bar-like-count\""));
-        assert!(body.contains("id=\"bar-elapsed\""));
-        assert!(body.contains("id=\"bar-duration\""));
-        assert!(body.contains("aria-haspopup=\"dialog\""));
-        assert!(body.contains("aria-controls=\"player-sheet\""));
-        assert!(body.contains("aria-expanded=\"false\""));
-        assert!(body.contains("role=\"progressbar\""));
-        assert!(body.contains("class=\"sheet-top\""));
-        assert!(body.contains("parts.title.title = title"));
-        assert!(body.contains("initialsFor"));
-        assert!(body.contains("id=\"sheet-like\""));
-        assert!(body.contains("id=\"sheet-like-count\""));
-        assert!(body.contains("aria-pressed"));
-        assert!(body.contains("toggle_like"));
-        assert!(body.contains("like_count"));
-        assert!(body.contains("liked_by"));
-        assert!(body.contains("Like this track"));
-        assert!(body.contains("Unlike this track"));
-        assert!(body.contains("id=\"sheet-lyrics\""));
-        assert!(body.contains("id=\"sheet-lyrics-source\""));
-        assert!(body.contains("id=\"sheet-lyrics-body\""));
-        assert!(body.contains("id=\"sheet-lyrics-message\""));
-        assert!(body.contains("id=\"sheet-lyrics-lines\""));
-        assert!(body.contains("/api/lyrics/current"));
-        assert!(body.contains("lyricsCache"));
-        assert!(body.contains("lyricsKey"));
-        assert!(body.contains("updateLyricsSync"));
-        assert!(body.contains("No lyrics found for this track."));
-        assert!(body.contains("This track is instrumental — no lyrics to display."));
-        assert!(body.contains("Lyrics are unavailable right now — retrying automatically."));
-        assert!(body.contains("via "));
-        assert!(body.contains("aria-live=\"polite\""));
-        assert!(!body.contains("grace period"));
-        assert!(body.contains("Search"));
-        assert!(body.contains("Room"));
-        assert!(body.contains("Who's here"));
-        assert!(body.contains("Host"));
-        assert!(body.contains("Show TV screen"));
-        assert!(body.contains("join-screen-link"));
-        assert!(body.contains("room-screen-link"));
-        assert!(body.contains("/screen#"));
-        assert!(body.contains("request_skip"));
-        assert!(body.contains("Voted skip"));
-        assert!(body.contains("Voted keep"));
-        assert!(body.contains("Keep"));
-        // Guest search pagination, serialization and result badges.
-        assert!(body.contains("id=\"search-sentinel\""));
-        assert!(body.contains("IntersectionObserver"));
-        assert!(body.contains("function maybeLoadMoreResults"));
-        assert!(body.contains("function sentinelIsNearViewport"));
-        assert!(body.contains("function scheduleSentinelCheck"));
-        assert!(body.contains("window.addEventListener('scroll', maybeLoadMoreResults"));
-        assert!(body.contains("function postSearchJson"));
-        assert!(body.contains("function enqueueSearchNetwork"));
-        assert!(body.contains("state.searchSeq"));
-        assert!(body.contains("state.searchMoreBusy"));
-        assert!(body.contains("seenSearchKeys"));
-        assert!(body.contains("response.status === 429"));
-        assert!(body.contains("state.searchRetryTimer"));
-        assert!(body.contains("searchSentinel.addEventListener('keydown'"));
-        assert!(!body.contains("a search is already in progress"));
-        assert!(body.contains("result.cached === true"));
-        assert!(body.contains("createSearchBadge('Cached', 'cached')"));
-        assert!(body.contains("createSearchBadge('Local', 'local')"));
-        assert!(body.contains("normalizeSuggestion"));
-        assert!(body.contains("Only YouTube and SoundCloud tracks can be queued from a guest."));
-        assert!(body.contains("Local only"));
-        // Skip-vote broadcast toast and requester metadata.
-        assert!(body.contains("id=\"skip-notice\""));
-        assert!(body.contains("id=\"skip-notice-yes\""));
-        assert!(body.contains("id=\"skip-notice-no\""));
-        assert!(body.contains("id=\"skip-notice-dismiss\""));
-        assert!(body.contains("role=\"status\" aria-live=\"polite\" aria-atomic=\"true\""));
-        assert!(body.contains("maybeNotifySkipOpened"));
-        assert!(body.contains("skipRequesterName"));
-        assert!(body.contains("wants to skip this track — do you want to skip too?"));
-        assert!(body.contains("skip.requested_by_name"));
-        assert!(body.contains("SKIP_NOTICE_STORAGE_KEY"));
-        assert!(body.contains("skipNoticeYes.addEventListener"));
-        assert!(body.contains("skipNoticeNo.addEventListener"));
-        assert!(body.contains("up next"));
-        assert!(body.contains("peaks"));
-        assert!(!body.contains("The host pinged you"));
-        assert!(!body.contains("message.type === 'ping'"));
-        assert!(!body.contains("STATE_POLL_MS"));
-        assert!(!body.contains("PLAYBACK_POLL_MS"));
-        assert!(body.contains("FALLBACK_POLL_MS"));
-        assert!(body.contains("/api/sync"));
-        assert!(body.contains("message.type === 'sync'"));
-        assert!(body.contains("message.type === 'playback'"));
-        assert!(body.contains("message.type === 'waveform'"));
-        assert!(body.contains("message.type === 'presence'"));
-        assert!(body.contains("message.type === 'invite'"));
-        assert!(body.contains("startFallbackPolling"));
-        assert!(body.contains("stopFallbackPolling"));
-        assert!(body.contains("bindThumbImage"));
-        assert!(body.contains("is-loaded"));
-        assert!(
-            !body.contains("img.hidden = true"),
-            "thumbnails must fade in via is-loaded instead of toggling hidden"
-        );
-        assert!(body.contains("queue-round"));
-        assert!(body.contains("qbadge-bpm"));
-        assert!(body.contains("qbadge-style"));
-        assert!(body.contains("Strict majority"));
-        assert!(
-            !body.contains("innerHTML"),
-            "upstream data must be rendered with textContent only"
-        );
-        assert!(
-            body.contains("class=\"brand-mark\" aria-hidden=\"true\""),
-            "guest header must keep the accessible brand-mark wrapper"
-        );
-        assert!(body.contains("id=\"ppLogoBg\""));
-        assert!(body.contains("id=\"ppLogoGlow\""));
-        assert!(body.contains("id=\"ppLogoVinyl\""));
-        assert!(body.contains("id=\"ppLogoLabel\""));
-        assert_eq!(
-            body.matches("id=\"ppLogoBg\"").count(),
-            1,
-            "inline logo gradient IDs must be unique"
-        );
-        assert!(
-            !body.contains("M12 2.5a9.5 9.5 0 0 1 9.5 9.5"),
-            "old simple circle-arc brand mark must be replaced"
-        );
-        assert!(!body.contains("http://"), "no external assets or links");
-        assert!(!body.contains("https://"), "no external assets or links");
-        assert!(!body.contains("cdn."), "no CDN references");
+fn read_response_bytes(response: &mut ureq::http::Response<ureq::Body>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut response.body_mut().as_reader(), &mut bytes)
+        .expect("read response body");
+    bytes
+}
+
+fn read_response_text(response: &mut ureq::http::Response<ureq::Body>) -> String {
+    String::from_utf8(read_response_bytes(response)).expect("response body is UTF-8")
+}
+
+fn guest_asset_manifest() -> Value {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../build/guest/asset-manifest.json");
+    let text = fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    serde_json::from_str(&text).expect("asset-manifest.json is valid JSON")
+}
+
+fn manifest_files(manifest: &Value) -> &[Value] {
+    manifest["files"]
+        .as_array()
+        .expect("manifest files array")
+        .as_slice()
+}
+
+fn extract_html_attr(html: &str, attr: &str) -> Vec<String> {
+    let needle = format!("{attr}=\"");
+    let mut values = Vec::new();
+    let mut rest = html;
+    while let Some(start) = rest.find(&needle) {
+        rest = &rest[start + needle.len()..];
+        if let Some(end) = rest.find('"') {
+            values.push(rest[..end].to_owned());
+            rest = &rest[end + 1..];
+        } else {
+            break;
+        }
     }
+    values
+}
+
+fn assert_strict_html_headers(response: &ureq::http::Response<ureq::Body>) {
+    assert_eq!(
+        header_value(response, "content-type"),
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(
+        header_value(response, "content-security-policy"),
+        EXPECTED_CONTENT_SECURITY_POLICY
+    );
+    assert_eq!(header_value(response, "cache-control"), "no-cache");
+    let etag = header_value(response, "etag");
+    assert!(
+        etag.starts_with('"') && etag.ends_with('"'),
+        "strong ETag: {etag}"
+    );
+    assert_eq!(etag.len(), 66, "SHA-256 ETag with quotes: {etag}");
+    assert_eq!(header_value(response, "x-content-type-options"), "nosniff");
+    assert_eq!(header_value(response, "x-frame-options"), "DENY");
+    assert_eq!(header_value(response, "referrer-policy"), "no-referrer");
+    assert_eq!(
+        header_value(response, "cross-origin-resource-policy"),
+        "same-origin"
+    );
+    assert!(
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+}
+
+fn assert_html_shell(html: &str, manifest_link: &str) {
+    assert!(html.contains("<!doctype html>"));
+    assert!(html.contains("<div id=\"app\"></div>"));
+    assert!(html.contains("rel=\"manifest\""));
+    assert!(
+        html.contains(manifest_link),
+        "HTML must reference {manifest_link}"
+    );
+    assert!(html.contains("icons/icon.svg"));
+    assert!(html.contains("assets/"));
+    assert!(!html.contains("<style"));
+    assert!(!html.contains(" style="));
+    assert!(!html.contains("<script>"));
+    assert!(!html.contains("http://") && !html.contains("https://"));
+    assert!(!html.contains("unsafe-inline") && !html.contains("unsafe-eval"));
+    let mut script_srcs = 0;
+    for tag in html.split("<script").skip(1) {
+        let open_end = tag.find('>').expect("script tag close");
+        let open = &tag[..open_end];
+        let src = extract_html_attr(open, "src");
+        assert!(
+            src.iter().any(|value| value
+                .trim_start_matches("./")
+                .trim_start_matches('/')
+                .starts_with("assets/")),
+            "script must load an external hashed asset: {open}"
+        );
+        let body = &tag[open_end + 1..];
+        let close = body.find("</script>").expect("script close tag");
+        assert!(
+            body[..close].trim().is_empty(),
+            "inline script body is forbidden"
+        );
+        script_srcs += 1;
+    }
+    assert!(script_srcs >= 1, "page must load a hashed entry script");
+}
+
+fn raw_http_request(port: u16, method: &str, path: &str) -> String {
+    use std::io::{Read, Write};
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect raw HTTP");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    )
+    .expect("write raw request");
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .expect("read raw response");
+    response
+}
+
+fn resolve_asset_ref(current: &str, reference: &str) -> String {
+    if reference.starts_with('/') {
+        return reference.to_owned();
+    }
+    let mut parts: Vec<&str> = current.split('/').filter(|part| !part.is_empty()).collect();
+    let _ = parts.pop();
+    for segment in reference.split('/') {
+        match segment {
+            "." | "" => {}
+            ".." => {
+                let _ = parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+fn extract_js_references(js: &str) -> Vec<String> {
+    let bytes = js.as_bytes();
+    let mut refs = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'"' || byte == b'\'' {
+            let quote = byte;
+            let start = index + 1;
+            let mut end = start;
+            while end < bytes.len() {
+                if bytes[end] == b'\\' {
+                    end += 2;
+                    continue;
+                }
+                if bytes[end] == quote {
+                    break;
+                }
+                end += 1;
+            }
+            if end < bytes.len() {
+                let value = &js[start..end];
+                if value.ends_with(".js")
+                    && (value.starts_with("./")
+                        || value.starts_with("../")
+                        || value.starts_with('/'))
+                {
+                    refs.push(value.to_owned());
+                }
+            }
+            index = end + 1;
+        } else {
+            index += 1;
+        }
+    }
+    refs
+}
+
+fn collect_entry_js(server: &TestServer, html: &str) -> String {
+    let mut queue: Vec<String> = extract_html_attr(html, "src")
+        .into_iter()
+        .filter(|value| value.ends_with(".js"))
+        .map(|value| {
+            if let Some(relative) = value.strip_prefix("./") {
+                format!("/{relative}")
+            } else if value.starts_with('/') {
+                value
+            } else {
+                format!("/{value}")
+            }
+        })
+        .collect();
+    let mut visited = std::collections::BTreeSet::new();
+    let mut combined = String::new();
+    while let Some(route) = queue.pop() {
+        if !visited.insert(route.clone()) {
+            continue;
+        }
+        let mut response = server.get_with_cookie(&route, None);
+        assert_eq!(response.status(), 200, "fetch bundled script {route}");
+        let js = read_response_text(&mut response);
+        for reference in extract_js_references(&js) {
+            let resolved = resolve_asset_ref(&route, &reference);
+            if !visited.contains(&resolved) {
+                queue.push(resolved);
+            }
+        }
+        combined.push_str(&js);
+        combined.push('\n');
+    }
+    assert!(!combined.is_empty(), "entry bundle graph must not be empty");
+    combined
+}
+
+#[test]
+fn embedded_guest_and_screen_pages_serve_built_html_with_strict_headers() {
+    let server = TestServer::start();
+    let manifest = guest_asset_manifest();
+    assert_eq!(manifest["entries"]["guest"], "index.html");
+    assert_eq!(manifest["entries"]["screen"], "screen.html");
+
+    let mut guest_response = server.get_with_cookie("/", None);
+    assert_eq!(guest_response.status(), 200);
+    assert_strict_html_headers(&guest_response);
+    let guest_etag = header_value(&guest_response, "etag");
+    let guest_html = read_response_text(&mut guest_response);
+    assert_html_shell(&guest_html, "manifest.webmanifest");
+
+    let mut join_response = server.get_with_cookie("/join", None);
+    assert_eq!(join_response.status(), 200);
+    assert_strict_html_headers(&join_response);
+    assert_eq!(header_value(&join_response, "etag"), guest_etag);
+    assert_eq!(read_response_text(&mut join_response), guest_html);
+
+    let mut not_modified = server
+        .agent
+        .get(&server.url("/"))
+        .header("If-None-Match", &guest_etag)
+        .call()
+        .expect("conditional GET /");
+    assert_eq!(not_modified.status(), 304);
+    assert_eq!(header_value(&not_modified, "etag"), guest_etag);
+    assert_eq!(header_value(&not_modified, "cache-control"), "no-cache");
+    assert_eq!(
+        header_value(&not_modified, "content-security-policy"),
+        EXPECTED_CONTENT_SECURITY_POLICY
+    );
+    assert!(read_response_bytes(&mut not_modified).is_empty());
+
+    let weak_tag = format!("W/{guest_etag}");
+    let weak_match = server
+        .agent
+        .get(&server.url("/join"))
+        .header("If-None-Match", &weak_tag)
+        .call()
+        .expect("weak conditional GET /join");
+    assert_eq!(weak_match.status(), 304);
+
+    let mismatch = server
+        .agent
+        .get(&server.url("/"))
+        .header("If-None-Match", "\"stale-etag\"")
+        .call()
+        .expect("mismatched conditional GET /");
+    assert_eq!(mismatch.status(), 200);
+
+    let mut screen_response = server.get_with_cookie("/screen", None);
+    assert_eq!(screen_response.status(), 200);
+    assert_strict_html_headers(&screen_response);
+    let screen_html = read_response_text(&mut screen_response);
+    assert_html_shell(&screen_html, "screen.webmanifest");
+    assert_ne!(screen_html, guest_html);
+
+    let unauthorized = server.state(None);
+    assert_eq!(unauthorized.status(), 401);
+    assert_eq!(
+        header_value(&unauthorized, "content-security-policy"),
+        EXPECTED_CONTENT_SECURITY_POLICY
+    );
+    assert_eq!(header_value(&unauthorized, "cache-control"), "no-store");
+    assert_eq!(
+        header_value(&unauthorized, "cross-origin-resource-policy"),
+        "same-origin"
+    );
+}
+
+#[test]
+fn embedded_asset_routes_serve_manifest_files_with_etags_and_cache_classes() {
+    let server = TestServer::start();
+    let manifest = guest_asset_manifest();
+    let entries = &manifest["entries"];
+    let guest_entry = entries["guest"].as_str().expect("guest entry path");
+    let screen_entry = entries["screen"].as_str().expect("screen entry path");
+    let files = manifest_files(&manifest);
+    assert!(
+        files.len() >= 8,
+        "manifest should list shell, assets and PWA files"
+    );
+    for file in files {
+        let path = file["path"].as_str().expect("manifest file path");
+        assert!(!path.ends_with(".map"), "source map in release manifest");
+        if path == guest_entry || path == screen_entry {
+            continue;
+        }
+        let route = format!("/{path}");
+        let content_type = file["contentType"].as_str().expect("contentType");
+        let hash = file["hash"].as_str().expect("hash");
+        let expected_etag = format!("\"{hash}\"");
+        let expected_cache = if path.starts_with("assets/") {
+            "public, max-age=31536000, immutable"
+        } else if path.starts_with("icons/") {
+            "public, max-age=86400"
+        } else {
+            "no-cache"
+        };
+        let mut response = server.get_with_cookie(&route, None);
+        assert_eq!(response.status(), 200, "GET {route}");
+        assert_eq!(
+            header_value(&response, "content-type"),
+            content_type,
+            "{route}"
+        );
+        assert_eq!(header_value(&response, "etag"), expected_etag, "{route}");
+        assert_eq!(
+            header_value(&response, "cache-control"),
+            expected_cache,
+            "{route}"
+        );
+        assert_eq!(
+            header_value(&response, "content-security-policy"),
+            EXPECTED_CONTENT_SECURITY_POLICY,
+            "{route}"
+        );
+        assert_eq!(
+            header_value(&response, "cross-origin-resource-policy"),
+            "same-origin",
+            "{route}"
+        );
+        let bytes = read_response_bytes(&mut response);
+        assert_eq!(
+            bytes.len() as u64,
+            file["bytes"].as_u64().expect("bytes"),
+            "{route}"
+        );
+        if path == "sw.js" {
+            let script = std::str::from_utf8(&bytes).expect("sw.js is UTF-8");
+            let build_id = manifest["buildId"].as_str().expect("buildId");
+            assert!(script.contains(&format!("const BUILD_ID = '{build_id}'")));
+            assert!(script.contains(&format!("party-player-guest-{build_id}")));
+            assert!(script.contains("const PRECACHE = ["));
+            assert!(script.contains("self.skipWaiting()"));
+            assert!(!script.contains("importScripts"));
+        }
+        if path.ends_with(".webmanifest") {
+            let json: Value = serde_json::from_slice(&bytes).expect("webmanifest JSON");
+            assert!(
+                json["icons"]
+                    .as_array()
+                    .is_some_and(|icons| !icons.is_empty()),
+                "{path} must declare icons"
+            );
+            let start_url = json["start_url"].as_str().expect("start_url");
+            assert!(
+                !start_url.starts_with("http://") && !start_url.starts_with("https://"),
+                "{path} start_url must be local"
+            );
+        }
+
+        let mut conditional = server
+            .agent
+            .get(&server.url(&route))
+            .header("If-None-Match", &expected_etag)
+            .call()
+            .expect("conditional asset request");
+        assert_eq!(conditional.status(), 304, "304 {route}");
+        assert_eq!(header_value(&conditional, "etag"), expected_etag);
+        assert_eq!(header_value(&conditional, "cache-control"), expected_cache);
+        assert!(read_response_bytes(&mut conditional).is_empty());
+    }
+    let manifest_self = server.get_with_cookie("/asset-manifest.json", None);
+    assert_eq!(manifest_self.status(), 404);
+}
+
+#[test]
+fn embedded_static_serving_rejects_unknown_and_traversal_paths() {
+    let server = TestServer::start();
+    for path in [
+        "/index.html",
+        "/screen.html",
+        "/asset-manifest.json",
+        "/assets/",
+        "/assets",
+        "/assets/missing-abc123.js",
+        "/icons/",
+        "/icons/missing.png",
+        "/manifest.webmanifest/",
+        "/unknown",
+        "/guest",
+        "/manifest.json",
+    ] {
+        let response = server.get_with_cookie(path, None);
+        assert_eq!(response.status(), 404, "{path}");
+        assert_eq!(
+            header_value(&response, "content-security-policy"),
+            EXPECTED_CONTENT_SECURITY_POLICY,
+            "{path}"
+        );
+        assert_eq!(
+            header_value(&response, "cache-control"),
+            "no-store",
+            "{path}"
+        );
+        assert_eq!(
+            header_value(&response, "cross-origin-resource-policy"),
+            "same-origin",
+            "{path}"
+        );
+    }
+
+    for path in [
+        "/assets/%2e%2e/index.html",
+        "/assets/..%2fsw.js",
+        "/assets/%2e%2e%2fsw.js",
+        "/assets/%2e%2e%2fmanifest.webmanifest",
+        "/assets/%2e/index.html",
+        "/icons/..%2f..%2fsw.js",
+        "/..%2fbuild%2fguest%2findex.html",
+        "/..%2f..%2fetc%2fpasswd",
+    ] {
+        let response = raw_http_request(server.port(), "GET", path);
+        assert!(
+            response.starts_with("HTTP/1.1 404"),
+            "traversal path {path} must return 404, got: {:?}",
+            response.lines().next().unwrap_or_default()
+        );
+    }
+
+    let head = raw_http_request(server.port(), "HEAD", "/");
+    assert!(
+        head.starts_with("HTTP/1.1 200"),
+        "HEAD / must return 200: {:?}",
+        head.lines().next().unwrap_or_default()
+    );
+    let lower = head.to_ascii_lowercase();
+    assert!(lower.contains("content-type: text/html; charset=utf-8"));
+    assert!(lower.contains("cache-control: no-cache"));
+    let (_, body) = head
+        .split_once("\r\n\r\n")
+        .expect("HEAD response header end");
+    assert!(body.is_empty(), "HEAD response must have an empty body");
 }
 
 #[test]
@@ -900,6 +1201,10 @@ fn session_exchange_sets_cookie_and_state_requires_it() {
     assert!(set_cookie.contains("HttpOnly"));
     assert!(set_cookie.contains("SameSite=Strict"));
     assert!(set_cookie.contains("Path=/"));
+    assert!(
+        set_cookie.contains("Max-Age=2592000"),
+        "guest session cookie must persist for 30 days: {set_cookie}"
+    );
     assert!(!set_cookie.contains("Secure"), "LAN listener is plain HTTP");
     let signed_cookie = set_cookie
         .split(';')
@@ -1569,9 +1874,12 @@ async fn join_and_approve(
         .expect("approve");
     server.handle().notify_state_changed();
     let approved = expect_snapshot(stream).await;
-    assert_eq!(approved.members.len(), 1);
-    assert_eq!(approved.members[0].participant, participant);
-    assert_eq!(approved.members[0].display_name, display_name);
+    let member = approved
+        .members
+        .iter()
+        .find(|member| member.participant == participant)
+        .expect("approved member present");
+    assert_eq!(member.display_name, display_name);
     participant
 }
 
@@ -1667,8 +1975,13 @@ fn search_returns_provider_results_with_limit_and_trimmed_query() {
         ]
     );
     assert_eq!(body["results"][0]["source_id"], "A2VpR8HahKc");
-    assert_eq!(body["results"][0]["author"], "Daft Punk");
+    assert_eq!(body["results"][0]["artist"], "Daft Punk");
+    assert!(body["results"][0].get("author").is_none());
     assert_eq!(body["results"][0]["duration_secs"], 321);
+    assert!(
+        body.get("artist_filter")
+            .is_some_and(|value| value.is_null())
+    );
     assert!(body["results"][1]["duration_secs"].is_null());
 
     // Results beyond the limit of 8 are truncated even if the provider over-returns.
@@ -1741,7 +2054,7 @@ fn search_rejects_invalid_queries_malformed_bodies_and_oversized_bodies() {
     assert_eq!(ok.status(), 200);
     assert_eq!(
         json_body(&mut ok),
-        json!({ "results": [], "next_cursor": null })
+        json!({ "results": [], "next_cursor": null, "artist_filter": null })
     );
     assert_eq!(provider.calls(), vec![(boundary, 8)]);
 }
@@ -2133,334 +2446,6 @@ async fn websocket_pending_guest_external_proposal_is_rejected() {
     );
 }
 
-#[test]
-fn screen_page_is_public_read_only_and_uses_session_and_playback_apis() {
-    let server = TestServer::start();
-    let mut response = server
-        .agent
-        .get(&server.url("/screen"))
-        .call()
-        .expect("GET /screen");
-    assert_eq!(response.status(), 200);
-    let headers = response.headers().clone();
-    let content_type = headers
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    assert!(content_type.starts_with("text/html"));
-    let csp = headers
-        .get("content-security-policy")
-        .and_then(|value| value.to_str().ok())
-        .expect("CSP header");
-    assert!(csp.contains("default-src 'none'"));
-    assert!(csp.contains("connect-src 'self'"));
-    assert!(!csp.contains("http:") && !csp.contains("https:"));
-    assert_eq!(
-        headers
-            .get("x-content-type-options")
-            .and_then(|value| value.to_str().ok()),
-        Some("nosniff")
-    );
-    assert_eq!(
-        headers
-            .get("referrer-policy")
-            .and_then(|value| value.to_str().ok()),
-        Some("no-referrer")
-    );
-    assert_eq!(
-        headers
-            .get("cache-control")
-            .and_then(|value| value.to_str().ok()),
-        Some("no-store")
-    );
-    assert_eq!(
-        headers
-            .get("cross-origin-resource-policy")
-            .and_then(|value| value.to_str().ok()),
-        Some("same-origin")
-    );
-    assert!(headers.get("access-control-allow-origin").is_none());
-
-    let body = response.body_mut().read_to_string().expect("screen body");
-    assert!(body.contains("<!doctype html>"));
-    assert!(body.contains("/api/session"), "session bootstrap");
-    assert!(body.contains("/api/state"));
-    assert!(body.contains("/api/sync"));
-    assert!(body.contains("/api/thumbnail/"));
-    assert!(body.contains("/api/lyrics/current"));
-    assert!(body.contains("message.type === 'sync'"));
-    assert!(body.contains("message.type === 'playback'"));
-    assert!(body.contains("message.type === 'waveform'"));
-    assert!(body.contains("location.hash"));
-    assert!(body.contains("new WebSocket"));
-    assert!(body.contains("/ws"));
-    assert!(body.contains("id=\"route-lan\"") || body.contains("route-lan"));
-    assert!(body.contains("id=\"route-tunnel\"") || body.contains("route-tunnel"));
-    assert!(
-        !body.contains("selectedRoute: 'lan'"),
-        "screen must not hardcode LAN as the default invite route"
-    );
-    assert!(
-        body.contains("routePreference: 'auto'"),
-        "route preference starts in automatic tunnel-first mode"
-    );
-    assert!(
-        body.contains("function tunnelAvailable(invite)")
-            && body.contains(
-                "return Boolean(invite && invite.public_invite_url && invite.public_qr_svg);"
-            ),
-        "tunnel availability requires both the public URL and its QR SVG"
-    );
-    assert!(
-        body.contains("function activeRoute()")
-            && body.contains("if (!tunnelAvailable(state.invite)) return 'lan';")
-            && body.contains("if (state.routePreference === 'lan') return 'lan';")
-            && body.contains("return 'tunnel';"),
-        "activeRoute must default to tunnel whenever available and fall back to LAN"
-    );
-    assert!(
-        body.contains("var selected = activeRoute();"),
-        "renderInvite must render the effective selected route"
-    );
-    assert!(
-        body.contains(
-            "if (activeRoute() === 'tunnel' && invite.public_invite_url) return invite.public_invite_url;"
-        ),
-        "copy/share must use the selected tunnel URL when tunnel is active"
-    );
-    assert!(
-        body.contains("state.routePreference = 'lan';")
-            && body.contains("state.routePreference = 'tunnel';"),
-        "route toggle clicks must record explicit user choices"
-    );
-    let lan_btn_start = body.find("id=\"route-lan\"").expect("route-lan button");
-    let lan_btn_end = body[lan_btn_start..].find('>').expect("route-lan tag end") + lan_btn_start;
-    let lan_btn_tag = &body[lan_btn_start..=lan_btn_end];
-    assert!(
-        !lan_btn_tag.contains("is-active") && lan_btn_tag.contains("aria-pressed=\"false\""),
-        "LAN button must not be hardcoded as active before invite state arrives: {lan_btn_tag}"
-    );
-    assert!(
-        body.contains("el.routeTunnel.disabled = !hasTunnel;"),
-        "Tunnel button is enabled only when both tunnel URL and QR are available"
-    );
-    assert!(
-        body.contains("el.routeLan.disabled = false;"),
-        "LAN remains available as fallback"
-    );
-    assert!(body.contains("copyInviteUrl"));
-    assert!(body.contains("shareInviteUrl"));
-    assert!(body.contains("navigator.clipboard"));
-    assert!(body.contains("navigator.share"));
-    assert!(body.contains("data:image/svg+xml"));
-    assert!(body.contains("qr-frame"));
-    assert!(body.contains("qr-img"));
-    assert!(body.contains("stopFallbackPolling"));
-    assert!(!body.contains("pollTimer"));
-    assert!(body.contains("Up next"));
-    assert!(body.contains("Scan to join"));
-    assert!(body.contains("Join the party"));
-    // Party screen layout: compact Now playing strip on top of the left column, lyrics take all
-    // remaining left-column height, and Up next fills the right column.
-    let main_rule_start = body
-        .find("main {\n    display: grid;")
-        .expect("main grid rule");
-    let main_rule_end = body[main_rule_start..]
-        .find('}')
-        .expect("main grid rule end")
-        + main_rule_start;
-    let main_css = &body[main_rule_start..=main_rule_end];
-    assert!(main_css.contains("grid-template-areas"));
-    assert!(main_css.contains("\"hero queue\""));
-    assert!(main_css.contains("\"lyrics queue\""));
-    assert!(main_css.contains("\"invite queue\""));
-    assert!(
-        main_css.contains("grid-template-rows: auto minmax(0, 1fr) auto;"),
-        "lyrics row must take all remaining height after compact hero and invite rows: {main_css}"
-    );
-    assert!(
-        !main_css.contains("grid-template-rows: minmax(0, 1fr) auto auto;"),
-        "hero must not own the flexible grid row ahead of lyrics"
-    );
-    let hero_rule_start = body.find("\n  .hero {\n").expect("hero rule");
-    let hero_rule_end = body[hero_rule_start..].find('}').expect("hero rule end") + hero_rule_start;
-    let hero_css = &body[hero_rule_start..=hero_rule_end];
-    assert!(
-        hero_css.contains("gap: clamp(6px, 0.7vh, 12px);")
-            && hero_css.contains("padding: clamp(10px, 1.1vh, 16px) clamp(14px, 1.6vw, 24px);"),
-        "hero must stay a compact auto-height strip: {hero_css}"
-    );
-    let art_rule_start = body.find("\n  .art {\n").expect("art rule");
-    let art_rule_end = body[art_rule_start..].find('}').expect("art rule end") + art_rule_start;
-    let art_css = &body[art_rule_start..=art_rule_end];
-    assert!(
-        art_css.contains("width: clamp(92px, min(12vw, 15vh), 190px);"),
-        "hero artwork must be compact to leave vertical room for lyrics: {art_css}"
-    );
-    let title_rule_start = body.find("\n  .title {\n").expect("title rule");
-    let title_rule_end =
-        body[title_rule_start..].find('}').expect("title rule end") + title_rule_start;
-    let title_css = &body[title_rule_start..=title_rule_end];
-    assert!(
-        title_css.contains("font-size: clamp(22px, min(3vw, 4.2vh), 54px);")
-            && title_css.contains("-webkit-line-clamp: 2;"),
-        "hero title must be compact: {title_css}"
-    );
-    assert!(
-        body.contains(".wave { width: 100%; height: clamp(30px, 4vw, 58px); display: block; }"),
-        "waveform height must be compact"
-    );
-    let lyrics_panel_start = body
-        .find("\n  .lyrics-panel {\n")
-        .expect("lyrics panel rule");
-    let lyrics_panel_end = body[lyrics_panel_start..]
-        .find('}')
-        .expect("lyrics panel rule end")
-        + lyrics_panel_start;
-    let lyrics_panel_css = &body[lyrics_panel_start..=lyrics_panel_end];
-    assert!(
-        lyrics_panel_css.contains("height: 100%;") && lyrics_panel_css.contains("min-height: 0;"),
-        "lyrics panel must stretch across the flexible grid row: {lyrics_panel_css}"
-    );
-    assert!(
-        !lyrics_panel_css.contains("height: clamp(132px, 20vh, 204px);"),
-        "lyrics panel must not use a short fixed desktop height cap"
-    );
-    assert!(
-        !body.contains(".lyrics-panel.is-idle {\n    height: auto;"),
-        "idle lyrics panel must stay expanded to fill the available height"
-    );
-    let lyrics_body_start = body.find("\n  .lyrics-body {\n").expect("lyrics body rule");
-    let lyrics_body_end = body[lyrics_body_start..]
-        .find('}')
-        .expect("lyrics body rule end")
-        + lyrics_body_start;
-    let lyrics_body_css = &body[lyrics_body_start..=lyrics_body_end];
-    assert!(
-        lyrics_body_css.contains("flex: 1;")
-            && lyrics_body_css.contains("min-height: 0;")
-            && lyrics_body_css.contains("overflow-y: auto;"),
-        "lyrics body must fill and scroll inside the panel: {lyrics_body_css}"
-    );
-    assert!(body.contains("class=\"invite-controls\""));
-    assert!(body.contains(".invite-feedback:empty"));
-    assert!(body.contains("id=\"lyrics-panel\""));
-    assert!(body.contains("id=\"lyrics-lines\""));
-    assert!(body.contains("id=\"lyrics-source\""));
-    assert!(body.contains("id=\"like-badge\""));
-    assert!(body.contains("like_count"));
-    // Clear HUD labels for remote/LAN availability and accessible local time/date.
-    assert!(body.contains("Remote ready"));
-    assert!(body.contains("LAN only"));
-    assert!(body.contains("Remote access is ready"));
-    assert!(body.contains("guests must be on the same Wi-Fi network"));
-    assert!(!body.contains("Internet ready"));
-    assert!(body.contains("role=\"timer\" aria-label=\"Local time\""));
-    assert!(body.contains("id=\"date-label\" class=\"footer-item\" aria-label=\"Local date\""));
-    assert!(body.contains("Local date: "));
-    assert!(body.contains("skip.requested_by_name"));
-    assert!(body.contains("wants to skip"));
-    assert!(
-        body.contains("class=\"brand-mark\" aria-hidden=\"true\""),
-        "screen header must keep the accessible brand-mark wrapper"
-    );
-    assert!(body.contains("id=\"ppLogoBg\""));
-    assert!(body.contains("id=\"ppLogoGlow\""));
-    assert!(body.contains("id=\"ppLogoVinyl\""));
-    assert!(body.contains("id=\"ppLogoLabel\""));
-    assert_eq!(
-        body.matches("id=\"ppLogoBg\"").count(),
-        1,
-        "inline logo gradient IDs must be unique"
-    );
-    assert!(
-        !body.contains("M12 2.5a9.5 9.5 0 0 1 9.5 9.5"),
-        "old simple circle-arc brand mark must be replaced"
-    );
-    assert!(body.contains("via '"));
-    assert!(body.contains("LRCLIB"));
-    assert!(body.contains("lyricsCache"));
-    assert!(body.contains("lyricsKey"));
-    assert!(body.contains("updateLyricsSync"));
-    assert!(body.contains("renderLyrics"));
-    assert!(body.contains("textContent"));
-    let now_index = body.find("id=\"now-card\"").expect("now card");
-    let lyrics_index = body.find("id=\"lyrics-panel\"").expect("lyrics panel");
-    let invite_index = body
-        .find("class=\"panel invite-panel\"")
-        .expect("invite panel");
-    let queue_index = body
-        .find("class=\"panel queue-panel\"")
-        .expect("queue panel");
-    assert!(
-        now_index < lyrics_index && lyrics_index < invite_index && invite_index < queue_index,
-        "DOM order must stack Now playing -> Lyrics -> Scan to join -> Up next on narrow screens"
-    );
-    let side_block = &body[body.find("<aside class=\"side\">").expect("side column")..];
-    let side_end = side_block.find("</aside>").expect("side end");
-    let side_html = &side_block[..side_end];
-    assert!(
-        side_html.contains("queue-panel"),
-        "side column holds Up next"
-    );
-    assert!(
-        !side_html.contains("invite-panel"),
-        "invite panel moved out of the right column"
-    );
-    let mobile_block = &body[body
-        .find("@media (max-width: 920px)")
-        .expect("narrow media")..];
-    let mobile_css = &mobile_block[..mobile_block.find("\n  }\n").expect("narrow media end")];
-    assert!(mobile_css.contains("\"hero\""));
-    assert!(mobile_css.contains("\"lyrics\""));
-    assert!(mobile_css.contains("\"invite\""));
-    assert!(mobile_css.contains("\"queue\""));
-    assert!(
-        !mobile_css.contains("min-height: min(72vh, 680px)"),
-        "mobile hero must not reserve most of the viewport height"
-    );
-    assert!(
-        mobile_css.contains(".hero { min-height: 0; }"),
-        "mobile hero stays auto-height and compact"
-    );
-    assert!(
-        mobile_css.contains(".lyrics-panel { height: clamp(240px, 55vh, 600px); }"),
-        "mobile lyrics panel must keep a generous share of the viewport"
-    );
-    assert!(
-        !mobile_css.contains(".lyrics-panel.is-idle { height: auto; }"),
-        "mobile idle lyrics panel must not collapse"
-    );
-    assert!(body.contains("peaks"));
-    assert!(body.contains("drawWaveform"));
-    assert!(
-        body.contains("if (existing.ok)"),
-        "TV screen reuses an existing session cookie before exchanging the token"
-    );
-    let reconnect_index = body.find("if (existing.ok)").expect("session reuse check");
-    let session_index = body.find("/api/session").expect("session exchange");
-    assert!(
-        reconnect_index < session_index,
-        "existing session check must run before token exchange"
-    );
-    assert!(
-        !body.contains("/join#"),
-        "TV screen must not display a raw invite URL"
-    );
-    assert!(
-        !body.contains("/api/search"),
-        "TV screen must not expose search or write actions"
-    );
-    assert!(!body.contains("img.hidden = true"));
-    assert!(!body.contains("loading = 'lazy'"));
-    assert!(!body.contains("loading=\"lazy\""));
-    assert!(!body.contains("ping") && !body.contains("Ping"));
-    assert!(!body.contains("http://"), "no external assets");
-    assert!(!body.contains("https://"), "no external assets");
-    assert!(!body.contains("cdn."), "no CDN references");
-    assert!(!body.contains("innerHTML"));
-}
-
 struct PaginatedSearchProvider {
     page_calls: Mutex<Vec<(String, Option<String>, usize)>>,
     suggestion_calls: Mutex<Vec<(String, usize)>>,
@@ -2488,10 +2473,11 @@ impl GuestSearchProvider for PaginatedSearchProvider {
                     provider: "soundcloud".to_owned(),
                     source_id: "123".to_owned(),
                     title: "Second page track".to_owned(),
-                    author: Some("Artist".to_owned()),
+                    artist: Some("Artist".to_owned()),
                     duration_secs: Some(200),
                     thumbnail_url: Some("/api/thumbnail/soundcloud/123".to_owned()),
                     cached: false,
+                    ..GuestSearchItem::default()
                 }],
                 None,
             )
@@ -2501,10 +2487,11 @@ impl GuestSearchProvider for PaginatedSearchProvider {
                     provider: "youtube".to_owned(),
                     source_id: "A2VpR8HahKc".to_owned(),
                     title: "First page track".to_owned(),
-                    author: Some("Daft Punk".to_owned()),
+                    artist: Some("Daft Punk".to_owned()),
                     duration_secs: Some(321),
                     thumbnail_url: Some("/api/thumbnail/youtube/A2VpR8HahKc".to_owned()),
                     cached: true,
+                    ..GuestSearchItem::default()
                 }],
                 Some("page-2".to_owned()),
             )
@@ -2568,16 +2555,24 @@ fn search_pages_forward_cursor_and_include_thumbnails_plus_suggestions() {
     assert_eq!(body["results"][0]["cached"], false);
     assert!(body["next_cursor"].is_null());
 
-    // Older providers/clients that omit `cached` deserialize as not cached.
+    // Older providers/clients that omit new fields deserialize with defaults and `author` aliases
+    // the canonical `artist` field.
     let legacy: GuestSearchItem = serde_json::from_value(json!({
         "provider": "youtube",
         "source_id": "legacy-id",
         "title": "Legacy",
-        "author": null,
+        "author": "Legacy Artist",
         "duration_secs": null,
     }))
     .expect("legacy result");
     assert!(!legacy.cached);
+    assert_eq!(legacy.artist.as_deref(), Some("Legacy Artist"));
+    assert_eq!(legacy.origin, None);
+    assert!(!legacy.local);
+    assert_eq!(legacy.album, None);
+    assert_eq!(legacy.quality, None);
+    assert!(legacy.sources.is_empty());
+    assert_eq!(legacy.merge_key, "");
 
     let mut third = server.post_search(Some(&cookie), &json!({ "query": "daft punk" }));
     assert_eq!(third.status(), 200);
@@ -2620,7 +2615,10 @@ fn search_pages_forward_cursor_and_include_thumbnails_plus_suggestions() {
     let body = json_body(&mut suggestions);
     let values = body["suggestions"].as_array().expect("suggestions array");
     assert_eq!(values.len(), 8);
-    assert_eq!(values[0], "daft punk one more time");
+    assert_eq!(values[0]["kind"], "query");
+    assert_eq!(values[0]["text"], "daft punk one more time");
+    assert_eq!(values[0]["cached"], false);
+    assert_eq!(values[0]["local"], false);
     assert_eq!(
         provider
             .suggestion_calls
@@ -2638,6 +2636,551 @@ fn search_pages_forward_cursor_and_include_thumbnails_plus_suggestions() {
         .send(&json!({ "query": "   " }).to_string())
         .expect("POST /api/suggest empty");
     assert_eq!(empty.status(), 400);
+}
+
+struct ArtistSearchProvider {
+    #[allow(clippy::type_complexity)]
+    calls: Mutex<Vec<(String, Option<String>, Option<String>, usize)>>,
+}
+
+impl GuestSearchProvider for ArtistSearchProvider {
+    fn search(&self, _query: &str, _limit: usize) -> Result<Vec<GuestSearchItem>, String> {
+        Err("search() should be bypassed by search_page_with_artist()".to_owned())
+    }
+
+    fn search_page_with_artist(
+        &self,
+        query: &str,
+        artist: Option<&str>,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<GuestSearchPage, String> {
+        self.calls.lock().expect("artist search calls").push((
+            query.to_owned(),
+            artist.map(str::to_owned),
+            cursor.map(str::to_owned),
+            limit,
+        ));
+        if cursor == Some("expired") {
+            return Err("cursor_expired: state evicted for secret daft punk".to_owned());
+        }
+        if cursor == Some("loop") {
+            return Ok(GuestSearchPage {
+                results: Vec::new(),
+                next_cursor: Some("loop".to_owned()),
+            });
+        }
+        let quality = GuestQualityInfo {
+            tier: GuestQualityTier::High,
+            codec: Some("opus".to_owned()),
+            container: Some("webm".to_owned()),
+            bitrate_kbps: Some(160),
+            protocol: None,
+        };
+        Ok(GuestSearchPage {
+            results: vec![GuestSearchItem {
+                provider: "youtube".to_owned(),
+                source_id: "A2VpR8HahKc".to_owned(),
+                title: "One More Time".to_owned(),
+                artist: Some("Daft Punk".to_owned()),
+                duration_secs: Some(320),
+                thumbnail_url: Some("/api/thumbnail/youtube/A2VpR8HahKc".to_owned()),
+                cached: true,
+                origin: Some("cache".to_owned()),
+                local: false,
+                album: Some("Discovery".to_owned()),
+                album_artist: Some("Daft Punk".to_owned()),
+                track_number: Some(1),
+                year: Some(2001),
+                merge_key: "daft punk|one more time".to_owned(),
+                sources: vec![GuestSearchSource {
+                    provider: "youtube".to_owned(),
+                    source_id: "A2VpR8HahKc".to_owned(),
+                    cached: true,
+                    origin: Some("cache".to_owned()),
+                    quality: Some(quality.clone()),
+                }],
+                quality: Some(quality),
+            }],
+            next_cursor: Some("page-2".to_owned()),
+        })
+    }
+}
+
+#[test]
+fn search_forwards_artist_filter_and_returns_structured_metadata() {
+    let provider = Arc::new(ArtistSearchProvider {
+        calls: Mutex::new(Vec::new()),
+    });
+    let server = TestServer::start_search(provider.clone());
+    let cookie = server.create_session();
+
+    let mut response = server.post_search(
+        Some(&cookie),
+        &json!({ "query": "  daft punk ", "artist": "  Daft Punk  " }),
+    );
+    assert_eq!(response.status(), 200);
+    let body = json_body(&mut response);
+    assert_eq!(body["artist_filter"], "Daft Punk");
+    assert_eq!(body["next_cursor"], "page-2");
+    assert_eq!(body["results"][0]["artist"], "Daft Punk");
+    assert_eq!(body["results"][0]["album"], "Discovery");
+    assert_eq!(body["results"][0]["album_artist"], "Daft Punk");
+    assert_eq!(body["results"][0]["track_number"], 1);
+    assert_eq!(body["results"][0]["year"], 2001);
+    assert_eq!(body["results"][0]["origin"], "cache");
+    assert_eq!(body["results"][0]["cached"], true);
+    assert_eq!(body["results"][0]["local"], false);
+    assert_eq!(body["results"][0]["merge_key"], "daft punk|one more time");
+    assert_eq!(body["results"][0]["quality"]["tier"], "high");
+    assert_eq!(body["results"][0]["quality"]["codec"], "opus");
+    assert_eq!(body["results"][0]["quality"]["bitrate_kbps"], 160);
+    assert_eq!(body["results"][0]["sources"][0]["provider"], "youtube");
+    assert_eq!(body["results"][0]["sources"][0]["quality"]["codec"], "opus");
+    assert_eq!(
+        provider.calls.lock().expect("calls").as_slice(),
+        &[(
+            "daft punk".to_owned(),
+            Some("Daft Punk".to_owned()),
+            None,
+            8
+        )]
+    );
+
+    // Blank artist filters are forwarded as None and echoed as null.
+    let mut blank = server.post_search(
+        Some(&cookie),
+        &json!({ "query": "daft punk", "artist": "   " }),
+    );
+    assert_eq!(blank.status(), 200);
+    let blank_body = json_body(&mut blank);
+    assert!(blank_body["artist_filter"].is_null());
+    assert_eq!(provider.calls.lock().expect("calls")[1].1, None);
+
+    // Invalid artist filters are rejected before calling the provider.
+    let long_artist = "x".repeat(201);
+    for (artist, expected_error) in [
+        (
+            "bad\nartist",
+            "artist filter must not contain control characters",
+        ),
+        (
+            long_artist.as_str(),
+            "artist filter must be at most 200 characters",
+        ),
+    ] {
+        let mut invalid = server.post_search(
+            Some(&cookie),
+            &json!({ "query": "daft punk", "artist": artist }),
+        );
+        assert_eq!(invalid.status(), 400);
+        let body = json_body(&mut invalid);
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["code"], "invalid_artist");
+        assert_eq!(body["error"], expected_error);
+    }
+    assert_eq!(provider.calls.lock().expect("calls").len(), 2);
+
+    // A repeated cursor echoed by a provider is dropped defensively.
+    let mut looped = server.post_search(
+        Some(&cookie),
+        &json!({ "query": "daft punk", "cursor": "loop" }),
+    );
+    assert_eq!(looped.status(), 200);
+    assert!(json_body(&mut looped)["next_cursor"].is_null());
+
+    // Provider cursor expiry is exposed as HTTP 409 with a structured code and safe message.
+    let mut expired = server.post_search(
+        Some(&cookie),
+        &json!({ "query": "daft punk", "cursor": "expired" }),
+    );
+    assert_eq!(expired.status(), 409);
+    let body = json_body(&mut expired);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["code"], "cursor_expired");
+    assert_eq!(
+        body["error"],
+        "search results expired — please search again"
+    );
+    assert!(!body["error"].as_str().unwrap_or("").contains("secret"));
+}
+
+struct QualityProvider {
+    calls: Mutex<Vec<Vec<GuestQualityItem>>>,
+    fail: bool,
+}
+
+impl GuestSearchProvider for QualityProvider {
+    fn search(&self, _query: &str, _limit: usize) -> Result<Vec<GuestSearchItem>, String> {
+        Err("not used".to_owned())
+    }
+
+    fn quality_batch(&self, items: &[GuestQualityItem]) -> Result<Vec<GuestQualityResult>, String> {
+        self.calls
+            .lock()
+            .expect("quality calls")
+            .push(items.to_vec());
+        if self.fail {
+            return Err("upstream failed at https://signed.example/stream?token=secret".to_owned());
+        }
+        Ok(items
+            .iter()
+            .map(|item| match item.source_id.as_str() {
+                "resolved" => GuestQualityResult {
+                    provider: item.provider.clone(),
+                    source_id: item.source_id.clone(),
+                    status: "resolved".to_owned(),
+                    quality: Some(GuestQualityInfo {
+                        tier: GuestQualityTier::High,
+                        codec: Some("opus".to_owned()),
+                        container: Some("webm".to_owned()),
+                        bitrate_kbps: Some(160),
+                        protocol: Some("hls".to_owned()),
+                    }),
+                },
+                "empty" => GuestQualityResult {
+                    provider: item.provider.clone(),
+                    source_id: item.source_id.clone(),
+                    status: "resolved".to_owned(),
+                    quality: Some(GuestQualityInfo::default()),
+                },
+                _ => GuestQualityResult {
+                    provider: item.provider.clone(),
+                    source_id: item.source_id.clone(),
+                    status: "unavailable".to_owned(),
+                    quality: None,
+                },
+            })
+            .collect())
+    }
+}
+
+#[test]
+fn quality_endpoint_requires_session_validates_batches_and_sanitizes_results() {
+    let provider = Arc::new(QualityProvider {
+        calls: Mutex::new(Vec::new()),
+        fail: false,
+    });
+    let server = TestServer::start_search(provider.clone());
+    let cookie = server.create_session();
+
+    let anonymous = server.post_quality(
+        None,
+        &json!({
+            "items": [{ "provider": "youtube", "source_id": "resolved" }]
+        }),
+    );
+    assert_eq!(anonymous.status(), 401);
+
+    let too_many: Vec<Value> = (0..21)
+        .map(|index| json!({ "provider": "youtube", "source_id": format!("v{index}") }))
+        .collect();
+    for invalid in [
+        json!({ "items": [] }),
+        json!({ "items": too_many }),
+        json!({ "items": [{ "provider": "spotify", "source_id": "abc" }] }),
+        json!({ "items": [{ "provider": "youtube", "source_id": "bad/source" }] }),
+    ] {
+        let mut response = server.post_quality(Some(&cookie), &invalid);
+        assert_eq!(response.status(), 400);
+        let body = json_body(&mut response);
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["code"], "invalid_quality_batch");
+        assert!(body["error"].is_string());
+    }
+    assert!(provider.calls.lock().expect("calls").is_empty());
+
+    let oversized = json!({ "items": [], "padding": "x".repeat(17 * 1024) }).to_string();
+    let mut too_large = server.post_quality_raw(Some(&cookie), &oversized);
+    assert_eq!(too_large.status(), 413);
+    assert_eq!(json_body(&mut too_large)["error"], "request body too large");
+
+    let mut valid = server.post_quality(
+        Some(&cookie),
+        &json!({
+            "items": [
+                { "provider": " YouTube ", "source_id": "resolved" },
+                { "provider": "soundcloud", "source_id": "123:456" },
+                { "provider": "local", "source_id": "empty" }
+            ]
+        }),
+    );
+    assert_eq!(valid.status(), 200);
+    let body = json_body(&mut valid);
+    let results = body["results"].as_array().expect("quality results");
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["provider"], "youtube");
+    assert_eq!(results[0]["source_id"], "resolved");
+    assert_eq!(results[0]["status"], "resolved");
+    assert_eq!(results[0]["quality"]["tier"], "high");
+    assert_eq!(results[0]["quality"]["codec"], "opus");
+    assert_eq!(results[0]["quality"]["bitrate_kbps"], 160);
+    assert_eq!(results[0]["quality"]["protocol"], "hls");
+    assert_eq!(results[1]["provider"], "soundcloud");
+    assert_eq!(results[1]["status"], "unavailable");
+    assert!(results[1]["quality"].is_null());
+    assert_eq!(results[2]["provider"], "local");
+    assert_eq!(results[2]["status"], "unavailable");
+    assert!(results[2]["quality"].is_null());
+    assert_eq!(
+        provider.calls.lock().expect("calls").as_slice(),
+        &[vec![
+            GuestQualityItem {
+                provider: "youtube".to_owned(),
+                source_id: "resolved".to_owned(),
+            },
+            GuestQualityItem {
+                provider: "soundcloud".to_owned(),
+                source_id: "123:456".to_owned(),
+            },
+            GuestQualityItem {
+                provider: "local".to_owned(),
+                source_id: "empty".to_owned(),
+            },
+        ]]
+    );
+
+    // Legacy/default providers report every item as unsupported.
+    let default_provider = FakeSearchProvider::new(|_, _| Ok(Vec::new()));
+    let default_server = TestServer::start_search(default_provider);
+    let default_cookie = default_server.create_session();
+    let mut unsupported = default_server.post_quality(
+        Some(&default_cookie),
+        &json!({ "items": [{ "provider": "youtube", "source_id": "vid-1" }] }),
+    );
+    assert_eq!(unsupported.status(), 200);
+    let body = json_body(&mut unsupported);
+    assert_eq!(body["results"][0]["status"], "unsupported");
+    assert!(body["results"][0]["quality"].is_null());
+
+    // Missing provider returns 503; provider errors are sanitized without leaking URLs.
+    let no_provider = TestServer::start();
+    let no_provider_cookie = no_provider.create_session();
+    let mut unavailable = no_provider.post_quality(
+        Some(&no_provider_cookie),
+        &json!({ "items": [{ "provider": "youtube", "source_id": "vid-1" }] }),
+    );
+    assert_eq!(unavailable.status(), 503);
+    assert_eq!(
+        json_body(&mut unavailable)["error"],
+        "quality is not configured"
+    );
+
+    let failing = Arc::new(QualityProvider {
+        calls: Mutex::new(Vec::new()),
+        fail: true,
+    });
+    let failing_server = TestServer::start_search(failing);
+    let failing_cookie = failing_server.create_session();
+    let mut failed = failing_server.post_quality(
+        Some(&failing_cookie),
+        &json!({ "items": [{ "provider": "youtube", "source_id": "resolved" }] }),
+    );
+    assert_eq!(failed.status(), 502);
+    let body = json_body(&mut failed);
+    assert_eq!(body["ok"], false);
+    let error = body["error"].as_str().expect("error");
+    assert!(!error.contains("https://"));
+    assert!(!error.contains("token=secret"));
+}
+
+struct SuggestionProvider;
+
+impl GuestSearchProvider for SuggestionProvider {
+    fn search(&self, _query: &str, _limit: usize) -> Result<Vec<GuestSearchItem>, String> {
+        Ok(Vec::new())
+    }
+
+    fn suggest_structured(
+        &self,
+        _query: &str,
+        _limit: usize,
+    ) -> Result<Vec<GuestSuggestion>, String> {
+        Ok(vec![
+            GuestSuggestion {
+                kind: "artist".to_owned(),
+                text: "Daft Punk".to_owned(),
+                artist: Some("Daft Punk".to_owned()),
+                provider: Some("youtube".to_owned()),
+                icon_url: Some("/api/artist-avatar/youtube/abc".to_owned()),
+                cached: true,
+                local: false,
+            },
+            GuestSuggestion {
+                kind: "artist".to_owned(),
+                text: "External".to_owned(),
+                artist: Some("External".to_owned()),
+                provider: Some("soundcloud".to_owned()),
+                icon_url: Some("https://evil.example/avatar.png".to_owned()),
+                cached: false,
+                local: false,
+            },
+            GuestSuggestion {
+                kind: "query".to_owned(),
+                text: "daft punk live".to_owned(),
+                provider: Some("local".to_owned()),
+                local: true,
+                ..GuestSuggestion::default()
+            },
+        ])
+    }
+}
+
+#[test]
+fn structured_suggestions_sanitize_icons_and_preserve_badges() {
+    let server = TestServer::start_search(Arc::new(SuggestionProvider));
+    let cookie = server.create_session();
+    let mut response = server
+        .agent
+        .post(&server.url("/api/suggest"))
+        .header("Content-Type", "application/json")
+        .header("Cookie", &cookie)
+        .send(&json!({ "query": "daft" }).to_string())
+        .expect("POST /api/suggest");
+    assert_eq!(response.status(), 200);
+    let body = json_body(&mut response);
+    let suggestions = body["suggestions"].as_array().expect("suggestions");
+    assert_eq!(suggestions.len(), 3);
+    assert_eq!(suggestions[0]["kind"], "artist");
+    assert_eq!(suggestions[0]["text"], "Daft Punk");
+    assert_eq!(suggestions[0]["artist"], "Daft Punk");
+    assert_eq!(suggestions[0]["provider"], "youtube");
+    assert_eq!(suggestions[0]["icon_url"], "/api/artist-avatar/youtube/abc");
+    assert_eq!(suggestions[0]["cached"], true);
+    assert_eq!(suggestions[0]["local"], false);
+    assert_eq!(suggestions[1]["kind"], "artist");
+    assert!(suggestions[1]["icon_url"].is_null());
+    assert_eq!(suggestions[2]["kind"], "query");
+    assert_eq!(suggestions[2]["provider"], "local");
+    assert_eq!(suggestions[2]["local"], true);
+    assert!(!body.to_string().contains("evil.example"));
+}
+
+struct BadgeProvider {
+    calls: Mutex<Vec<(String, String)>>,
+}
+
+impl GuestSearchProvider for BadgeProvider {
+    fn search(&self, _query: &str, _limit: usize) -> Result<Vec<GuestSearchItem>, String> {
+        Ok(Vec::new())
+    }
+
+    fn track_badges(&self, provider: &str, source_id: &str) -> Option<GuestTrackBadges> {
+        self.calls
+            .lock()
+            .expect("badge calls")
+            .push((provider.to_owned(), source_id.to_owned()));
+        match source_id {
+            "host-cached" => Some(GuestTrackBadges {
+                cached: true,
+                origin: Some("cache".to_owned()),
+            }),
+            _ => Some(GuestTrackBadges {
+                cached: false,
+                origin: None,
+            }),
+        }
+    }
+}
+
+#[tokio::test]
+async fn guest_proposal_snapshot_uses_host_badges_and_ignores_guest_spoofing() {
+    let provider = Arc::new(BadgeProvider {
+        calls: Mutex::new(Vec::new()),
+    });
+    let server = TestServer::start_search(provider.clone());
+    let alice_cookie = server.create_session();
+    let mut alice = connect_ws(server.port(), &alice_cookie).await;
+    expect_snapshot(&mut alice).await;
+    let _alice_id = join_and_approve(&server, &mut alice, "Alice").await;
+
+    send_json(
+        &mut alice,
+        json!({
+            "type": "submit_proposal",
+            "title": "Host Metadata Track",
+            "source_id": "host-cached",
+            "provider": "youtube",
+            "artist": "Guest Artist",
+            "cached": true,
+            "origin": "cache",
+            "local": true
+        }),
+    )
+    .await;
+    let snapshot = expect_snapshot(&mut alice).await;
+    let proposal = snapshot
+        .pending_proposals
+        .iter()
+        .find(|proposal| proposal.source_id == "host-cached")
+        .expect("host-cached proposal");
+    assert_eq!(proposal.artist.as_deref(), Some("Guest Artist"));
+    assert!(proposal.cached);
+    assert_eq!(proposal.origin.as_deref(), Some("cache"));
+    assert!(
+        provider
+            .calls
+            .lock()
+            .expect("calls")
+            .contains(&("youtube".to_owned(), "host-cached".to_owned()))
+    );
+
+    // HTTP state and sync snapshots carry the same host-verified metadata fields.
+    let mut state_response = server.state(Some(&alice_cookie));
+    assert_eq!(state_response.status(), 200);
+    let state_body = json_body(&mut state_response);
+    let state_proposal = state_body["pending_proposals"]
+        .as_array()
+        .expect("pending proposals")
+        .iter()
+        .find(|proposal| proposal["source_id"] == "host-cached")
+        .expect("state proposal");
+    assert_eq!(state_proposal["artist"], "Guest Artist");
+    assert_eq!(state_proposal["cached"], true);
+    assert_eq!(state_proposal["origin"], "cache");
+
+    let mut sync_response = server.get_with_cookie("/api/sync", Some(&alice_cookie));
+    assert_eq!(sync_response.status(), 200);
+    let sync_body = json_body(&mut sync_response);
+    let sync_proposal = sync_body["snapshot"]["pending_proposals"]
+        .as_array()
+        .expect("sync proposals")
+        .iter()
+        .find(|proposal| proposal["source_id"] == "host-cached")
+        .expect("sync proposal");
+    assert_eq!(sync_proposal["artist"], "Guest Artist");
+    assert_eq!(sync_proposal["cached"], true);
+    assert_eq!(sync_proposal["origin"], "cache");
+
+    // A guest cannot spoof cached/local flags: only the host hook decides availability.
+    let bob_cookie = server.create_session();
+    let mut bob = connect_ws(server.port(), &bob_cookie).await;
+    expect_snapshot(&mut bob).await;
+    let _bob_id = join_and_approve(&server, &mut bob, "Bob").await;
+    send_json(
+        &mut bob,
+        json!({
+            "type": "submit_proposal",
+            "title": "Spoof Track",
+            "source_id": "spoofed",
+            "provider": "youtube",
+            "artist": "  Spoof Artist  ",
+            "cached": true,
+            "origin": "folder",
+            "local": true,
+            "quality": { "tier": "lossless", "codec": "flac" }
+        }),
+    )
+    .await;
+    let snapshot = expect_snapshot(&mut bob).await;
+    let spoof = snapshot
+        .pending_proposals
+        .iter()
+        .find(|proposal| proposal.source_id == "spoofed")
+        .expect("spoofed proposal");
+    assert_eq!(spoof.artist.as_deref(), Some("Spoof Artist"));
+    assert!(!spoof.cached);
+    assert_eq!(spoof.origin, None);
 }
 
 struct FakeThumbnails;
@@ -2710,9 +3253,37 @@ fn thumbnail_proxy_validates_provider_and_source_id_and_serves_images() {
             .and_then(|value| value.to_str().ok()),
         Some("same-origin")
     );
+    let jpeg_etag = jpeg
+        .headers()
+        .get("etag")
+        .and_then(|value| value.to_str().ok())
+        .expect("thumbnail ETag")
+        .to_owned();
+    assert!(
+        jpeg_etag.starts_with('"') && jpeg_etag.ends_with('"'),
+        "thumbnail ETag must be strong: {jpeg_etag}"
+    );
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut jpeg.body_mut().as_reader(), &mut bytes).expect("read bytes");
     assert_eq!(bytes, vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3]);
+
+    let mut cached = server
+        .agent
+        .get(&server.url("/api/thumbnail/youtube/A2VpR8HahKc"))
+        .header("If-None-Match", &jpeg_etag)
+        .call()
+        .expect("conditional GET thumbnail");
+    assert_eq!(cached.status(), 304);
+    assert_eq!(header_value(&cached, "etag"), jpeg_etag);
+    assert_eq!(
+        header_value(&cached, "cache-control"),
+        "public, max-age=86400"
+    );
+    assert_eq!(
+        header_value(&cached, "cross-origin-resource-policy"),
+        "cross-origin"
+    );
+    assert!(read_response_bytes(&mut cached).is_empty());
 
     // Encoded colon in SoundCloud ids is accepted by the route validator.
     let png = server
@@ -2868,7 +3439,7 @@ async fn websocket_join_direct_ack_open_lobby_and_idempotent_rejoin() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn websocket_rejected_guest_can_rejoin_with_fresh_identity_and_ack() {
+async fn websocket_rejected_guest_can_rejoin_with_same_session_identity_and_ack() {
     let server = TestServer::start();
     let cookie = server.create_session();
     let mut stream = connect_ws(server.port(), &cookie).await;
@@ -2907,7 +3478,10 @@ async fn websocket_rejected_guest_can_rejoin_with_fresh_identity_and_ack() {
         .as_str()
         .expect("second participant")
         .to_owned();
-    assert_ne!(second_id, first_id, "re-join must receive a fresh identity");
+    assert_eq!(
+        second_id, first_id,
+        "a returning session keeps its participant identity"
+    );
     assert_eq!(second_ack["pending"], true);
     assert_eq!(second_ack["role"], "pending");
     let snapshot = expect_snapshot(&mut stream).await;
@@ -2922,65 +3496,6 @@ async fn websocket_rejected_guest_can_rejoin_with_fresh_identity_and_ack() {
         .expect("GET /api/me");
     assert_eq!(me.status(), 200);
     assert_eq!(json_body(&mut me)["participant"], second_id);
-}
-
-#[test]
-fn guest_pages_keep_autocomplete_and_join_queue_until_open() {
-    let server = TestServer::start();
-    let mut guest = server.agent.get(&server.url("/")).call().expect("guest");
-    let body = guest.body_mut().read_to_string().expect("guest body");
-    // Autocomplete regression guards (Master has its own svelte-check/build coverage).
-    assert!(body.contains("/api/suggest"));
-    assert!(body.contains("scheduleSuggestions"));
-    // Join must queue actions until the WebSocket is OPEN and recover identity from /api/me
-    // instead of matching display names in snapshots.
-    assert!(body.contains("state.outbound"));
-    assert!(body.contains("flushOutbound"));
-    assert!(body.contains("truncateProposalTitle"));
-    assert!(body.contains("MAX_PROPOSAL_TITLE_CHARS = 120"));
-    assert!(body.contains("message.type === 'joined'"));
-    assert!(!body.contains("members[i].display_name === wanted"));
-    assert!(body.contains("safe-area-inset-bottom"));
-    assert!(body.contains("prefers-reduced-motion") || body.contains("reduced-motion"));
-
-    let mut screen = server
-        .agent
-        .get(&server.url("/screen"))
-        .call()
-        .expect("screen");
-    let screen_body = screen.body_mut().read_to_string().expect("screen body");
-    assert!(screen_body.contains("[hidden] { display: none !important; }"));
-    assert!(screen_body.contains("fullscreen"));
-
-    // Regression: unescaped apostrophes in single-quoted strings broke the entire guest and TV
-    // scripts in browsers. If Node is available, let its parser validate both embedded scripts.
-    if std::process::Command::new("node")
-        .arg("--version")
-        .output()
-        .is_ok()
-    {
-        for (name, html) in [("guest", body.as_str()), ("screen", screen_body.as_str())] {
-            let script = html
-                .split_once("<script>")
-                .and_then(|(_, rest)| rest.rsplit_once("</script>"))
-                .map(|(script, _)| script)
-                .expect("embedded script block");
-            let path =
-                std::env::temp_dir().join(format!("party-player-{}-{name}.js", std::process::id()));
-            std::fs::write(&path, script).expect("write script");
-            let output = std::process::Command::new("node")
-                .arg("--check")
-                .arg(&path)
-                .output()
-                .expect("run node --check");
-            let _ = std::fs::remove_file(&path);
-            assert!(
-                output.status.success(),
-                "{name} embedded script has a syntax error:\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-    }
 }
 
 #[test]
@@ -3440,8 +3955,8 @@ async fn session_exchange_reuses_valid_cookie_and_me_reports_participant() {
     assert_eq!(me.status(), 200);
     assert_eq!(json_body(&mut me), json!({ "participant": alice.as_str() }));
 
-    // Re-exchanging a valid token with the existing cookie reuses the session: 200, no
-    // Set-Cookie and the participant mapping is preserved.
+    // Re-exchanging a valid token with the existing cookie reuses the session and reissues the
+    // same signed cookie with a refreshed persistent Max-Age; the participant mapping is kept.
     let mut reused = server
         .agent
         .post(&server.url("/api/session"))
@@ -3451,10 +3966,21 @@ async fn session_exchange_reuses_valid_cookie_and_me_reports_participant() {
         .expect("POST /api/session reuse");
     assert_eq!(reused.status(), 200);
     assert_eq!(json_body(&mut reused), json!({ "ok": true }));
+    let refreshed_cookie = reused
+        .headers()
+        .get("set-cookie")
+        .and_then(|value| value.to_str().ok())
+        .expect("refreshed Set-Cookie")
+        .to_owned();
     assert!(
-        reused.headers().get("set-cookie").is_none(),
-        "reusing a valid session must not overwrite the cookie"
+        refreshed_cookie.starts_with(&format!("{cookie};")),
+        "reused session must keep the same signed cookie: {refreshed_cookie}"
     );
+    assert!(refreshed_cookie.contains("HttpOnly"));
+    assert!(refreshed_cookie.contains("SameSite=Strict"));
+    assert!(refreshed_cookie.contains("Path=/"));
+    assert!(refreshed_cookie.contains("Max-Age=2592000"));
+    assert!(!refreshed_cookie.contains("Secure"));
     let mut me = server
         .agent
         .get(&server.url("/api/me"))
@@ -3549,7 +4075,13 @@ async fn guest_refresh_with_cookie_and_token_keeps_membership_for_proposal_and_s
         .send(&json!({ "token": server.token }).to_string())
         .expect("POST /api/session with token still in URL");
     assert_eq!(reused.status(), 200);
-    assert!(reused.headers().get("set-cookie").is_none());
+    let refreshed_cookie = reused
+        .headers()
+        .get("set-cookie")
+        .and_then(|value| value.to_str().ok())
+        .expect("refreshed Set-Cookie");
+    assert!(refreshed_cookie.starts_with(&format!("{cookie};")));
+    assert!(refreshed_cookie.contains("Max-Age=2592000"));
 
     // New WebSocket with the same cookie is still the approved member.
     let mut refreshed = connect_ws(server.port(), &cookie).await;
@@ -4035,6 +4567,241 @@ async fn request_skip_requires_approved_member_and_current_playback() {
         error.contains("no track is currently playing"),
         "error: {error}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skip_vote_excludes_offline_guests_and_disconnect_resolves_once() {
+    let server = TestServer::start();
+    let events = subscribe_events(&server.party);
+    let mut guests = connect_guests(&server, &["Alice", "Bob", "Carol"]).await;
+
+    // An approved guest that never opened a live heartbeat WebSocket is not eligible.
+    let ghost = {
+        let mut party = server.party.lock().expect("party");
+        let join = party.request_join("Ghost").expect("ghost join");
+        party
+            .approve_join(&join.participant)
+            .expect("approve ghost");
+        join.participant
+    };
+    server.handle().notify_state_changed();
+    for guest in &mut guests {
+        expect_snapshot(&mut guest.stream).await;
+    }
+    start_playback(&server, &mut guests, "Quorum Track").await;
+    set_playback(&server, 10.0);
+
+    // Carol disconnects before the motion opens: she is excluded from the denominator.
+    let carol = guests.remove(2);
+    let carol_id = carol.participant.as_str().to_owned();
+    drop(carol.stream);
+    wait_for(
+        || {
+            server
+                .handle()
+                .presence()
+                .iter()
+                .any(|entry| entry.participant == carol_id && !entry.online)
+        },
+        "carol offline presence",
+    )
+    .await;
+
+    let opened = send_and_expect_all(&mut guests, 0, json!({ "type": "request_skip" })).await;
+    let skip = opened.skip.as_ref().expect("skip view");
+    assert!(skip.open);
+    assert_eq!(skip.eligible_voters, 2);
+    assert_eq!(skip.yes_votes, 1);
+    assert_eq!(
+        skip.eligible_participants,
+        vec![
+            guests[0].participant.as_str().to_owned(),
+            guests[1].participant.as_str().to_owned()
+        ]
+    );
+    assert!(!skip.eligible_participants.contains(&carol_id));
+    assert!(
+        !skip
+            .eligible_participants
+            .contains(&ghost.as_str().to_owned())
+    );
+    let opened_events: Vec<_> = events
+        .lock()
+        .expect("events")
+        .iter()
+        .filter(|event| matches!(event.kind, DomainEventKind::SkipVoteOpened { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(opened_events.len(), 1);
+    assert!(matches!(
+        opened_events[0].kind,
+        DomainEventKind::SkipVoteOpened {
+            eligible_voters: 2,
+            ..
+        }
+    ));
+
+    // Bob disconnects without voting while the motion is open: the unvoted voter is dropped
+    // immediately and Alice's already-cast Yes resolves the motion exactly once.
+    let bob = guests.remove(1);
+    drop(bob.stream);
+    wait_for(
+        || {
+            server
+                .party
+                .lock()
+                .expect("party")
+                .snapshot()
+                .skip
+                .as_ref()
+                .is_some_and(|skip| skip.outcome == VoteOutcome::Passed)
+        },
+        "skip passed after unvoted voter disconnect",
+    )
+    .await;
+    let snapshot = expect_snapshot(&mut guests[0].stream).await;
+    let skip = snapshot.skip.expect("resolved skip view");
+    assert_eq!(skip.outcome, VoteOutcome::Passed);
+    assert_eq!(skip.eligible_voters, 1);
+    assert_eq!(skip.yes_votes, 1);
+    assert_eq!(skip.no_votes, 0);
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let passed_events: Vec<_> = events
+        .lock()
+        .expect("events")
+        .iter()
+        .filter(|event| matches!(event.kind, DomainEventKind::SkipVotePassed { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(passed_events.len(), 1, "outcome must publish exactly once");
+    assert!(matches!(
+        passed_events[0].kind,
+        DomainEventKind::SkipVotePassed {
+            yes_votes: 1,
+            no_votes: 0,
+            eligible_voters: 1,
+            ..
+        }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skip_vote_reconnect_after_open_cannot_vote_or_change_quorum() {
+    let server = TestServer::start();
+    let mut guests = connect_guests(&server, &["Alice", "Bob", "Carol"]).await;
+    start_playback(&server, &mut guests, "Reconnect Track").await;
+    set_playback(&server, 20.0);
+
+    let carol = guests.remove(2);
+    let carol_cookie = carol.cookie.clone();
+    let carol_id = carol.participant.as_str().to_owned();
+    drop(carol.stream);
+    wait_for(
+        || {
+            server
+                .handle()
+                .presence()
+                .iter()
+                .any(|entry| entry.participant == carol_id && !entry.online)
+        },
+        "carol offline presence",
+    )
+    .await;
+
+    let opened = send_and_expect_all(&mut guests, 0, json!({ "type": "request_skip" })).await;
+    let skip = opened.skip.as_ref().expect("skip view");
+    assert!(skip.open);
+    assert_eq!(skip.eligible_voters, 2);
+    assert_eq!(skip.yes_votes, 1);
+
+    // Carol reconnects with the same session cookie during the open motion: she was not
+    // eligible at open and must not be re-added to the denominator or allowed to vote.
+    let mut carol_reconnected = connect_ws(server.port(), &carol_cookie).await;
+    let sync = expect_snapshot(&mut carol_reconnected).await;
+    let skip = sync.skip.expect("open skip after reconnect");
+    assert_eq!(skip.eligible_voters, 2);
+    assert!(!skip.eligible_participants.contains(&carol_id));
+
+    send_json(
+        &mut carol_reconnected,
+        json!({ "type": "vote", "choice": "no" }),
+    )
+    .await;
+    let error = expect_error(&mut carol_reconnected).await;
+    assert!(error.contains("not eligible"), "error: {error}");
+    let snapshot = server.party.lock().expect("party").snapshot();
+    let skip = snapshot.skip.expect("skip view");
+    assert!(skip.open);
+    assert_eq!(skip.eligible_voters, 2);
+    assert_eq!(skip.no_votes, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_display_name_is_rejected_without_resetting_session() {
+    let server = TestServer::start();
+    let alice_cookie = server.create_session();
+    let mut alice = connect_ws(server.port(), &alice_cookie).await;
+    expect_snapshot(&mut alice).await;
+    send_json(
+        &mut alice,
+        json!({ "type": "join", "display_name": "Alice" }),
+    )
+    .await;
+    let joined = expect_snapshot(&mut alice).await;
+    let alice_id = joined.pending_joins[0].participant.clone();
+    server
+        .party
+        .lock()
+        .expect("party")
+        .approve_join(&alice_id)
+        .expect("approve");
+    server.handle().notify_state_changed();
+    expect_snapshot(&mut alice).await;
+    drop(alice);
+
+    let bob_cookie = server.create_session();
+    let mut bob = connect_ws(server.port(), &bob_cookie).await;
+    expect_snapshot(&mut bob).await;
+    send_json(&mut bob, json!({ "type": "join", "display_name": "Alice" })).await;
+    assert_eq!(
+        expect_error(&mut bob).await,
+        "display name is already in use: Alice"
+    );
+
+    // A genuine duplicate never resets the caller's valid session; a different name works.
+    let mut bob_me = server
+        .agent
+        .get(&server.url("/api/me"))
+        .header("Cookie", &bob_cookie)
+        .call()
+        .expect("GET /api/me");
+    assert_eq!(bob_me.status(), 200);
+    assert_eq!(json_body(&mut bob_me), json!({ "participant": null }));
+    send_json(&mut bob, json!({ "type": "join", "display_name": "Bob" })).await;
+    let bob_ack = expect_joined(&mut bob).await;
+    assert_eq!(bob_ack["pending"], true);
+    assert_ne!(bob_ack["participant"].as_str(), Some(alice_id.as_str()));
+    expect_snapshot(&mut bob).await;
+
+    // Alice returning with her cookie (reopened page/process) restores the same identity
+    // without a name-taken error even though her display name is unchanged.
+    let mut alice_reopened = connect_ws(server.port(), &alice_cookie).await;
+    let sync = expect_snapshot(&mut alice_reopened).await;
+    assert!(
+        sync.members
+            .iter()
+            .any(|member| member.participant == alice_id)
+    );
+    send_json(
+        &mut alice_reopened,
+        json!({ "type": "join", "display_name": "Alice" }),
+    )
+    .await;
+    let ack = expect_joined(&mut alice_reopened).await;
+    assert_eq!(ack["participant"].as_str(), Some(alice_id.as_str()));
+    assert_eq!(ack["pending"], false);
+    expect_snapshot(&mut alice_reopened).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5018,8 +5785,8 @@ async fn offline_grace_expiry_removes_participant_releases_turn_and_preserves_se
     )
     .await;
 
-    // Session and signed cookie survive grace expiry; mapping is cleared so the guest re-enters
-    // under the current join policy without scanning a new QR code.
+    // Session, cookie and participant mapping survive grace expiry; a returning guest restores
+    // the same identity under the current join policy without scanning a new QR code.
     assert_eq!(server.state(Some(&cookie)).status(), 200);
     let mut me = server
         .agent
@@ -5028,16 +5795,24 @@ async fn offline_grace_expiry_removes_participant_releases_turn_and_preserves_se
         .call()
         .expect("GET /api/me");
     assert_eq!(me.status(), 200);
-    assert_eq!(json_body(&mut me), json!({ "participant": null }));
+    assert_eq!(json_body(&mut me), json!({ "participant": alice.as_str() }));
     let mut reconnect = connect_ws(server.port(), &cookie).await;
     expect_snapshot(&mut reconnect).await;
     send_json(
         &mut reconnect,
-        json!({ "type": "join", "display_name": "Alice Again" }),
+        json!({ "type": "join", "display_name": "Alice" }),
     )
     .await;
     let ack = expect_joined(&mut reconnect).await;
-    assert_ne!(ack["participant"].as_str(), Some(alice.as_str()));
+    assert_eq!(
+        ack["participant"].as_str(),
+        Some(alice.as_str()),
+        "returning guest must restore its participant identity"
+    );
+    assert_eq!(ack["display_name"], "Alice");
+    assert_eq!(ack["pending"], true);
+    assert_eq!(ack["role"], "pending");
+    expect_snapshot(&mut reconnect).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5301,20 +6076,31 @@ async fn invite_token_rotation_broadcasts_updates_and_persists_new_invite() {
         qr_svg(&updated.lan_invite_url).expect("new qr")
     );
 
-    let message = expect_realtime_message(&mut stream, "invite").await;
-    let broadcast: GuestInviteView =
-        serde_json::from_value(message["data"].clone()).expect("invite broadcast");
-    assert_eq!(broadcast, updated);
-
+    // Invite rotation is a deliberate revocation boundary: old cookie is rejected and the
+    // affected socket closes with 4003 session-revoked.
+    let (code, reason) = next_close_code(&mut stream).await;
+    assert_eq!(code, 4003);
+    assert_eq!(reason, "session-revoked");
+    assert_eq!(server.state(Some(&cookie)).status(), 401);
     let old_invite = server.post_session(&json!({ "token": old_token }));
     assert_eq!(old_invite.status(), 401);
     let new_invite = server.post_session(&json!({ "token": new_token }));
     assert_eq!(new_invite.status(), 200);
+    let fresh_cookie = new_invite
+        .headers()
+        .get("set-cookie")
+        .and_then(|value| value.to_str().ok())
+        .expect("new session cookie")
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .trim()
+        .to_owned();
 
     let mut invite_response = server
         .agent
         .get(&server.url("/api/invite"))
-        .header("Cookie", &cookie)
+        .header("Cookie", &fresh_cookie)
         .call()
         .expect("GET /api/invite");
     assert_eq!(invite_response.status(), 200);
@@ -5324,7 +6110,7 @@ async fn invite_token_rotation_broadcasts_updates_and_persists_new_invite() {
     let mut qr_response = server
         .agent
         .get(&server.url("/api/qr"))
-        .header("Cookie", &cookie)
+        .header("Cookie", &fresh_cookie)
         .call()
         .expect("GET /api/qr");
     assert_eq!(
@@ -5334,6 +6120,17 @@ async fn invite_token_rotation_broadcasts_updates_and_persists_new_invite() {
     let saved: Value = serde_json::from_str(&fs::read_to_string(&state_path).expect("state file"))
         .expect("state JSON");
     assert_eq!(saved["invite_token"], json!(new_token));
+    assert_eq!(saved["sessions"].as_array().map(Vec::len), Some(1));
+    assert!(saved["sessions"][0]["participant"].is_null());
+    let saved_session_id = saved["sessions"][0]["id"]
+        .as_str()
+        .expect("persisted session id");
+    let fresh_session_id = fresh_cookie
+        .trim_start_matches("pp_session=")
+        .split_once('.')
+        .expect("signed cookie")
+        .0;
+    assert_eq!(saved_session_id, fresh_session_id);
 
     drop(stream);
     let mut server = server;
@@ -5596,58 +6393,70 @@ fn sync_exposes_non_secret_server_instance_id_only() {
 }
 
 #[test]
-fn reconnect_and_close_code_client_logic_is_embedded() {
+fn built_js_bundles_keep_guest_protocol_and_screen_read_only_contracts() {
     let server = TestServer::start();
-    let mut guest_response = server.agent.get(&server.url("/")).call().expect("guest");
-    let guest = guest_response
-        .body_mut()
-        .read_to_string()
-        .expect("guest body");
+    let mut guest_response = server.get_with_cookie("/", None);
+    let guest_html = read_response_text(&mut guest_response);
+    let mut screen_response = server.get_with_cookie("/screen", None);
+    let screen_html = read_response_text(&mut screen_response);
+    let guest_bundle = collect_entry_js(&server, &guest_html);
+    let screen_bundle = collect_entry_js(&server, &screen_html);
+
     for needle in [
-        "RECONNECT_BASE_MS",
-        "RECONNECT_MAX_MS",
-        "Math.random()",
-        "Retry-After",
-        "WS_CLOSE_PARTY_STOPPED = 4001",
-        "WS_CLOSE_SESSION_ENDED = 4003",
-        "WS_CLOSE_STALE_HEARTBEAT = 4004",
-        "Reconnecting…",
-        "window.addEventListener('online'",
-        "markConnectionLive",
-        "handleTerminalClose",
+        "/api/session",
+        "/api/state",
+        "/api/me",
+        "/api/sync",
+        "/api/search",
+        "/api/suggest",
+        "/api/quality",
+        "/ws",
         "leave_party",
-        "id=\"leave-party-btn\"",
-        "id=\"leave-dialog\"",
-        "Leave party",
-        "Leave this party?",
+        "request_skip",
+        "toggle_like",
+        "submit_proposal",
+        "location.hash",
     ] {
-        assert!(guest.contains(needle), "guest page missing {needle:?}");
+        assert!(
+            guest_bundle.contains(needle),
+            "guest bundle missing {needle:?}"
+        );
     }
     assert!(
-        guest.contains("message.type === 'sync' && message.data) {\n        applySync(message.data);\n        if (state.ws === socket) markConnectionLive();")
-            || guest.contains("markConnectionLive();"),
-        "guest must clear reconnecting only after successful sync"
+        !guest_bundle.contains("/api/lyrics/current"),
+        "guest bundle must not fetch lyrics"
+    );
+    assert!(
+        !guest_bundle.contains("screen=1"),
+        "guest bundle must not open the read-only screen WebSocket"
     );
 
-    let mut screen_response = server
-        .agent
-        .get(&server.url("/screen"))
-        .call()
-        .expect("screen");
-    let screen = screen_response
-        .body_mut()
-        .read_to_string()
-        .expect("screen body");
     for needle in [
+        "/api/session",
+        "/api/state",
+        "/api/sync",
         "/ws?screen=1",
-        "Retry-After",
-        "Math.random()",
-        "WS_CLOSE_PARTY_STOPPED = 4001",
-        "WS_CLOSE_SESSION_ENDED = 4003",
-        "handleTerminalClose",
-        "window.addEventListener('online'",
-        "markConnectionLive",
+        "/api/lyrics/current",
+        "location.hash",
     ] {
-        assert!(screen.contains(needle), "screen page missing {needle:?}");
+        assert!(
+            screen_bundle.contains(needle),
+            "screen bundle missing {needle:?}"
+        );
+    }
+    for forbidden in [
+        "submit_proposal",
+        "toggle_like",
+        "request_skip",
+        "leave_party",
+    ] {
+        assert!(
+            !screen_bundle.contains(forbidden),
+            "screen bundle must stay read-only without {forbidden:?}"
+        );
+    }
+    for bundle in [&guest_bundle, &screen_bundle] {
+        assert!(!bundle.contains("unsafe-inline"));
+        assert!(!bundle.contains("unsafe-eval"));
     }
 }

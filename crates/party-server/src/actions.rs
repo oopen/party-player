@@ -6,6 +6,7 @@
 //! both HTTP and WebSocket.
 
 use std::sync::{Arc, MutexGuard};
+use std::time::Instant;
 
 use party_core::{JoinOutcome, SkipVoteChoice, VoteError};
 use party_node::{MAX_PROPOSAL_TITLE_CHARS, PartyService, PartySnapshot, ServiceError};
@@ -119,6 +120,12 @@ fn lock_party(state: &AppState) -> Result<MutexGuard<'_, PartyService>, ActionOu
         .party
         .lock()
         .map_err(|_| ActionOutcome::Error("party state is unavailable".to_owned()))
+}
+
+fn sync_reachability(state: &AppState) {
+    if state.sync_party_reachability(Instant::now()) {
+        state.broadcast_current_snapshot();
+    }
 }
 
 /// Handles a single guest text message.
@@ -248,8 +255,31 @@ fn handle_join(state: &AppState, session_id: &SessionId, text: &str) -> ActionOu
                 ack: Box::new(ack),
             };
         }
-        // The previous request was rejected or removed: allow this session to join again.
-        state.sessions.clear_participant(&session_id.0);
+        // The participant was removed (offline grace, rejection or another transient absence):
+        // preserve the session identity and re-register the same participant id under the
+        // current join policy. Never clear the session mapping on a name conflict.
+        match party.request_rejoin(existing, &request.display_name) {
+            Ok(join) => {
+                let snapshot = party.snapshot();
+                drop(party);
+                state
+                    .sessions
+                    .set_participant(&session_id.0, join.participant.clone());
+                state.refresh_known_approved();
+                let pending = join.outcome == JoinOutcome::Pending;
+                let ack = ServerMessage::Joined {
+                    participant: join.participant.as_str().to_owned(),
+                    display_name: join.display_name,
+                    pending,
+                    role: if pending { "pending" } else { "member" }.to_owned(),
+                };
+                return ActionOutcome::BroadcastWithAck {
+                    snapshot: Box::new(snapshot),
+                    ack: Box::new(ack),
+                };
+            }
+            Err(err) => return ActionOutcome::Error(err.to_string()),
+        }
     }
     match party.request_join(&request.display_name) {
         Ok(join) => {
@@ -320,6 +350,8 @@ fn handle_submit_proposal(state: &AppState, session_id: &SessionId, text: &str) 
         None if source_id.bytes().all(|byte| byte.is_ascii_digit()) => "soundcloud",
         None => "youtube",
     };
+    // Guest payloads may contribute a bounded artist fallback only; cached/local/origin claims
+    // are never read from the guest message and are resolved from host metadata below.
     let artist = request.artist.as_deref().map(str::trim).filter(|artist| {
         !artist.is_empty() && artist.chars().count() <= 200 && !artist.chars().any(char::is_control)
     });
@@ -336,8 +368,24 @@ fn handle_submit_proposal(state: &AppState, session_id: &SessionId, text: &str) 
     );
     match result {
         Ok(_) => {
-            let snapshot = party.snapshot();
             drop(party);
+            // Ask the host discovery/cache backend for authoritative cached/local badges and
+            // store them on the party track metadata before broadcasting the snapshot.
+            if let Some(search) = state.search.as_ref()
+                && let Some(badges) = search.track_badges(provider, source_id)
+                && let Ok(mut party) = state.party.lock()
+            {
+                party.set_track_availability(
+                    provider,
+                    source_id,
+                    badges.cached,
+                    badges.origin.as_deref(),
+                );
+            }
+            let snapshot = match lock_party(state) {
+                Ok(party) => party.snapshot(),
+                Err(outcome) => return outcome,
+            };
             ActionOutcome::Broadcast(Box::new(snapshot))
         }
         Err(err) => ActionOutcome::Error(err.to_string()),
@@ -366,6 +414,7 @@ fn handle_vote(state: &AppState, session_id: &SessionId, text: &str) -> ActionOu
         "no" => SkipVoteChoice::No,
         _ => return ActionOutcome::Error("invalid vote choice".to_owned()),
     };
+    sync_reachability(state);
     let mut party = match lock_party(state) {
         Ok(party) => party,
         Err(outcome) => return outcome,
@@ -424,6 +473,7 @@ fn handle_request_skip(state: &AppState, session_id: &SessionId) -> ActionOutcom
     let Some(participant) = state.sessions.participant(&session_id.0) else {
         return ActionOutcome::Error("not joined".to_owned());
     };
+    sync_reachability(state);
     let elapsed = match state.playback.lock() {
         Ok(playback) => playback.position_secs.unwrap_or(0.0),
         Err(_) => return ActionOutcome::Error("playback is unavailable".to_owned()),

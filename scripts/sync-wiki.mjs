@@ -42,6 +42,7 @@ const sources = [
 	{ source: 'docs/users/host-guide.md', page: 'Host-Guide.md' },
 	{ source: 'docs/users/guest-guide.md', page: 'Guest-Guide.md' },
 	{ source: 'docs/users/updates.md', page: 'Updates.md' },
+	{ source: 'docs/users/support.md', page: 'Support.md' },
 	{ source: 'docs/users/faq.md', page: 'FAQ.md' },
 	{ source: 'CONTRIBUTING.md', page: 'Contributing.md' },
 ];
@@ -129,6 +130,7 @@ function buildPages() {
 		'- [Host Guide](Host-Guide)',
 		'- [Guest Guide](Guest-Guide)',
 		'- [Updates](Updates)',
+		'- [Support](Support)',
 		'- [FAQ](FAQ)',
 		'- [Contributing](Contributing)',
 		'',

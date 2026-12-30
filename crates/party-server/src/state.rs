@@ -334,6 +334,24 @@ impl PresenceTracker {
         Some((false, Some(age.as_secs())))
     }
 
+    /// Returns participants with at least one live heartbeat-verified WebSocket connection.
+    pub(crate) fn online_participants(&self, now: Instant) -> HashSet<String> {
+        let guard = self.lock();
+        guard
+            .participant_connections
+            .iter()
+            .filter(|(_, ids)| {
+                ids.iter().any(|id| {
+                    guard
+                        .connections
+                        .get(id)
+                        .is_some_and(|record| self.connection_live(record, now))
+                })
+            })
+            .map(|(participant, _)| participant.clone())
+            .collect()
+    }
+
     /// Returns participants whose stable-offline notification debounce elapsed while still
     /// offline. Reconnecting before the debounce cancels the pending notification.
     pub(crate) fn take_due_offline_notifications(&self, now: Instant) -> Vec<String> {
@@ -509,6 +527,7 @@ pub(crate) struct AppState {
     pub(crate) thumbnails: Option<Arc<dyn GuestThumbnailProvider>>,
     pub(crate) lyrics: Option<Arc<dyn GuestLyricsProvider>>,
     pub(crate) search_gate: SearchGate,
+    pub(crate) quality_gate: SearchGate,
     pub(crate) timings: GuestServerTimings,
     pub(crate) connections: ConnectionRegistry,
     pub(crate) known_approved: Arc<Mutex<HashSet<String>>>,
@@ -579,6 +598,37 @@ impl AppState {
         })
     }
 
+    /// Pushes the current party snapshot to every connected WebSocket guest.
+    pub(crate) fn broadcast_current_snapshot(&self) {
+        let snapshot = match self.party.lock() {
+            Ok(party) => party.snapshot(),
+            Err(_) => return,
+        };
+        if let Some(encoded) = encode_server_message(&ServerMessage::Snapshot {
+            data: Box::new(snapshot),
+        }) {
+            let _ = self.updates.send(encoded);
+        }
+    }
+
+    /// Synchronizes the party service's reachable participant set with heartbeat-verified
+    /// presence and re-evaluates any open skip motion.
+    ///
+    /// Returns `true` when an open skip motion changed so callers can broadcast a fresh snapshot.
+    pub(crate) fn sync_party_reachability(&self, now: Instant) -> bool {
+        let reachable: Vec<party_core::ParticipantId> = self
+            .presence
+            .online_participants(now)
+            .into_iter()
+            .map(party_core::ParticipantId::new)
+            .collect();
+        let mut party = match self.party.lock() {
+            Ok(party) => party,
+            Err(_) => return false,
+        };
+        party.set_reachable_participants(reachable)
+    }
+
     /// Recomputes the presence list and broadcasts it only when visible presence changed.
     pub(crate) fn broadcast_presence(&self) {
         let entries = collect_presence(&self.party, &self.presence);
@@ -602,8 +652,8 @@ impl AppState {
 
     /// Detects participants that were approved members before and disappeared from the party
     /// snapshot (host kick/removal), revoking their sessions and closing their sockets with
-    /// `4003 removed`. Offline grace expiry clears the session mapping before removal, so it is
-    /// never mistaken for a host kick.
+    /// `4003 removed`. Offline grace expiry forgets the participant in `known_approved` before
+    /// removal, so it keeps the session/cookie mapping and is never mistaken for a host kick.
     pub(crate) fn reconcile_removed_participants(&self) {
         let snapshot = match self.party.lock() {
             Ok(party) => party.snapshot(),
@@ -743,6 +793,34 @@ mod tests {
         assert_ne!(
             presence_signature(std::slice::from_ref(&online)),
             presence_signature(std::slice::from_ref(&offline))
+        );
+    }
+
+    #[test]
+    fn online_participants_requires_live_heartbeat_and_tracks_all_participants() {
+        let tracker = PresenceTracker::with_timings(&test_timings());
+        let start = Instant::now();
+        tracker.connect(1, start);
+        tracker.connect(2, start);
+        tracker.bind_participant(1, Some("p-1"), start);
+        tracker.bind_participant(2, Some("p-2"), start);
+        assert_eq!(
+            tracker.online_participants(start),
+            HashSet::from(["p-1".to_owned(), "p-2".to_owned()])
+        );
+        // Keep p-2 alive while p-1 stops answering Pongs.
+        assert!(tracker.pong(2, start + Duration::from_secs(20)));
+        // Once p-1's connection is stale only p-2 remains live.
+        let stale = start + Duration::from_secs(46);
+        assert_eq!(
+            tracker.online_participants(stale),
+            HashSet::from(["p-2".to_owned()])
+        );
+        // A Pong restores liveness immediately.
+        assert!(tracker.pong(1, stale));
+        assert_eq!(
+            tracker.online_participants(stale),
+            HashSet::from(["p-1".to_owned(), "p-2".to_owned()])
         );
     }
 

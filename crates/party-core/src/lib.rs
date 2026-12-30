@@ -7,6 +7,7 @@
 
 pub mod audit;
 pub mod autodj;
+pub mod autofill;
 pub mod error;
 pub mod events;
 pub mod ids;
@@ -19,8 +20,21 @@ pub mod vote;
 
 pub use audit::{AuditEntry, AuditEvent, AuditLog, HostOverride};
 pub use autodj::{
-    AutoDjDirector, AutoDjProfile, AutoDjSettings, BeatGrid, CuePoint, TrackAnalysis,
-    TransitionDecision, TransitionEffect, TransitionStyle,
+    AutoDjDirector, AutoDjMixMode, AutoDjProfile, AutoDjSettings, BeatGrid, CuePoint,
+    DIRECTOR_ALGORITHM_VERSION, DSP_ALGORITHM_VERSION, EFFECTS_VERSION, GAIN_ALGORITHM_VERSION,
+    GAIN_CACHE_SCHEMA_VERSION, LOUDNESS_ALGORITHM_VERSION, MixModeSource,
+    PLAN_CACHE_SCHEMA_VERSION, PlanCache, PlanCacheKey, PlanCacheStats, ScoreComponent,
+    TrackAnalysis, TransitionDecision, TransitionEffect, TransitionHistory, TransitionOption,
+    TransitionPlan, TransitionPlanOptions, TransitionStyle,
+};
+pub use autofill::{
+    AUTOFILL_RECENT_WINDOW, AUTOFILL_SELECTION_SEED_DEFAULT, AutoFillAnalysisState,
+    AutoFillCandidate, AutoFillChoice, AutoFillHistoryEntry, AutoFillInput, AutoFillReason,
+    AutoFillRemovalPolicy, AutoFillRemovalReason, AutoFillScore, AutoFillTier, HistoryScore,
+    LikedArtistScore, TrackKey, TrackLikeStats, compare_auto_fill_choices,
+    compare_auto_fill_scores, history_scores, is_recent_repeat, is_strictly_better_auto_fill_score,
+    liked_artist_scores, normalize_artist_key, recent_history_keys, select_auto_fill,
+    should_remove_auto_fill, should_remove_before_playback, should_replace_auto_fill,
 };
 pub use error::CoreError;
 pub use events::{
@@ -32,6 +46,7 @@ pub use ids::{ParticipantId, PlaybackId, ProposalId, TrackId};
 pub use lobby::{JoinOutcome, JoinPolicy, JoinRequest, Lobby, LobbyError, MAX_DISPLAY_NAME_CHARS};
 pub use notifications::{
     NotificationCategory, NotificationDraft, NotificationPreferences, draft_from_domain_event,
+    draft_queue_notification, is_toast_worthy, toast_eligible,
 };
 pub use ordering::{TrackFeatures, order_proposals, transition_cost};
 pub use party::{Participant, Proposal, TrackRef};

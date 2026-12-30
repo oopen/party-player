@@ -1,0 +1,543 @@
+/**
+ * Minimal typed English-source message catalog for Master discovery surfaces.
+ *
+ * Keys are stable and grouped by prefix so the shared package migration in 024 can
+ * move them without touching call sites. `t()` falls back to the key itself when a
+ * lookup is missing so a partial/failed catalog never renders `undefined`.
+ */
+export const messages = {
+	// Search workspace and pagination
+	'search.eyebrow': 'Search',
+	'search.title': 'Search music',
+	'search.resultsFor': 'Results for',
+	'search.placeholder': 'Search a song, artist or collection…',
+	'search.ariaLabel': 'Search music',
+	'search.clear': 'Clear search',
+	'search.clearTitle': 'Clear search',
+	'search.focusHint': 'Focus search (Ctrl/Cmd+K or /)',
+	'search.suggestionsLabel': 'Search suggestions',
+	'search.recentSearches': 'Recent searches',
+	'search.searchFailed': 'Search failed',
+	'search.tryAgain': 'Try again',
+	'search.searching': 'Searching',
+	'search.loadMore': 'Load more',
+	'search.loadingMoreButton': 'Loading…',
+	'search.loadingMoreStatus': 'Loading more results…',
+	'search.autoScrollHint': 'More results load automatically as you scroll.',
+	'search.moreAvailable': 'More results are available.',
+	'search.loadMoreError': "Couldn't load more results: {error}",
+	'search.resultsRefreshed': 'Results refreshed',
+	'search.resultsRefreshedDetail':
+		'The search session expired and was restarted from the first page.',
+	'search.dismissNotice': 'Dismiss notice',
+	'search.cursorExpired': 'The search session expired. Use Load more to try again.',
+	'search.invalidArtist': "That artist filter isn't valid. Remove it and try again.",
+	'search.loadingStatus': 'Searching for {query}…',
+	'search.loadingArtistStatus': 'Loading tracks by {artist}…',
+	'search.resultsLoaded': '{count} results loaded',
+	'search.resultsLoadedOne': '1 result loaded',
+	'search.artistResultsEyebrow': 'Artist',
+	'search.artistResultsTitle': 'Tracks by {artist}',
+	'search.artistResultsLoading': 'Loading tracks by {artist}…',
+	'search.artistResultsEmpty': 'No tracks found for {artist}.',
+	'search.artistResultsCount': '{count} results',
+	'search.artistResultsCountOne': '1 result',
+	'search.artistFilterGroup': 'Active artist filter',
+	'search.artistFilterHint': 'Only tracks by this artist are shown.',
+	'search.filterProviderGroup': 'Filter results by provider',
+	'search.providerUnavailable': '{provider} unavailable',
+	'search.providerUnavailableTitle': '{provider} is temporarily unavailable',
+	'search.showProviderResults': 'Show {provider} results',
+	'search.unavailable': 'Unavailable',
+	'search.noDurationResults': 'No results under {minutes} min',
+	'search.durationHidden':
+		'{count} loaded result{s} hidden (longer than {minutes} min or unknown duration).',
+	'search.loadMoreOrRaise': 'Load more results or raise the limit.',
+	'search.raiseOrDisable': 'Raise the limit or disable the duration filter.',
+	'search.noProviderResults': 'No {provider} results loaded',
+	'search.tryFilterOrLoadMore': 'Try another filter or load more results.',
+	'search.tryAnotherFilter': 'Try another filter.',
+	'search.findTitle': 'Find a song for the queue',
+	'search.findDetail':
+		'Type a song or artist in the search bar above. Suggestions include tracks from your collection, and online results load here from YouTube and SoundCloud.',
+	'search.searchTrack': 'Search a track',
+	'search.noResults': 'No results',
+	'search.noResultsDetail':
+		'Nothing matched “{query}”. Try an artist name, a song title or a different vibe.',
+	'search.editSearch': 'Edit search',
+	'search.searchingAria': 'Searching',
+
+	// Discovery: artists, suggestions, albums, sources
+	'discovery.suggestions.artists': 'Artists',
+	'discovery.suggestions.collection': 'From your collection',
+	'discovery.suggestions.online': 'Search online',
+	'discovery.suggestions.artistHint': 'Artist',
+	'discovery.suggestions.queryHint': 'Search',
+	'discovery.suggestions.queue': 'Queue',
+	'discovery.suggestions.artistIcon': 'Artwork for {artist}',
+	'discovery.suggestions.providerIcon': '{provider} artist icon',
+	'discovery.suggestions.monogram': 'Artist initials for {artist}',
+	'discovery.artistLink': 'Open artist {artist}',
+	'discovery.artistLinkTitle': 'Show tracks by {artist}',
+	'discovery.artistChipPrefix': 'Artist',
+	'discovery.artistChipLabel': 'Artist filter: {artist}',
+	'discovery.artistChipRemove': 'Remove artist filter {artist}',
+	'discovery.artistChipRemoveTitle': 'Remove artist filter',
+	'discovery.artistChipApplied': 'Filtering by {artist}',
+	'discovery.artistChipRemoved': 'Artist filter removed',
+	'discovery.unknownArtist': 'Unknown artist',
+	'discovery.albumSection': 'Album {album}',
+	'discovery.albumToggle': 'Show or hide tracks from {album}',
+	'discovery.albumTrackCount': '{count} tracks',
+	'discovery.albumTrackCountOne': '1 track',
+	'discovery.sources.label': 'Sources',
+	'discovery.sources.select': 'Choose a source to queue for {title}',
+	'discovery.sources.use': 'Use {provider} source',
+	'discovery.origin.cached': 'Cached offline',
+	'discovery.origin.local': 'Local folder',
+
+	// Quality labels
+	'quality.codec': '{codec}',
+	'quality.codecBitrate': '{codec} {bitrate} kbps',
+	'quality.codecContainer': '{codec} {container}',
+	'quality.codecBitrateContainer': '{codec} {bitrate} kbps {container}',
+	'quality.container': '{container}',
+	'quality.containerBitrate': '{container} {bitrate} kbps',
+	'quality.bitrate': '{bitrate} kbps',
+	'quality.protocol': '{protocol}',
+	'quality.protocolCodec': '{protocol} {codec}',
+	'quality.protocolCodecBitrate': '{protocol} {codec} {bitrate} kbps',
+	'quality.protocolCodecContainer': '{protocol} {codec} {container}',
+	'quality.protocolContainer': '{protocol} {container}',
+	'quality.protocolContainerBitrate': '{protocol} {container} {bitrate} kbps',
+	'quality.protocolBitrate': '{protocol} {bitrate} kbps',
+	'quality.lossless': 'Lossless',
+	'quality.losslessCodec': '{codec} lossless',
+	'quality.losslessContainer': '{container} lossless',
+	'quality.loading': 'Checking quality…',
+	'quality.loadingAria': 'Checking audio quality',
+	'quality.unavailable': 'Quality unavailable',
+	'quality.unknown': 'Quality unknown',
+	'quality.resolvedLabel': 'Audio quality: {label}',
+	'quality.cachedLabel': 'Cached audio quality: {label}',
+	'quality.batchResolved': '{count} quality labels updated',
+
+	// Cached/Local badges
+	'badges.cached.label': 'Cached',
+	'badges.cached.title': 'Audio is already cached on this device',
+	'badges.local.label': 'Local',
+	'badges.local.title': 'Local folder track',
+	'badges.notCached': 'Not cached',
+	'badges.notCachedTitle': 'Not cached — needs the internet to replay',
+	'badges.groupLabel': 'Track availability',
+
+	// Queue actions and states
+	'queue.add': 'Add',
+	'queue.adding': 'Adding…',
+	'queue.queued': 'Queued',
+	'queue.playing': 'Playing',
+	'queue.replay': 'Replay',
+	'queue.offline': 'Offline',
+	'queue.addAria': 'Add {title} to queue',
+	'queue.addingAria': 'Adding {title} to the queue',
+	'queue.queuedAria': '{title} is already queued',
+	'queue.playingAria': '{title} is playing',
+	'queue.replayAria': 'Replay {title}',
+	'queue.alreadyPlaying': 'Already playing',
+	'queue.alreadyQueued': 'Already in the queue',
+	'queue.added': 'Added to the queue',
+	'queue.couldNotAdd': "Couldn't add that track",
+	'queue.couldNotReplay': "Couldn't replay that track",
+	'queue.replayAdded': 'Re-added to the queue',
+	'queue.offlineReplayTitle': "This track isn't cached",
+	'queue.offlineReplayDetail': 'Connect to the internet to replay it.',
+	'queue.timeoutTitle': 'Adding took too long',
+	'queue.timeoutDetail': 'The track was not confirmed. Check the queue and try again.',
+	'queue.missingFile': 'File missing from disk',
+	'queue.notCachedOfflineAria': '{title} is not cached — connect to the internet to replay',
+	'queue.alreadyQueuedTitle': 'Already in the queue',
+	'queue.playingTitle': 'Currently playing',
+	'queue.addToQueueTitle': 'Add to the party queue',
+	'queue.emptyTitle': 'The queue is empty',
+	'queue.emptyDetail':
+		"Guests can propose from their phone, or search a track yourself. It starts automatically once it's first in line.",
+	'queue.emptyAutoFillOn':
+		'Auto-fill is on — one track will be proposed when the queue becomes empty.',
+	'queue.emptyAutoFillOff': 'Auto-fill is off — an empty queue only sends a notification.',
+	'queue.autoFilledBadge': 'Auto-filled',
+	'queue.autoFilledTitle': 'Added automatically when the queue was empty',
+	'queue.autoFilledRemoveAria': 'Remove auto-filled track {title} from the queue',
+	'queue.autoFillPendingChip': 'Auto-fill pending',
+	'queue.autoFillPlayingBadge': 'Auto-filled playback',
+
+	// Sounds library filters, liked state and rich tags (spec 022)
+	'sounds.likedOnly': 'Liked only',
+	'sounds.likedOnlyToggle': 'Show liked tracks only',
+	'sounds.liked': 'Liked',
+	'sounds.likeAria': 'Like {title}',
+	'sounds.unlikeAria': 'Unlike {title}',
+	'sounds.likeCountAria': '{count} likes',
+	'sounds.filtersAria': 'Library filters',
+	'sounds.activeFilters': 'Active filters',
+	'sounds.removeFilter': 'Remove {filter} filter',
+	'sounds.clearFilters': 'Clear filters',
+	'sounds.searchPlaceholder': 'Search title, artist, album, genre or folder…',
+	'sounds.searchAria': 'Search Sounds library',
+	'sounds.clearSearchAria': 'Clear library search',
+	'sounds.source': 'Source',
+	'sounds.style': 'Style',
+	'sounds.artist': 'Artist',
+	'sounds.album': 'Album',
+	'sounds.genre': 'Genre',
+	'sounds.format': 'Format',
+	'sounds.yearFrom': 'Year from',
+	'sounds.yearTo': 'Year to',
+	'sounds.sort': 'Sort',
+	'sounds.allStyles': 'All styles',
+	'sounds.allArtists': 'All artists',
+	'sounds.allAlbums': 'All albums',
+	'sounds.allGenres': 'All genres',
+	'sounds.allFormats': 'All formats',
+	'sounds.yearPlaceholder': 'e.g. 1998',
+	'sounds.showing': 'Showing {shown} of {total} {tracks}',
+	'sounds.trackCountOne': '1 track',
+	'sounds.trackCount': '{count} tracks',
+	'sounds.loadMore': 'Load more',
+	'sounds.loadingMore': 'Loading…',
+	'sounds.loadMoreRemaining': 'Load more ({remaining} remaining)',
+	'sounds.loadingMoreStatus': 'Loading more tracks…',
+	'sounds.loadMoreError': "Couldn't load more tracks: {error}",
+	'sounds.queryError': "Couldn't refresh the library view",
+	'sounds.retry': 'Try again',
+	'sounds.updating': 'Updating…',
+	'sounds.noMatches': 'No tracks match these filters',
+	'sounds.noMatchesDetail':
+		'Try a different search, or clear the filters to see the whole library again.',
+	'sounds.fallbackNotice':
+		'Server-side library queries are unavailable; showing the local collection snapshot.',
+	'sounds.chipQuery': 'Search: {value}',
+	'sounds.chipLiked': 'Liked',
+	'sounds.chipOrigin': 'Source: {value}',
+	'sounds.chipStyle': 'Style: {value}',
+	'sounds.chipArtist': 'Artist: {value}',
+	'sounds.chipAlbum': 'Album: {value}',
+	'sounds.chipGenre': 'Genre: {value}',
+	'sounds.chipYear': 'Year: {value}',
+	'sounds.chipFormat': 'Format: {value}',
+	'sounds.chipSort': 'Sort: {value}',
+	'sounds.metadataLabel': 'File metadata',
+	'sounds.metadataAlbumArtist': 'Album artist',
+	'sounds.metadataTrack': 'Track {track}',
+	'sounds.metadataDiscTrack': 'Disc {disc} · Track {track}',
+
+	// Host identity settings (spec 022)
+	'settings.host.title': 'Host identity',
+	'settings.host.subtitle':
+		'Name and badge shown on Master, guest and TV surfaces, notifications and audit.',
+	'settings.host.nameLabel': 'Host display name',
+	'settings.host.nameHint':
+		'Shown wherever the host is mentioned. Must be unique among party members (max 32 characters).',
+	'settings.host.namePlaceholder': 'Host',
+	'settings.host.labelLabel': 'Host badge label',
+	'settings.host.labelHint':
+		'Short badge shown next to host entries; leave empty to use Host (max 24 characters).',
+	'settings.host.labelPlaceholder': 'Host',
+	'settings.host.preview': 'Preview',
+	'settings.host.save': 'Save host identity',
+	'settings.host.saving': 'Saving…',
+	'settings.host.saved': 'Host identity updated',
+	'settings.host.savedDetail': '{name} · {label}',
+	'settings.host.errorEmpty': 'Enter a host display name.',
+	'settings.host.errorTooLong': 'Host display name must be 32 characters or fewer.',
+	'settings.host.labelTooLong': 'Host badge label must be 24 characters or fewer.',
+	'settings.host.errorControl': 'Host identity cannot contain control characters.',
+	'settings.host.errorGeneric': "Couldn't update the host identity",
+	'settings.host.badgeAria': 'Host badge: {label}',
+
+	// Analysis power policy (spec 022)
+	'settings.analysis.title': 'Analysis & power',
+	'settings.analysis.subtitle':
+		'Background collection analysis yields to playback so the party stays responsive.',
+	'settings.analysis.pauseBattery': 'Pause background analysis on battery / low power',
+	'settings.analysis.pauseBatteryHint':
+		'When enabled, collection analysis pauses on battery, low battery or power-saver mode. Analysis of the current and queued tracks keeps priority.',
+	'settings.analysis.powerStatus': 'Power status',
+	'settings.analysis.statusUnavailable': 'Power status is unavailable on this device.',
+	'settings.analysis.statusPaused': 'Background analysis is paused: {reason}',
+	'settings.analysis.statusPausedDefault': 'Background analysis is paused by the power policy.',
+	'settings.analysis.statusPowerSaver': 'Power saver is on — background analysis is paused.',
+	'settings.analysis.statusLowBattery': 'Low battery — background analysis is paused.',
+	'settings.analysis.statusOnBattery':
+		'On battery — background analysis pauses until charging or plugged in.',
+	'settings.analysis.statusCharging':
+		'Charging — background analysis can run when playback is idle.',
+	'settings.analysis.statusPluggedIn':
+		'Plugged in — background analysis can run when playback is idle.',
+	'settings.analysis.statusPluggedInPolicyOff':
+		'Battery pause is off — background analysis follows playback and priority rules only.',
+	'settings.analysis.batteryPercent': '{percent}% battery',
+	'settings.analysis.priorityTitle': 'Priority order',
+	'settings.analysis.priorityText':
+		'Current and queued tracks first, then manual reanalysis, then automatic library discovery.',
+	'settings.analysis.updated': 'Analysis power policy updated',
+	'settings.analysis.updatedEnabled': 'Collection analysis now pauses on battery and low power.',
+	'settings.analysis.updatedDisabled':
+		'Collection analysis no longer pauses because of battery state.',
+	'settings.analysis.error': "Couldn't update the analysis power policy",
+
+	// Queue auto-fill settings and status (spec 022)
+	'settings.autofill.title': 'Queue auto-fill',
+	'settings.autofill.subtitle':
+		'When the queue becomes empty, Party Player notifies you and can propose one track.',
+	'settings.autofill.toggle': 'Auto-fill an empty queue',
+	'settings.autofill.toggleHint':
+		'Adds at most one track from your most-liked artists, then playback history. Never repeats the last 20 played tracks. A user proposal always wins and removes a pending auto-filled track.',
+	'settings.autofill.limits':
+		'Limits: 1 track per empty queue · excludes the last 20 played tracks',
+	'settings.autofill.statusTitle': 'Status',
+	'settings.autofill.statusPending': 'Auto-filled proposal waiting: {title}',
+	'settings.autofill.statusPlaying': 'Auto-filled playback: {title}',
+	'settings.autofill.statusEnabled': 'Enabled — waiting for the queue to empty.',
+	'settings.autofill.statusDisabled': 'Disabled — an empty queue only sends a notification.',
+	'settings.autofill.enabledToast': 'Auto-fill enabled',
+	'settings.autofill.disabledToast': 'Auto-fill disabled',
+	'settings.autofill.enabledDetail':
+		'One track will be proposed the next time the queue becomes empty.',
+	'settings.autofill.disabledDetail': 'An empty queue will notify you without adding a track.',
+	'settings.autofill.error': "Couldn't update queue auto-fill",
+
+	// Storage, cache and export/import (spec 022)
+	'settings.storage.title': 'Storage & cache',
+	'settings.storage.subtitle':
+		'Inspect app data usage, clear derived caches, or export/import library data without touching your music files.',
+	'settings.storage.refresh': 'Refresh storage',
+	'settings.storage.refreshing': 'Refreshing…',
+	'settings.storage.loading': 'Measuring storage usage…',
+	'settings.storage.unavailable': 'Storage maintenance commands are not available in this build.',
+	'settings.storage.error': "Couldn't load storage usage",
+	'settings.storage.breakdown': 'Storage breakdown',
+	'settings.storage.total': 'Total app data',
+	'settings.storage.free': 'Free space',
+	'settings.storage.clearTitle': 'Clear derived caches',
+	'settings.storage.clearHint':
+		'Only derived caches are removed. Local music folders, library metadata and settings are never deleted.',
+	'settings.storage.clearConfirmTitle': 'Clear {scope}?',
+	'settings.storage.clearConfirmAction': 'Clear cache',
+	'settings.storage.clearing': 'Clearing…',
+	'settings.storage.cleared': '{scope} cleared',
+	'settings.storage.clearedDetail': 'Derived cache cleared. Local music files are untouched.',
+	'settings.storage.clearFailed': "Couldn't clear that cache",
+	'settings.storage.exportTitle': 'Export library data',
+	'settings.storage.exportHint':
+		'Saves a versioned JSON backup with collection metadata, analyses, history, likes and notifications. Audio files, settings and secrets are never included.',
+	'settings.storage.includePaths': 'Include local folder paths',
+	'settings.storage.includePathsHint':
+		'Off by default. Paths are host-only and never exposed to guests.',
+	'settings.storage.exportAction': 'Export data',
+	'settings.storage.exporting': 'Exporting…',
+	'settings.storage.exported': 'Library data exported',
+	'settings.storage.exportedDetail': 'Saved to {path}',
+	'settings.storage.exportCancelled': 'Export cancelled',
+	'settings.storage.exportFailed': "Couldn't export library data",
+	'settings.storage.importTitle': 'Import library data',
+	'settings.storage.importHint':
+		'Opens a previously exported JSON backup. Audio files and settings are never modified.',
+	'settings.storage.importMerge': 'Import (merge)',
+	'settings.storage.importReplace': 'Import (replace)',
+	'settings.storage.importing': 'Importing…',
+	'settings.storage.importMergeConfirmTitle': 'Import library data in merge mode?',
+	'settings.storage.importMergeConfirmMessage':
+		'Choose a backup JSON file. Existing tracks are kept, likes are merged and history entries are deduplicated.',
+	'settings.storage.importReplaceConfirmTitle': 'Replace library data from a backup?',
+	'settings.storage.importReplaceConfirmMessage':
+		'Choose a backup JSON file. Collection metadata, analyses, history, likes and notifications are replaced. Audio files and settings are never touched.',
+	'settings.storage.importConfirmAction': 'Choose file',
+	'settings.storage.imported': 'Library data imported',
+	'settings.storage.importedDetail': 'The library was updated from the backup.',
+	'settings.storage.importCancelled': 'Import cancelled',
+	'settings.storage.importFailed': "Couldn't import library data",
+	'settings.storage.scope.audio': 'Audio cache',
+	'settings.storage.scope.thumbnails': 'Thumbnails',
+	'settings.storage.scope.lyrics': 'Lyrics',
+	'settings.storage.scope.models': 'Models',
+	'settings.storage.scope.analyses': 'Analyses',
+	'settings.storage.scope.waveforms': 'Waveforms',
+	'settings.storage.scope.inference_cache': 'Inference cache',
+	'settings.storage.scope.all_derived': 'All derived caches',
+	'settings.storage.scopeHint.audio':
+		'Removes downloaded audio cache files. Cached tracks will need the internet to play again.',
+	'settings.storage.scopeHint.thumbnails':
+		'Clears cached artwork thumbnails. They will be downloaded again when needed.',
+	'settings.storage.scopeHint.lyrics':
+		'Clears cached lyrics. They will be fetched again when needed.',
+	'settings.storage.scopeHint.models':
+		'Removes locally stored analysis models. They will be downloaded and validated again before analysis resumes.',
+	'settings.storage.scopeHint.analyses':
+		'Clears stored analyses and style tags. Affected tracks return to the analysis queue.',
+	'settings.storage.scopeHint.waveforms':
+		'Clears stored waveform peaks. Waveforms are recomputed when tracks are analyzed or played.',
+	'settings.storage.scopeHint.inference_cache':
+		'Clears cached model inference results. Future analyses will run inference again.',
+	'settings.storage.scopeHint.all_derived':
+		'Clears every derived cache: audio, thumbnails, lyrics, models, analyses, waveforms and inference cache. Local music files and library metadata are never deleted.',
+
+	// Queue notification category (spec 022)
+	'notifications.queue.label': 'Queue & auto-fill',
+	'notifications.queue.description':
+		'Queue-empty notices and auto-fill updates. One concise toast per empty transition.',
+
+	// Funding, support and contributors (spec 025)
+	'nav.support': 'Support',
+	'nav.contributors': 'Contributors',
+	'funding.provider.github_sponsors.label': 'GitHub Sponsors',
+	'funding.provider.github_sponsors.description': 'Recurring sponsorship through GitHub Sponsors.',
+	'funding.provider.ko_fi.label': 'Ko-fi',
+	'funding.provider.ko_fi.description': 'One-time or recurring tip on Ko-fi.',
+	'funding.provider.liberapay.label': 'Liberapay',
+	'funding.provider.liberapay.description': 'Recurring donation through Liberapay.',
+	'funding.provider.open_collective.label': 'Open Collective',
+	'funding.provider.open_collective.description': 'Support the project through Open Collective.',
+	'funding.provider.buy_me_a_coffee.label': 'Buy Me a Coffee',
+	'funding.provider.buy_me_a_coffee.description': 'Buy the maintainers a coffee.',
+	'funding.support.eyebrow': 'Support',
+	'funding.support.title': 'Support Party Player',
+	'funding.support.subtitle':
+		'Party Player is free and local-first. If it makes your parties better, you can support development through an official channel below.',
+	'funding.support.back': 'Back to workspace',
+	'funding.support.channelsHeading': 'Official funding channels',
+	'funding.support.channelsPendingTitle': 'Funding accounts are not configured yet',
+	'funding.support.channelsPendingBody':
+		'No official funding links are active right now. Check back later, or help in non-financial ways below.',
+	'funding.support.channelsPendingNote':
+		'No placeholder or unverified links are shown while accounts are pending.',
+	'funding.support.channelsOpen': 'Open {provider} funding page',
+	'funding.support.channelsNote':
+		'Links open in your browser. Party Player never tracks clicks or loads funding pages inside the app.',
+	'funding.support.contributorsLink': 'Contributors & Sponsors',
+	'funding.support.contributorsHint':
+		'See the people who contribute time, code, docs, design and public support.',
+	'funding.support.otherWaysHeading': 'Other ways to help',
+	'funding.support.otherWaysSubtitle':
+		'Not everything is financial. Sharing, reporting issues and improving docs help just as much.',
+	'funding.support.action.share.title': 'Share Party Player',
+	'funding.support.action.share.detail': 'Tell friends, hosts or venues about Party Player.',
+	'funding.support.action.share.action': 'Share project link',
+	'funding.support.action.star.title': 'Star on GitHub',
+	'funding.support.action.star.detail': 'Stars help other hosts discover the project.',
+	'funding.support.action.star.action': 'Open repository',
+	'funding.support.action.issues.title': 'Report bugs or request features',
+	'funding.support.action.issues.detail':
+		'Clear reports make Party Player more reliable for everyone.',
+	'funding.support.action.issues.action': 'Open issue tracker',
+	'funding.support.action.discussions.title': 'Join discussions',
+	'funding.support.action.discussions.detail': 'Ask questions and share ideas with other hosts.',
+	'funding.support.action.discussions.action': 'Open discussions',
+	'funding.support.action.docs.title': 'Improve code, docs or translations',
+	'funding.support.action.docs.detail': 'Read the contributor guide to get started.',
+	'funding.support.action.docs.action': 'Read contributing guide',
+	'funding.support.action.feedback.title': 'Send feedback',
+	'funding.support.action.feedback.detail':
+		'Open an issue to share how you use Party Player or what could be better.',
+	'funding.support.action.feedback.action': 'Share feedback',
+	'funding.support.externalAria': 'Opens {label} in your browser',
+	'funding.support.shareDone': 'Project link shared.',
+	'funding.support.shareCopied': 'Project link copied to the clipboard.',
+	'funding.support.shareUnavailable': 'Sharing is unavailable in this browser.',
+	'funding.support.shareFailed': 'Could not share the project link.',
+	'funding.contributors.eyebrow': 'Community',
+	'funding.contributors.title': 'Contributors & Sponsors',
+	'funding.contributors.subtitle':
+		'Public recognition for people who contribute time, code, documentation, design and support to Party Player.',
+	'funding.contributors.back': 'Back to workspace',
+	'funding.contributors.backSupport': 'Support Party Player',
+	'funding.contributors.privacyNote':
+		'Only public, opt-in names and public profile links are shown. Amounts, emails and private sponsorships are never stored or displayed.',
+	'funding.contributors.contributorsHeading': 'Contributors',
+	'funding.contributors.contributorsEmpty': 'The curated contributor list is empty for now.',
+	'funding.contributors.contributorsEmptyHint':
+		'Maintainers add public names in the repository; no names are invented.',
+	'funding.contributors.supportersHeading': 'Sponsors',
+	'funding.contributors.supportersEmpty': 'No public sponsors to show yet.',
+	'funding.contributors.supportersEmptyHint':
+		'Only supporters who chose public recognition appear here.',
+	'funding.contributors.supportersUpdated': 'Public sponsor snapshot updated {date}.',
+	'funding.contributors.snapshotFallback':
+		'Showing built-in recognition data. The latest public sponsor snapshot could not be read.',
+	'funding.contributors.profileLabel': 'Open public profile for {name}',
+	'funding.contributors.profileLink': 'Open public profile',
+	'funding.prompt.regionLabel': 'Support reminder',
+	'funding.prompt.title': 'Enjoying Party Player?',
+	'funding.prompt.body':
+		'If Party Player makes your parties better, you can support its development. No pressure — this reminder appears occasionally and never during playback or a party.',
+	'funding.prompt.support': 'Support',
+	'funding.prompt.notNow': 'Not now',
+	'funding.prompt.notNowTitle': 'Snooze reminders for 14 days',
+	'funding.prompt.optOut': "Don't remind me again",
+	'funding.prompt.optOutTitle':
+		'Permanently hide support reminders (you can change this later in Settings)',
+	'funding.prompt.dismiss': 'Dismiss reminder',
+	'settings.support.title': 'Support & reminders',
+	'settings.support.subtitle':
+		'Support links, contributor recognition and optional reminder controls. Master only; never shown to guests or on the party screen.',
+	'settings.support.openSupport': 'Open Support',
+	'settings.support.openSupportHint': 'Official funding channels and other ways to help.',
+	'settings.support.openContributors': 'Contributors & Sponsors',
+	'settings.support.openContributorsHint': 'Public contributor and opt-in sponsor recognition.',
+	'settings.support.remindersTitle': 'Support reminders',
+	'settings.support.remindersHint':
+		'Occasional, discreet reminders can appear on the Master after at least 7 days of use, never during playback or an active party, and at most 3 times in any 30 days.',
+	'settings.support.optOutToggle': "Don't remind me again",
+	'settings.support.optOutHint':
+		'Permanently turns off support reminders on this device. Turn the switch back off to allow them again.',
+	'settings.support.remindersEnabled': 'Reminders are enabled.',
+	'settings.support.remindersUnavailable':
+		'Support reminder controls are unavailable in this build.',
+	'settings.support.remindersPending':
+		'No funding channel is configured yet, so reminders stay hidden.',
+	'settings.support.remindersSnoozed': 'Reminders snoozed until {date}.',
+	'settings.support.remindersScheduled': 'Next reminder window opens around {date}.',
+	'settings.support.remindersScheduledNoDate': 'No reminder is scheduled right now.',
+	'settings.support.remindersGrace': 'Reminders become eligible after 7 days of use.',
+	'settings.support.remindersGraceDate':
+		'Reminders become eligible after 7 days of use (around {date}).',
+	'settings.support.remindersActiveParty': 'Hidden while playback or a party is active.',
+	'settings.support.remindersRollingCap':
+		'Paused for now because the rolling reminder limit was reached.',
+	'settings.support.remindersOptedOut': 'Reminders are permanently turned off.',
+	'settings.support.loading': 'Checking support reminder state…',
+	'settings.support.privacyNote':
+		'Reminder choices are stored only in local settings. Party Player sends no analytics or tracking.',
+	'settings.support.updateFailed':
+		"Couldn't update support reminder preferences. Try again in a moment."
+} as const;
+
+export type MessageKey = keyof typeof messages;
+
+function interpolate(
+	template: string,
+	params?: Record<string, string | number | null | undefined>
+) {
+	if (!params) return template;
+	return template.replace(/\{(\w+)\}/g, (_match, name: string) => {
+		const value = params[name];
+		return value == null ? '' : String(value);
+	});
+}
+
+/**
+ * Looks up an English-source message and interpolates `{name}` placeholders.
+ * Unknown keys (for example from an outdated catalog) fall back to the key.
+ */
+export function t(
+	key: MessageKey,
+	params?: Record<string, string | number | null | undefined>
+): string {
+	const catalog = messages as unknown as Record<string, string>;
+	const template = catalog[key] ?? key;
+	return interpolate(template, params);
+}
+
+/** Resolves a message key that may come from dynamic data, with a safe fallback. */
+export function hasMessageKey(key: string): key is MessageKey {
+	return Object.prototype.hasOwnProperty.call(messages, key);
+}

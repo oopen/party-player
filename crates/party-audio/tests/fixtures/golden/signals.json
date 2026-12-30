@@ -1,0 +1,6 @@
+{
+  "signals": ["silence", "impulse", "sine_220hz", "sine_330hz", "deterministic_noise"],
+  "sample_rates": [44100, 48000],
+  "channels": [1, 2],
+  "invariants": ["finite", "bounded_peak", "bit_identical_repeat"]
+}

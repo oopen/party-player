@@ -49,9 +49,11 @@
 	</div>
 
 	{#if active}
-		<div class="mt-2.5">
+		<div class="mt-2.5 flex justify-center">
 			<div
-				class="qr-frame w-full overflow-hidden rounded-xl bg-white shadow-[0_14px_30px_-16px_rgba(0,0,0,0.85)] ring-1 ring-white/20"
+				class="qr-frame w-full overflow-hidden bg-white p-2 shadow-[0_14px_30px_-16px_rgba(0,0,0,0.85)] ring-1 ring-white/20 {embedded
+					? 'max-w-[min(68vw,280px)] rounded-2xl'
+					: 'rounded-xl'}"
 			>
 				{#if qrSvg}
 					{@html qrSvg}
@@ -109,7 +111,13 @@
 		{/if}
 	{:else if opening}
 		<div class="mt-2.5 space-y-2" aria-busy="true">
-			<div class="skeleton aspect-square w-full rounded-xl"></div>
+			<div class="flex justify-center">
+				<div
+					class="skeleton aspect-square w-full {embedded
+						? 'max-w-[min(68vw,280px)] rounded-2xl'
+						: 'rounded-xl'}"
+				></div>
+			</div>
 			<div class="skeleton h-9 rounded-full"></div>
 		</div>
 	{:else}

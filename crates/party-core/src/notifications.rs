@@ -21,6 +21,8 @@ pub enum NotificationCategory {
     SkipVotes,
     /// Track liked and unliked toggles.
     Likes,
+    /// Queue-empty and auto-fill notifications.
+    Queue,
 }
 
 impl NotificationCategory {
@@ -58,6 +60,8 @@ pub struct NotificationPreferences {
     pub skip_votes: bool,
     /// Whether track like/unlike notifications are enabled.
     pub likes: bool,
+    /// Whether queue-empty and auto-fill notifications are enabled (default enabled).
+    pub queue: bool,
 }
 
 impl Default for NotificationPreferences {
@@ -67,6 +71,7 @@ impl Default for NotificationPreferences {
             guest_presence: true,
             skip_votes: true,
             likes: true,
+            queue: true,
         }
     }
 }
@@ -88,6 +93,7 @@ impl NotificationPreferences {
             NotificationCategory::GuestPresence => self.guest_presence,
             NotificationCategory::SkipVotes => self.skip_votes,
             NotificationCategory::Likes => self.likes,
+            NotificationCategory::Queue => self.queue,
         }
     }
 
@@ -97,6 +103,7 @@ impl NotificationPreferences {
             NotificationCategory::GuestPresence => self.guest_presence = enabled,
             NotificationCategory::SkipVotes => self.skip_votes = enabled,
             NotificationCategory::Likes => self.likes = enabled,
+            NotificationCategory::Queue => self.queue = enabled,
         }
     }
 }
@@ -122,6 +129,45 @@ impl DomainEvent {
     pub fn category(&self) -> NotificationCategory {
         NotificationCategory::from_event_kind(&self.kind)
     }
+}
+
+/// Reserved host participant identifier used to suppress self-action notification echoes.
+const HOST_PARTICIPANT_ID: &str = "host";
+
+/// Returns whether a domain event is actionable or exceptional enough to surface as a toast.
+///
+/// Durable notification history still records every event and keeps existing categories and
+/// preferences; this narrower policy only decides toast eligibility (FR-020):
+/// - actionable join requests are toast-worthy;
+/// - skip votes opened by a guest are toast-worthy (host-opened/self-opened motions are not);
+/// - routine approvals, offline/quit/removed chatter, likes and pass/reject/expired results stay
+///   in durable history without firing a toast.
+#[must_use]
+pub fn is_toast_worthy(event: &DomainEvent) -> bool {
+    match &event.kind {
+        DomainEventKind::GuestJoinRequested => true,
+        DomainEventKind::SkipVoteOpened { .. } => event.actor.as_ref().is_some_and(|actor| {
+            let participant = actor.participant.trim();
+            !participant.is_empty() && participant != HOST_PARTICIPANT_ID
+        }),
+        DomainEventKind::GuestJoinApproved
+        | DomainEventKind::GuestOffline
+        | DomainEventKind::GuestQuit
+        | DomainEventKind::GuestRemoved { .. }
+        | DomainEventKind::SkipVotePassed { .. }
+        | DomainEventKind::SkipVoteRejected { .. }
+        | DomainEventKind::TrackLiked { .. }
+        | DomainEventKind::TrackUnliked { .. } => false,
+    }
+}
+
+/// Returns whether a domain event should surface as a toast under `preferences`.
+///
+/// Combines category/master-mute preferences with [`is_toast_worthy`]. History and category
+/// toggles are unaffected by this narrower toast policy.
+#[must_use]
+pub fn toast_eligible(event: &DomainEvent, preferences: &NotificationPreferences) -> bool {
+    preferences.allows_toast(event.category()) && is_toast_worthy(event)
 }
 
 fn actor_label(event: &DomainEvent) -> String {
@@ -271,9 +317,9 @@ pub fn draft_from_domain_event(event: &DomainEvent) -> NotificationDraft {
         } => {
             let track = track_label_for_event(event, None, None, Some(playback_id));
             let detail = if event.actor.is_some() {
-                format!("{actor} wants to skip {track} — do you want to skip too?")
+                format!("{actor} wants to skip {track}")
             } else {
-                format!("Voting is open to skip {track} ({eligible_voters} eligible voters)")
+                format!("Voting is open to skip {track} ({eligible_voters} eligible)")
             };
             ("Skip vote opened".to_owned(), detail, "info")
         }
@@ -340,6 +386,36 @@ pub fn draft_from_domain_event(event: &DomainEvent) -> NotificationDraft {
         title,
         detail,
         tone: tone.to_owned(),
+    }
+}
+
+/// Builds a queue-empty notification draft, optionally naming the auto-filled track/artist.
+#[must_use]
+pub fn draft_queue_notification(
+    group_key: impl Into<String>,
+    auto_filled: Option<(&str, Option<&str>)>,
+) -> NotificationDraft {
+    let detail = match auto_filled {
+        Some((title, artist)) => {
+            let title = title.trim();
+            let title = if title.is_empty() {
+                "an untitled track"
+            } else {
+                title
+            };
+            match artist.map(str::trim).filter(|name| !name.is_empty()) {
+                Some(artist) => format!("Auto-filled {title} by {artist}"),
+                None => format!("Auto-filled {title}"),
+            }
+        }
+        None => "No eligible track was found to auto-fill the queue.".to_owned(),
+    };
+    NotificationDraft {
+        category: NotificationCategory::Queue,
+        group_key: group_key.into(),
+        title: "Queue empty".to_owned(),
+        detail,
+        tone: "info".to_owned(),
     }
 }
 
@@ -418,10 +494,7 @@ mod tests {
         );
         assert_eq!(opened.category, NotificationCategory::SkipVotes);
         assert_eq!(opened.title, "Skip vote opened");
-        assert_eq!(
-            opened.detail,
-            "Alice wants to skip Song — do you want to skip too?"
-        );
+        assert_eq!(opened.detail, "Alice wants to skip Song");
         assert_eq!(opened.group_key, "skip:playback-1");
 
         let host_opened = draft_from_domain_event(
@@ -438,7 +511,7 @@ mod tests {
         assert_eq!(host_opened.title, "Skip vote opened");
         assert_eq!(
             host_opened.detail,
-            "Voting is open to skip Song (3 eligible voters)"
+            "Voting is open to skip Song (3 eligible)"
         );
         assert_eq!(host_opened.group_key, "skip:playback-1");
 
@@ -633,6 +706,86 @@ mod tests {
     }
 
     #[test]
+    fn toast_policy_limits_toasts_to_actionable_events() {
+        let preferences = NotificationPreferences::default();
+
+        // Actionable join requests and guest-opened skip votes are toast-worthy.
+        let join_request = actor_event(DomainEventKind::GuestJoinRequested);
+        assert!(is_toast_worthy(&join_request));
+        assert!(toast_eligible(&join_request, &preferences));
+
+        let guest_skip_opened = actor_event(DomainEventKind::SkipVoteOpened {
+            playback_id: "playback-1".to_owned(),
+            eligible_voters: 3,
+        });
+        assert!(is_toast_worthy(&guest_skip_opened));
+        assert!(toast_eligible(&guest_skip_opened, &preferences));
+
+        // Host-opened/actor-less skip motions and self-opened host skip votes do not toast.
+        let host_opened = DomainEvent::new(
+            1,
+            DomainEventKind::SkipVoteOpened {
+                playback_id: "playback-1".to_owned(),
+                eligible_voters: 3,
+            },
+        );
+        assert!(!is_toast_worthy(&host_opened));
+        let host_actor_opened = DomainEvent::new(
+            1,
+            DomainEventKind::SkipVoteOpened {
+                playback_id: "playback-1".to_owned(),
+                eligible_voters: 3,
+            },
+        )
+        .with_actor("host", Some("Host".to_owned()));
+        assert!(!is_toast_worthy(&host_actor_opened));
+
+        // Routine presence, likes and vote results stay in durable history only.
+        let quiet_kinds = [
+            DomainEventKind::GuestJoinApproved,
+            DomainEventKind::GuestOffline,
+            DomainEventKind::GuestQuit,
+            DomainEventKind::GuestRemoved {
+                reason: REMOVAL_REASON_HOST_REMOVED.to_owned(),
+            },
+            DomainEventKind::SkipVotePassed {
+                playback_id: "playback-1".to_owned(),
+                yes_votes: 2,
+                no_votes: 0,
+                eligible_voters: 3,
+            },
+            DomainEventKind::SkipVoteRejected {
+                playback_id: "playback-1".to_owned(),
+                reason: SKIP_REJECTION_REASON_REJECTED.to_owned(),
+            },
+            DomainEventKind::TrackLiked {
+                provider: "youtube".to_owned(),
+                source_id: "vid-1".to_owned(),
+                like_count: 1,
+            },
+            DomainEventKind::TrackUnliked {
+                provider: "youtube".to_owned(),
+                source_id: "vid-1".to_owned(),
+                like_count: 0,
+            },
+        ];
+        for kind in quiet_kinds {
+            let event = actor_event(kind);
+            assert!(!is_toast_worthy(&event), "unexpected toast for {event:?}");
+            assert!(!toast_eligible(&event, &preferences));
+        }
+
+        // Preferences still gate eligible toasts while categories/history remain available.
+        let mut muted = NotificationPreferences::default();
+        muted.set_category(NotificationCategory::GuestPresence, false);
+        assert!(muted.category_enabled(NotificationCategory::SkipVotes));
+        assert!(!toast_eligible(&join_request, &muted));
+        assert!(toast_eligible(&guest_skip_opened, &muted));
+        muted.set_category(NotificationCategory::SkipVotes, false);
+        assert!(!toast_eligible(&guest_skip_opened, &muted));
+    }
+
+    #[test]
     fn notification_preferences_default_enabled_and_tolerate_partial_settings() {
         let defaults = NotificationPreferences::default();
         assert!(!defaults.master_muted);
@@ -692,5 +845,46 @@ mod tests {
         preferences.set_category(NotificationCategory::Likes, false);
         assert!(!preferences.allows_toast(NotificationCategory::Likes));
         assert!(preferences.allows_toast(NotificationCategory::GuestPresence));
+    }
+
+    #[test]
+    fn queue_category_defaults_enabled_serializes_and_builds_drafts() {
+        assert_eq!(
+            serde_json::to_string(&NotificationCategory::Queue).expect("serialize"),
+            "\"queue\""
+        );
+        let defaults = NotificationPreferences::default();
+        assert!(defaults.queue);
+        assert!(defaults.category_enabled(NotificationCategory::Queue));
+        assert!(defaults.allows_toast(NotificationCategory::Queue));
+
+        // Legacy settings without the queue field keep the enabled default.
+        let legacy: NotificationPreferences =
+            serde_json::from_str(r#"{"guest_presence":false,"skip_votes":false,"likes":false}"#)
+                .expect("deserialize legacy preferences");
+        assert!(legacy.queue);
+        assert!(legacy.category_enabled(NotificationCategory::Queue));
+        let mut muted = legacy;
+        muted.master_muted = true;
+        assert!(muted.category_enabled(NotificationCategory::Queue));
+        assert!(!muted.allows_toast(NotificationCategory::Queue));
+        muted.set_category(NotificationCategory::Queue, false);
+        assert!(!muted.category_enabled(NotificationCategory::Queue));
+
+        let filled =
+            draft_queue_notification("queue-empty:7", Some(("Midnight City", Some("M83"))));
+        assert_eq!(filled.category, NotificationCategory::Queue);
+        assert_eq!(filled.group_key, "queue-empty:7");
+        assert_eq!(filled.title, "Queue empty");
+        assert_eq!(filled.detail, "Auto-filled Midnight City by M83");
+        assert_eq!(filled.tone, "info");
+
+        let no_artist = draft_queue_notification("queue-empty:8", Some(("Solo Track", None)));
+        assert_eq!(no_artist.detail, "Auto-filled Solo Track");
+        let no_track = draft_queue_notification("queue-empty:9", None);
+        assert_eq!(
+            no_track.detail,
+            "No eligible track was found to auto-fill the queue."
+        );
     }
 }

@@ -1,0 +1,76 @@
+name: Cache maintenance
+
+on:
+  schedule:
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: cache-maintenance
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    name: Prune stale and closed-PR caches
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Delete stale and closed-PR caches
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "${tmp_dir}"' EXIT
+          cutoff="$(date -u -d '30 days ago' +%Y-%m-%dT%H:%M:%SZ)"
+          caches_json="${tmp_dir}/caches.json"
+          gh api --paginate --slurp "repos/${REPO}/actions/caches?per_page=100" > "${caches_json}"
+
+          pr_states="${tmp_dir}/pr-states.tsv"
+          : > "${pr_states}"
+          while IFS= read -r pr_number; do
+            [[ -n "${pr_number}" ]] || continue
+            state="$(gh api "repos/${REPO}/pulls/${pr_number}" --jq '.state' 2>/dev/null || true)"
+            if [[ -n "${state}" ]]; then
+              printf '%s\t%s\n' "${pr_number}" "${state}" >> "${pr_states}"
+            fi
+          done < <(jq -r 'if type == "array" then .[] else . end | .actions_caches[]? | .ref | select(test("^refs/pull/[0-9]+/")) | capture("^refs/pull/(?<number>[0-9]+)/").number' "${caches_json}" | sort -u)
+
+          deleted=0
+          freed=0
+          while IFS=$'\t' read -r cache_id cache_ref cache_key cache_size cache_accessed; do
+            [[ -n "${cache_id}" ]] || continue
+            if [[ "${cache_ref}" == "refs/heads/main" || "${cache_ref}" == "refs/heads/develop" ]]; then
+              continue
+            fi
+            reason=""
+            if [[ "${cache_accessed}" < "${cutoff}" ]]; then
+              reason="unused>30d"
+            fi
+            if [[ -z "${reason}" && "${cache_ref}" =~ ^refs/pull/([0-9]+)/ ]]; then
+              pr_number="${BASH_REMATCH[1]}"
+              pr_state="$(awk -F '\t' -v number="${pr_number}" '$1 == number { print $2; exit }' "${pr_states}")"
+              if [[ "${pr_state}" == "closed" ]]; then
+                reason="closed-pr"
+              fi
+            fi
+            if [[ -n "${reason}" ]]; then
+              echo "Deleting cache ${cache_id} (${reason}, ${cache_size} bytes): key=${cache_key} ref=${cache_ref} last_accessed=${cache_accessed}"
+              gh api -X DELETE "repos/${REPO}/actions/caches/${cache_id}" >/dev/null
+              deleted=$((deleted + 1))
+              freed=$((freed + cache_size))
+            fi
+          done < <(jq -r 'if type == "array" then .[] else . end | .actions_caches[]? | [.id, .ref, .key, .size_in_bytes, .last_accessed_at] | @tsv' "${caches_json}")
+
+          summary="Deleted ${deleted} cache entries and freed ${freed} bytes (cutoff ${cutoff}, main/develop preserved)."
+          echo "${summary}"
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            printf '%s\n' "${summary}" >> "${GITHUB_STEP_SUMMARY}"
+          fi

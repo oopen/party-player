@@ -27,7 +27,6 @@ const MAX_ARTIST_CHARS: usize = 200;
 const MAX_LYRICS_CHARS: usize = 80_000;
 const MAX_LYRICS_LINES: usize = 1_200;
 const MAX_LINE_CHARS: usize = 500;
-const REQUEST_TIMEOUT_SECS: u64 = 8;
 const REQUEST_SPACING: Duration = Duration::from_millis(350);
 const MIN_MATCH_SCORE: f64 = 0.50;
 const GOOD_MATCH_SCORE: f64 = 0.75;
@@ -110,12 +109,8 @@ impl LyricsClient {
     }
 
     fn with_base_url(base_url: &str) -> Self {
-        let config = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(REQUEST_TIMEOUT_SECS)))
-            .http_status_as_error(false)
-            .build();
         Self {
-            agent: config.into(),
+            agent: crate::http::shared_http_agent(crate::http::HttpProfile::Control).clone(),
             base_url: base_url.trim_end_matches('/').to_owned(),
             last_request: None,
             blocked_until: None,
@@ -660,12 +655,7 @@ pub fn fetch_youtube_track_metadata(video_id: &str) -> Option<TrackMetadata> {
     let url = format!(
         "https://www.youtube.com/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D{encoded_video_id}&format=json"
     );
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(4)))
-        .http_status_as_error(false)
-        .build();
-    let agent: ureq::Agent = config.into();
-    let mut response = agent
+    let mut response = crate::http::shared_http_agent(crate::http::HttpProfile::Control)
         .get(&url)
         .header("User-Agent", LYRICS_USER_AGENT)
         .header("Accept", "application/json")

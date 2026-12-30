@@ -1,0 +1,13 @@
+@import '../../../packages/ui/src/styles/theme.css';
+
+@source '../../../packages/ui/src';
+@source './';
+@source '../index.html';
+@source '../screen.html';
+
+@layer components {
+	.pp-cursor-idle,
+	.pp-cursor-idle * {
+		cursor: none;
+	}
+}

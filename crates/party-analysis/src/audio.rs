@@ -12,7 +12,8 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use party_audio::OpusFileDecoder;
+use party_audio::{OpusFileDecoder, WaveformAccumulator};
+use sha2::{Digest, Sha256};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
@@ -133,11 +134,15 @@ pub fn load_audio_bounded_cancellable(
     }
 }
 
+/// Version of the deterministic audio fingerprint algorithm.
+pub const AUDIO_FINGERPRINT_VERSION: u32 = 1;
+
 /// Bounded-memory full-track analysis capture.
 ///
 /// The decoder streams the whole track once through a single analysis-grade resampler while
-/// retaining only the head/outro windows, distributed style/key windows, full-track statistics
-/// and a ~2 Hz energy curve. Full-track 32 kHz / 22.05 kHz buffers are never kept in RAM.
+/// retaining only the head/outro windows, distributed style/key windows, full-track statistics,
+/// a ~2 Hz energy curve, 20 ms waveform/RMS blocks and a deterministic audio fingerprint.
+/// Full-track 32 kHz / 22.05 kHz buffers are never kept in RAM.
 #[derive(Debug)]
 pub struct BoundedAudio {
     /// Full-track duration in seconds (container duration when available, otherwise decoded).
@@ -162,6 +167,83 @@ pub struct BoundedAudio {
     pub style_windows_32k: Vec<Vec<f32>>,
     /// Full-track streaming DSP summary (energy curve, RMS/peak dBFS, fallback BPM).
     pub dsp: DspStreamSummary,
+    /// 20 ms RMS blocks captured during the same decode pass for waveform folding.
+    pub waveform_blocks: Vec<f32>,
+    /// Decoded duration used for waveform bucketing.
+    pub waveform_duration_secs: f64,
+    /// Deterministic fingerprint of the decoded normalized 32 kHz PCM feed + window config.
+    pub fingerprint: String,
+}
+
+impl BoundedAudio {
+    /// Folds the captured 20 ms RMS blocks into `bins` normalized waveform peaks.
+    #[must_use]
+    pub fn waveform_peaks(&self, bins: usize) -> Vec<f32> {
+        party_audio::waveform_peaks_from_blocks(&self.waveform_blocks, bins)
+    }
+
+    /// Builds the playback-facing waveform analysis from the single decode pass.
+    #[must_use]
+    pub fn waveform_analysis(&self, bins: usize) -> party_audio::WaveformAnalysis {
+        party_audio::WaveformAnalysis {
+            peaks: self.waveform_peaks(bins),
+            duration_secs: self.waveform_duration_secs,
+        }
+    }
+}
+
+/// Deterministic streaming fingerprint over normalized 32 kHz mono PCM + window configuration.
+struct AudioFingerprint {
+    hasher: Sha256,
+    frame_count: u64,
+}
+
+impl AudioFingerprint {
+    fn new() -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(b"party-player-audio-fingerprint-v1\0");
+        hasher.update(AUDIO_FINGERPRINT_VERSION.to_le_bytes());
+        hasher.update(TARGET_SAMPLE_RATE.to_le_bytes());
+        hasher.update(MODELS_SAMPLE_RATE.to_le_bytes());
+        hasher.update(HEAD_TAIL_WINDOW_SECONDS.to_bits().to_le_bytes());
+        hasher.update((STYLE_WINDOW_COUNT as u64).to_le_bytes());
+        hasher.update(STYLE_WINDOW_SECONDS.to_bits().to_le_bytes());
+        hasher.update(MAX_ANALYSIS_SECONDS.to_bits().to_le_bytes());
+        Self {
+            hasher,
+            frame_count: 0,
+        }
+    }
+
+    fn push_samples(&mut self, samples: &[f32]) {
+        let mut bytes = [0_u8; 512];
+        let mut index = 0_usize;
+        for &sample in samples {
+            let quantized = if sample.is_finite() {
+                (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16
+            } else {
+                0_i16
+            };
+            let encoded = quantized.to_le_bytes();
+            bytes[index] = encoded[0];
+            bytes[index + 1] = encoded[1];
+            index += 2;
+            if index == bytes.len() {
+                self.hasher.update(bytes);
+                index = 0;
+            }
+        }
+        if index > 0 {
+            self.hasher.update(&bytes[..index]);
+        }
+        self.frame_count = self.frame_count.saturating_add(samples.len() as u64);
+    }
+
+    fn finish(mut self, duration_secs: f64) -> String {
+        self.hasher.update(self.frame_count.to_le_bytes());
+        self.hasher.update(duration_secs.to_bits().to_le_bytes());
+        hex::encode(self.hasher.finalize())
+    }
 }
 
 /// Decodes a track once with bounded memory and captures windows/statistics for full-track
@@ -199,204 +281,25 @@ fn decode_opus_bounded(path: &Path, cancel: Option<&AtomicBool>) -> Result<Bound
     if is_cancelled(cancel) {
         return Err(cancelled());
     }
-    // Decode only the windows needed for analysis (intro, outro, distributed style/key windows)
-    // instead of every packet of a long track. Demuxing packet timestamps is cheap; skipping
-    // Opus decode of the rest cuts analysis decoding time by ~2-3x on long YouTube tracks.
-    match party_audio::probe_opus_duration_secs(path) {
-        Ok(Some(duration)) if duration.is_finite() && duration > 0.0 => {
-            decode_opus_windowed(path, duration, cancel)
-        }
-        _ => decode_opus_full_bounded(path, cancel),
-    }
-}
-
-fn analysis_window_ranges(planned_duration: f64) -> (Vec<(f64, f64)>, Vec<f64>) {
-    let duration = planned_duration.max(0.0);
-    let head = HEAD_TAIL_WINDOW_SECONDS.min(duration);
-    let style_len = STYLE_WINDOW_SECONDS.min(duration);
-    let count = STYLE_WINDOW_COUNT.max(1);
-    let mut style_starts = Vec::new();
-    for index in 0..count {
-        let start = if count <= 1 || duration <= style_len {
-            0.0
-        } else {
-            index as f64 * (duration - style_len) / (count - 1) as f64
-        };
-        if !style_starts
-            .iter()
-            .any(|existing: &f64| (existing - start).abs() < 1e-6)
-        {
-            style_starts.push(start);
-        }
-    }
-    let mut raw: Vec<(f64, f64)> = vec![(0.0, head), ((duration - head).max(0.0), duration)];
-    for start in &style_starts {
-        raw.push((*start, (*start + style_len).min(duration)));
-    }
-    raw.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
-    let mut merged: Vec<(f64, f64)> = Vec::new();
-    for (start, end) in raw {
-        if end <= start + 1e-6 {
-            continue;
-        }
-        if let Some(last) = merged.last_mut()
-            && start <= last.1 + 0.05
-        {
-            if end > last.1 {
-                last.1 = end;
-            }
-            continue;
-        }
-        merged.push((start, end));
-    }
-    (merged, style_starts)
-}
-
-fn decode_opus_windowed(
-    path: &Path,
-    total_duration_secs: f64,
-    cancel: Option<&AtomicBool>,
-) -> Result<BoundedAudio, String> {
-    let planned_duration = total_duration_secs.min(MAX_ANALYSIS_SECONDS);
-    let truncated = total_duration_secs > MAX_ANALYSIS_SECONDS;
-    let (ranges, style_starts) = analysis_window_ranges(planned_duration);
-    let mut raw_segments: Vec<(f64, Vec<f32>)> = Vec::new();
-    let mut current_range: Option<(usize, f64, Vec<f32>)> = None;
-    party_audio::decode_opus_mono_ranges(path, &ranges, |start_secs, mono| {
-        if is_cancelled(cancel) {
-            return false;
-        }
-        let chunk_end =
-            start_secs + mono.len() as f64 / f64::from(party_audio::OPUS_SAMPLE_RATE_HZ);
-        let Some(range_index) = ranges
-            .iter()
-            .position(|(start, end)| start_secs < *end + 0.001 && chunk_end > *start)
-        else {
-            return true;
-        };
-        match current_range.as_mut() {
-            Some((active_index, _, samples)) if *active_index == range_index => {
-                samples.extend_from_slice(mono);
-            }
-            _ => {
-                if let Some((_, first_start, samples)) = current_range.take() {
-                    raw_segments.push((first_start, samples));
-                }
-                current_range = Some((range_index, start_secs, mono.to_vec()));
-            }
-        }
-        true
-    })
-    .map_err(|error| error.to_string())?;
-    if is_cancelled(cancel) {
-        return Err(cancelled());
-    }
-    if let Some((_, first_start, samples)) = current_range.take() {
-        raw_segments.push((first_start, samples));
-    }
-    if raw_segments.is_empty() {
-        return Err("Opus stream decoded zero audio frames".to_owned());
-    }
-    let mut segments: Vec<(f64, Vec<f32>)> = Vec::with_capacity(raw_segments.len());
-    for (start_secs, samples) in raw_segments {
-        if is_cancelled(cancel) {
-            return Err(cancelled());
-        }
-        let resampled = resample_mono(
-            &samples,
-            party_audio::OPUS_SAMPLE_RATE_HZ,
-            TARGET_SAMPLE_RATE,
-            cancel,
-        )?;
-        segments.push((start_secs, resampled));
-    }
-    if is_cancelled(cancel) {
-        return Err(cancelled());
-    }
-    let rate = f64::from(TARGET_SAMPLE_RATE);
-    let extract = |start: f64, end: f64| -> Vec<f32> {
-        if end <= start {
-            return Vec::new();
-        }
-        let start_frame = (start.max(0.0) * rate).round() as isize;
-        let end_frame = (end.max(0.0) * rate).round() as isize;
-        if end_frame <= start_frame {
-            return Vec::new();
-        }
-        let mut out = vec![0.0_f32; (end_frame - start_frame) as usize];
-        for (seg_start, samples) in &segments {
-            let seg_frame = (*seg_start * rate).round() as isize;
-            for (offset, sample) in samples.iter().enumerate() {
-                let absolute = seg_frame + offset as isize;
-                if absolute >= start_frame && absolute < end_frame {
-                    out[(absolute - start_frame) as usize] = *sample;
-                }
-            }
-        }
-        out
-    };
-    let head = HEAD_TAIL_WINDOW_SECONDS.min(planned_duration);
-    let intro_32k = extract(0.0, head);
-    let outro_offset_secs = (planned_duration - HEAD_TAIL_WINDOW_SECONDS).max(0.0);
-    let outro_32k = if outro_offset_secs <= 1e-6 {
-        intro_32k.clone()
-    } else {
-        extract(outro_offset_secs, planned_duration)
-    };
-    let style_len = STYLE_WINDOW_SECONDS.min(planned_duration);
-    let style_windows_32k: Vec<Vec<f32>> = style_starts
-        .iter()
-        .map(|start| extract(*start, (*start + style_len).min(planned_duration)))
-        .filter(|samples| samples.iter().any(|sample| sample.abs() > 1.0e-9))
-        .collect();
-    let mut dsp = DspAccumulator::new(TARGET_SAMPLE_RATE);
-    let mut decoded_frames = 0_usize;
-    for (_, samples) in &segments {
-        dsp.push(samples);
-        decoded_frames = decoded_frames.saturating_add(samples.len());
-    }
-    if is_cancelled(cancel) {
-        return Err(cancelled());
-    }
-    let dsp = dsp.finish_cancellable(cancel).ok_or_else(cancelled)?;
-    let decoded_secs = decoded_frames as f64 / rate;
-    let intro_22k = if intro_32k.is_empty() {
-        Vec::new()
-    } else {
-        resample_mono(&intro_32k, TARGET_SAMPLE_RATE, MODELS_SAMPLE_RATE, cancel)?
-    };
-    if is_cancelled(cancel) {
-        return Err(cancelled());
-    }
-    let outro_22k = if outro_32k.is_empty() {
-        Vec::new()
-    } else if outro_offset_secs <= 1e-6 && outro_32k.len() == intro_32k.len() {
-        intro_22k.clone()
-    } else {
-        resample_mono(&outro_32k, TARGET_SAMPLE_RATE, MODELS_SAMPLE_RATE, cancel)?
-    };
-    if is_cancelled(cancel) {
-        return Err(cancelled());
-    }
-    Ok(BoundedAudio {
-        duration_secs: total_duration_secs,
-        decoded_secs,
-        truncated,
-        total_duration_secs: Some(total_duration_secs),
-        intro_32k,
-        outro_32k,
-        intro_22k,
-        outro_22k,
-        outro_offset_secs,
-        style_windows_32k,
-        dsp,
-    })
+    // Demux-only packet timestamp scan gives the planned duration without decoding audio; the
+    // unified streaming decoder below then decodes the track exactly once for analysis, waveform
+    // and fingerprint. The old windowed range decode skipped most packets and could not produce
+    // a full-track waveform in the same single pass.
+    let duration = party_audio::probe_opus_duration_secs(path)
+        .ok()
+        .flatten()
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0);
+    decode_opus_full_bounded(path, duration, cancel)
 }
 
 fn decode_opus_full_bounded(
     path: &Path,
+    mut total_duration_secs: Option<f64>,
     cancel: Option<&AtomicBool>,
 ) -> Result<BoundedAudio, String> {
+    if is_cancelled(cancel) {
+        return Err(cancelled());
+    }
     let mut decoder = OpusFileDecoder::open(path).map_err(|error| error.to_string())?;
     let channels = usize::from(decoder.channels());
     if channels == 0 || channels > 2 {
@@ -408,14 +311,16 @@ fn decode_opus_full_bounded(
     if source_rate == 0 || source_rate > 192_000 {
         return Err(format!("unsupported Opus sample rate {source_rate}"));
     }
-    let total_duration_secs = decoder
-        .total_duration()
-        .map(|duration| duration.as_secs_f64())
-        .filter(|seconds| seconds.is_finite() && *seconds > 0.0);
-    let planned_duration = match total_duration_secs {
-        Some(seconds) => seconds,
-        None => opus_scan_duration(path, cancel)?,
-    };
+    if total_duration_secs.is_none() {
+        total_duration_secs = decoder
+            .total_duration()
+            .map(|duration| duration.as_secs_f64())
+            .filter(|seconds| seconds.is_finite() && *seconds > 0.0);
+    }
+    // The demux-only probe normally supplies the planned duration; if a malformed container
+    // still hides it, stream with the safety cap and resolve the measured duration at EOF so
+    // the audio is never decoded twice.
+    let planned_duration = total_duration_secs.unwrap_or(MAX_ANALYSIS_SECONDS);
     let mut stream = BoundedStream::new(source_rate, planned_duration)?;
     let mut mono_scratch = Vec::new();
     while let Some(chunk) = decoder.next_chunk().map_err(|error| error.to_string())? {
@@ -445,31 +350,6 @@ fn decode_opus_full_bounded(
         return Err("Opus stream decoded zero audio frames".to_owned());
     }
     stream.finish(total_duration_secs, cancel)
-}
-
-fn opus_scan_duration(path: &Path, cancel: Option<&AtomicBool>) -> Result<f64, String> {
-    let mut decoder = OpusFileDecoder::open(path).map_err(|error| error.to_string())?;
-    let channels = usize::from(decoder.channels());
-    if channels == 0 || channels > 2 {
-        return Err(format!(
-            "unsupported Opus channel count {channels} (only mono/stereo is supported)"
-        ));
-    }
-    let source_rate = decoder.sample_rate();
-    if source_rate == 0 {
-        return Err("unsupported Opus sample rate 0".to_owned());
-    }
-    let mut frames = 0_usize;
-    while let Some(chunk) = decoder.next_chunk().map_err(|error| error.to_string())? {
-        if is_cancelled(cancel) {
-            return Err(cancelled());
-        }
-        frames = frames.saturating_add(chunk.len() / channels);
-    }
-    if frames == 0 {
-        return Err("Opus stream decoded zero audio frames".to_owned());
-    }
-    Ok(frames as f64 / f64::from(source_rate))
 }
 
 struct BoundedStream {
@@ -565,6 +445,8 @@ struct BoundedCollector {
     tail: VecDeque<f32>,
     style_windows: Vec<WindowCapture>,
     dsp: DspAccumulator,
+    waveform: WaveformAccumulator,
+    fingerprint: AudioFingerprint,
     emitted_frames: usize,
     max_output_frames: usize,
     truncated: bool,
@@ -612,6 +494,8 @@ impl BoundedCollector {
             tail: VecDeque::new(),
             style_windows,
             dsp: DspAccumulator::new(sample_rate),
+            waveform: WaveformAccumulator::new(sample_rate, 1),
+            fingerprint: AudioFingerprint::new(),
             emitted_frames: 0,
             max_output_frames,
             truncated: false,
@@ -643,6 +527,8 @@ impl BoundedCollector {
         }
         let end = start + chunk.len();
         self.dsp.push(chunk);
+        self.waveform.push_samples(chunk);
+        self.fingerprint.push_samples(chunk);
         if start < self.head_frames {
             let take = (self.head_frames - start).min(chunk.len());
             self.head.extend_from_slice(&chunk[..take]);
@@ -679,6 +565,13 @@ impl BoundedCollector {
         let decoded_secs = self.emitted_frames as f64 / f64::from(self.sample_rate);
         let dsp = self.dsp.finish_cancellable(cancel).ok_or_else(cancelled)?;
         let duration_secs = resolve_analysis_duration_secs(total_duration_secs, decoded_secs);
+        let waveform_duration_secs = if decoded_secs.is_finite() && decoded_secs > 0.0 {
+            decoded_secs
+        } else {
+            duration_secs
+        };
+        let waveform_blocks = self.waveform.finish_blocks();
+        let fingerprint = self.fingerprint.finish(duration_secs);
         let intro_32k = self.head;
         let outro_32k: Vec<f32> = self.tail.into_iter().collect();
         let outro_offset_secs =
@@ -719,6 +612,9 @@ impl BoundedCollector {
             outro_offset_secs,
             style_windows_32k,
             dsp,
+            waveform_blocks,
+            waveform_duration_secs,
+            fingerprint,
         })
     }
 }

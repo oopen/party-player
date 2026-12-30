@@ -49,6 +49,11 @@ use thiserror::Error;
 
 use crate::automation::{DEFAULT_OUTGOING_FADE_IN_SECS, Deck, DeckProcessor, TransitionAutomation};
 use crate::opus::{self, OPUS_SAMPLE_RATE_HZ, OpusDecodeError, OpusFileDecoder};
+pub use crate::waveform::WaveformAnalysis;
+use crate::waveform::{
+    MAX_WAVEFORM_BINS, MIN_WAVEFORM_BINS, WaveformAccumulator, normalize_waveform_peaks,
+    waveform_peaks_from_blocks,
+};
 
 /// Errors returned by the audio playback backend.
 #[derive(Debug, Error)]
@@ -624,22 +629,6 @@ fn sanitize_track_gain(gain: f32) -> f32 {
     }
 }
 
-/// Minimum number of waveform buckets accepted by [`compute_waveform`].
-const MIN_WAVEFORM_BINS: usize = 16;
-/// Maximum number of waveform buckets accepted by [`compute_waveform`].
-const MAX_WAVEFORM_BINS: usize = 512;
-
-/// Waveform peaks plus the duration measured from the decoded stream.
-#[derive(Clone, Debug, PartialEq)]
-pub struct WaveformAnalysis {
-    /// Normalized peaks (`0.0..=1.0`) across the requested bucket count.
-    pub peaks: Vec<f32>,
-    /// Duration in seconds measured from decoded frames (or the optional hint for empty
-    /// streams). This is a reliable fallback when the container exposes no duration (long live
-    /// WebM sessions, SoundCloud fragmented MP4).
-    pub duration_secs: f64,
-}
-
 /// Computes normalized waveform peaks (`0.0..=1.0`) for `path` across `bins` buckets.
 ///
 /// Decodes through the same pure-Rust Opus or rodio/Symphonia path as playback, streaming
@@ -879,14 +868,7 @@ where
     let bins = bins.clamp(MIN_WAVEFORM_BINS, MAX_WAVEFORM_BINS);
     let channels = usize::from(source.channels().get()).max(1);
     let sample_rate = source.sample_rate().get().max(1);
-    let block_frames = ((u64::from(sample_rate) * 20) / 1000).max(1) as usize;
-
-    let mut blocks: Vec<f32> = Vec::new();
-    let mut block_energy = 0.0_f64;
-    let mut block_samples = 0_u64;
-    let mut block_frames_done = 0_usize;
-    let mut frame_channels = 0_usize;
-    let mut total_samples = 0_u64;
+    let mut accumulator = WaveformAccumulator::new(sample_rate, channels);
     let mut cancel_check_countdown = 4096_u32;
 
     while let Some(sample) = source.next() {
@@ -897,37 +879,13 @@ where
                 return None;
             }
         }
-        total_samples = total_samples.saturating_add(1);
-        if sample.is_finite() {
-            block_energy += f64::from(sample) * f64::from(sample);
-        }
-        block_samples = block_samples.saturating_add(1);
-        frame_channels += 1;
-        if frame_channels >= channels {
-            frame_channels = 0;
-            block_frames_done += 1;
-            if block_frames_done >= block_frames {
-                let rms = if block_samples > 0 {
-                    (block_energy / block_samples as f64).sqrt() as f32
-                } else {
-                    0.0
-                };
-                blocks.push(rms);
-                block_energy = 0.0;
-                block_samples = 0;
-                block_frames_done = 0;
-            }
-        }
+        accumulator.push_sample(sample);
     }
     if is_cancelled(cancel) {
         return None;
     }
-    if block_samples > 0 {
-        let rms = (block_energy / block_samples as f64).sqrt() as f32;
-        blocks.push(rms);
-    }
-    let decoded_frames = total_samples / channels as u64;
-    let measured_duration = decoded_frames as f64 / f64::from(sample_rate);
+    let measured_duration = accumulator.measured_duration_secs();
+    let blocks = accumulator.finish_blocks();
     let hint_duration = duration_hint_secs
         .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
         .unwrap_or(0.0);
@@ -936,62 +894,10 @@ where
     } else {
         hint_duration
     };
-    if blocks.is_empty() {
-        return Some(WaveformAnalysis {
-            peaks: vec![0.0_f32; bins],
-            duration_secs,
-        });
-    }
-
-    let block_len = blocks.len();
-    let mut peaks = vec![0.0_f32; bins];
-    if block_len >= bins {
-        for (index, slot) in peaks.iter_mut().enumerate() {
-            let start = index * block_len / bins;
-            let end = ((index + 1) * block_len / bins).min(block_len);
-            let end = end.max(start + 1).min(block_len);
-            let sum: f32 = blocks[start..end].iter().copied().sum();
-            *slot = sum / (end - start) as f32;
-        }
-    } else {
-        for (index, slot) in peaks.iter_mut().enumerate() {
-            let block_index = (index * block_len / bins).min(block_len - 1);
-            *slot = blocks[block_index];
-        }
-    }
-    normalize_waveform_peaks(&mut peaks);
     Some(WaveformAnalysis {
-        peaks,
+        peaks: waveform_peaks_from_blocks(&blocks, bins),
         duration_secs,
     })
-}
-
-fn normalize_waveform_peaks(peaks: &mut [f32]) {
-    let mut sorted: Vec<f32> = peaks
-        .iter()
-        .copied()
-        .filter(|peak| peak.is_finite() && *peak > 0.0)
-        .collect();
-    if sorted.is_empty() {
-        peaks.fill(0.0);
-        return;
-    }
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let percentile_index = ((sorted.len() as f32) * 0.95).floor() as usize;
-    let reference = sorted[percentile_index.min(sorted.len() - 1)];
-    if !reference.is_finite() || reference <= 0.0 {
-        peaks.fill(0.0);
-        return;
-    }
-    for peak in peaks.iter_mut() {
-        if !peak.is_finite() || *peak <= 0.0 {
-            *peak = 0.0;
-            continue;
-        }
-        let ratio = (*peak / reference).clamp(0.0, 1.0);
-        // Square-root compression lifts quiet passages; the visual floor keeps bars readable.
-        *peak = ratio.sqrt().clamp(0.08, 1.0);
-    }
 }
 
 /// Opens a local file as a rodio-compatible PCM f32 source.
@@ -1001,6 +907,68 @@ fn normalize_waveform_peaks(peaks: &mut [f32]) {
 /// files transparently fall back so existing Vorbis playback keeps working.
 fn open_raw_source(path: &Path) -> Result<Box<dyn Source<Item = f32> + Send>, AudioError> {
     open_source_spec(&RawSourceSpec::from_path(path))
+}
+
+/// Bounded preload decode helper: opens/seeks the incoming source to `incoming_start_secs`,
+/// decodes at most `limits.max_frames(...)` frames, applies the static deck gain and returns the
+/// preallocated PCM window for adoption by the live transition path.
+pub(crate) fn preload_transition_frames(
+    path: &Path,
+    incoming_start_secs: f64,
+    gain: f32,
+    limits: crate::preload::PreloadLimits,
+    cancel: &AtomicBool,
+) -> Result<crate::preload::PreloadBuffer, AudioError> {
+    let limits = limits.sanitized();
+    let mut source = open_raw_source(path)?;
+    let sample_rate = source.sample_rate().get();
+    let channel_count = source.channels().get();
+    let channels = usize::from(channel_count.max(1));
+    let start_secs = if incoming_start_secs.is_finite() && incoming_start_secs > 0.0 {
+        incoming_start_secs
+    } else {
+        0.0
+    };
+    if start_secs > 0.0 {
+        let cue = Duration::try_from_secs_f64(start_secs)
+            .map_err(|error| AudioError::decode(path, format!("invalid preload cue: {error}")))?;
+        source.try_seek(cue).map_err(|error| {
+            AudioError::decode(
+                path,
+                format!("cannot seek preload source to {start_secs:.3}s: {error}"),
+            )
+        })?;
+    }
+    let max_frames = limits.max_frames(sample_rate, channel_count);
+    let max_samples = max_frames.saturating_mul(channels);
+    let mut samples = Vec::with_capacity(max_samples.min(256 * 1024));
+    let gain = sanitize_track_gain(gain);
+    for frame in 0..max_frames {
+        if frame.is_multiple_of(64) && cancel.load(Ordering::Relaxed) {
+            return Err(AudioError::decode(path, "preload cancelled"));
+        }
+        for _ in 0..channels {
+            match source.next() {
+                Some(sample) => samples.push(sample * gain),
+                None => {
+                    return Ok(crate::preload::PreloadBuffer::new(
+                        sample_rate,
+                        channel_count,
+                        start_secs,
+                        limits,
+                        samples,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(crate::preload::PreloadBuffer::new(
+        sample_rate,
+        channel_count,
+        start_secs,
+        limits,
+        samples,
+    ))
 }
 
 fn open_source_spec(
@@ -1051,8 +1019,9 @@ fn open_source_spec_cancellable(
     if has_magic || opus_extension {
         match OpusSource::open_with_cancel(spec, seek_cancel.clone()) {
             Ok(source) => return Ok(Box::new(source)),
-            Err(error) if error.is_not_opus() && !opus_extension => {
-                // For example an Ogg Vorbis file: let rodio handle it.
+            Err(error) if error.is_not_opus() => {
+                // For example an Ogg Vorbis or WebM/Matroska Vorbis file: let the regular
+                // rodio/Symphonia path below handle it.
             }
             Err(error) => return Err(AudioError::decode(path, error)),
         }
@@ -1061,8 +1030,22 @@ fn open_source_spec_cancellable(
     // `TryFrom<File>` records the byte length and marks the stream seekable, which enables
     // rodio/Symphonia `try_seek` and reliable duration reporting for non-Opus formats.
     let file = File::open(path)?;
-    let decoder = Decoder::try_from(file).map_err(|error| AudioError::decode(path, error))?;
-    Ok(Box::new(decoder))
+    match Decoder::try_from(file) {
+        Ok(decoder) => Ok(Box::new(decoder)),
+        Err(rodio_error) => {
+            // rodio 0.23 uses Symphonia 0.5; fall back to the workspace Symphonia 0.6 feature
+            // matrix (ALAC, CAF, ADPCM, Matroska non-Opus, ...) before failing playback.
+            match crate::symphonia_source::open(path) {
+                Ok(source) => Ok(source),
+                Err(symphonia_error) => Err(AudioError::decode(
+                    path,
+                    format!(
+                        "rodio decode failed: {rodio_error}; symphonia decode failed: {symphonia_error}"
+                    ),
+                )),
+            }
+        }
+    }
 }
 
 /// Frames decoded per chunk by the producer thread (~85 ms at 48 kHz).
@@ -3553,6 +3536,10 @@ mod tests {
             effects: Vec::new(),
             score: 0,
             reasons: Vec::new(),
+            effective_mix_mode: party_core::AutoDjMixMode::Balanced,
+            mode_source: party_core::MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         }
     }
 
@@ -4210,6 +4197,10 @@ mod tests {
             effects: Vec::new(),
             score: 0,
             reasons: Vec::new(),
+            effective_mix_mode: party_core::AutoDjMixMode::Balanced,
+            mode_source: party_core::MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         };
         let error = player
             .play_transition(&corrupt, &good, &decision)
@@ -4277,6 +4268,10 @@ mod tests {
             effects: Vec::new(),
             score: 0,
             reasons: Vec::new(),
+            effective_mix_mode: party_core::AutoDjMixMode::Balanced,
+            mode_source: party_core::MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         };
         let automation = TransitionAutomation::new(&decision)
             .with_outgoing_fade_in(DEFAULT_OUTGOING_FADE_IN_SECS);
@@ -4319,6 +4314,10 @@ mod tests {
             }],
             score: 0,
             reasons: Vec::new(),
+            effective_mix_mode: party_core::AutoDjMixMode::Balanced,
+            mode_source: party_core::MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         };
         let automation = TransitionAutomation::new(&decision);
         let deck = TransitionDeckSource::new(Box::new(source), Deck::Incoming, &automation, 1.0);
@@ -4401,6 +4400,10 @@ mod tests {
             effects: Vec::new(),
             score: 0,
             reasons: Vec::new(),
+            effective_mix_mode: party_core::AutoDjMixMode::Balanced,
+            mode_source: party_core::MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         };
         let automation = TransitionAutomation::new(&decision);
         let deck = TransitionDeckSource::new(Box::new(source), Deck::Outgoing, &automation, 2.0);
@@ -4671,6 +4674,10 @@ mod tests {
             effects: Vec::new(),
             score: 0,
             reasons: Vec::new(),
+            effective_mix_mode: party_core::AutoDjMixMode::Balanced,
+            mode_source: party_core::MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         };
         player
             .start_tail_transition(&incoming_path, &decision)
@@ -5229,6 +5236,10 @@ mod tests {
             effects: Vec::new(),
             score: 0,
             reasons: Vec::new(),
+            effective_mix_mode: party_core::AutoDjMixMode::Balanced,
+            mode_source: party_core::MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         };
         *hook.lock().expect("hook") =
             AutomationHookValue::Active(TransitionAutomation::new(&decision));
@@ -5295,6 +5306,10 @@ mod tests {
             effects: Vec::new(),
             score: 0,
             reasons: Vec::new(),
+            effective_mix_mode: party_core::AutoDjMixMode::Balanced,
+            mode_source: party_core::MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         };
         player
             .start_tail_transition(&incoming_path, &decision)
@@ -5362,6 +5377,10 @@ mod tests {
             effects: Vec::new(),
             score: 0,
             reasons: Vec::new(),
+            effective_mix_mode: party_core::AutoDjMixMode::Balanced,
+            mode_source: party_core::MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         };
         player
             .start_tail_transition(&third_path, &chained)

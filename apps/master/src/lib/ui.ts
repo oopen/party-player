@@ -1,5 +1,14 @@
 import { cn } from './utils';
 
+export {
+	artworkGradient,
+	avatarGradient,
+	clamp,
+	clamp01,
+	initials,
+	seedIndex
+} from '@party-player/shared';
+
 export type ButtonVariant =
 	'primary' | 'secondary' | 'ghost' | 'danger' | 'dangerGhost' | 'success' | 'sky';
 export type ButtonSize = 'xs' | 'sm' | 'md' | 'lg' | 'icon' | 'iconSm';
@@ -55,59 +64,3 @@ export const LABEL = 'block text-[11px] font-semibold uppercase tracking-[0.16em
 
 export const ICON_TILE =
 	'flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-white/[0.07] bg-white/[0.05] text-white/75';
-
-/** Clamps a number into the given inclusive range. */
-export function clamp(value: number, min: number, max: number): number {
-	return Math.min(max, Math.max(min, value));
-}
-
-/** Clamps a volume-like value into `0..1`. */
-export function clamp01(value: number): number {
-	if (!Number.isFinite(value)) return 0;
-	return Math.min(1, Math.max(0, value));
-}
-
-/** Stable non-negative hash used to pick deterministic colors for a name. */
-export function seedIndex(seed: string, length: number): number {
-	let hash = 2166136261;
-	for (let index = 0; index < seed.length; index += 1) {
-		hash ^= seed.charCodeAt(index);
-		hash = Math.imul(hash, 16777619);
-	}
-	return Math.abs(hash) % Math.max(1, length);
-}
-
-const AVATAR_GRADIENTS = [
-	'linear-gradient(135deg, #8b5cf6, #d946ef)',
-	'linear-gradient(135deg, #d946ef, #fb923c)',
-	'linear-gradient(135deg, #6366f1, #a855f7)',
-	'linear-gradient(135deg, #ec4899, #f97316)',
-	'linear-gradient(135deg, #7c3aed, #ec4899)',
-	'linear-gradient(135deg, #a21caf, #fb7185)'
-];
-
-const ARTWORK_GRADIENTS = [
-	'linear-gradient(140deg, #7c3aed 0%, #d946ef 55%, #fb923c 115%)',
-	'linear-gradient(140deg, #4f46e5 0%, #a855f7 50%, #ec4899 110%)',
-	'linear-gradient(140deg, #c026d3 0%, #e879f9 45%, #fb923c 110%)',
-	'linear-gradient(140deg, #6d28d9 0%, #db2777 60%, #f97316 115%)',
-	'linear-gradient(140deg, #9333ea 0%, #e879f9 50%, #f43f5e 115%)',
-	'linear-gradient(140deg, #7e22ce 0%, #c026d3 55%, #fb923c 115%)'
-];
-
-export function avatarGradient(seed: string): string {
-	return AVATAR_GRADIENTS[seedIndex(seed || 'guest', AVATAR_GRADIENTS.length)];
-}
-
-export function artworkGradient(seed: string): string {
-	return ARTWORK_GRADIENTS[seedIndex(seed || 'track', ARTWORK_GRADIENTS.length)];
-}
-
-/** Returns one or two uppercase initials for a display name. */
-export function initials(name: string | null | undefined): string {
-	const parts = (name ?? '').trim().split(/\s+/).filter(Boolean);
-	if (parts.length === 0) return '?';
-	const first = parts[0].charAt(0);
-	const last = parts.length > 1 ? parts[parts.length - 1].charAt(0) : '';
-	return `${first}${last}`.toUpperCase();
-}

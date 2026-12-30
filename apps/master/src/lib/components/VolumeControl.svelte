@@ -60,6 +60,8 @@
 		style="--fill: {pct}%"
 		oninput={handleInput}
 		onchange={() => oncommit?.()}
+		onpointerup={() => oncommit?.()}
+		onpointercancel={() => oncommit?.()}
 		{disabled}
 		aria-label={label}
 		aria-valuetext="{pct} percent"

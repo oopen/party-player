@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::http::{HttpProfile, shared_http_agent};
 use crate::provider::{
     MediaError, MediaProvider, SearchRequest, SearchResult, bounded_excerpt, clamp_limit,
     non_empty_str, normalize_query, trimmed_non_empty, value_to_u64,
@@ -86,16 +87,21 @@ impl Default for UreqHttpGet {
 }
 
 impl UreqHttpGet {
-    /// Creates a client with a global timeout; non-2xx statuses are returned as responses.
+    /// Creates a client backed by the shared pooled control profile.
+    ///
+    /// The `timeout` argument is kept for API compatibility; production transport timeouts are
+    /// governed by [`crate::http::CONTROL_TIMEOUT_SECS`] and the process-wide pooled agent.
     #[must_use]
-    pub fn new(timeout: Duration) -> Self {
-        let config = ureq::Agent::config_builder()
-            .timeout_global(Some(timeout))
-            .http_status_as_error(false)
-            .build();
+    pub fn new(_timeout: Duration) -> Self {
         Self {
-            agent: config.into(),
+            agent: shared_http_agent(HttpProfile::Control).clone(),
         }
+    }
+
+    /// Creates a client from an injected pooled agent (used by tests).
+    #[must_use]
+    pub fn with_agent(agent: ureq::Agent) -> Self {
+        Self { agent }
     }
 }
 
@@ -447,16 +453,22 @@ fn parse_search(body: &str, limit: usize) -> Result<Vec<SearchResult>, MediaErro
         let Some(title) = non_empty_str(object.get("title")) else {
             continue;
         };
-        let author = non_empty_str(object.get("author"));
+        let author = non_empty_str(object.get("author")).map(str::to_owned);
         let duration_secs = object.get("lengthSeconds").and_then(value_to_u64);
         results.push(SearchResult {
             provider: PROVIDER_NAME.to_owned(),
             source_id: source_id.to_owned(),
             title: title.to_owned(),
-            author: author.map(str::to_owned),
+            artist: author.clone(),
+            author,
             duration_secs,
             url: None,
             thumbnail_url: None,
+            album: None,
+            album_artist: None,
+            track_number: None,
+            year: None,
+            quality_hint: None,
         });
     }
     Ok(results)

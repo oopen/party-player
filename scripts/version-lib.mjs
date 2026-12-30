@@ -45,6 +45,17 @@ export function readVersions(root) {
 	);
 	const rootPackage = JSON.parse(read(root, 'package.json'));
 	const masterPackage = JSON.parse(read(root, 'apps/master/package.json'));
+	const workspaceJsPackageVersions = {};
+	for (const rel of [
+		'apps/guest/package.json',
+		'packages/ui/package.json',
+		'packages/shared/package.json',
+	]) {
+		const full = path.join(root, rel);
+		if (fs.existsSync(full)) {
+			workspaceJsPackageVersions[rel] = JSON.parse(fs.readFileSync(full, 'utf8')).version;
+		}
+	}
 	const tauriConf = JSON.parse(read(root, 'apps/master/src-tauri/tauri.conf.json'));
 	const androidPropertiesPath = path.join(
 		root,
@@ -79,6 +90,7 @@ export function readVersions(root) {
 		tauriCargoVersion,
 		rootPackageVersion: rootPackage.version,
 		masterPackageVersion: masterPackage.version,
+		workspaceJsPackageVersions,
 		tauriConfVersion: tauriConf.version,
 		androidVersionName,
 		androidVersionCode,
@@ -102,6 +114,9 @@ export function collectVersionErrors(state) {
 		]);
 	}
 	for (const [label, value] of checks) {
+		if (value !== expected) errors.push(`${label}: ${value} (expected ${expected})`);
+	}
+	for (const [label, value] of Object.entries(state.workspaceJsPackageVersions ?? {})) {
 		if (value !== expected) errors.push(`${label}: ${value} (expected ${expected})`);
 	}
 	for (const name of workspacePackages) {
@@ -171,6 +186,14 @@ export function writeVersions(root, version) {
 					'Master package.json',
 				),
 		},
+		...['apps/guest/package.json', 'packages/ui/package.json', 'packages/shared/package.json'].map(
+			(file) => ({
+			file,
+			optional: true,
+				apply: (text) =>
+					replaceFirst(text, /("version"\s*:\s*")[^"]+(")/, `$1${version}$2`, `${file} version`),
+			})
+		),
 		{
 			file: 'apps/master/src-tauri/tauri.conf.json',
 			apply: (text) =>

@@ -1,0 +1,42 @@
+name: Setup Rust toolchain and cache
+description: Install a pinned Rust toolchain with optional components/targets and Cargo cache.
+
+inputs:
+  toolchain:
+    description: Rust toolchain version
+    required: true
+  components:
+    description: Comma-separated rustup components
+    required: false
+    default: ""
+  targets:
+    description: Comma-separated rustup targets
+    required: false
+    default: ""
+  cache-key:
+    description: Cache key prefix for Swatinem/rust-cache
+    required: true
+  shared-key:
+    description: Optional shared key for Swatinem/rust-cache
+    required: false
+    default: "v0"
+  save-if:
+    description: Expression controlling when Rust caches are saved
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
+      with:
+        toolchain: ${{ inputs.toolchain }}
+        components: ${{ inputs.components }}
+        targets: ${{ inputs.targets }}
+    - name: Cache Rust build artifacts
+      uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      with:
+        key: ${{ inputs.cache-key }}
+        shared-key: ${{ inputs.shared-key }}
+        save-if: ${{ inputs.save-if }}

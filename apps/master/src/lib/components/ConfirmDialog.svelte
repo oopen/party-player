@@ -1,7 +1,6 @@
 <script lang="ts">
-	import { scale } from 'svelte/transition';
-	import { cubicOut } from 'svelte/easing';
 	import { LoaderCircle, TriangleExclamationPoint } from '@lucide/svelte';
+	import { Dialog } from '@party-player/ui';
 	import { buttonClass } from '../ui';
 
 	interface Props {
@@ -24,55 +23,53 @@
 		oncancel
 	}: Props = $props();
 
-	let cancelBtnEl = $state<HTMLButtonElement | null>(null);
+	let open = $state(true);
 
-	$effect(() => {
-		cancelBtnEl?.focus();
-	});
+	function cancel() {
+		if (busy) {
+			// The shared dialog closes itself before calling onClose; stay open while busy.
+			open = true;
+			return;
+		}
+		open = false;
+		oncancel();
+	}
+
+	function confirm() {
+		if (busy) return;
+		onconfirm();
+	}
 </script>
 
-<div class="fixed inset-0 z-[70] flex items-center justify-center p-4">
-	<button
-		type="button"
-		class="absolute inset-0 cursor-default bg-black/70"
-		onclick={oncancel}
-		aria-label="Cancel"
-	></button>
-	<div
-		role="alertdialog"
-		aria-modal="true"
-		aria-labelledby="confirm-dialog-title"
-		aria-describedby="confirm-dialog-message"
-		class="relative w-full max-w-sm rounded-[28px] border border-white/10 bg-[#14101f] p-6 shadow-[0_40px_90px_-30px_rgba(0,0,0,0.95)]"
-		transition:scale={{ start: 0.94, duration: 180, easing: cubicOut }}
-	>
+{#snippet footer()}
+	<button type="button" class={buttonClass('secondary', 'md')} onclick={cancel} disabled={busy}>
+		{cancelLabel}
+	</button>
+	<button type="button" class={buttonClass('danger', 'md')} onclick={confirm} disabled={busy}>
+		{#if busy}
+			<LoaderCircle class="h-4 w-4 animate-spin" aria-hidden="true" />
+		{/if}
+		{confirmLabel}
+	</button>
+{/snippet}
+
+<Dialog
+	bind:open
+	size="sm"
+	ariaLabel={title}
+	showClose={false}
+	class="rounded-[28px] border-white/10 bg-[#14101f] shadow-[0_40px_90px_-30px_rgba(0,0,0,0.95)]"
+	onClose={cancel}
+	{footer}
+>
+	<div class="pt-0.5">
 		<div
 			class="flex h-11 w-11 items-center justify-center rounded-2xl border border-rose-400/25 bg-rose-500/15 text-rose-200"
+			aria-hidden="true"
 		>
 			<TriangleExclamationPoint class="h-5 w-5" />
 		</div>
-		<h3 id="confirm-dialog-title" class="mt-4 text-lg font-bold tracking-tight text-white">
-			{title}
-		</h3>
-		<p id="confirm-dialog-message" class="mt-1.5 text-sm leading-relaxed text-white/55">
-			{message}
-		</p>
-		<div class="mt-6 flex items-center justify-end gap-2">
-			<button
-				bind:this={cancelBtnEl}
-				type="button"
-				class={buttonClass('secondary', 'md')}
-				onclick={oncancel}
-				disabled={busy}
-			>
-				{cancelLabel}
-			</button>
-			<button type="button" class={buttonClass('danger', 'md')} onclick={onconfirm} disabled={busy}>
-				{#if busy}
-					<LoaderCircle class="h-4 w-4 animate-spin" />
-				{/if}
-				{confirmLabel}
-			</button>
-		</div>
+		<h3 class="mt-4 text-lg font-bold tracking-tight text-white">{title}</h3>
+		<p class="mt-1.5 text-sm leading-relaxed text-white/55">{message}</p>
 	</div>
-</div>
+</Dialog>

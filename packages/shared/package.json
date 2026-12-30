@@ -1,0 +1,26 @@
+{
+	"name": "@party-player/shared",
+	"version": "0.2.0",
+	"license": "AGPL-3.0-or-later",
+	"private": true,
+	"type": "module",
+	"description": "Framework-free shared presentation logic, i18n and protocol guards for Party Player",
+	"exports": {
+		".": "./src/index.ts"
+	},
+	"types": "./src/index.ts",
+	"files": [
+		"src"
+	],
+	"scripts": {
+		"test": "vitest run",
+		"lint": "prettier --check .",
+		"format": "prettier --write .",
+		"check": "tsc --noEmit -p tsconfig.json"
+	},
+	"devDependencies": {
+		"prettier": "3.10.3",
+		"typescript": "7.1.2",
+		"vitest": "5.1.2"
+	}
+}

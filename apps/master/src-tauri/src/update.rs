@@ -6,9 +6,8 @@
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::Path;
-#[cfg(desktop)]
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use semver::Version;
@@ -32,6 +31,355 @@ const INSTALL_METHOD_NONE: &str = "none";
 #[cfg_attr(not(desktop), allow(dead_code))]
 const INSTALL_METHOD_DESKTOP: &str = "desktop-updater";
 const INSTALL_METHOD_ANDROID: &str = "android-apk";
+
+const UPDATE_STATE_SCHEMA_VERSION: u32 = 1;
+const UPDATE_STATE_FILE_NAME: &str = "update-state.json";
+
+static UPDATE_STATE_PATH: OnceLock<PathBuf> = OnceLock::new();
+static UPDATE_STATE_LOCK: Mutex<()> = Mutex::new(());
+
+fn default_update_schema() -> u32 {
+    UPDATE_STATE_SCHEMA_VERSION
+}
+
+/// Backend-owned update lifecycle state persisted in `update-state.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedUpdateState {
+    #[serde(default = "default_update_schema")]
+    schema_version: u32,
+    #[serde(default)]
+    pending_target: Option<String>,
+    #[serde(default)]
+    last_notified_version: Option<String>,
+    #[serde(default)]
+    dismissed_tag: Option<String>,
+    #[serde(default)]
+    last_checked_at_secs: Option<u64>,
+    #[serde(default)]
+    cached_latest_version: Option<String>,
+    #[serde(default)]
+    cached_latest_tag: Option<String>,
+    #[serde(default)]
+    cached_update_available: bool,
+}
+
+impl Default for PersistedUpdateState {
+    fn default() -> Self {
+        Self {
+            schema_version: UPDATE_STATE_SCHEMA_VERSION,
+            pending_target: None,
+            last_notified_version: None,
+            dismissed_tag: None,
+            last_checked_at_secs: None,
+            cached_latest_version: None,
+            cached_latest_tag: None,
+            cached_update_available: false,
+        }
+    }
+}
+
+/// Additive frontend DTO returned by `get_update_state`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStateDto {
+    pub schema_version: u32,
+    pub pending_target: Option<String>,
+    pub last_notified_version: Option<String>,
+    pub dismissed_tag: Option<String>,
+    pub last_checked_at_secs: Option<u64>,
+}
+
+impl From<&PersistedUpdateState> for UpdateStateDto {
+    fn from(state: &PersistedUpdateState) -> Self {
+        Self {
+            schema_version: state.schema_version,
+            pending_target: state.pending_target.clone(),
+            last_notified_version: state.last_notified_version.clone(),
+            dismissed_tag: state.dismissed_tag.clone(),
+            last_checked_at_secs: state.last_checked_at_secs,
+        }
+    }
+}
+
+/// Configures the app-data directory used for `update-state.json`. Safe to call once at startup.
+pub(crate) fn configure_state_dir(app_data_dir: &Path) {
+    let _ = UPDATE_STATE_PATH.set(app_data_dir.join(UPDATE_STATE_FILE_NAME));
+}
+
+fn normalize_version(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let trimmed = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    Version::parse(trimmed)
+        .ok()
+        .map(|version| version.to_string())
+}
+
+fn version_at_least(current: &str, target: &str) -> bool {
+    match (normalize_version(current), normalize_version(target)) {
+        (Some(current), Some(target)) => {
+            let Ok(current) = Version::parse(&current) else {
+                return false;
+            };
+            let Ok(target) = Version::parse(&target) else {
+                return false;
+            };
+            current >= target
+        }
+        _ => false,
+    }
+}
+
+fn version_from_tag(tag: &str) -> Option<String> {
+    normalize_version(tag)
+}
+
+fn load_update_state_file(path: &Path) -> PersistedUpdateState {
+    let Ok(text) = fs::read_to_string(path) else {
+        return PersistedUpdateState::default();
+    };
+    let Ok(mut state) = serde_json::from_str::<PersistedUpdateState>(&text) else {
+        return PersistedUpdateState::default();
+    };
+    if state.schema_version != UPDATE_STATE_SCHEMA_VERSION {
+        return PersistedUpdateState::default();
+    }
+    state.schema_version = UPDATE_STATE_SCHEMA_VERSION;
+    state
+}
+
+fn save_update_state_file(path: &Path, state: &PersistedUpdateState) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("create update state directory: {error}"))?;
+    }
+    let bytes = serde_json::to_vec_pretty(state)
+        .map_err(|error| format!("encode update state: {error}"))?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(UPDATE_STATE_FILE_NAME);
+    let temp = parent.join(format!(
+        ".{file_name}.{}.{}.part",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::write(&temp, bytes).map_err(|error| format!("write update state: {error}"))?;
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("rename update state: {error}"));
+    }
+    Ok(())
+}
+
+/// Reconciles persisted fields against the installed version. Pending targets that have been
+/// reached are left in place until `take_update_installed_notification` delivers the one-time
+/// notice; obsolete cached status and dismissed tags are cleared immediately.
+fn reconcile_state_with_version(state: &mut PersistedUpdateState, current: &str) -> bool {
+    let mut changed = false;
+    if let Some(pending) = state.pending_target.clone() {
+        match normalize_version(&pending) {
+            Some(normalized) => {
+                if normalized != pending {
+                    state.pending_target = Some(normalized.clone());
+                    changed = true;
+                }
+                if version_at_least(current, &normalized)
+                    && state
+                        .last_notified_version
+                        .as_deref()
+                        .and_then(normalize_version)
+                        .is_some_and(|last| {
+                            last == normalized
+                                || normalize_version(current).as_deref() == Some(last.as_str())
+                        })
+                {
+                    state.pending_target = None;
+                    changed = true;
+                }
+            }
+            None => {
+                state.pending_target = None;
+                changed = true;
+            }
+        }
+    }
+    if let Some(cached) = state.cached_latest_version.clone() {
+        match normalize_version(&cached) {
+            Some(normalized) => {
+                if normalized != cached {
+                    state.cached_latest_version = Some(normalized.clone());
+                    changed = true;
+                }
+                if version_at_least(current, &normalized)
+                    && (state.cached_latest_version.is_some()
+                        || state.cached_latest_tag.is_some()
+                        || state.cached_update_available)
+                {
+                    state.cached_latest_version = None;
+                    state.cached_latest_tag = None;
+                    state.cached_update_available = false;
+                    changed = true;
+                }
+            }
+            None => {
+                if state.cached_latest_version.is_some()
+                    || state.cached_latest_tag.is_some()
+                    || state.cached_update_available
+                {
+                    state.cached_latest_version = None;
+                    state.cached_latest_tag = None;
+                    state.cached_update_available = false;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if let Some(dismissed) = state.dismissed_tag.clone() {
+        let obsolete =
+            version_from_tag(&dismissed).is_some_and(|version| version_at_least(current, &version));
+        if obsolete || !valid_tag(&dismissed) {
+            state.dismissed_tag = None;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn take_installed_notification_at(path: &Path, current: &str) -> Result<Option<String>, String> {
+    let mut state = load_update_state_file(path);
+    let mut changed = reconcile_state_with_version(&mut state, current);
+    let current_normalized =
+        normalize_version(current).unwrap_or_else(|| current.trim().to_owned());
+    let mut notice = None;
+    if let Some(pending) = state.pending_target.clone() {
+        if let Some(pending_version) = normalize_version(&pending) {
+            if version_at_least(current, &pending_version) {
+                let already_notified = state
+                    .last_notified_version
+                    .as_deref()
+                    .and_then(normalize_version)
+                    .is_some_and(|last| last == current_normalized || last == pending_version);
+                if !already_notified {
+                    notice = Some(current_normalized.clone());
+                    state.last_notified_version = Some(current_normalized.clone());
+                }
+                state.pending_target = None;
+                changed = true;
+            }
+        } else {
+            state.pending_target = None;
+            changed = true;
+        }
+    }
+    if changed {
+        save_update_state_file(path, &state)?;
+    }
+    Ok(notice)
+}
+
+fn mark_install_started_at(path: &Path, version: &str) -> Result<(), String> {
+    let normalized = normalize_version(version)
+        .ok_or_else(|| "Invalid update version; expected a semantic version.".to_owned())?;
+    let mut state = load_update_state_file(path);
+    state.pending_target = Some(normalized);
+    save_update_state_file(path, &state)
+}
+
+fn set_dismissed_at(path: &Path, tag: &str) -> Result<(), String> {
+    let trimmed = tag.trim();
+    if !valid_tag(trimmed) {
+        return Err("Invalid update tag.".to_owned());
+    }
+    let mut state = load_update_state_file(path);
+    state.dismissed_tag = Some(trimmed.to_owned());
+    save_update_state_file(path, &state)
+}
+
+fn get_state_at(path: &Path, current: &str) -> Result<UpdateStateDto, String> {
+    let mut state = load_update_state_file(path);
+    if reconcile_state_with_version(&mut state, current) {
+        save_update_state_file(path, &state)?;
+    }
+    Ok(UpdateStateDto::from(&state))
+}
+
+fn record_check_at(path: &Path, status: &UpdateStatusDto, current: &str) {
+    let mut state = load_update_state_file(path);
+    let mut changed = reconcile_state_with_version(&mut state, current);
+    if state.last_checked_at_secs != Some(status.checked_at_secs) {
+        state.last_checked_at_secs = Some(status.checked_at_secs);
+        changed = true;
+    }
+    if status.update_available {
+        if state.cached_latest_version != status.latest_version
+            || state.cached_latest_tag != status.latest_tag
+            || !state.cached_update_available
+        {
+            state.cached_latest_version = status.latest_version.clone();
+            state.cached_latest_tag = status.latest_tag.clone();
+            state.cached_update_available = true;
+            changed = true;
+        }
+    } else if state.cached_latest_version.is_some()
+        || state.cached_latest_tag.is_some()
+        || state.cached_update_available
+    {
+        state.cached_latest_version = None;
+        state.cached_latest_tag = None;
+        state.cached_update_available = false;
+        changed = true;
+    }
+    if changed && let Err(error) = save_update_state_file(path, &state) {
+        eprintln!("update state persistence failed: {error}");
+    }
+}
+
+fn resolve_state_path(app: Option<&tauri::AppHandle>) -> Result<PathBuf, String> {
+    if let Some(path) = UPDATE_STATE_PATH.get() {
+        return Ok(path.clone());
+    }
+    #[cfg(any(target_os = "android", desktop))]
+    if let Some(app) = app {
+        use tauri::Manager as _;
+        if let Ok(dir) = app.path().app_data_dir() {
+            return Ok(dir.join(UPDATE_STATE_FILE_NAME));
+        }
+    }
+    let _ = app;
+    Err("Update state storage is not initialized.".to_owned())
+}
+
+fn mark_install_started_resolved(app: &tauri::AppHandle, version: &str) -> Result<(), String> {
+    let path = resolve_state_path(Some(app))?;
+    let _guard = UPDATE_STATE_LOCK
+        .lock()
+        .map_err(|_| "update state lock is poisoned".to_owned())?;
+    mark_install_started_at(&path, version)
+}
+
+/// Reconciles stale persisted update metadata with the running version at startup.
+pub(crate) fn reconcile_on_startup() {
+    let Some(path) = UPDATE_STATE_PATH.get() else {
+        return;
+    };
+    let Ok(_guard) = UPDATE_STATE_LOCK.lock() else {
+        return;
+    };
+    let mut state = load_update_state_file(path);
+    if reconcile_state_with_version(&mut state, env!("CARGO_PKG_VERSION"))
+        && let Err(error) = save_update_state_file(path, &state)
+    {
+        eprintln!("update state startup reconciliation failed: {error}");
+    }
+}
 
 /// Result returned to the Master frontend by `check_for_update`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -523,7 +871,72 @@ pub async fn check_for_update(
         }
     }
 
+    if let Ok(path) = resolve_state_path(Some(&app))
+        && let Ok(_guard) = UPDATE_STATE_LOCK.lock()
+    {
+        let current_version = env!("CARGO_PKG_VERSION");
+        record_check_at(&path, &status, current_version);
+    }
+
     Ok(status)
+}
+
+/// Returns the backend-owned update lifecycle state reconciled against the installed version.
+#[tauri::command]
+pub fn get_update_state(app: tauri::AppHandle) -> Result<UpdateStateDto, String> {
+    let path = resolve_state_path(Some(&app))?;
+    let _guard = UPDATE_STATE_LOCK
+        .lock()
+        .map_err(|_| "update state lock is poisoned".to_owned())?;
+    get_state_at(&path, env!("CARGO_PKG_VERSION"))
+}
+
+/// Persists the target version before a desktop or Android install/restart is started.
+#[tauri::command]
+pub fn mark_update_install_started(
+    app: tauri::AppHandle,
+    version: Option<String>,
+) -> Result<(), String> {
+    let version = version
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "Missing update version.".to_owned())?;
+    mark_install_started_resolved(&app, version)
+}
+
+/// Returns the newly installed version exactly once after a real update, then clears the marker.
+#[tauri::command]
+pub fn take_update_installed_notification(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let path = resolve_state_path(Some(&app))?;
+    let _guard = UPDATE_STATE_LOCK
+        .lock()
+        .map_err(|_| "update state lock is poisoned".to_owned())?;
+    take_installed_notification_at(&path, env!("CARGO_PKG_VERSION"))
+}
+
+/// Persists (or clears with `None`/empty) a dismissed update banner tag across restarts.
+#[tauri::command]
+pub fn set_update_banner_dismissed(
+    app: tauri::AppHandle,
+    tag: Option<String>,
+) -> Result<(), String> {
+    let path = resolve_state_path(Some(&app))?;
+    let _guard = UPDATE_STATE_LOCK
+        .lock()
+        .map_err(|_| "update state lock is poisoned".to_owned())?;
+    match tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(tag) => set_dismissed_at(&path, tag),
+        None => {
+            let mut state = load_update_state_file(&path);
+            state.dismissed_tag = None;
+            save_update_state_file(&path, &state)
+        }
+    }
 }
 
 /// Opens a release page or release asset URL in the system browser (desktop and Android).
@@ -575,6 +988,7 @@ pub async fn install_self_update(
                     .ok_or_else(|| "No signed update is available.".to_owned())?
             }
         };
+        mark_install_started_resolved(&app, &update.version)?;
         update.timeout = Some(Duration::from_secs(LARGE_FILE_TIMEOUT_SECS));
         let mut started = false;
         update
@@ -764,6 +1178,7 @@ pub async fn download_and_install_android_update(
         .await
         .map_err(|error| format!("Update download task failed: {error}"))??;
 
+        mark_install_started_resolved(&app, &version)?;
         let _ = on_event.send(UpdateEvent::Installing);
         let status = crate::android_update::install_apk(&dest.to_string_lossy())?;
         if status == "permission_required" {
@@ -992,6 +1407,89 @@ mod tests {
         );
         assert!(status.download_asset_sha256.is_some());
         assert!(status.download_label.is_some());
+    }
+
+    fn update_state_temp_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "party-update-state-{tag}-{}-{}.json",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ))
+    }
+
+    #[test]
+    fn update_state_tracks_pending_target_and_notifies_once() {
+        let path = update_state_temp_path("pending");
+        mark_install_started_at(&path, "v0.2.0").expect("mark install");
+        assert_eq!(
+            get_state_at(&path, "0.1.2")
+                .expect("state")
+                .pending_target
+                .as_deref(),
+            Some("0.2.0")
+        );
+        assert_eq!(
+            take_installed_notification_at(&path, "0.1.2").expect("same version"),
+            None
+        );
+        assert_eq!(
+            take_installed_notification_at(&path, "0.2.0").expect("updated"),
+            Some("0.2.0".to_owned())
+        );
+        assert_eq!(
+            take_installed_notification_at(&path, "0.2.0").expect("once only"),
+            None
+        );
+        let state = get_state_at(&path, "0.2.0").expect("state");
+        assert!(state.pending_target.is_none());
+        assert_eq!(state.last_notified_version.as_deref(), Some("0.2.0"));
+        // Persisted state survives reloads.
+        let reloaded = load_update_state_file(&path);
+        assert_eq!(reloaded.last_notified_version.as_deref(), Some("0.2.0"));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn update_state_reconciles_stale_status_and_dismissals() {
+        let path = update_state_temp_path("reconcile");
+        let mut state = PersistedUpdateState {
+            pending_target: Some("0.2.0".to_owned()),
+            dismissed_tag: Some("v0.2.0".to_owned()),
+            cached_latest_version: Some("0.2.0".to_owned()),
+            cached_latest_tag: Some("v0.2.0".to_owned()),
+            cached_update_available: true,
+            ..PersistedUpdateState::default()
+        };
+        assert!(reconcile_state_with_version(&mut state, "0.2.0"));
+        assert!(state.cached_latest_version.is_none());
+        assert!(state.cached_latest_tag.is_none());
+        assert!(!state.cached_update_available);
+        assert!(state.dismissed_tag.is_none());
+        // Pending is kept for the one-time notification until consumed.
+        assert_eq!(state.pending_target.as_deref(), Some("0.2.0"));
+        save_update_state_file(&path, &state).expect("save");
+        assert_eq!(
+            take_installed_notification_at(&path, "0.2.0").expect("notice"),
+            Some("0.2.0".to_owned())
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn update_state_ignores_corrupt_files_and_persists_dismissal() {
+        let path = update_state_temp_path("corrupt");
+        fs::write(&path, b"{not-json").expect("write corrupt state");
+        let state = get_state_at(&path, "0.1.2").expect("default state");
+        assert!(state.pending_target.is_none());
+        assert!(state.last_notified_version.is_none());
+        set_dismissed_at(&path, "v0.1.9").expect("dismiss");
+        let reloaded = get_state_at(&path, "0.1.2").expect("reload");
+        assert_eq!(reloaded.dismissed_tag.as_deref(), Some("v0.1.9"));
+        assert!(set_dismissed_at(&path, "bad/tag").is_err());
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

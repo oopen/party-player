@@ -1,0 +1,6 @@
+{
+  "description": "Correlated full-scale stereo overlap; master limiter output must stay finite and at or below the configured true-peak ceiling.",
+  "signal": "correlated_full_scale_sine_noise",
+  "ceiling_dbtp": -1.0,
+  "max_peak_linear": 0.891251
+}

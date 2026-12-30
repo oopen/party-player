@@ -19,7 +19,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rsoundcloud::http::Query;
 use rsoundcloud::models::track::{Track, Transcoding};
@@ -28,7 +28,9 @@ use sha2::{Digest, Sha256};
 use tokio::runtime::{Builder, Runtime};
 use url::Url;
 
+use crate::discovery::{QualityInfo, quality_from_transcoding};
 use crate::download::DownloadSummary;
+use crate::http::{HttpProfile, shared_http_agent};
 use crate::provider::{
     MediaError, MediaProvider, SearchPage, SearchRequest, SearchResult, TrackMetadata, clamp_limit,
     normalize_query, trimmed_non_empty,
@@ -347,6 +349,31 @@ impl SoundCloudAnonProvider {
         Ok(Some(TrackMetadata { title, artist }))
     }
 
+    /// Returns a metadata-only audio quality summary derived from the track's unencrypted
+    /// transcodings. No stream URL is resolved, fetched, returned or logged.
+    pub fn audio_quality_summary(&self, source_id: &str) -> Result<QualityInfo, MediaError> {
+        let track_id = parse_source_id(source_id)?;
+        let track = self
+            .runtime
+            .block_on(self.client.get_track(ResourceId::Id(track_id)))
+            .map_err(|error| {
+                MediaError::Upstream(format!(
+                    "SoundCloud track lookup failed: {}",
+                    bounded_error(&error.to_string())
+                ))
+            })?;
+        if !track.track.streamable {
+            return Err(MediaError::Upstream(
+                "this SoundCloud track is not streamable".to_owned(),
+            ));
+        }
+        let candidates = ordered_transcodings(&track.track.media.transcodings);
+        let Some(transcoding) = candidates.first().copied() else {
+            return Err(no_full_stream_error(&track.track.media.transcodings));
+        };
+        Ok(transcoding_quality(transcoding))
+    }
+
     /// Resolves the best unencrypted stream URL for a SoundCloud track id.
     pub fn resolve_stream(&self, source_id: &str) -> Result<SoundCloudAnonStream, MediaError> {
         self.resolve_candidate(source_id).map(|(stream, _)| stream)
@@ -538,6 +565,17 @@ impl MediaProvider for SoundCloudAnonProvider {
     }
 }
 
+/// Converts a supported transcoding into structured quality metadata without touching its URL.
+#[must_use]
+pub fn transcoding_quality(transcoding: &Transcoding) -> QualityInfo {
+    quality_from_transcoding(
+        &transcoding.format.protocol,
+        &transcoding.format.mime_type,
+        &transcoding.preset,
+        &transcoding.quality,
+    )
+}
+
 fn track_to_search_result(track: &Track) -> Option<SearchResult> {
     let source_id = track.track.id;
     if source_id == 0 || !track.track.streamable {
@@ -547,17 +585,23 @@ fn track_to_search_result(track: &Track) -> Option<SearchResult> {
     if title.is_empty() {
         return None;
     }
-    if ordered_transcodings(&track.track.media.transcodings).is_empty() {
-        return None;
-    }
+    let candidates = ordered_transcodings(&track.track.media.transcodings);
+    let best_transcoding = candidates.first().copied()?;
+    let artist = trimmed_non_empty(&track.user.username).map(str::to_owned);
     Some(SearchResult {
         provider: PROVIDER_NAME.to_owned(),
         source_id: source_id.to_string(),
         title: title.to_owned(),
-        author: trimmed_non_empty(&track.user.username).map(str::to_owned),
+        author: artist.clone(),
         duration_secs: track_duration_secs(&track.track),
         url: trimmed_non_empty(&track.track.permalink_url).map(str::to_owned),
         thumbnail_url: soundcloud_thumbnail_url(track.track.artwork_url.as_deref()),
+        artist,
+        album: None,
+        album_artist: None,
+        track_number: None,
+        year: None,
+        quality_hint: Some(transcoding_quality(best_transcoding)),
     })
 }
 
@@ -1140,16 +1184,15 @@ fn hash_file(path: &Path) -> Result<DownloadSummary, MediaError> {
     })
 }
 
-fn build_http_agent() -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(300)))
-        .build();
-    config.into()
+fn fetch_manifest_and_parse(url: &str) -> Result<HlsPlaylist, MediaError> {
+    fetch_manifest_and_parse_with_agent(url, shared_http_agent(HttpProfile::Manifest))
 }
 
-fn fetch_manifest_and_parse(url: &str) -> Result<HlsPlaylist, MediaError> {
+fn fetch_manifest_and_parse_with_agent(
+    url: &str,
+    agent: &ureq::Agent,
+) -> Result<HlsPlaylist, MediaError> {
     validate_https_url(url)?;
-    let agent = build_http_agent();
     let mut response = agent
         .get(url)
         .header("User-Agent", BROWSER_USER_AGENT)
@@ -1160,6 +1203,12 @@ fn fetch_manifest_and_parse(url: &str) -> Result<HlsPlaylist, MediaError> {
                 bounded_error(&error.to_string())
             ))
         })?;
+    let status = response.status().as_u16();
+    if !crate::http::status_is_success(status) {
+        return Err(MediaError::Transport(format!(
+            "SoundCloud playlist download failed: http status: {status}"
+        )));
+    }
     let mut text = String::new();
     response
         .body_mut()
@@ -1186,7 +1235,25 @@ fn download_hls_to_writer<F>(
 where
     F: FnMut(DownloadProgress) -> bool,
 {
-    let agent = build_http_agent();
+    download_hls_to_writer_with_agent(
+        playlist,
+        writer,
+        max_bytes,
+        on_progress,
+        shared_http_agent(HttpProfile::Download),
+    )
+}
+
+fn download_hls_to_writer_with_agent<F>(
+    playlist: &HlsPlaylist,
+    writer: &mut GrowingFileWriter,
+    max_bytes: u64,
+    on_progress: &mut F,
+    agent: &ureq::Agent,
+) -> Result<DownloadSummary, MediaError>
+where
+    F: FnMut(DownloadProgress) -> bool,
+{
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
     let segments_total = playlist.segments.len();
@@ -1206,7 +1273,7 @@ where
             })
         };
         stream_https_to_file(
-            &agent,
+            agent,
             init,
             writer,
             &mut hasher,
@@ -1224,7 +1291,7 @@ where
             })
         };
         stream_https_to_file(
-            &agent,
+            agent,
             segment,
             writer,
             &mut hasher,
@@ -1261,8 +1328,26 @@ fn download_progressive_to_writer<F>(
 where
     F: FnMut(DownloadProgress) -> bool,
 {
+    download_progressive_to_writer_with_agent(
+        url,
+        writer,
+        max_bytes,
+        on_progress,
+        shared_http_agent(HttpProfile::Download),
+    )
+}
+
+fn download_progressive_to_writer_with_agent<F>(
+    url: &str,
+    writer: &mut GrowingFileWriter,
+    max_bytes: u64,
+    on_progress: &mut F,
+    agent: &ureq::Agent,
+) -> Result<DownloadSummary, MediaError>
+where
+    F: FnMut(DownloadProgress) -> bool,
+{
     validate_https_url(url)?;
-    let agent = build_http_agent();
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
     let mut progress = |bytes: u64| {
@@ -1273,7 +1358,7 @@ where
         })
     };
     stream_https_to_file(
-        &agent,
+        agent,
         url,
         writer,
         &mut hasher,
@@ -1313,6 +1398,12 @@ fn stream_https_to_file<W: Write>(
                 bounded_error(&error.to_string())
             ))
         })?;
+    let status = response.status().as_u16();
+    if !crate::http::status_is_success(status) {
+        return Err(MediaError::Transport(format!(
+            "SoundCloud media download failed: http status: {status}"
+        )));
+    }
     let mut reader = response.body_mut().as_reader();
     copy_bounded(&mut reader, writer, hasher, total, max_bytes, on_progress)
 }
@@ -1525,6 +1616,11 @@ mod tests {
         assert_eq!(mapped.source_id, "42");
         assert_eq!(mapped.title, "My Track");
         assert_eq!(mapped.author.as_deref(), Some("Artist"));
+        assert_eq!(mapped.artist.as_deref(), Some("Artist"));
+        let hint = mapped.quality_hint.as_ref().expect("quality hint");
+        assert_eq!(hint.codec.as_deref(), Some("aac"));
+        assert_eq!(hint.container.as_deref(), Some("m4a"));
+        assert_eq!(hint.protocol.as_deref(), Some("hls"));
         assert_eq!(mapped.duration_secs, Some(180));
         assert_eq!(
             mapped.url.as_deref(),
@@ -1555,6 +1651,48 @@ mod tests {
             "https://api-v2.soundcloud.com/p",
         )];
         assert!(track_to_search_result(&preview).is_none());
+    }
+
+    #[test]
+    fn transcoding_quality_maps_presets_codecs_bitrates_and_protocols() {
+        let mut aac = transcoding(
+            "hls",
+            "audio/mp4; codecs=\"mp4a.40.2\"",
+            "hq",
+            "https://api-v2.soundcloud.com/secret/signed?token=abc",
+        );
+        aac.preset = "hls_aac_160".to_owned();
+        let quality = transcoding_quality(&aac);
+        assert_eq!(quality.tier, crate::discovery::QualityTier::High);
+        assert_eq!(quality.codec.as_deref(), Some("aac"));
+        assert_eq!(quality.container.as_deref(), Some("m4a"));
+        assert_eq!(quality.bitrate_kbps, Some(160));
+        assert_eq!(quality.protocol.as_deref(), Some("hls"));
+        let serialized = serde_json::to_string(&quality).expect("quality json");
+        assert!(!serialized.contains("https://"));
+        assert!(!serialized.contains("token"));
+
+        let mut mp3 = transcoding(
+            "hls",
+            "audio/mpeg",
+            "sq",
+            "https://api-v2.soundcloud.com/secret/signed",
+        );
+        mp3.preset = "hls_mp3_128".to_owned();
+        let quality = transcoding_quality(&mp3);
+        assert_eq!(quality.tier, crate::discovery::QualityTier::Medium);
+        assert_eq!(quality.codec.as_deref(), Some("mp3"));
+        assert_eq!(quality.bitrate_kbps, Some(128));
+
+        let progressive = transcoding(
+            "progressive",
+            "audio/mpeg",
+            "lq",
+            "https://api-v2.soundcloud.com/progressive",
+        );
+        let quality = transcoding_quality(&progressive);
+        assert_eq!(quality.tier, crate::discovery::QualityTier::Low);
+        assert_eq!(quality.protocol.as_deref(), Some("progressive"));
     }
 
     #[test]

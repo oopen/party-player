@@ -6,12 +6,14 @@
 		CheckCheck,
 		Heart,
 		Inbox,
+		ListMusic,
 		LoaderCircle,
 		SkipForward,
 		Trash2,
 		Users,
 		X
 	} from '@lucide/svelte';
+	import { filterNotifications, sortNotifications } from '@party-player/shared';
 	import type {
 		NotificationCategory,
 		NotificationEntry,
@@ -38,13 +40,15 @@
 		{ value: 'all', label: 'All' },
 		{ value: 'guest_presence', label: 'Guests' },
 		{ value: 'skip_votes', label: 'Skip votes' },
-		{ value: 'likes', label: 'Likes' }
+		{ value: 'likes', label: 'Likes' },
+		{ value: 'queue', label: 'Queue' }
 	];
 
 	const CATEGORY_LABELS: Record<NotificationCategory, string> = {
 		guest_presence: 'Guests',
 		skip_votes: 'Skip votes',
-		likes: 'Likes'
+		likes: 'Likes',
+		queue: 'Queue'
 	};
 
 	const TONE_CLASSES: Record<NotificationTone, string> = {
@@ -64,14 +68,9 @@
 			? notificationState.unread_count
 			: items.filter((item) => !item.read).length
 	);
-	const sortedItems = $derived.by(() =>
-		[...items].sort(
-			(a, b) =>
-				(b.timestamp_secs || 0) - (a.timestamp_secs || 0) || (b.event_id || 0) - (a.event_id || 0)
-		)
-	);
+	const sortedItems = $derived(sortNotifications(items));
 	const visibleItems = $derived(
-		filter === 'all' ? sortedItems : sortedItems.filter((item) => item.category === filter)
+		filterNotifications(sortedItems, { category: filter, includeMuted: true })
 	);
 	const filterLabel = $derived(
 		filter === 'all' ? 'all' : (CATEGORY_LABELS[filter] ?? 'selected').toLowerCase()
@@ -174,7 +173,7 @@
 >
 	<button
 		type="button"
-		class="absolute inset-0 cursor-default bg-black/70 backdrop-blur-[2px]"
+		class="absolute inset-0 cursor-default bg-black/70"
 		onclick={onclose}
 		aria-label="Close notifications"
 	></button>
@@ -268,7 +267,7 @@
 					</p>
 					<p class="mt-1 max-w-[260px] text-xs leading-relaxed text-white/45">
 						{filter === 'all'
-							? 'Guest joins, skip votes and likes will appear here. Muted categories stay in history without toasts.'
+							? 'Guest joins, skip votes, likes and queue events will appear here. Muted categories stay in history without toasts.'
 							: 'Try another category or show all notifications.'}
 					</p>
 					{#if filter !== 'all'}
@@ -287,7 +286,7 @@
 						<li>
 							<button
 								type="button"
-								class="flex w-full items-start gap-3 px-4 py-3 text-left transition focus-visible:bg-white/[0.05] focus-visible:outline-none {item.read
+								class="flex w-full items-start gap-3 px-4 py-3 text-left transition focus-visible:bg-white/[0.05] focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none focus-visible:ring-inset {item.read
 									? 'bg-transparent hover:bg-white/[0.025]'
 									: 'bg-fuchsia-500/[0.04] hover:bg-fuchsia-500/[0.08]'} {actionBusy !== null ||
 								item.read
@@ -310,6 +309,8 @@
 										<SkipForward class="h-4 w-4" />
 									{:else if item.category === 'likes'}
 										<Heart class="h-4 w-4" />
+									{:else if item.category === 'queue'}
+										<ListMusic class="h-4 w-4" />
 									{:else}
 										<Bell class="h-4 w-4" />
 									{/if}

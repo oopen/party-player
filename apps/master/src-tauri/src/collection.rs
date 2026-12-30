@@ -1,28 +1,36 @@
 //! Persistent local music collection (Sounds / Collection).
 //!
-//! The Master keeps a host-only index of user folders and scanned audio files in the
-//! application data directory. Analysis summaries are persisted with the index and full
-//! analysis sidecars are written only under the app-data analysis directory, never into the
-//! user's music folders. Audio files are always identified by opaque `source_id` values so
+//! The Master keeps a host-only index of user folders and scanned audio files. In production the
+//! canonical store is SQLite (`crate::db`); the legacy JSON index is retained only for migration,
+//! backups and isolated tests. Audio files are always identified by opaque `source_id` values so
 //! host filesystem paths never leave Tauri IPC or reach guests.
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use party_analysis::TrackAnalysisData;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const COLLECTION_VERSION: u32 = 1;
+use crate::db::{AnalysisJobRow, CollectionFilter, FolderRow, PartyDb, TrackRow};
+
+const COLLECTION_VERSION: u32 = 2;
 const AUDIO_EXTENSIONS: &[&str] = &[
-    "mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "webm", "mkv",
+    "mp3", "m4a", "m4b", "mp4", "aac", "flac", "wav", "caf", "ogg", "oga", "opus", "webm", "mkv",
 ];
 const MAX_COLLECTION_FILE_BYTES: u64 = 1 << 30;
 const MAX_TITLE_CHARS: usize = 300;
 const MAX_ARTIST_CHARS: usize = 200;
+const MAX_GENRE_CHARS: usize = 120;
 const PROGRESS_EMIT_DELTA: f32 = 0.05;
+const SCAN_BATCH_SIZE: usize = 250;
+const LOCATION_PATH: &str = "path";
+const LOCATION_TREE: &str = "tree";
+const DEFAULT_QUERY_LIMIT: u32 = 100;
+const MAX_QUERY_LIMIT: u32 = 500;
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -33,6 +41,22 @@ fn now_secs() -> u64 {
 
 fn default_pending_state() -> String {
     "pending".to_owned()
+}
+
+fn default_location_kind() -> String {
+    LOCATION_PATH.to_owned()
+}
+
+fn default_available() -> bool {
+    true
+}
+
+fn default_idle_scan_state() -> String {
+    "idle".to_owned()
+}
+
+fn default_metadata_probed() -> bool {
+    true
 }
 
 fn clean_metadata_text(raw: &str, max_chars: usize) -> Option<String> {
@@ -51,6 +75,42 @@ fn clean_metadata_text(raw: &str, max_chars: usize) -> Option<String> {
         return None;
     }
     Some(trimmed.chars().take(max_chars).collect())
+}
+
+/// Analysis priority classes (lower rank is more important).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalysisPriority {
+    ForegroundQueue,
+    ManualReanalysis,
+    BackgroundDiscovery,
+}
+
+impl AnalysisPriority {
+    pub fn as_i64(self) -> i64 {
+        match self {
+            Self::BackgroundDiscovery => 0,
+            Self::ManualReanalysis => 1,
+            Self::ForegroundQueue => 2,
+        }
+    }
+
+    pub fn from_i64(value: i64) -> Self {
+        match value {
+            2 => Self::ForegroundQueue,
+            1 => Self::ManualReanalysis,
+            _ => Self::BackgroundDiscovery,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ForegroundQueue => "foreground_queue",
+            Self::ManualReanalysis => "manual_reanalysis",
+            Self::BackgroundDiscovery => "background_discovery",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -101,17 +161,45 @@ struct CollectionFolderRecord {
     added_at_secs: u64,
     #[serde(default)]
     last_scanned_secs: Option<u64>,
+    /// `path` for desktop filesystem folders, `tree` for Android SAF document trees.
+    #[serde(default = "default_location_kind")]
+    location_kind: String,
+    /// Host-only persisted SAF tree URI. Never sent to guests.
+    #[serde(default)]
+    tree_uri: Option<String>,
+    /// Availability flag for tree folders (revoked permission or provider errors).
+    #[serde(default = "default_available")]
+    available: bool,
+    #[serde(default = "default_idle_scan_state")]
+    scan_state: String,
+    #[serde(default)]
+    scan_checkpoint: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CollectionTrackRecord {
     source_id: String,
     folder_id: String,
+    /// Native filesystem path for desktop tracks; empty for SAF document tracks.
     path: String,
     file_name: String,
     title: String,
     #[serde(default)]
     artist: Option<String>,
+    #[serde(default)]
+    album: Option<String>,
+    #[serde(default)]
+    album_artist: Option<String>,
+    #[serde(default)]
+    genre: Option<String>,
+    #[serde(default)]
+    year: Option<u16>,
+    #[serde(default)]
+    track_number: Option<u32>,
+    #[serde(default)]
+    disc_number: Option<u32>,
+    #[serde(default)]
+    container_format: Option<String>,
     file_size: u64,
     modified_secs: u64,
     added_at_secs: u64,
@@ -122,7 +210,21 @@ struct CollectionTrackRecord {
     #[serde(default = "default_pending_state")]
     analysis_state: String,
     #[serde(default)]
+    analysis_error: Option<String>,
+    #[serde(default)]
     analyzed_at_secs: Option<u64>,
+    #[serde(default = "default_location_kind")]
+    location_kind: String,
+    /// Host-only SAF tree URI for this track, when `location_kind == "tree"`.
+    #[serde(default)]
+    tree_uri: Option<String>,
+    /// Host-only SAF document identifier, when `location_kind == "tree"`.
+    #[serde(default)]
+    document_id: Option<String>,
+    #[serde(default = "default_available")]
+    available: bool,
+    #[serde(default = "default_metadata_probed")]
+    metadata_probed: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -144,11 +246,40 @@ impl Default for CollectionIndex {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+fn migrate_collection_index(mut index: CollectionIndex) -> Option<CollectionIndex> {
+    match index.version {
+        1 => {
+            for folder in &mut index.folders {
+                if folder.location_kind.is_empty() {
+                    folder.location_kind = LOCATION_PATH.to_owned();
+                }
+                folder.tree_uri = None;
+                folder.available = true;
+            }
+            for track in &mut index.tracks {
+                if track.location_kind.is_empty() {
+                    track.location_kind = LOCATION_PATH.to_owned();
+                }
+                track.tree_uri = None;
+                track.document_id = None;
+                track.available = true;
+                track.metadata_probed = true;
+            }
+            index.version = COLLECTION_VERSION;
+            Some(index)
+        }
+        COLLECTION_VERSION => Some(index),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CollectionFolderDto {
     pub id: String,
     pub name: String,
     pub path: String,
+    /// How the folder is stored: native path on desktop, SAF tree on Android.
+    pub location_kind: String,
     pub track_count: usize,
     pub analyzed_count: usize,
     pub pending_count: usize,
@@ -156,6 +287,8 @@ pub struct CollectionFolderDto {
     pub available: bool,
     pub added_at_secs: u64,
     pub last_scanned_secs: Option<u64>,
+    pub scan_state: String,
+    pub scan_progress: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -165,6 +298,16 @@ pub struct CollectionTrackDto {
     pub source_id: String,
     pub title: String,
     pub artist: Option<String>,
+    pub album: Option<String>,
+    pub album_artist: Option<String>,
+    pub genre: Option<String>,
+    pub year: Option<u16>,
+    pub track_number: Option<u32>,
+    pub disc_number: Option<u32>,
+    pub format: Option<String>,
+    pub liked: bool,
+    pub like_count: u32,
+    pub waveform_available: bool,
     pub duration_secs: Option<f64>,
     pub cached: bool,
     pub origin: String,
@@ -199,6 +342,17 @@ pub struct CollectionSnapshotDto {
     pub tracks: Vec<CollectionTrackDto>,
     pub pending_count: usize,
     pub analyzing_count: usize,
+    pub revision: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CollectionRevisionDto {
+    pub revision: u64,
+    pub folders: usize,
+    pub tracks: usize,
+    pub pending_count: usize,
+    pub analyzing_count: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -214,6 +368,118 @@ pub struct CollectionTrackInfo {
     pub available: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CollectionQueryDto {
+    #[serde(default)]
+    pub query: String,
+    /// `all`, `folder` or `cache`.
+    #[serde(default = "default_origin")]
+    pub origin: String,
+    #[serde(default)]
+    pub liked_only: bool,
+    #[serde(default)]
+    pub style: Option<String>,
+    #[serde(default)]
+    pub artist: Option<String>,
+    #[serde(default)]
+    pub album: Option<String>,
+    #[serde(default)]
+    pub genre: Option<String>,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub year: Option<u16>,
+    #[serde(default)]
+    pub year_from: Option<u16>,
+    #[serde(default)]
+    pub year_to: Option<u16>,
+    #[serde(default = "default_sort")]
+    pub sort: String,
+    #[serde(default = "default_query_limit")]
+    pub limit: u32,
+    #[serde(default)]
+    pub offset: u32,
+}
+
+fn default_origin() -> String {
+    "all".to_owned()
+}
+
+fn default_sort() -> String {
+    "title".to_owned()
+}
+
+fn default_query_limit() -> u32 {
+    DEFAULT_QUERY_LIMIT
+}
+
+impl Default for CollectionQueryDto {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            origin: default_origin(),
+            liked_only: false,
+            style: None,
+            artist: None,
+            album: None,
+            genre: None,
+            format: None,
+            year: None,
+            year_from: None,
+            year_to: None,
+            sort: default_sort(),
+            limit: default_query_limit(),
+            offset: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CollectionPageDto {
+    pub items: Vec<CollectionTrackDto>,
+    pub total: usize,
+    pub revision: u64,
+    pub limit: u32,
+    pub offset: u32,
+    pub has_more: bool,
+    pub next_offset: Option<u32>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct CollectionFilterOptionsDto {
+    pub artists: Vec<String>,
+    pub albums: Vec<String>,
+    pub genres: Vec<String>,
+    pub years: Vec<u16>,
+}
+
+/// Document entry returned by the Android SAF tree scanner for `CollectionManager`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TreeDocumentEntry {
+    pub document_id: String,
+    pub display_name: String,
+    #[allow(dead_code)]
+    pub mime_type: String,
+    pub file_size: u64,
+    pub modified_secs: u64,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub duration_secs: Option<f64>,
+}
+
+/// Resolved local collection source used by playback/analysis integration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalSource {
+    Path(PathBuf),
+    Tree {
+        tree_uri: String,
+        document_id: String,
+        file_name: String,
+        file_size: Option<u64>,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct CollectionJob {
     pub source_id: String,
@@ -222,26 +488,32 @@ pub(crate) struct CollectionJob {
     pub artist: Option<String>,
     pub force: bool,
     pub store_sidecar: PathBuf,
+    pub priority: AnalysisPriority,
+    pub attempts: u32,
 }
 
 #[derive(Clone, Debug)]
 struct QueuedJob {
     source_id: String,
     force: bool,
+    priority: AnalysisPriority,
+    attempts: u32,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct CollectionInner {
     index_path: Option<PathBuf>,
     store_dir: Option<PathBuf>,
+    db: Option<Arc<PartyDb>>,
     index: CollectionIndex,
-    jobs: VecDeque<QueuedJob>,
+    jobs: Vec<QueuedJob>,
     progress: HashMap<String, CollectionProgressDto>,
     configured: bool,
 }
 
 pub struct CollectionManager {
     inner: Mutex<CollectionInner>,
+    revision: AtomicU64,
 }
 
 impl Default for CollectionManager {
@@ -254,9 +526,19 @@ impl CollectionManager {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(CollectionInner::default()),
+            revision: AtomicU64::new(0),
         }
     }
 
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    fn bump_revision(&self) -> u64 {
+        self.revision.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+    }
+
+    /// Legacy JSON configuration kept for migration and isolated tests.
     pub fn configure(&self, index_path: PathBuf, store_dir: PathBuf) -> Result<(), String> {
         let mut inner = self
             .inner
@@ -264,6 +546,7 @@ impl CollectionManager {
             .map_err(|_| "Collection lock is poisoned.".to_owned())?;
         inner.index_path = Some(index_path.clone());
         inner.store_dir = Some(store_dir.clone());
+        inner.db = None;
         fs::create_dir_all(&store_dir)
             .map_err(|error| format!("create collection analysis dir: {error}"))?;
         if let Some(parent) = index_path.parent()
@@ -275,13 +558,12 @@ impl CollectionManager {
         let index = fs::read_to_string(&index_path)
             .ok()
             .and_then(|text| serde_json::from_str::<CollectionIndex>(&text).ok())
-            .filter(|index| index.version == COLLECTION_VERSION)
+            .and_then(migrate_collection_index)
             .unwrap_or_default();
         inner.index = index;
         inner.configured = true;
         inner.jobs.clear();
         inner.progress.clear();
-        // A crash can interrupt an in-flight analysis; resume pending jobs on startup.
         let mut resume_ids = Vec::new();
         for track in &mut inner.index.tracks {
             if track.analysis_state == "analyzing" {
@@ -292,125 +574,344 @@ impl CollectionManager {
             }
         }
         for source_id in resume_ids {
-            enqueue_job_locked(&mut inner, source_id, false);
+            enqueue_job_locked(
+                &mut inner,
+                source_id,
+                false,
+                AnalysisPriority::BackgroundDiscovery,
+            );
         }
-        self.persist_locked(&inner)
+        self.persist_locked(&inner)?;
+        self.bump_revision();
+        Ok(())
     }
 
-    pub fn snapshot(&self) -> CollectionSnapshotDto {
+    /// Production configuration backed by the canonical SQLite database.
+    pub fn configure_with_db(
+        &self,
+        db: Arc<PartyDb>,
+        store_dir: PathBuf,
+        legacy_index_path: Option<PathBuf>,
+    ) -> Result<(), String> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "Collection lock is poisoned.".to_owned())?;
+        inner.index_path = legacy_index_path;
+        inner.store_dir = Some(store_dir.clone());
+        inner.db = Some(db);
+        fs::create_dir_all(&store_dir)
+            .map_err(|error| format!("create collection analysis dir: {error}"))?;
+        inner.configured = true;
+        inner.progress.clear();
+        self.hydrate_from_db_locked(&mut inner)?;
+        self.bump_revision();
+        Ok(())
+    }
+
+    fn hydrate_from_db_locked(&self, inner: &mut CollectionInner) -> Result<(), String> {
+        let Some(db) = inner.db.clone() else {
+            return Ok(());
+        };
+        let folders = db.load_folders()?;
+        let rows = db.load_collection_tracks()?;
+        let analyses = db.load_local_analyses().unwrap_or_default();
+        let jobs = db.load_analysis_jobs()?;
+        inner.index = CollectionIndex {
+            version: COLLECTION_VERSION,
+            folders: folders.into_iter().map(folder_record_from_row).collect(),
+            tracks: rows
+                .into_iter()
+                .map(|row| {
+                    let analysis = analyses
+                        .get(&row.source_id)
+                        .map(CollectionAnalysisSummary::from_analysis)
+                        .or_else(|| row.summary.as_ref().map(summary_from_row));
+                    track_record_from_row(row, analysis)
+                })
+                .collect(),
+        };
+        inner.jobs.clear();
+        inner.progress.clear();
+        let mut job_ids = HashSet::new();
+        for job in jobs {
+            if !inner
+                .index
+                .tracks
+                .iter()
+                .any(|track| track.source_id == job.source_id)
+            {
+                let _ = db.remove_analysis_job(&job.source_id);
+                continue;
+            }
+            job_ids.insert(job.source_id.clone());
+            insert_job_ordered(
+                &mut inner.jobs,
+                job.source_id.clone(),
+                job.force,
+                AnalysisPriority::from_i64(job.priority),
+                job.attempts,
+            );
+        }
+        let mut reset_ids = Vec::new();
+        let mut missing_job_ids = Vec::new();
+        for track in &mut inner.index.tracks {
+            if track.analysis_state == "analyzing" {
+                track.analysis_state = "pending".to_owned();
+                reset_ids.push(track.source_id.clone());
+            }
+            if track.analysis_state == "pending" && !job_ids.contains(&track.source_id) {
+                missing_job_ids.push(track.source_id.clone());
+                job_ids.insert(track.source_id.clone());
+            }
+        }
+        for source_id in missing_job_ids {
+            enqueue_job_locked(
+                inner,
+                source_id,
+                false,
+                AnalysisPriority::BackgroundDiscovery,
+            );
+        }
+        for source_id in reset_ids {
+            let _ = db.update_track_analysis_state(&source_id, "pending", None, None);
+        }
+        for job in &inner.jobs {
+            let _ = db.upsert_analysis_job(&AnalysisJobRow {
+                source_id: job.source_id.clone(),
+                priority: job.priority.as_i64(),
+                force: job.force,
+                attempts: job.attempts,
+                enqueued_at_secs: now_secs(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn reload_from_db(&self) -> Result<(), String> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "Collection lock is poisoned.".to_owned())?;
+        if !inner.configured || inner.db.is_none() {
+            return Ok(());
+        }
+        self.hydrate_from_db_locked(&mut inner)?;
+        drop(inner);
+        self.bump_revision();
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn revision_summary(&self) -> CollectionRevisionDto {
+        let revision = self.revision();
         let Ok(inner) = self.inner.lock() else {
-            return CollectionSnapshotDto {
-                folders: Vec::new(),
-                tracks: Vec::new(),
+            return CollectionRevisionDto {
+                revision,
+                folders: 0,
+                tracks: 0,
                 pending_count: 0,
                 analyzing_count: 0,
             };
         };
-        let folder_names: HashMap<&str, &str> = inner
-            .index
-            .folders
-            .iter()
-            .map(|folder| (folder.id.as_str(), folder.name.as_str()))
-            .collect();
-        let mut analyzed_by_folder: HashMap<&str, usize> = HashMap::new();
-        let mut pending_by_folder: HashMap<&str, usize> = HashMap::new();
-        let mut failed_by_folder: HashMap<&str, usize> = HashMap::new();
-        let mut total_by_folder: HashMap<&str, usize> = HashMap::new();
-        let tracks: Vec<CollectionTrackDto> = inner
+        let pending_count = inner
             .index
             .tracks
             .iter()
-            .map(|track| {
-                let entry = inner.progress.get(&track.source_id);
-                let analysis_state = if entry.is_some() {
-                    "analyzing"
-                } else {
-                    track.analysis_state.as_str()
-                };
-                *total_by_folder.entry(&track.folder_id).or_default() += 1;
-                if analysis_state == "done" {
-                    *analyzed_by_folder.entry(&track.folder_id).or_default() += 1;
-                } else if analysis_state == "failed" {
-                    *failed_by_folder.entry(&track.folder_id).or_default() += 1;
-                } else {
-                    *pending_by_folder.entry(&track.folder_id).or_default() += 1;
-                }
-                let summary = track.analysis.as_ref();
-                CollectionTrackDto {
-                    key: format!("local:{}", track.source_id),
-                    provider: "local".to_owned(),
-                    source_id: track.source_id.clone(),
-                    title: track.title.clone(),
-                    artist: track.artist.clone(),
-                    duration_secs: summary
-                        .and_then(|value| value.duration_secs)
-                        .or(track.duration_secs),
-                    cached: Path::new(&track.path).is_file(),
-                    origin: "folder".to_owned(),
-                    folder_id: Some(track.folder_id.clone()),
-                    folder_name: folder_names
-                        .get(track.folder_id.as_str())
-                        .map(|name| (*name).to_owned()),
-                    file_name: Some(track.file_name.clone()),
-                    added_at_secs: Some(track.added_at_secs),
-                    file_size: Some(track.file_size),
-                    analysis_state: analysis_state.to_owned(),
-                    analysis_stage: entry.and_then(|value| value.stage.clone()),
-                    analysis_progress: entry.and_then(|value| value.progress),
-                    analysis_error: (analysis_state == "failed")
-                        .then(|| "Analysis failed. Try reanalyzing this track.".to_owned()),
-                    analysis_source: summary
-                        .map(|value| value.source.clone())
-                        .unwrap_or_default(),
-                    bpm: summary.and_then(|value| value.bpm),
-                    bpm_raw: summary.and_then(|value| value.bpm_raw),
-                    bpm_confidence: summary.and_then(|value| value.bpm_confidence),
-                    musical_key: summary.and_then(|value| value.musical_key.clone()),
-                    key_camelot: summary.and_then(|value| value.key_camelot.clone()),
-                    intro_energy: summary.and_then(|value| value.intro_energy),
-                    outro_energy: summary.and_then(|value| value.outro_energy),
-                    vocal_score: summary.and_then(|value| value.vocal_score),
-                    rms_dbfs: summary.and_then(|value| value.rms_dbfs),
-                    peak_dbfs: summary.and_then(|value| value.peak_dbfs),
-                    style_tags: summary
-                        .map(|value| value.style_tags.clone())
-                        .unwrap_or_default(),
-                    confidence: summary.map_or(0.0, |value| value.confidence),
-                    analyzed_at_secs: track.analyzed_at_secs,
-                }
+            .filter(|track| {
+                !inner.progress.contains_key(&track.source_id) && track.analysis_state == "pending"
             })
-            .collect();
-        let folders: Vec<CollectionFolderDto> = inner
+            .count();
+        let analyzing_count = inner
             .index
-            .folders
+            .tracks
             .iter()
-            .map(|folder| CollectionFolderDto {
-                id: folder.id.clone(),
-                name: folder.name.clone(),
-                path: folder.path.clone(),
-                track_count: *total_by_folder.get(folder.id.as_str()).unwrap_or(&0),
-                analyzed_count: *analyzed_by_folder.get(folder.id.as_str()).unwrap_or(&0),
-                pending_count: *pending_by_folder.get(folder.id.as_str()).unwrap_or(&0),
-                failed_count: *failed_by_folder.get(folder.id.as_str()).unwrap_or(&0),
-                available: Path::new(&folder.path).is_dir(),
-                added_at_secs: folder.added_at_secs,
-                last_scanned_secs: folder.last_scanned_secs,
-            })
-            .collect();
-        let pending_count = tracks
-            .iter()
-            .filter(|track| track.analysis_state == "pending")
+            .filter(|track| inner.progress.contains_key(&track.source_id))
             .count();
-        let analyzing_count = tracks
-            .iter()
-            .filter(|track| track.analysis_state == "analyzing")
-            .count();
-        CollectionSnapshotDto {
-            folders,
-            tracks,
+        CollectionRevisionDto {
+            revision,
+            folders: inner.index.folders.len(),
+            tracks: inner.index.tracks.len(),
             pending_count,
             analyzing_count,
         }
+    }
+
+    pub fn snapshot(&self) -> CollectionSnapshotDto {
+        let revision = self.revision();
+        let (mut snapshot, db) = {
+            let Ok(inner) = self.inner.lock() else {
+                return CollectionSnapshotDto {
+                    folders: Vec::new(),
+                    tracks: Vec::new(),
+                    pending_count: 0,
+                    analyzing_count: 0,
+                    revision,
+                };
+            };
+            let folder_names: HashMap<&str, &str> = inner
+                .index
+                .folders
+                .iter()
+                .map(|folder| (folder.id.as_str(), folder.name.as_str()))
+                .collect();
+            let mut analyzed_by_folder: HashMap<&str, usize> = HashMap::new();
+            let mut pending_by_folder: HashMap<&str, usize> = HashMap::new();
+            let mut failed_by_folder: HashMap<&str, usize> = HashMap::new();
+            let mut total_by_folder: HashMap<&str, usize> = HashMap::new();
+            let tracks: Vec<CollectionTrackDto> = inner
+                .index
+                .tracks
+                .iter()
+                .map(|track| {
+                    let entry = inner.progress.get(&track.source_id);
+                    let analysis_state = if entry.is_some() {
+                        "analyzing"
+                    } else {
+                        track.analysis_state.as_str()
+                    };
+                    *total_by_folder.entry(&track.folder_id).or_default() += 1;
+                    if analysis_state == "done" {
+                        *analyzed_by_folder.entry(&track.folder_id).or_default() += 1;
+                    } else if analysis_state == "failed" {
+                        *failed_by_folder.entry(&track.folder_id).or_default() += 1;
+                    } else {
+                        *pending_by_folder.entry(&track.folder_id).or_default() += 1;
+                    }
+                    let summary = track.analysis.as_ref();
+                    let is_tree = track.location_kind == LOCATION_TREE;
+                    let track_available = if is_tree {
+                        track.available
+                    } else {
+                        Path::new(&track.path).is_file()
+                    };
+                    CollectionTrackDto {
+                        key: format!("local:{}", track.source_id),
+                        provider: "local".to_owned(),
+                        source_id: track.source_id.clone(),
+                        title: track.title.clone(),
+                        artist: track.artist.clone(),
+                        album: track.album.clone(),
+                        album_artist: track.album_artist.clone(),
+                        genre: track.genre.clone(),
+                        year: track.year,
+                        track_number: track.track_number,
+                        disc_number: track.disc_number,
+                        format: track.container_format.clone(),
+                        liked: false,
+                        like_count: 0,
+                        waveform_available: false,
+                        duration_secs: summary
+                            .and_then(|value| value.duration_secs)
+                            .or(track.duration_secs),
+                        cached: track_available,
+                        origin: "folder".to_owned(),
+                        folder_id: Some(track.folder_id.clone()),
+                        folder_name: folder_names
+                            .get(track.folder_id.as_str())
+                            .map(|name| (*name).to_owned()),
+                        file_name: Some(track.file_name.clone()),
+                        added_at_secs: Some(track.added_at_secs),
+                        file_size: Some(track.file_size),
+                        analysis_state: analysis_state.to_owned(),
+                        analysis_stage: entry.and_then(|value| value.stage.clone()),
+                        analysis_progress: entry.and_then(|value| value.progress),
+                        analysis_error: (analysis_state == "failed").then(|| {
+                            track.analysis_error.clone().unwrap_or_else(|| {
+                                if is_tree {
+                                    "Audio analysis is not available for SAF folders yet."
+                                        .to_owned()
+                                } else {
+                                    "Analysis failed. Try reanalyzing this track.".to_owned()
+                                }
+                            })
+                        }),
+                        analysis_source: summary
+                            .map(|value| value.source.clone())
+                            .unwrap_or_default(),
+                        bpm: summary.and_then(|value| value.bpm),
+                        bpm_raw: summary.and_then(|value| value.bpm_raw),
+                        bpm_confidence: summary.and_then(|value| value.bpm_confidence),
+                        musical_key: summary.and_then(|value| value.musical_key.clone()),
+                        key_camelot: summary.and_then(|value| value.key_camelot.clone()),
+                        intro_energy: summary.and_then(|value| value.intro_energy),
+                        outro_energy: summary.and_then(|value| value.outro_energy),
+                        vocal_score: summary.and_then(|value| value.vocal_score),
+                        rms_dbfs: summary.and_then(|value| value.rms_dbfs),
+                        peak_dbfs: summary.and_then(|value| value.peak_dbfs),
+                        style_tags: summary
+                            .map(|value| value.style_tags.clone())
+                            .unwrap_or_default(),
+                        confidence: summary.map_or(0.0, |value| value.confidence),
+                        analyzed_at_secs: track.analyzed_at_secs,
+                    }
+                })
+                .collect();
+            let folders: Vec<CollectionFolderDto> = inner
+                .index
+                .folders
+                .iter()
+                .map(|folder| {
+                    let is_tree = folder.location_kind == LOCATION_TREE;
+                    CollectionFolderDto {
+                        id: folder.id.clone(),
+                        name: folder.name.clone(),
+                        path: if is_tree {
+                            folder.tree_uri.clone().unwrap_or_default()
+                        } else {
+                            folder.path.clone()
+                        },
+                        location_kind: folder.location_kind.clone(),
+                        track_count: *total_by_folder.get(folder.id.as_str()).unwrap_or(&0),
+                        analyzed_count: *analyzed_by_folder.get(folder.id.as_str()).unwrap_or(&0),
+                        pending_count: *pending_by_folder.get(folder.id.as_str()).unwrap_or(&0),
+                        failed_count: *failed_by_folder.get(folder.id.as_str()).unwrap_or(&0),
+                        available: if is_tree {
+                            folder.available
+                        } else {
+                            Path::new(&folder.path).is_dir()
+                        },
+                        added_at_secs: folder.added_at_secs,
+                        last_scanned_secs: folder.last_scanned_secs,
+                        scan_state: folder.scan_state.clone(),
+                        scan_progress: None,
+                    }
+                })
+                .collect();
+            let pending_count = tracks
+                .iter()
+                .filter(|track| track.analysis_state == "pending")
+                .count();
+            let analyzing_count = tracks
+                .iter()
+                .filter(|track| track.analysis_state == "analyzing")
+                .count();
+            (
+                CollectionSnapshotDto {
+                    folders,
+                    tracks,
+                    pending_count,
+                    analyzing_count,
+                    revision,
+                },
+                inner.db.clone(),
+            )
+        };
+        if let Some(db) = db
+            && let Ok((likes, waveforms)) = db.collection_likes_and_waveforms()
+        {
+            for track in &mut snapshot.tracks {
+                if let Some((liked, count)) = likes.get(&track.source_id) {
+                    track.liked = *liked;
+                    track.like_count = *count;
+                }
+                if let Some(file_size) = waveforms.get(&track.source_id) {
+                    track.waveform_available =
+                        track.file_size.is_some_and(|size| size == *file_size);
+                }
+            }
+        }
+        snapshot
     }
 
     pub fn add_folder(&self, raw_path: &str) -> Result<(), String> {
@@ -425,151 +926,900 @@ impl CollectionManager {
         }
         let canonical_text = canonical.to_string_lossy().to_string();
         let folder_id = hash_id("folder", &canonical_text, 16);
-        let scanned = scan_audio_entries(&canonical)?;
-        let scanned_at = now_secs();
         let folder_name = canonical
             .file_name()
             .and_then(|name| name.to_str())
             .filter(|name| !name.is_empty())
             .unwrap_or("Music folder")
             .to_owned();
+        let store_dir = {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| "Collection lock is poisoned.".to_owned())?;
+            if !inner.configured {
+                return Err("Collection storage is not initialized.".to_owned());
+            }
+            inner
+                .store_dir
+                .clone()
+                .ok_or_else(|| "Collection storage is not initialized.".to_owned())?
+        };
+        let scanned_at = now_secs();
+        let walked = walk_audio_files(&canonical)?;
+        let scanned: Vec<ScannedPath> = walked
+            .into_iter()
+            .map(|path| {
+                let metadata = fs::metadata(&path).ok();
+                let file_size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
+                let modified_secs = metadata
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or(0);
+                let path_text = path.to_string_lossy().to_string();
+                let file_name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("Untitled")
+                    .to_owned();
+                ScannedPath {
+                    source_id: hash_id("file", &path_text, 32),
+                    path_text,
+                    file_name,
+                    file_size,
+                    modified_secs,
+                    path,
+                }
+            })
+            .collect();
+        let present_ids: HashSet<String> = scanned
+            .iter()
+            .map(|entry| entry.source_id.clone())
+            .collect();
 
+        let (existing_tracks, folder_paths, db, existing_folder) = {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| "Collection lock is poisoned.".to_owned())?;
+            let folder_paths: HashMap<String, PathBuf> = inner
+                .index
+                .folders
+                .iter()
+                .map(|folder| (folder.id.clone(), PathBuf::from(&folder.path)))
+                .collect();
+            (
+                inner.index.tracks.clone(),
+                folder_paths,
+                inner.db.clone(),
+                inner
+                    .index
+                    .folders
+                    .iter()
+                    .find(|folder| folder.id == folder_id)
+                    .cloned(),
+            )
+        };
+        let existing_by_source: HashMap<String, CollectionTrackRecord> = existing_tracks
+            .into_iter()
+            .map(|track| (track.source_id.clone(), track))
+            .collect();
+        let resume_last_path = existing_folder
+            .as_ref()
+            .and_then(|folder| folder.scan_checkpoint.as_deref())
+            .and_then(parse_scan_checkpoint_last_path);
+        let existing_checkpoint = existing_folder
+            .as_ref()
+            .and_then(|folder| folder.scan_checkpoint.clone());
+        let folder_added_at = existing_folder
+            .as_ref()
+            .map(|folder| folder.added_at_secs)
+            .unwrap_or(scanned_at);
+        let folder_last_scanned = existing_folder
+            .as_ref()
+            .and_then(|folder| folder.last_scanned_secs);
+
+        // Register the folder as scanning immediately so a crash records an active scan.
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| "Collection lock is poisoned.".to_owned())?;
+            upsert_folder_record(
+                &mut inner.index,
+                CollectionFolderRecord {
+                    id: folder_id.clone(),
+                    path: canonical_text.clone(),
+                    name: folder_name.clone(),
+                    added_at_secs: folder_added_at,
+                    last_scanned_secs: folder_last_scanned,
+                    location_kind: LOCATION_PATH.to_owned(),
+                    tree_uri: None,
+                    available: true,
+                    scan_state: "scanning".to_owned(),
+                    scan_checkpoint: existing_checkpoint,
+                },
+            );
+            if inner.db.is_none() {
+                self.persist_locked(&inner)?;
+            } else if let Some(db) = inner.db.clone()
+                && let Some(folder) = inner
+                    .index
+                    .folders
+                    .iter()
+                    .find(|folder| folder.id == folder_id)
+                    .cloned()
+            {
+                db.upsert_folder(&folder_to_row(&folder))?;
+            }
+        }
+
+        let mut processed = 0usize;
+        for chunk in scanned.chunks(SCAN_BATCH_SIZE) {
+            struct PreparedFile {
+                entry: ScannedPath,
+                tags: Option<TrackTags>,
+                needs_probe: bool,
+                claimed_from_ancestor: bool,
+                content_changed: bool,
+            }
+            let mut prepared = Vec::with_capacity(chunk.len());
+            for entry in chunk {
+                let existing = existing_by_source.get(&entry.source_id);
+                let claimed_from_ancestor = existing
+                    .and_then(|track| folder_paths.get(&track.folder_id))
+                    .is_some_and(|other| other != &canonical && canonical.starts_with(other));
+                let belongs_other = existing.is_some_and(|track| track.folder_id != folder_id);
+                if !claimed_from_ancestor && belongs_other {
+                    continue;
+                }
+                let content_changed = match existing {
+                    None => true,
+                    Some(track) => {
+                        track.file_size != entry.file_size
+                            || track.modified_secs != entry.modified_secs
+                            || track.path != entry.path_text
+                            || track.location_kind != LOCATION_PATH
+                    }
+                };
+                let metadata_missing = existing.is_none_or(|track| !track.metadata_probed);
+                let resume_skip = resume_last_path
+                    .as_deref()
+                    .is_some_and(|last| entry.path_text.as_str() <= last)
+                    && existing.is_some_and(|track| !content_changed && track.metadata_probed);
+                let needs_probe =
+                    !resume_skip && existing.is_some() && (content_changed || metadata_missing);
+                let is_new = existing.is_none() && !resume_skip;
+                prepared.push(PreparedFile {
+                    tags: None,
+                    needs_probe: needs_probe || is_new,
+                    claimed_from_ancestor,
+                    content_changed,
+                    entry: entry.clone(),
+                });
+            }
+            // Tag probing happens without the collection lock held.
+            for item in &mut prepared {
+                if item.needs_probe {
+                    item.tags = Some(probe_audio_metadata(&item.entry.path));
+                }
+            }
+            let checkpoint_processed = processed + chunk.len();
+            let last_path = chunk
+                .last()
+                .map(|entry| entry.path_text.clone())
+                .unwrap_or_default();
+            let checkpoint = format_scan_checkpoint(&last_path, checkpoint_processed);
+            let mut db_upserts: Vec<TrackRow> = Vec::new();
+            let mut db_jobs_add: Vec<AnalysisJobRow> = Vec::new();
+            let mut db_jobs_remove: Vec<String> = Vec::new();
+            let mut db_invalidated: Vec<String> = Vec::new();
+            let folder_snapshot;
+            {
+                let mut inner = self
+                    .inner
+                    .lock()
+                    .map_err(|_| "Collection lock is poisoned.".to_owned())?;
+                for item in prepared {
+                    let entry = &item.entry;
+                    if let Some(index) = inner
+                        .index
+                        .tracks
+                        .iter()
+                        .position(|track| track.source_id == entry.source_id)
+                    {
+                        if let Some(tags) = item.tags.as_ref() {
+                            let content_changed = item.content_changed
+                                || inner.index.tracks[index].file_size != entry.file_size
+                                || inner.index.tracks[index].modified_secs != entry.modified_secs
+                                || inner.index.tracks[index].path != entry.path_text;
+                            let mut job_to_add: Option<(String, bool)> = None;
+                            {
+                                let track = &mut inner.index.tracks[index];
+                                track.folder_id = folder_id.clone();
+                                track.path = entry.path_text.clone();
+                                track.location_kind = LOCATION_PATH.to_owned();
+                                track.tree_uri = None;
+                                track.document_id = None;
+                                track.available = true;
+                                track.file_name = entry.file_name.clone();
+                                track.title = tags.title.clone();
+                                track.artist = tags.artist.clone();
+                                track.album = tags.album.clone();
+                                track.album_artist = tags.album_artist.clone();
+                                track.genre = tags.genre.clone();
+                                track.year = tags.year;
+                                track.track_number = tags.track_number;
+                                track.disc_number = tags.disc_number;
+                                track.container_format = tags.container_format.clone();
+                                track.metadata_probed = tags.metadata_probed;
+                                track.file_size = entry.file_size;
+                                track.modified_secs = entry.modified_secs;
+                                if content_changed {
+                                    track.analysis = None;
+                                    track.analyzed_at_secs = None;
+                                    track.analysis_state = "pending".to_owned();
+                                    track.analysis_error = None;
+                                    track.duration_secs = tags.duration_secs;
+                                    db_invalidated.push(entry.source_id.clone());
+                                } else if track.duration_secs.is_none() {
+                                    track.duration_secs = tags.duration_secs;
+                                }
+                                let needs_analysis = content_changed
+                                    || track.analysis.is_none()
+                                    || track.analysis_state != "done";
+                                if needs_analysis {
+                                    track.analysis_state = "pending".to_owned();
+                                    job_to_add = Some((entry.source_id.clone(), content_changed));
+                                }
+                                db_upserts.push(track_to_row(track));
+                            }
+                            if let Some((source_id, force)) = job_to_add {
+                                enqueue_job_locked(
+                                    &mut inner,
+                                    source_id.clone(),
+                                    force,
+                                    AnalysisPriority::BackgroundDiscovery,
+                                );
+                                db_jobs_add.push(job_row_for(
+                                    &source_id,
+                                    force,
+                                    AnalysisPriority::BackgroundDiscovery,
+                                    0,
+                                ));
+                                db_jobs_remove.retain(|id| id != &source_id);
+                            }
+                        } else {
+                            // Unchanged file: still re-home a track claimed from an ancestor.
+                            let track = &mut inner.index.tracks[index];
+                            if track.folder_id != folder_id
+                                || item.claimed_from_ancestor
+                                || track.location_kind != LOCATION_PATH
+                            {
+                                track.folder_id = folder_id.clone();
+                                track.path = entry.path_text.clone();
+                                track.location_kind = LOCATION_PATH.to_owned();
+                                track.tree_uri = None;
+                                track.document_id = None;
+                                track.available = true;
+                                db_upserts.push(track_to_row(track));
+                            }
+                        }
+                    } else {
+                        let tags = item
+                            .tags
+                            .clone()
+                            .unwrap_or_else(|| TrackTags::from_filename(&entry.path));
+                        let record = CollectionTrackRecord {
+                            source_id: entry.source_id.clone(),
+                            folder_id: folder_id.clone(),
+                            path: entry.path_text.clone(),
+                            file_name: entry.file_name.clone(),
+                            title: tags.title,
+                            artist: tags.artist,
+                            album: tags.album,
+                            album_artist: tags.album_artist,
+                            genre: tags.genre,
+                            year: tags.year,
+                            track_number: tags.track_number,
+                            disc_number: tags.disc_number,
+                            container_format: tags.container_format,
+                            file_size: entry.file_size,
+                            modified_secs: entry.modified_secs,
+                            added_at_secs: scanned_at,
+                            duration_secs: tags.duration_secs,
+                            analysis: None,
+                            analysis_state: "pending".to_owned(),
+                            analysis_error: None,
+                            analyzed_at_secs: None,
+                            location_kind: LOCATION_PATH.to_owned(),
+                            tree_uri: None,
+                            document_id: None,
+                            available: true,
+                            metadata_probed: tags.metadata_probed,
+                        };
+                        db_upserts.push(track_to_row(&record));
+                        inner.index.tracks.push(record);
+                        enqueue_job_locked(
+                            &mut inner,
+                            entry.source_id.clone(),
+                            false,
+                            AnalysisPriority::BackgroundDiscovery,
+                        );
+                        db_jobs_add.push(job_row_for(
+                            &entry.source_id,
+                            false,
+                            AnalysisPriority::BackgroundDiscovery,
+                            0,
+                        ));
+                    }
+                }
+                if let Some(folder) = inner
+                    .index
+                    .folders
+                    .iter_mut()
+                    .find(|folder| folder.id == folder_id)
+                {
+                    folder.scan_state = "scanning".to_owned();
+                    folder.scan_checkpoint = Some(checkpoint.clone());
+                }
+                if inner.db.is_none() {
+                    self.persist_locked(&inner)?;
+                }
+                folder_snapshot = inner
+                    .index
+                    .folders
+                    .iter()
+                    .find(|folder| folder.id == folder_id)
+                    .cloned()
+                    .map(|folder| folder_to_row(&folder))
+                    .unwrap_or_else(|| FolderRow {
+                        id: folder_id.clone(),
+                        path: canonical_text.clone(),
+                        name: folder_name.clone(),
+                        added_at_secs: folder_added_at,
+                        last_scanned_secs: folder_last_scanned,
+                        scan_state: "scanning".to_owned(),
+                        scan_checkpoint: Some(checkpoint.clone()),
+                        location_kind: LOCATION_PATH.to_owned(),
+                        tree_uri: None,
+                        available: true,
+                    });
+            }
+            if let Some(db) = &db {
+                db.apply_scan_batch(
+                    &folder_snapshot,
+                    &db_upserts,
+                    &[],
+                    &db_jobs_add,
+                    &db_jobs_remove,
+                    &db_invalidated,
+                    "scanning",
+                    Some(checkpoint.as_str()),
+                    None,
+                )?;
+            }
+            processed = checkpoint_processed;
+        }
+
+        let mut removed_ids = Vec::new();
+        let folder_snapshot;
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| "Collection lock is poisoned.".to_owned())?;
+            inner.index.tracks.retain(|track| {
+                if track.folder_id == folder_id && !present_ids.contains(&track.source_id) {
+                    removed_ids.push(track.source_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if !removed_ids.is_empty() {
+                let removed_set: HashSet<&str> = removed_ids.iter().map(String::as_str).collect();
+                inner
+                    .jobs
+                    .retain(|job| !removed_set.contains(job.source_id.as_str()));
+                for source_id in &removed_ids {
+                    inner.progress.remove(source_id);
+                    let _ = fs::remove_file(local_sidecar_path(&store_dir, source_id));
+                }
+            }
+            if let Some(folder) = inner
+                .index
+                .folders
+                .iter_mut()
+                .find(|folder| folder.id == folder_id)
+            {
+                folder.scan_state = "idle".to_owned();
+                folder.scan_checkpoint = None;
+                folder.last_scanned_secs = Some(scanned_at);
+            }
+            if inner.db.is_none() {
+                self.persist_locked(&inner)?;
+            }
+            folder_snapshot = inner
+                .index
+                .folders
+                .iter()
+                .find(|folder| folder.id == folder_id)
+                .cloned()
+                .map(|folder| folder_to_row(&folder))
+                .unwrap_or_else(|| FolderRow {
+                    id: folder_id.clone(),
+                    path: canonical_text.clone(),
+                    name: folder_name.clone(),
+                    added_at_secs: folder_added_at,
+                    last_scanned_secs: Some(scanned_at),
+                    scan_state: "idle".to_owned(),
+                    scan_checkpoint: None,
+                    location_kind: LOCATION_PATH.to_owned(),
+                    tree_uri: None,
+                    available: true,
+                });
+        }
+        if let Some(db) = &db {
+            if removed_ids.len() <= SCAN_BATCH_SIZE {
+                db.apply_scan_batch(
+                    &folder_snapshot,
+                    &[],
+                    &removed_ids,
+                    &[],
+                    &[],
+                    &[],
+                    "idle",
+                    None,
+                    Some(scanned_at),
+                )?;
+            } else {
+                let mut removing_folder = folder_snapshot.clone();
+                removing_folder.scan_state = "scanning".to_owned();
+                removing_folder.scan_checkpoint = Some("{\"phase\":\"removing\"}".to_owned());
+                for chunk in removed_ids.chunks(SCAN_BATCH_SIZE) {
+                    db.apply_scan_batch(
+                        &removing_folder,
+                        &[],
+                        chunk,
+                        &[],
+                        &[],
+                        &[],
+                        "scanning",
+                        removing_folder.scan_checkpoint.as_deref(),
+                        None,
+                    )?;
+                }
+                db.apply_scan_batch(
+                    &folder_snapshot,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    "idle",
+                    None,
+                    Some(scanned_at),
+                )?;
+            }
+        }
+        self.bump_revision();
+        Ok(())
+    }
+
+    /// Adds or rescans an Android SAF document tree without copying files into app storage.
+    #[allow(dead_code)]
+    pub fn add_tree_folder(
+        &self,
+        tree_uri: &str,
+        display_name: &str,
+        entries: Vec<TreeDocumentEntry>,
+    ) -> Result<(), String> {
+        let tree_uri = tree_uri.trim();
+        if tree_uri.is_empty() {
+            return Err("The selected folder has no usable document tree URI.".to_owned());
+        }
+        let scanned_at = now_secs();
+        let folder_id = hash_id("folder-tree", tree_uri, 16);
+        let folder_name = clean_metadata_text(display_name, MAX_TITLE_CHARS)
+            .unwrap_or_else(|| "Music folder".to_owned());
+        let store_dir = {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| "Collection lock is poisoned.".to_owned())?;
+            if !inner.configured {
+                return Err("Collection storage is not initialized.".to_owned());
+            }
+            inner
+                .store_dir
+                .clone()
+                .ok_or_else(|| "Collection storage is not initialized.".to_owned())?
+        };
+        let mut removed_ids = Vec::new();
+        let mut db_upserts: Vec<TrackRow> = Vec::new();
+        let mut db_jobs_remove: Vec<String> = Vec::new();
+        let db;
+        let folder_snapshot;
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| "Collection lock is poisoned.".to_owned())?;
+            db = inner.db.clone();
+            let added_at_secs = inner
+                .index
+                .folders
+                .iter()
+                .find(|folder| folder.id == folder_id)
+                .map(|folder| folder.added_at_secs)
+                .unwrap_or(scanned_at);
+            upsert_folder_record(
+                &mut inner.index,
+                CollectionFolderRecord {
+                    id: folder_id.clone(),
+                    path: tree_uri.to_owned(),
+                    name: folder_name.clone(),
+                    added_at_secs,
+                    last_scanned_secs: Some(scanned_at),
+                    location_kind: LOCATION_TREE.to_owned(),
+                    tree_uri: Some(tree_uri.to_owned()),
+                    available: true,
+                    scan_state: "idle".to_owned(),
+                    scan_checkpoint: None,
+                },
+            );
+            let mut scanned_ids: HashSet<String> = HashSet::new();
+            for entry in entries {
+                let document_id = entry.document_id.trim();
+                if document_id.is_empty() {
+                    continue;
+                }
+                let display_name = entry.display_name.trim();
+                if !is_tree_audio_entry(display_name, &entry.mime_type) {
+                    continue;
+                }
+                if entry.file_size > MAX_COLLECTION_FILE_BYTES {
+                    continue;
+                }
+                let source_value = format!("{tree_uri}\0{document_id}");
+                let source_id = hash_id("tree", &source_value, 32);
+                scanned_ids.insert(source_id.clone());
+                let (fallback_title, fallback_artist) =
+                    metadata_from_filename(Path::new(display_name));
+                let title = entry
+                    .title
+                    .as_deref()
+                    .and_then(|text| clean_metadata_text(text, MAX_TITLE_CHARS))
+                    .unwrap_or(fallback_title);
+                let artist = entry
+                    .artist
+                    .as_deref()
+                    .and_then(|text| clean_metadata_text(text, MAX_ARTIST_CHARS))
+                    .or(fallback_artist);
+                let existing = inner
+                    .index
+                    .tracks
+                    .iter()
+                    .position(|track| track.source_id == source_id);
+                if let Some(index) = existing {
+                    let track = &mut inner.index.tracks[index];
+                    let content_changed = track.file_size != entry.file_size
+                        || track.modified_secs != entry.modified_secs
+                        || track.file_name != display_name
+                        || track.tree_uri.as_deref() != Some(tree_uri)
+                        || track.document_id.as_deref() != Some(document_id)
+                        || track.location_kind != LOCATION_TREE;
+                    track.folder_id = folder_id.clone();
+                    track.path.clear();
+                    track.location_kind = LOCATION_TREE.to_owned();
+                    track.tree_uri = Some(tree_uri.to_owned());
+                    track.document_id = Some(document_id.to_owned());
+                    track.available = true;
+                    track.file_name = display_name.to_owned();
+                    track.title = title;
+                    track.artist = artist;
+                    track.file_size = entry.file_size;
+                    track.modified_secs = entry.modified_secs;
+                    if content_changed {
+                        track.analysis = None;
+                        track.analyzed_at_secs = None;
+                        track.duration_secs = entry.duration_secs;
+                        track.analysis_state = "failed".to_owned();
+                    } else if track.duration_secs.is_none() {
+                        track.duration_secs = entry.duration_secs;
+                    }
+                    db_upserts.push(track_to_row(track));
+                } else {
+                    let record = CollectionTrackRecord {
+                        source_id: source_id.clone(),
+                        folder_id: folder_id.clone(),
+                        path: String::new(),
+                        file_name: display_name.to_owned(),
+                        title,
+                        artist,
+                        album: None,
+                        album_artist: None,
+                        genre: None,
+                        year: None,
+                        track_number: None,
+                        disc_number: None,
+                        container_format: None,
+                        file_size: entry.file_size,
+                        modified_secs: entry.modified_secs,
+                        added_at_secs: scanned_at,
+                        duration_secs: entry.duration_secs,
+                        analysis: None,
+                        // Streaming analysis for SAF descriptors is not wired into the path-based
+                        // analysis engine yet; keep the track playable and metadata-visible.
+                        analysis_state: "failed".to_owned(),
+                        analysis_error: None,
+                        analyzed_at_secs: None,
+                        location_kind: LOCATION_TREE.to_owned(),
+                        tree_uri: Some(tree_uri.to_owned()),
+                        document_id: Some(document_id.to_owned()),
+                        available: true,
+                        metadata_probed: true,
+                    };
+                    db_upserts.push(track_to_row(&record));
+                    inner.index.tracks.push(record);
+                }
+            }
+            inner.index.tracks.retain(|track| {
+                if track.folder_id == folder_id && !scanned_ids.contains(&track.source_id) {
+                    removed_ids.push(track.source_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if !removed_ids.is_empty() {
+                let removed_set: HashSet<&str> = removed_ids.iter().map(String::as_str).collect();
+                inner
+                    .jobs
+                    .retain(|job| !removed_set.contains(job.source_id.as_str()));
+                for source_id in &removed_ids {
+                    inner.progress.remove(source_id);
+                    db_jobs_remove.push(source_id.clone());
+                    let _ = fs::remove_file(local_sidecar_path(&store_dir, source_id));
+                }
+            }
+            if inner.db.is_none() {
+                self.persist_locked(&inner)?;
+            }
+            folder_snapshot = inner
+                .index
+                .folders
+                .iter()
+                .find(|folder| folder.id == folder_id)
+                .cloned()
+                .map(|folder| folder_to_row(&folder));
+        }
+        if let (Some(db), Some(folder_snapshot)) = (db, folder_snapshot) {
+            if db_upserts.len() <= SCAN_BATCH_SIZE && removed_ids.len() <= SCAN_BATCH_SIZE {
+                db.apply_scan_batch(
+                    &folder_snapshot,
+                    &db_upserts,
+                    &removed_ids,
+                    &[],
+                    &db_jobs_remove,
+                    &[],
+                    "idle",
+                    None,
+                    Some(scanned_at),
+                )?;
+            } else {
+                let mut scanning_folder = folder_snapshot.clone();
+                scanning_folder.scan_state = "scanning".to_owned();
+                scanning_folder.scan_checkpoint = Some("{\"phase\":\"tree_scan\"}".to_owned());
+                let mut jobs_removed = false;
+                for chunk in db_upserts.chunks(SCAN_BATCH_SIZE) {
+                    let jobs: &[String] = if jobs_removed { &[] } else { &db_jobs_remove };
+                    db.apply_scan_batch(
+                        &scanning_folder,
+                        chunk,
+                        &[],
+                        &[],
+                        jobs,
+                        &[],
+                        "scanning",
+                        scanning_folder.scan_checkpoint.as_deref(),
+                        None,
+                    )?;
+                    jobs_removed = true;
+                }
+                for chunk in removed_ids.chunks(SCAN_BATCH_SIZE) {
+                    let jobs: &[String] = if jobs_removed { &[] } else { &db_jobs_remove };
+                    db.apply_scan_batch(
+                        &scanning_folder,
+                        &[],
+                        chunk,
+                        &[],
+                        jobs,
+                        &[],
+                        "scanning",
+                        scanning_folder.scan_checkpoint.as_deref(),
+                        None,
+                    )?;
+                    jobs_removed = true;
+                }
+                db.apply_scan_batch(
+                    &folder_snapshot,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    "idle",
+                    None,
+                    Some(scanned_at),
+                )?;
+            }
+        }
+        self.bump_revision();
+        Ok(())
+    }
+
+    /// Lists tree folders so startup can verify persisted Android URI permissions.
+    #[allow(dead_code)]
+    pub fn tree_folders(&self) -> Vec<(String, String)> {
+        self.inner
+            .lock()
+            .ok()
+            .map(|inner| {
+                inner
+                    .index
+                    .folders
+                    .iter()
+                    .filter(|folder| folder.location_kind == LOCATION_TREE)
+                    .filter_map(|folder| {
+                        folder
+                            .tree_uri
+                            .clone()
+                            .map(|tree_uri| (folder.id.clone(), tree_uri))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns the persisted SAF tree URI for a tree folder, if applicable.
+    pub fn folder_tree_uri(&self, folder_id: &str) -> Option<String> {
+        let inner = self.inner.lock().ok()?;
+        inner
+            .index
+            .folders
+            .iter()
+            .find(|folder| folder.id == folder_id && folder.location_kind == LOCATION_TREE)
+            .and_then(|folder| folder.tree_uri.clone())
+    }
+
+    /// Marks a tree folder and its tracks unavailable/available without deleting cached analysis.
+    #[allow(dead_code)]
+    pub fn set_tree_folder_available(
+        &self,
+        folder_id: &str,
+        available: bool,
+    ) -> Result<bool, String> {
         let mut inner = self
             .inner
             .lock()
             .map_err(|_| "Collection lock is poisoned.".to_owned())?;
-        if !inner.configured {
-            return Err("Collection storage is not initialized.".to_owned());
-        }
-        let store_dir = inner
-            .store_dir
-            .clone()
-            .ok_or_else(|| "Collection storage is not initialized.".to_owned())?;
-
-        if let Some(index) = inner
+        let Some(folder) = inner
             .index
             .folders
-            .iter()
-            .position(|folder| folder.id == folder_id)
-        {
-            inner.index.folders[index].path = canonical_text.clone();
-            inner.index.folders[index].name = folder_name;
-            inner.index.folders[index].last_scanned_secs = Some(scanned_at);
-        } else {
-            inner.index.folders.push(CollectionFolderRecord {
-                id: folder_id.clone(),
-                path: canonical_text.clone(),
-                name: folder_name,
-                added_at_secs: scanned_at,
-                last_scanned_secs: Some(scanned_at),
-            });
-        }
-
-        let folder_paths: HashMap<String, PathBuf> = inner
-            .index
-            .folders
-            .iter()
-            .map(|folder| (folder.id.clone(), PathBuf::from(&folder.path)))
-            .collect();
-        let mut scanned_paths: HashSet<String> = HashSet::new();
-        for file in scanned {
-            let claimed_from_ancestor = inner
-                .index
-                .tracks
-                .iter()
-                .find(|track| track.source_id == file.source_id)
-                .and_then(|track| folder_paths.get(&track.folder_id))
-                .is_some_and(|other| other != &canonical && canonical.starts_with(other));
-            if !claimed_from_ancestor
-                && inner
-                    .index
-                    .tracks
-                    .iter()
-                    .any(|track| track.source_id == file.source_id && track.folder_id != folder_id)
+            .iter_mut()
+            .find(|folder| folder.id == folder_id && folder.location_kind == LOCATION_TREE)
+        else {
+            return Ok(false);
+        };
+        let mut changed = folder.available != available;
+        folder.available = available;
+        let mut changed_rows = Vec::new();
+        for track in &mut inner.index.tracks {
+            if track.folder_id == folder_id
+                && track.location_kind == LOCATION_TREE
+                && track.available != available
             {
-                continue;
-            }
-            scanned_paths.insert(file.path_text.clone());
-            let existing = inner
-                .index
-                .tracks
-                .iter()
-                .position(|track| track.source_id == file.source_id);
-            if let Some(index) = existing {
-                let source_id = file.source_id.clone();
-                let mut job: Option<(String, bool)> = None;
-                {
-                    let track = &mut inner.index.tracks[index];
-                    let content_changed = track.file_size != file.file_size
-                        || track.modified_secs != file.modified_secs
-                        || track.path != file.path_text;
-                    track.folder_id = folder_id.clone();
-                    track.path = file.path_text.clone();
-                    track.file_name = file.file_name;
-                    track.title = file.title;
-                    track.artist = file.artist;
-                    track.file_size = file.file_size;
-                    track.modified_secs = file.modified_secs;
-                    if content_changed {
-                        track.analysis = None;
-                        track.analyzed_at_secs = None;
-                        track.duration_secs = file.duration_secs;
-                    } else if track.duration_secs.is_none() {
-                        track.duration_secs = file.duration_secs;
-                    }
-                    let needs_analysis = content_changed
-                        || track.analysis.is_none()
-                        || track.analysis_state != "done";
-                    if needs_analysis {
-                        track.analysis_state = "pending".to_owned();
-                        job = Some((source_id, content_changed));
-                    }
-                }
-                if let Some((source_id, force)) = job {
-                    enqueue_job_locked(&mut inner, source_id, force);
-                }
-            } else {
-                let source_id = file.source_id.clone();
-                inner.index.tracks.push(CollectionTrackRecord {
-                    source_id,
-                    folder_id: folder_id.clone(),
-                    path: file.path_text,
-                    file_name: file.file_name,
-                    title: file.title,
-                    artist: file.artist,
-                    file_size: file.file_size,
-                    modified_secs: file.modified_secs,
-                    added_at_secs: scanned_at,
-                    duration_secs: file.duration_secs,
-                    analysis: None,
-                    analysis_state: "pending".to_owned(),
-                    analyzed_at_secs: None,
-                });
-                enqueue_job_locked(&mut inner, file.source_id, false);
+                track.available = available;
+                changed = true;
+                changed_rows.push(track_to_row(track));
             }
         }
+        if changed {
+            let db = inner.db.clone();
+            if db.is_none() {
+                self.persist_locked(&inner)?;
+            } else if let (Some(db), Some(folder_row)) = (
+                db,
+                inner
+                    .index
+                    .folders
+                    .iter()
+                    .find(|folder| folder.id == folder_id)
+                    .map(folder_to_row),
+            ) {
+                db.apply_scan_batch(
+                    &folder_row,
+                    &changed_rows,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &folder_row.scan_state.clone(),
+                    folder_row.scan_checkpoint.as_deref(),
+                    folder_row.last_scanned_secs,
+                )?;
+            }
+            drop(inner);
+            self.bump_revision();
+        }
+        Ok(true)
+    }
 
-        let mut removed_ids = Vec::new();
-        inner.index.tracks.retain(|track| {
-            if track.folder_id == folder_id && !scanned_paths.contains(&track.path) {
-                removed_ids.push(track.source_id.clone());
-                false
-            } else {
-                true
-            }
-        });
-        if !removed_ids.is_empty() {
-            let removed_set: HashSet<&str> = removed_ids.iter().map(String::as_str).collect();
-            inner
-                .jobs
-                .retain(|job| !removed_set.contains(job.source_id.as_str()));
-            for source_id in &removed_ids {
-                inner.progress.remove(source_id);
-                let _ = fs::remove_file(local_sidecar_path(&store_dir, source_id));
+    /// Marks the owning tree folder unavailable when direct access reports a revoked permission.
+    #[allow(dead_code)]
+    pub fn mark_tree_source_unavailable(&self, source_id: &str) -> Result<bool, String> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "Collection lock is poisoned.".to_owned())?;
+        let Some(folder_id) = inner
+            .index
+            .tracks
+            .iter()
+            .find(|track| track.source_id == source_id)
+            .filter(|track| track.location_kind == LOCATION_TREE)
+            .map(|track| track.folder_id.clone())
+        else {
+            return Ok(false);
+        };
+        let mut changed = false;
+        for folder in &mut inner.index.folders {
+            if folder.id == folder_id && folder.available {
+                folder.available = false;
+                changed = true;
             }
         }
-        self.persist_locked(&inner)?;
-        Ok(())
+        let mut changed_rows = Vec::new();
+        for track in &mut inner.index.tracks {
+            if track.folder_id == folder_id && track.available {
+                track.available = false;
+                changed = true;
+                changed_rows.push(track_to_row(track));
+            }
+        }
+        if changed {
+            let db = inner.db.clone();
+            if db.is_none() {
+                self.persist_locked(&inner)?;
+            } else if let (Some(db), Some(folder_row)) = (
+                db,
+                inner
+                    .index
+                    .folders
+                    .iter()
+                    .find(|folder| folder.id == folder_id)
+                    .map(folder_to_row),
+            ) {
+                db.apply_scan_batch(
+                    &folder_row,
+                    &changed_rows,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &folder_row.scan_state.clone(),
+                    folder_row.scan_checkpoint.as_deref(),
+                    folder_row.last_scanned_secs,
+                )?;
+            }
+            drop(inner);
+            self.bump_revision();
+        }
+        Ok(true)
     }
 
     pub fn rescan_folder(&self, folder_id: &str) -> Result<(), String> {
@@ -578,15 +1828,46 @@ impl CollectionManager {
                 .inner
                 .lock()
                 .map_err(|_| "Collection lock is poisoned.".to_owned())?;
-            inner
+            let folder = inner
                 .index
                 .folders
                 .iter()
                 .find(|folder| folder.id == folder_id)
-                .map(|folder| folder.path.clone())
-                .ok_or_else(|| "Folder is not in the collection.".to_owned())?
+                .ok_or_else(|| "Folder is not in the collection.".to_owned())?;
+            if folder.location_kind == LOCATION_TREE {
+                return Err(
+                    "SAF folders must be rescanned through the Android document provider."
+                        .to_owned(),
+                );
+            }
+            folder.path.clone()
         };
         self.add_folder(&path)
+    }
+
+    /// Resumes interrupted folder scans persisted with a checkpoint.
+    pub fn resume_pending_scans(&self) -> usize {
+        let paths: Vec<String> = match self.inner.lock() {
+            Ok(inner) => inner
+                .index
+                .folders
+                .iter()
+                .filter(|folder| {
+                    folder.location_kind == LOCATION_PATH
+                        && folder.scan_state != "idle"
+                        && Path::new(&folder.path).is_dir()
+                })
+                .map(|folder| folder.path.clone())
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        let mut resumed = 0usize;
+        for path in paths {
+            if self.add_folder(&path).is_ok() {
+                resumed += 1;
+            }
+        }
+        resumed
     }
 
     pub fn remove_folder(&self, folder_id: &str) -> Result<(), String> {
@@ -624,7 +1905,14 @@ impl CollectionManager {
                 let _ = fs::remove_file(local_sidecar_path(dir, source_id));
             }
         }
-        self.persist_locked(&inner)
+        if let Some(db) = inner.db.clone() {
+            db.delete_folder(folder_id)?;
+        } else {
+            self.persist_locked(&inner)?;
+        }
+        drop(inner);
+        self.bump_revision();
+        Ok(())
     }
 
     pub fn reanalyze(&self, source_ids: Option<Vec<String>>) -> Result<(), String> {
@@ -636,8 +1924,10 @@ impl CollectionManager {
         if wanted.as_ref().is_some_and(HashSet::is_empty) {
             return Err("Select at least one track to reanalyze.".to_owned());
         }
+        let db = inner.db.clone();
         let mut matched = 0usize;
         let mut pending_jobs = Vec::new();
+        let mut failed_ids = Vec::new();
         for track in &mut inner.index.tracks {
             if let Some(wanted_set) = wanted.as_ref()
                 && !wanted_set.contains(&track.source_id)
@@ -645,44 +1935,117 @@ impl CollectionManager {
                 continue;
             }
             matched += 1;
-            if !Path::new(&track.path).is_file() {
+            if track.location_kind == LOCATION_TREE || !Path::new(&track.path).is_file() {
                 track.analysis_state = "failed".to_owned();
+                failed_ids.push(track.source_id.clone());
                 continue;
             }
+            track.analysis = None;
+            track.analyzed_at_secs = None;
             track.analysis_state = "pending".to_owned();
+            track.analysis_error = None;
             pending_jobs.push(track.source_id.clone());
         }
         if wanted.is_some() && matched == 0 {
             return Err("The selected tracks are not in the collection.".to_owned());
         }
-        for source_id in pending_jobs {
-            enqueue_job_locked(&mut inner, source_id, true);
+        for source_id in &pending_jobs {
+            let attempts = existing_job_attempts(&inner.jobs, source_id);
+            insert_job_ordered(
+                &mut inner.jobs,
+                source_id.clone(),
+                true,
+                AnalysisPriority::ManualReanalysis,
+                attempts,
+            );
         }
-        self.persist_locked(&inner)
+        if let Some(db) = db {
+            for source_id in &pending_jobs {
+                let _ = db.invalidate_track_analysis(source_id);
+                db.upsert_analysis_job(&AnalysisJobRow {
+                    source_id: source_id.clone(),
+                    priority: AnalysisPriority::ManualReanalysis.as_i64(),
+                    force: true,
+                    attempts: 0,
+                    enqueued_at_secs: now_secs(),
+                })?;
+            }
+            for source_id in &failed_ids {
+                let _ = db.update_track_analysis_state(source_id, "failed", None, None);
+                let _ = db.remove_analysis_job(source_id);
+            }
+            let _ = self.persist_locked(&inner);
+        } else {
+            self.persist_locked(&inner)?;
+        }
+        drop(inner);
+        self.bump_revision();
+        Ok(())
     }
 
     pub fn claim_next_job(&self) -> Option<CollectionJob> {
         let mut inner = self.inner.lock().ok()?;
-        let mut claimed = None;
         let mut changed = false;
-        while let Some(queued) = inner.jobs.pop_front() {
+        let mut claimed = None;
+        loop {
+            if inner.jobs.is_empty() {
+                break;
+            }
+            // Jobs are kept ordered by priority (best first) then FIFO within a priority.
+            let mut best_index = 0usize;
+            for (index, job) in inner.jobs.iter().enumerate().skip(1) {
+                if job.priority < inner.jobs[best_index].priority {
+                    best_index = index;
+                }
+            }
+            let queued = inner.jobs.remove(best_index);
             let Some(index) = inner
                 .index
                 .tracks
                 .iter()
                 .position(|track| track.source_id == queued.source_id)
             else {
+                if let Some(db) = inner.db.clone() {
+                    let _ = db.remove_analysis_job(&queued.source_id);
+                }
                 continue;
             };
+            if inner.index.tracks[index].location_kind == LOCATION_TREE {
+                inner.index.tracks[index].analysis_state = "failed".to_owned();
+                inner.progress.remove(&queued.source_id);
+                if let Some(db) = inner.db.clone() {
+                    let _ = db.fail_collection_analysis(
+                        &queued.source_id,
+                        "Audio analysis is not available for SAF folders yet.",
+                    );
+                }
+                changed = true;
+                continue;
+            }
             let path = PathBuf::from(&inner.index.tracks[index].path);
             if !path.is_file() {
                 inner.index.tracks[index].analysis_state = "failed".to_owned();
                 inner.progress.remove(&queued.source_id);
+                if let Some(db) = inner.db.clone() {
+                    let _ = db.fail_collection_analysis(
+                        &queued.source_id,
+                        "Audio file is missing from disk.",
+                    );
+                }
                 changed = true;
                 continue;
             }
             let Some(store_dir) = inner.store_dir.clone() else {
+                inner.jobs.insert(0, queued);
                 break;
+            };
+            let attempts = if let Some(db) = inner.db.clone() {
+                db.update_track_analysis_state(&queued.source_id, "analyzing", None, None)
+                    .ok();
+                db.bump_analysis_job_attempts(&queued.source_id)
+                    .unwrap_or(queued.attempts.saturating_add(1))
+            } else {
+                queued.attempts
             };
             let track = &inner.index.tracks[index];
             let source_id = track.source_id.clone();
@@ -693,6 +2056,8 @@ impl CollectionManager {
                 artist: track.artist.clone(),
                 force: queued.force,
                 store_sidecar: local_sidecar_path(&store_dir, &source_id),
+                priority: queued.priority,
+                attempts,
             };
             inner.progress.insert(
                 source_id,
@@ -704,7 +2069,7 @@ impl CollectionManager {
             claimed = Some(job);
             break;
         }
-        if changed {
+        if changed && inner.db.is_none() {
             let _ = self.persist_locked(&inner);
         }
         claimed
@@ -716,10 +2081,26 @@ impl CollectionManager {
             inner
                 .jobs
                 .retain(|queued| queued.source_id != job.source_id);
-            inner.jobs.push_front(QueuedJob {
-                source_id: job.source_id,
-                force: job.force,
-            });
+            requeue_job_ordered(
+                &mut inner.jobs,
+                job.source_id.clone(),
+                job.force,
+                job.priority,
+                job.attempts,
+            );
+            let db = inner.db.clone();
+            if let Some(db) = db {
+                let _ = db.upsert_analysis_job(&AnalysisJobRow {
+                    source_id: job.source_id.clone(),
+                    priority: job.priority.as_i64(),
+                    force: job.force,
+                    attempts: job.attempts,
+                    enqueued_at_secs: now_secs(),
+                });
+                let _ = db.update_track_analysis_state(&job.source_id, "pending", None, None);
+            } else {
+                let _ = self.persist_locked(&inner);
+            }
         }
     }
 
@@ -770,31 +2151,104 @@ impl CollectionManager {
             .lock()
             .map_err(|_| "Collection lock is poisoned.".to_owned())?;
         inner.progress.remove(source_id);
-        let Some(track) = inner
+        inner.jobs.retain(|job| job.source_id != source_id);
+        let db = inner.db.clone();
+        let Some(index) = inner
             .index
             .tracks
-            .iter_mut()
-            .find(|track| track.source_id == source_id)
+            .iter()
+            .position(|track| track.source_id == source_id)
         else {
             if let Some(dir) = &inner.store_dir {
                 let _ = fs::remove_file(local_sidecar_path(dir, source_id));
+            }
+            if let Some(db) = db {
+                let _ = db.remove_analysis_job(source_id);
             }
             return Ok(());
         };
         match result {
             Ok(data) => {
+                let track = &mut inner.index.tracks[index];
                 if data.duration_secs.is_finite() && data.duration_secs > 0.0 {
                     track.duration_secs = Some(data.duration_secs);
                 }
                 track.analysis = Some(CollectionAnalysisSummary::from_analysis(&data));
                 track.analysis_state = "done".to_owned();
+                track.analysis_error = None;
                 track.analyzed_at_secs = Some(now_secs());
+                if let Some(db) = db {
+                    db.finish_collection_analysis(source_id, &data)?;
+                } else {
+                    self.persist_locked(&inner)?;
+                }
             }
-            Err(_) => {
+            Err(error) => {
+                let track = &mut inner.index.tracks[index];
                 track.analysis_state = "failed".to_owned();
+                track.analysis_error = Some(error.clone());
+                if let Some(db) = db {
+                    db.fail_collection_analysis(source_id, &error)?;
+                } else {
+                    self.persist_locked(&inner)?;
+                }
             }
         }
-        self.persist_locked(&inner)
+        drop(inner);
+        self.bump_revision();
+        Ok(())
+    }
+
+    /// Promotes one track out of the low-priority collection queue for foreground queue/current
+    /// analysis, clearing its persisted background job row so it is not duplicated.
+    pub fn promote_job_to_foreground(&self, source_id: &str) -> bool {
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        let had_job = inner.jobs.iter().any(|job| job.source_id == source_id);
+        inner.jobs.retain(|job| job.source_id != source_id);
+        if let Some(db) = inner.db.clone() {
+            let _ = db.remove_analysis_job(source_id);
+            let _ = db.update_track_analysis_state(source_id, "analyzing", None, None);
+        } else if had_job {
+            let _ = self.persist_locked(&inner);
+        }
+        had_job
+    }
+
+    /// Returns a cancelled/obsolete foreground local analysis to the retryable pending queue.
+    pub fn reset_cancelled_foreground(&self, source_id: &str) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        if let Some(track) = inner
+            .index
+            .tracks
+            .iter_mut()
+            .find(|track| track.source_id == source_id)
+        {
+            track.analysis_state = "analyzing".to_owned();
+            track.analysis_error = None;
+        }
+        let db = inner.db.clone();
+        enqueue_job_locked(
+            &mut inner,
+            source_id.to_owned(),
+            false,
+            AnalysisPriority::BackgroundDiscovery,
+        );
+        if let Some(db) = db {
+            let _ = db.update_track_analysis_state(source_id, "pending", None, None);
+            let _ = db.upsert_analysis_job(&AnalysisJobRow {
+                source_id: source_id.to_owned(),
+                priority: AnalysisPriority::BackgroundDiscovery.as_i64(),
+                force: false,
+                attempts: 0,
+                enqueued_at_secs: now_secs(),
+            });
+        } else {
+            let _ = self.persist_locked(&inner);
+        }
     }
 
     pub fn path_for_source(&self, source_id: &str) -> Option<PathBuf> {
@@ -804,8 +2258,50 @@ impl CollectionManager {
             .tracks
             .iter()
             .find(|track| track.source_id == source_id)?;
+        if track.location_kind == LOCATION_TREE || !track.available {
+            return None;
+        }
         let path = PathBuf::from(&track.path);
         path.is_file().then_some(path)
+    }
+
+    /// Resolves either a desktop filesystem path or an Android SAF document reference.
+    pub fn local_source_for(&self, source_id: &str) -> Option<LocalSource> {
+        let inner = self.inner.lock().ok()?;
+        let track = inner
+            .index
+            .tracks
+            .iter()
+            .find(|track| track.source_id == source_id)?;
+        if track.location_kind == LOCATION_TREE {
+            if !track.available {
+                return None;
+            }
+            let folder_available = inner
+                .index
+                .folders
+                .iter()
+                .find(|folder| folder.id == track.folder_id)
+                .is_some_and(|folder| folder.available && folder.location_kind == LOCATION_TREE);
+            if !folder_available {
+                return None;
+            }
+            return Some(LocalSource::Tree {
+                tree_uri: track.tree_uri.clone()?,
+                document_id: track.document_id.clone()?,
+                file_name: track.file_name.clone(),
+                file_size: (track.file_size > 0).then_some(track.file_size),
+            });
+        }
+        if !track.available {
+            return None;
+        }
+        let path = PathBuf::from(&track.path);
+        path.is_file().then_some(LocalSource::Path(path))
+    }
+
+    pub fn local_source_available(&self, source_id: &str) -> bool {
+        self.local_source_for(source_id).is_some()
     }
 
     pub fn track_info(&self, source_id: &str) -> Option<CollectionTrackInfo> {
@@ -815,10 +2311,21 @@ impl CollectionManager {
             .tracks
             .iter()
             .find(|track| track.source_id == source_id)?;
+        let available = if track.location_kind == LOCATION_TREE {
+            track.available
+                && inner
+                    .index
+                    .folders
+                    .iter()
+                    .find(|folder| folder.id == track.folder_id)
+                    .is_some_and(|folder| folder.available)
+        } else {
+            Path::new(&track.path).is_file()
+        };
         Some(CollectionTrackInfo {
             title: track.title.clone(),
             artist: track.artist.clone(),
-            available: Path::new(&track.path).is_file(),
+            available,
         })
     }
 
@@ -839,6 +2346,7 @@ impl CollectionManager {
     }
 
     /// Returns whether the collection already owns an active or queued analysis for this track.
+    #[allow(dead_code)]
     pub fn analysis_active(&self, source_id: &str) -> bool {
         let Ok(inner) = self.inner.lock() else {
             return false;
@@ -856,7 +2364,160 @@ impl CollectionManager {
             .is_some_and(|track| matches!(track.analysis_state.as_str(), "pending" | "analyzing"))
     }
 
+    /// Paginated, filtered, deterministic folder-origin query. The Master wraps this with cached
+    /// provider rows and enforces the combined `origin` filter.
+    pub fn query_folder(
+        &self,
+        query: &CollectionQueryDto,
+    ) -> Result<(Vec<CollectionTrackDto>, usize), String> {
+        let normalized = normalized_query(query)?;
+        if normalized.origin == "cache" {
+            return Ok((Vec::new(), 0));
+        }
+        let (db, folder_map, progress, legacy_tracks) = {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| "Collection lock is poisoned.".to_owned())?;
+            let folder_map: HashMap<String, (String, bool)> = inner
+                .index
+                .folders
+                .iter()
+                .map(|folder| {
+                    (
+                        folder.id.clone(),
+                        (
+                            folder.name.clone(),
+                            if folder.location_kind == LOCATION_TREE {
+                                folder.available
+                            } else {
+                                Path::new(&folder.path).is_dir()
+                            },
+                        ),
+                    )
+                })
+                .collect();
+            (
+                inner.db.clone(),
+                folder_map,
+                inner.progress.clone(),
+                if inner.db.is_none() {
+                    inner.index.tracks.clone()
+                } else {
+                    Vec::new()
+                },
+            )
+        };
+        if let Some(db) = db {
+            let result = db.query_collection(&normalized.filter)?;
+            let items = result
+                .items
+                .into_iter()
+                .map(|row| {
+                    let summary = row.summary.as_ref().map(summary_from_row);
+                    let record = track_record_from_row(row, summary);
+                    let entry = progress.get(&record.source_id);
+                    let folder_available = folder_map
+                        .get(&record.folder_id)
+                        .map(|(_, available)| *available)
+                        .unwrap_or(true);
+                    track_record_to_dto(&record, Some(&folder_map), entry, folder_available)
+                })
+                .collect();
+            return Ok((items, result.total));
+        }
+        let folder_names: HashMap<&str, &str> = folder_map
+            .iter()
+            .map(|(id, (name, _))| (id.as_str(), name.as_str()))
+            .collect();
+        let mut matching: Vec<CollectionTrackDto> = legacy_tracks
+            .iter()
+            .filter(|track| legacy_track_matches(track, &normalized.filter))
+            .map(|track| {
+                let entry = progress.get(&track.source_id);
+                let mut dto = track_record_to_dto(track, Some(&folder_map), entry, true);
+                dto.folder_name = folder_names
+                    .get(track.folder_id.as_str())
+                    .map(|name| (*name).to_owned());
+                dto
+            })
+            .collect();
+        sort_collection_dtos(&mut matching, &normalized.filter.sort);
+        let total = matching.len();
+        let start = normalized.filter.offset.min(total);
+        let end = (start + normalized.filter.limit).min(total);
+        Ok((matching[start..end].to_vec(), total))
+    }
+
+    #[allow(dead_code)]
+    pub fn filter_options(&self) -> Result<CollectionFilterOptionsDto, String> {
+        let (db, legacy) = {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| "Collection lock is poisoned.".to_owned())?;
+            (
+                inner.db.clone(),
+                if inner.db.is_none() {
+                    inner.index.tracks.clone()
+                } else {
+                    Vec::new()
+                },
+            )
+        };
+        if let Some(db) = db {
+            let (artists, albums, genres, years) = db.collection_filter_options()?;
+            return Ok(CollectionFilterOptionsDto {
+                artists,
+                albums,
+                genres,
+                years,
+            });
+        }
+        let collect = |values: Vec<String>| -> Vec<String> {
+            let mut set: Vec<String> = values
+                .into_iter()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .collect();
+            set.sort_by_key(|value| value.to_lowercase());
+            set.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+            set.truncate(500);
+            set
+        };
+        let artists = collect(
+            legacy
+                .iter()
+                .filter_map(|track| track.artist.clone())
+                .collect(),
+        );
+        let albums = collect(
+            legacy
+                .iter()
+                .filter_map(|track| track.album.clone())
+                .collect(),
+        );
+        let genres = collect(
+            legacy
+                .iter()
+                .filter_map(|track| track.genre.clone())
+                .collect(),
+        );
+        let mut years: Vec<u16> = legacy.iter().filter_map(|track| track.year).collect();
+        years.sort_unstable();
+        years.dedup();
+        Ok(CollectionFilterOptionsDto {
+            artists,
+            albums,
+            genres,
+            years,
+        })
+    }
+
     fn persist_locked(&self, inner: &CollectionInner) -> Result<(), String> {
+        if inner.db.is_some() {
+            return Ok(());
+        }
         let Some(path) = &inner.index_path else {
             return Ok(());
         };
@@ -885,16 +2546,535 @@ impl CollectionManager {
     }
 }
 
-fn enqueue_job_locked(inner: &mut CollectionInner, source_id: String, force: bool) {
-    if let Some(existing) = inner
-        .jobs
-        .iter_mut()
-        .find(|queued| queued.source_id == source_id)
-    {
-        existing.force |= force;
+fn normalized_query(query: &CollectionQueryDto) -> Result<NormalizedQuery, String> {
+    let origin = query.origin.trim().to_ascii_lowercase();
+    let origin = if origin.is_empty() {
+        "all".to_owned()
     } else {
-        inner.jobs.push_back(QueuedJob { source_id, force });
+        origin
+    };
+    if !matches!(origin.as_str(), "all" | "folder" | "cache") {
+        return Err("collection origin must be all, folder or cache".to_owned());
     }
+    let sort = query.sort.trim().to_ascii_lowercase();
+    let sort = if sort.is_empty() {
+        "title".to_owned()
+    } else {
+        sort
+    };
+    if !matches!(
+        sort.as_str(),
+        "title" | "artist" | "album" | "duration" | "bpm" | "year" | "recent" | "likes"
+    ) {
+        return Err(
+            "collection sort must be title, artist, album, duration, bpm, year, recent or likes"
+                .to_owned(),
+        );
+    }
+    let limit = query.limit.clamp(1, MAX_QUERY_LIMIT).min(MAX_QUERY_LIMIT);
+    let mut year_from = query.year_from;
+    let mut year_to = query.year_to;
+    if let Some(year) = query.year {
+        year_from = Some(year);
+        year_to = Some(year);
+    }
+    if let (Some(from), Some(to)) = (year_from, year_to)
+        && from > to
+    {
+        year_from = Some(to);
+        year_to = Some(from);
+    }
+    let non_empty = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    Ok(NormalizedQuery {
+        origin,
+        filter: CollectionFilter {
+            query: query.query.trim().to_owned(),
+            liked_only: query.liked_only,
+            style: non_empty(&query.style),
+            artist: non_empty(&query.artist),
+            album: non_empty(&query.album),
+            genre: non_empty(&query.genre),
+            format: non_empty(&query.format),
+            year_from,
+            year_to,
+            sort: sort.clone(),
+            limit: limit as usize,
+            offset: query.offset as usize,
+        },
+    })
+}
+
+struct NormalizedQuery {
+    origin: String,
+    filter: CollectionFilter,
+}
+
+fn folder_record_from_row(row: FolderRow) -> CollectionFolderRecord {
+    CollectionFolderRecord {
+        id: row.id,
+        path: row.path,
+        name: row.name,
+        added_at_secs: row.added_at_secs,
+        last_scanned_secs: row.last_scanned_secs,
+        location_kind: row.location_kind,
+        tree_uri: row.tree_uri,
+        available: row.available,
+        scan_state: row.scan_state,
+        scan_checkpoint: row.scan_checkpoint,
+    }
+}
+
+fn folder_to_row(folder: &CollectionFolderRecord) -> FolderRow {
+    FolderRow {
+        id: folder.id.clone(),
+        path: folder.path.clone(),
+        name: folder.name.clone(),
+        added_at_secs: folder.added_at_secs,
+        last_scanned_secs: folder.last_scanned_secs,
+        scan_state: folder.scan_state.clone(),
+        scan_checkpoint: folder.scan_checkpoint.clone(),
+        location_kind: folder.location_kind.clone(),
+        tree_uri: folder.tree_uri.clone(),
+        available: folder.available,
+    }
+}
+
+fn track_to_row(track: &CollectionTrackRecord) -> TrackRow {
+    TrackRow {
+        source_id: track.source_id.clone(),
+        folder_id: track.folder_id.clone(),
+        path: track.path.clone(),
+        file_name: track.file_name.clone(),
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: track.album.clone(),
+        album_artist: track.album_artist.clone(),
+        genre: track.genre.clone(),
+        year: track.year,
+        track_number: track.track_number,
+        disc_number: track.disc_number,
+        container_format: track.container_format.clone(),
+        duration_secs: track.duration_secs,
+        file_size: track.file_size,
+        modified_secs: track.modified_secs,
+        added_at_secs: track.added_at_secs,
+        analysis_state: track.analysis_state.clone(),
+        analysis_error: track.analysis_error.clone(),
+        analyzed_at_secs: track.analyzed_at_secs,
+        location_kind: track.location_kind.clone(),
+        tree_uri: track.tree_uri.clone(),
+        document_id: track.document_id.clone(),
+        available: track.available,
+        metadata_probed: track.metadata_probed,
+    }
+}
+
+fn track_record_from_row(
+    row: crate::db::CollectionTrackRow,
+    analysis: Option<CollectionAnalysisSummary>,
+) -> CollectionTrackRecord {
+    CollectionTrackRecord {
+        source_id: row.source_id,
+        folder_id: row.folder_id,
+        path: row.path,
+        file_name: row.file_name,
+        title: row.title,
+        artist: row.artist,
+        album: row.album,
+        album_artist: row.album_artist,
+        genre: row.genre,
+        year: row.year,
+        track_number: row.track_number,
+        disc_number: row.disc_number,
+        container_format: row.container_format,
+        file_size: row.file_size,
+        modified_secs: row.modified_secs,
+        added_at_secs: row.added_at_secs,
+        duration_secs: row
+            .duration_secs
+            .or(row.summary.as_ref().and_then(|s| s.duration_secs)),
+        analysis,
+        analysis_state: row.analysis_state,
+        analysis_error: row.analysis_error,
+        analyzed_at_secs: row.analyzed_at_secs,
+        location_kind: row.location_kind,
+        tree_uri: row.tree_uri,
+        document_id: row.document_id,
+        available: row.available,
+        metadata_probed: true,
+    }
+}
+
+fn summary_from_row(row: &crate::db::AnalysisSummaryRow) -> CollectionAnalysisSummary {
+    CollectionAnalysisSummary {
+        duration_secs: row.duration_secs,
+        bpm: row.bpm,
+        bpm_raw: None,
+        bpm_confidence: row.bpm.map(|_| 0.0),
+        musical_key: row.musical_key.clone(),
+        key_camelot: row.key_camelot.clone(),
+        intro_energy: None,
+        outro_energy: None,
+        vocal_score: None,
+        rms_dbfs: None,
+        peak_dbfs: None,
+        style_tags: row.style_tags.clone(),
+        confidence: row.confidence,
+        source: row.source.clone(),
+    }
+}
+
+fn upsert_folder_record(index: &mut CollectionIndex, folder: CollectionFolderRecord) {
+    if let Some(existing) = index
+        .folders
+        .iter_mut()
+        .find(|existing| existing.id == folder.id)
+    {
+        *existing = folder;
+    } else {
+        index.folders.push(folder);
+    }
+}
+
+fn track_record_to_dto(
+    track: &CollectionTrackRecord,
+    folder_map: Option<&HashMap<String, (String, bool)>>,
+    progress: Option<&CollectionProgressDto>,
+    folder_available: bool,
+) -> CollectionTrackDto {
+    let analysis_state = if progress.is_some() {
+        "analyzing"
+    } else {
+        track.analysis_state.as_str()
+    };
+    let summary = track.analysis.as_ref();
+    let is_tree = track.location_kind == LOCATION_TREE;
+    let available = if is_tree {
+        track.available && folder_available
+    } else {
+        Path::new(&track.path).is_file()
+    };
+    let folder_name = folder_map
+        .and_then(|map| map.get(&track.folder_id))
+        .map(|(name, _)| name.clone());
+    CollectionTrackDto {
+        key: format!("local:{}", track.source_id),
+        provider: "local".to_owned(),
+        source_id: track.source_id.clone(),
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: track.album.clone(),
+        album_artist: track.album_artist.clone(),
+        genre: track.genre.clone(),
+        year: track.year,
+        track_number: track.track_number,
+        disc_number: track.disc_number,
+        format: track.container_format.clone(),
+        liked: false,
+        like_count: 0,
+        waveform_available: false,
+        duration_secs: summary
+            .and_then(|value| value.duration_secs)
+            .or(track.duration_secs),
+        cached: available,
+        origin: "folder".to_owned(),
+        folder_id: Some(track.folder_id.clone()),
+        folder_name,
+        file_name: Some(track.file_name.clone()),
+        added_at_secs: Some(track.added_at_secs),
+        file_size: Some(track.file_size),
+        analysis_state: analysis_state.to_owned(),
+        analysis_stage: progress.and_then(|value| value.stage.clone()),
+        analysis_progress: progress.and_then(|value| value.progress),
+        analysis_error: (analysis_state == "failed").then(|| {
+            track.analysis_error.clone().unwrap_or_else(|| {
+                if is_tree {
+                    "Audio analysis is not available for SAF folders yet.".to_owned()
+                } else {
+                    "Analysis failed. Try reanalyzing this track.".to_owned()
+                }
+            })
+        }),
+        analysis_source: summary
+            .map(|value| value.source.clone())
+            .unwrap_or_default(),
+        bpm: summary.and_then(|value| value.bpm),
+        bpm_raw: summary.and_then(|value| value.bpm_raw),
+        bpm_confidence: summary.and_then(|value| value.bpm_confidence),
+        musical_key: summary.and_then(|value| value.musical_key.clone()),
+        key_camelot: summary.and_then(|value| value.key_camelot.clone()),
+        intro_energy: summary.and_then(|value| value.intro_energy),
+        outro_energy: summary.and_then(|value| value.outro_energy),
+        vocal_score: summary.and_then(|value| value.vocal_score),
+        rms_dbfs: summary.and_then(|value| value.rms_dbfs),
+        peak_dbfs: summary.and_then(|value| value.peak_dbfs),
+        style_tags: summary
+            .map(|value| value.style_tags.clone())
+            .unwrap_or_default(),
+        confidence: summary.map_or(0.0, |value| value.confidence),
+        analyzed_at_secs: track.analyzed_at_secs,
+    }
+}
+
+fn legacy_track_matches(track: &CollectionTrackRecord, filter: &CollectionFilter) -> bool {
+    if filter.liked_only {
+        return false;
+    }
+    if let Some(style) = filter.style.as_deref() {
+        let style = style.to_lowercase();
+        if !track.analysis.as_ref().is_some_and(|summary| {
+            summary
+                .style_tags
+                .iter()
+                .any(|tag| tag.to_lowercase().contains(&style))
+        }) {
+            return false;
+        }
+    }
+    if filter.artist.as_deref().is_some_and(|artist| {
+        !track
+            .artist
+            .as_deref()
+            .is_some_and(|value| value.eq_ignore_ascii_case(artist))
+    }) {
+        return false;
+    }
+    if filter.album.as_deref().is_some_and(|album| {
+        !track
+            .album
+            .as_deref()
+            .is_some_and(|value| value.eq_ignore_ascii_case(album))
+    }) {
+        return false;
+    }
+    if filter.genre.as_deref().is_some_and(|genre| {
+        !track
+            .genre
+            .as_deref()
+            .is_some_and(|value| value.eq_ignore_ascii_case(genre))
+    }) {
+        return false;
+    }
+    if filter.format.as_deref().is_some_and(|format| {
+        !track
+            .container_format
+            .as_deref()
+            .is_some_and(|value| value.eq_ignore_ascii_case(format))
+    }) {
+        return false;
+    }
+    if filter
+        .year_from
+        .is_some_and(|from| track.year.is_none_or(|year| year < from))
+        || filter
+            .year_to
+            .is_some_and(|to| track.year.is_none_or(|year| year > to))
+    {
+        return false;
+    }
+    let query = filter.query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    let summary_tags = track
+        .analysis
+        .as_ref()
+        .map(|summary| summary.style_tags.join(" "))
+        .unwrap_or_default();
+    let year_text = track.year.map(|year| year.to_string()).unwrap_or_default();
+    [
+        track.title.as_str(),
+        track.artist.as_deref().unwrap_or(""),
+        track.album.as_deref().unwrap_or(""),
+        track.album_artist.as_deref().unwrap_or(""),
+        track.genre.as_deref().unwrap_or(""),
+        track.file_name.as_str(),
+        summary_tags.as_str(),
+        year_text.as_str(),
+    ]
+    .iter()
+    .any(|value| value.to_lowercase().contains(&query))
+}
+
+fn sort_collection_dtos(items: &mut [CollectionTrackDto], sort: &str) {
+    match sort {
+        "artist" => items.sort_by(|left, right| {
+            left.artist
+                .as_deref()
+                .unwrap_or("")
+                .to_lowercase()
+                .cmp(&right.artist.as_deref().unwrap_or("").to_lowercase())
+                .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase()))
+                .then_with(|| left.source_id.cmp(&right.source_id))
+        }),
+        "album" => items.sort_by(|left, right| {
+            left.album
+                .as_deref()
+                .unwrap_or("")
+                .to_lowercase()
+                .cmp(&right.album.as_deref().unwrap_or("").to_lowercase())
+                .then_with(|| {
+                    left.disc_number
+                        .unwrap_or(0)
+                        .cmp(&right.disc_number.unwrap_or(0))
+                })
+                .then_with(|| {
+                    left.track_number
+                        .unwrap_or(0)
+                        .cmp(&right.track_number.unwrap_or(0))
+                })
+                .then_with(|| left.source_id.cmp(&right.source_id))
+        }),
+        "duration" => items.sort_by(|left, right| {
+            left.duration_secs
+                .unwrap_or(0.0)
+                .partial_cmp(&right.duration_secs.unwrap_or(0.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase()))
+                .then_with(|| left.source_id.cmp(&right.source_id))
+        }),
+        "bpm" => items.sort_by(|left, right| {
+            left.bpm
+                .unwrap_or(0.0)
+                .partial_cmp(&right.bpm.unwrap_or(0.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase()))
+                .then_with(|| left.source_id.cmp(&right.source_id))
+        }),
+        "year" => items.sort_by(|left, right| {
+            left.year
+                .unwrap_or(0)
+                .cmp(&right.year.unwrap_or(0))
+                .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase()))
+                .then_with(|| left.source_id.cmp(&right.source_id))
+        }),
+        "recent" => items.sort_by(|left, right| {
+            right
+                .added_at_secs
+                .unwrap_or(0)
+                .cmp(&left.added_at_secs.unwrap_or(0))
+                .then_with(|| left.source_id.cmp(&right.source_id))
+        }),
+        "likes" => items.sort_by(|left, right| {
+            right
+                .like_count
+                .cmp(&left.like_count)
+                .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase()))
+                .then_with(|| left.source_id.cmp(&right.source_id))
+        }),
+        _ => items.sort_by(|left, right| {
+            left.title
+                .to_lowercase()
+                .cmp(&right.title.to_lowercase())
+                .then_with(|| left.source_id.cmp(&right.source_id))
+        }),
+    }
+}
+
+fn existing_job_attempts(jobs: &[QueuedJob], source_id: &str) -> u32 {
+    jobs.iter()
+        .find(|job| job.source_id == source_id)
+        .map(|job| job.attempts)
+        .unwrap_or(0)
+}
+
+fn job_row_for(
+    source_id: &str,
+    force: bool,
+    priority: AnalysisPriority,
+    attempts: u32,
+) -> AnalysisJobRow {
+    AnalysisJobRow {
+        source_id: source_id.to_owned(),
+        priority: priority.as_i64(),
+        force,
+        attempts,
+        enqueued_at_secs: now_secs(),
+    }
+}
+
+fn insert_job_ordered(
+    jobs: &mut Vec<QueuedJob>,
+    source_id: String,
+    force: bool,
+    priority: AnalysisPriority,
+    attempts: u32,
+) {
+    if let Some(existing) = jobs.iter_mut().find(|job| job.source_id == source_id) {
+        existing.force |= force;
+        existing.priority = existing.priority.min(priority);
+        return;
+    }
+    let position = jobs
+        .iter()
+        .position(|job| job.priority > priority)
+        .unwrap_or(jobs.len());
+    jobs.insert(
+        position,
+        QueuedJob {
+            source_id,
+            force,
+            priority,
+            attempts,
+        },
+    );
+}
+
+fn requeue_job_ordered(
+    jobs: &mut Vec<QueuedJob>,
+    source_id: String,
+    force: bool,
+    priority: AnalysisPriority,
+    attempts: u32,
+) {
+    let position = jobs
+        .iter()
+        .position(|job| job.priority >= priority)
+        .unwrap_or(jobs.len());
+    jobs.insert(
+        position,
+        QueuedJob {
+            source_id,
+            force,
+            priority,
+            attempts,
+        },
+    );
+}
+
+fn enqueue_job_locked(
+    inner: &mut CollectionInner,
+    source_id: String,
+    force: bool,
+    priority: AnalysisPriority,
+) {
+    insert_job_ordered(&mut inner.jobs, source_id, force, priority, 0);
+}
+
+fn parse_scan_checkpoint_last_path(checkpoint: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(checkpoint)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("last_path")
+                .and_then(|value| value.as_str())
+                .map(str::to_owned)
+        })
+}
+
+fn format_scan_checkpoint(last_path: &str, processed: usize) -> String {
+    serde_json::json!({
+        "phase": "scan",
+        "last_path": last_path,
+        "processed": processed,
+    })
+    .to_string()
 }
 
 fn hash_id(prefix: &str, value: &str, hex_chars: usize) -> String {
@@ -916,53 +3096,152 @@ fn local_sidecar_path(store_dir: &Path, source_id: &str) -> PathBuf {
     store_dir.join(format!("local-{source_id}.analysis.v1"))
 }
 
-struct ScannedFile {
-    path_text: String,
-    file_name: String,
+#[derive(Clone, Debug, Default)]
+struct TrackTags {
     title: String,
     artist: Option<String>,
-    file_size: u64,
-    modified_secs: u64,
+    album: Option<String>,
+    album_artist: Option<String>,
+    genre: Option<String>,
+    year: Option<u16>,
+    track_number: Option<u32>,
+    disc_number: Option<u32>,
     duration_secs: Option<f64>,
-    source_id: String,
+    container_format: Option<String>,
+    metadata_probed: bool,
 }
 
-fn scan_audio_entries(root: &Path) -> Result<Vec<ScannedFile>, String> {
-    let files = scan_audio_files(root)?;
-    let mut entries = Vec::with_capacity(files.len());
-    for path in files {
-        let (file_size, modified_secs) = fs::metadata(&path)
-            .map(|metadata| {
-                let modified = metadata
-                    .modified()
-                    .ok()
-                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                    .map(|duration| duration.as_secs())
-                    .unwrap_or(0);
-                (metadata.len(), modified)
-            })
-            .unwrap_or((0, 0));
-        let path_text = path.to_string_lossy().to_string();
-        let (title, artist, duration_secs) = extract_audio_metadata(&path);
-        entries.push(ScannedFile {
-            source_id: hash_id("file", &path_text, 32),
-            path_text,
-            file_name: path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("Untitled")
-                .to_owned(),
+impl TrackTags {
+    fn from_filename(path: &Path) -> Self {
+        let (title, artist) = metadata_from_filename(path);
+        Self {
             title,
             artist,
-            file_size,
-            modified_secs,
-            duration_secs,
-        });
+            metadata_probed: true,
+            ..Self::default()
+        }
     }
-    Ok(entries)
 }
 
-fn scan_audio_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+fn container_format_from_extension(path: &Path) -> Option<String> {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    (!extension.is_empty()).then_some(extension)
+}
+
+fn container_format_from_lofty(file_type: lofty::file::FileType) -> String {
+    use lofty::file::FileType;
+    match file_type {
+        FileType::Mpeg => "mp3",
+        FileType::Mp4 => "m4a",
+        FileType::Aac => "aac",
+        FileType::Flac => "flac",
+        FileType::Opus => "opus",
+        FileType::Vorbis => "ogg",
+        FileType::Wav => "wav",
+        FileType::Aiff => "aiff",
+        FileType::Ape => "ape",
+        FileType::Mpc => "mpc",
+        FileType::Speex => "spx",
+        FileType::WavPack => "wv",
+        FileType::Dff => "dff",
+        FileType::Dsf => "dsf",
+        FileType::Custom(name) => name,
+        _ => "audio",
+    }
+    .to_owned()
+}
+
+#[cfg(test)]
+thread_local! {
+    static PROBE_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn probe_audio_metadata(path: &Path) -> TrackTags {
+    #[cfg(test)]
+    PROBE_COUNT.with(|count| count.set(count.get() + 1));
+    let mut tags = TrackTags::from_filename(path);
+    tags.metadata_probed = true;
+    tags.container_format = container_format_from_extension(path);
+    let parsed = std::panic::catch_unwind(|| lofty::read_from_path(path));
+    let Ok(Ok(tagged)) = parsed else {
+        return tags;
+    };
+    use lofty::file::{AudioFile, TaggedFileExt};
+    use lofty::tag::{Accessor, ItemKey};
+    let seconds = tagged.properties().duration().as_secs_f64();
+    if seconds.is_finite() && seconds > 0.0 {
+        tags.duration_secs = Some(seconds);
+    }
+    tags.container_format = Some(container_format_from_lofty(tagged.file_type()));
+    if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+        if let Some(value) = tag
+            .title()
+            .as_deref()
+            .and_then(|text| clean_metadata_text(text, MAX_TITLE_CHARS))
+        {
+            tags.title = value;
+        }
+        if let Some(value) = tag
+            .artist()
+            .as_deref()
+            .and_then(|text| clean_metadata_text(text, MAX_ARTIST_CHARS))
+        {
+            tags.artist = Some(value);
+        }
+        if let Some(value) = tag
+            .album()
+            .as_deref()
+            .and_then(|text| clean_metadata_text(text, MAX_ARTIST_CHARS))
+        {
+            tags.album = Some(value);
+        }
+        if let Some(value) = tag
+            .get_string(ItemKey::AlbumArtist)
+            .and_then(|text| clean_metadata_text(text, MAX_ARTIST_CHARS))
+        {
+            tags.album_artist = Some(value);
+        }
+        if let Some(value) = tag
+            .genre()
+            .as_deref()
+            .and_then(|text| clean_metadata_text(text, MAX_GENRE_CHARS))
+        {
+            tags.genre = Some(value);
+        }
+        if let Some(date) = tag.date()
+            && (1000..=2999).contains(&date.year)
+        {
+            tags.year = Some(date.year);
+        }
+        if let Some(track) = tag.track()
+            && (1..=9999).contains(&track)
+        {
+            tags.track_number = Some(track);
+        }
+        if let Some(disc) = tag.disk()
+            && (1..=9999).contains(&disc)
+        {
+            tags.disc_number = Some(disc);
+        }
+    }
+    tags
+}
+
+#[derive(Clone)]
+struct ScannedPath {
+    source_id: String,
+    path_text: String,
+    file_name: String,
+    file_size: u64,
+    modified_secs: u64,
+    path: PathBuf,
+}
+
+fn walk_audio_files(root: &Path) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     let mut directories = vec![root.to_path_buf()];
     let mut seen_directories = HashSet::new();
@@ -1035,37 +3314,40 @@ fn scan_audio_files(root: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
-fn extract_audio_metadata(path: &Path) -> (String, Option<String>, Option<f64>) {
-    let (fallback_title, fallback_artist) = metadata_from_filename(path);
-    let mut title = fallback_title;
-    let mut artist = fallback_artist;
-    let mut duration = None;
-    let parsed = std::panic::catch_unwind(|| lofty::read_from_path(path));
-    if let Ok(Ok(tagged)) = parsed {
-        use lofty::file::{AudioFile, TaggedFileExt};
-        use lofty::tag::Accessor as _;
-        let seconds = tagged.properties().duration().as_secs_f64();
-        if seconds.is_finite() && seconds > 0.0 {
-            duration = Some(seconds);
-        }
-        if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
-            if let Some(value) = tag
-                .title()
-                .as_deref()
-                .and_then(|text| clean_metadata_text(text, MAX_TITLE_CHARS))
-            {
-                title = value;
-            }
-            if let Some(value) = tag
-                .artist()
-                .as_deref()
-                .and_then(|text| clean_metadata_text(text, MAX_ARTIST_CHARS))
-            {
-                artist = Some(value);
-            }
-        }
+#[allow(dead_code)]
+fn scan_audio_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    walk_audio_files(root)
+}
+
+#[allow(dead_code)]
+fn is_tree_audio_entry(display_name: &str, mime_type: &str) -> bool {
+    let name = display_name.trim();
+    if name.is_empty() || name.starts_with('.') {
+        return false;
     }
-    (title, artist, duration)
+    let lower_name = name.to_ascii_lowercase();
+    if lower_name.contains('/')
+        || lower_name.ends_with(".part")
+        || lower_name.ends_with(".tmp")
+        || lower_name.ends_with(".analysis.v1")
+        || lower_name.contains(".waveform")
+        || lower_name.ends_with(".duration")
+    {
+        return false;
+    }
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if AUDIO_EXTENSIONS.contains(&extension.as_str()) {
+        return true;
+    }
+    let mime = mime_type.trim().to_ascii_lowercase();
+    mime.starts_with("audio/")
+        && !mime.contains("playlist")
+        && !lower_name.ends_with(".txt")
+        && !lower_name.ends_with(".json")
 }
 
 fn metadata_from_filename(path: &Path) -> (String, Option<String>) {
@@ -1105,6 +3387,11 @@ mod tests {
         root
     }
 
+    fn fixture_audio() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../crates/party-analysis/tests/fixtures/tone.wav")
+    }
+
     #[test]
     fn filename_metadata_splits_artist_and_title() {
         assert_eq!(
@@ -1127,6 +3414,16 @@ mod tests {
     }
 
     #[test]
+    fn extended_audio_extensions_include_m4b_mp4_caf_and_oga() {
+        for extension in [
+            "mp3", "m4a", "m4b", "mp4", "aac", "flac", "wav", "caf", "ogg", "oga", "opus", "webm",
+            "mkv",
+        ] {
+            assert!(AUDIO_EXTENSIONS.contains(&extension), "missing {extension}");
+        }
+    }
+
+    #[test]
     fn scan_audio_files_ignores_sidecars_and_non_audio() {
         let root = temp_root("scan");
         let nested = root.join("Album");
@@ -1137,6 +3434,45 @@ mod tests {
         let files = scan_audio_files(&root).expect("scan");
         assert_eq!(files.len(), 1);
         assert!(files[0].ends_with("Artist - Track.mp3"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probe_sanitizes_malformed_file_and_falls_back_to_filename() {
+        let root = temp_root("malformed");
+        let path = root.join("Demo Artist - Broken Song.mp3");
+        fs::write(&path, b"not really audio").expect("write malformed");
+        let tags = probe_audio_metadata(&path);
+        assert_eq!(tags.title, "Broken Song");
+        assert_eq!(tags.artist.as_deref(), Some("Demo Artist"));
+        assert!(tags.metadata_probed);
+        assert_eq!(tags.container_format.as_deref(), Some("mp3"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incremental_rescan_does_not_reprobe_unchanged_files() {
+        let root = temp_root("incremental");
+        let folder = root.join("Music");
+        fs::create_dir_all(&folder).expect("create folder");
+        let fixture = fixture_audio();
+        if !fixture.is_file() {
+            return;
+        }
+        fs::copy(&fixture, folder.join("Tone Artist - Tone Song.wav")).expect("copy fixture");
+        let manager = CollectionManager::new();
+        manager
+            .configure(root.join("collection.json"), root.join("analysis"))
+            .expect("configure");
+        manager
+            .add_folder(folder.to_str().expect("folder path"))
+            .expect("first scan");
+        let before = PROBE_COUNT.with(|count| count.get());
+        manager
+            .add_folder(folder.to_str().expect("folder path"))
+            .expect("second scan");
+        let after = PROBE_COUNT.with(|count| count.get());
+        assert_eq!(before, after, "unchanged files must not be re-probed");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1189,7 +3525,6 @@ mod tests {
         assert_eq!(done.tracks[0].bpm, Some(124.0));
         assert_eq!(done.tracks[0].style_tags, vec!["Electronic".to_owned()]);
 
-        // Reopening the persisted index keeps analysis and does not requeue analyzed tracks.
         let reopened = CollectionManager::new();
         reopened
             .configure(root.join("collection.json"), root.join("analysis"))
@@ -1206,11 +3541,251 @@ mod tests {
         assert_eq!(reopened.snapshot().tracks[0].analysis_state, "pending");
         let forced = reopened.claim_next_job().expect("forced job");
         assert!(forced.force);
+        assert_eq!(forced.priority, AnalysisPriority::ManualReanalysis);
 
         reopened.remove_folder(&folder_id).expect("remove");
         assert!(reopened.snapshot().folders.is_empty());
         assert!(reopened.snapshot().tracks.is_empty());
         assert!(folder.join("Demo Artist - Demo Song.mp3").is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saf_tree_collection_hashes_entries_and_preserves_metadata_on_revoke() {
+        let root = temp_root("saf-tree");
+        let manager = CollectionManager::new();
+        manager
+            .configure(root.join("collection.json"), root.join("analysis"))
+            .expect("configure");
+        let tree_uri = "content://com.android.externalstorage.documents/tree/primary%3AMusic";
+        let entries = vec![
+            TreeDocumentEntry {
+                document_id: "primary:Music/Artist - Song.mp3".to_owned(),
+                display_name: "Artist - Song.mp3".to_owned(),
+                mime_type: "audio/mpeg".to_owned(),
+                file_size: 2048,
+                modified_secs: 1234,
+                title: Some("Tagged Song".to_owned()),
+                artist: Some("Tagged Artist".to_owned()),
+                duration_secs: Some(180.0),
+            },
+            TreeDocumentEntry {
+                document_id: "primary:Music/notes.txt".to_owned(),
+                display_name: "notes.txt".to_owned(),
+                mime_type: "text/plain".to_owned(),
+                file_size: 10,
+                modified_secs: 1234,
+                title: None,
+                artist: None,
+                duration_secs: None,
+            },
+        ];
+        manager
+            .add_tree_folder(tree_uri, "Music", entries)
+            .expect("add tree");
+        let snapshot = manager.snapshot();
+        assert_eq!(snapshot.folders.len(), 1);
+        assert_eq!(snapshot.folders[0].location_kind, "tree");
+        assert_eq!(snapshot.folders[0].name, "Music");
+        assert!(snapshot.folders[0].available);
+        assert_eq!(snapshot.tracks.len(), 1);
+        let track = &snapshot.tracks[0];
+        assert_eq!(track.title, "Tagged Song");
+        assert_eq!(track.artist.as_deref(), Some("Tagged Artist"));
+        assert!(track.cached);
+        assert_eq!(track.source_id.len(), 32);
+        assert_eq!(
+            track.source_id,
+            hash_id(
+                "tree",
+                &format!("{tree_uri}\0primary:Music/Artist - Song.mp3"),
+                32
+            )
+        );
+        assert!(matches!(
+            manager.local_source_for(&track.source_id),
+            Some(LocalSource::Tree { .. })
+        ));
+        assert!(manager.path_for_source(&track.source_id).is_none());
+
+        let folder_id = snapshot.folders[0].id.clone();
+        assert_eq!(
+            manager.folder_tree_uri(&folder_id).as_deref(),
+            Some(tree_uri)
+        );
+        manager
+            .set_tree_folder_available(&folder_id, false)
+            .expect("revoke");
+        let revoked = manager.snapshot();
+        assert!(!revoked.folders[0].available);
+        assert!(!revoked.tracks[0].cached);
+        assert!(manager.local_source_for(&track.source_id).is_none());
+        assert_eq!(
+            manager.tree_folders(),
+            vec![(folder_id.clone(), tree_uri.to_owned())]
+        );
+
+        manager
+            .set_tree_folder_available(&folder_id, true)
+            .expect("restore");
+        assert!(manager.local_source_for(&track.source_id).is_some());
+        manager.remove_folder(&folder_id).expect("remove");
+        assert!(manager.snapshot().folders.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrates_v1_collection_index_to_v2_path_locations() {
+        let root = temp_root("migrate-v1");
+        let index_path = root.join("collection.json");
+        fs::write(
+            &index_path,
+            r#"{
+                "version": 1,
+                "folders": [{"id":"folder","path":"/music","name":"Music","added_at_secs":1}],
+                "tracks": [{
+                    "source_id":"abc","folder_id":"folder","path":"/music/a.mp3",
+                    "file_name":"a.mp3","title":"A","file_size":1,"modified_secs":1,
+                    "added_at_secs":1,"analysis_state":"done"
+                }]
+            }"#,
+        )
+        .expect("write v1 index");
+        let manager = CollectionManager::new();
+        manager
+            .configure(index_path, root.join("analysis"))
+            .expect("configure");
+        let snapshot = manager.snapshot();
+        assert_eq!(snapshot.folders.len(), 1);
+        assert_eq!(snapshot.folders[0].location_kind, "path");
+        assert_eq!(snapshot.tracks.len(), 1);
+        assert_eq!(snapshot.tracks[0].analysis_state, "done");
+        let persisted: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(root.join("collection.json")).expect("read"))
+                .expect("parse");
+        assert_eq!(persisted["version"], 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn query_filters_tags_and_paginates_deterministically() {
+        let root = temp_root("query");
+        let folder = root.join("Music");
+        fs::create_dir_all(&folder).expect("create folder");
+        fs::write(folder.join("Alpha - First.mp3"), b"audio").expect("write first");
+        fs::write(folder.join("Beta - Second.mp3"), b"audio").expect("write second");
+        let manager = CollectionManager::new();
+        manager
+            .configure(root.join("collection.json"), root.join("analysis"))
+            .expect("configure");
+        manager
+            .add_folder(folder.to_str().expect("folder path"))
+            .expect("add");
+        {
+            let mut inner = manager.inner.lock().expect("lock");
+            for track in &mut inner.index.tracks {
+                if track.title == "First" {
+                    track.album = Some("Album One".to_owned());
+                    track.genre = Some("House".to_owned());
+                    track.year = Some(2020);
+                } else {
+                    track.artist = Some("Alpha".to_owned());
+                    track.album = Some("Album Two".to_owned());
+                    track.genre = Some("Techno".to_owned());
+                    track.year = Some(2023);
+                }
+            }
+            manager.persist_locked(&inner).expect("persist");
+        }
+        let page = manager
+            .query_folder(&CollectionQueryDto {
+                query: "house".to_owned(),
+                origin: "folder".to_owned(),
+                genre: Some("House".to_owned()),
+                limit: 10,
+                ..CollectionQueryDto::default()
+            })
+            .expect("query");
+        assert_eq!(page.1, 1);
+        assert_eq!(page.0[0].title, "First");
+        assert_eq!(page.0[0].year, Some(2020));
+        let all = manager
+            .query_folder(&CollectionQueryDto {
+                origin: "folder".to_owned(),
+                sort: "artist".to_owned(),
+                limit: 1,
+                offset: 0,
+                ..CollectionQueryDto::default()
+            })
+            .expect("first page");
+        assert_eq!(all.1, 2);
+        assert_eq!(all.0.len(), 1);
+        assert_eq!(all.0[0].artist.as_deref(), Some("Alpha"));
+        let options = manager.filter_options().expect("options");
+        assert_eq!(
+            options.genres,
+            vec!["House".to_owned(), "Techno".to_owned()]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn db_backed_collection_scans_persists_and_queries() {
+        let root = temp_root("db");
+        let db = crate::db::PartyDb::open_quarantine(&root.join("party-player.db"))
+            .expect("open db")
+            .db;
+        let folder = root.join("Music");
+        fs::create_dir_all(&folder).expect("create folder");
+        let fixture = fixture_audio();
+        if fixture.is_file() {
+            fs::copy(&fixture, folder.join("Tone Artist - Tone Song.wav")).expect("copy");
+        } else {
+            fs::write(folder.join("Tone Artist - Tone Song.wav"), b"audio").expect("write");
+        }
+        let manager = CollectionManager::new();
+        manager
+            .configure_with_db(db.clone(), root.join("analysis"), None)
+            .expect("configure db");
+        manager
+            .add_folder(folder.to_str().expect("folder path"))
+            .expect("scan");
+        assert_eq!(db.load_tracks().expect("tracks").len(), 1);
+        let mut folders = db.load_folders().expect("folders");
+        let folder_row = folders.remove(0);
+        assert_eq!(folder_row.scan_state, "idle");
+        assert!(folder_row.last_scanned_secs.is_some());
+        let page = manager
+            .query_folder(&CollectionQueryDto {
+                origin: "folder".to_owned(),
+                limit: 10,
+                ..CollectionQueryDto::default()
+            })
+            .expect("query");
+        assert_eq!(page.1, 1);
+        let job = manager.claim_next_job().expect("job");
+        let mut data = TrackAnalysisData {
+            duration_secs: 42.0,
+            bpm: Some(128.0),
+            style_tags: vec!["House".to_owned()],
+            confidence: 0.9,
+            source: "local+test".to_owned(),
+            ..TrackAnalysisData::default()
+        };
+        data.file_size = fs::metadata(&job.path).expect("metadata").len();
+        manager
+            .finish_job(&job.source_id, Ok(data))
+            .expect("finish");
+        let reopened = CollectionManager::new();
+        reopened
+            .configure_with_db(db.clone(), root.join("analysis"), None)
+            .expect("reopen");
+        let snapshot = reopened.snapshot();
+        assert_eq!(snapshot.tracks.len(), 1);
+        assert_eq!(snapshot.tracks[0].analysis_state, "done");
+        assert_eq!(snapshot.tracks[0].bpm, Some(128.0));
+        reopened.remove_folder(&folder_row.id).expect("remove");
+        assert!(db.load_folders().expect("folders").is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 }

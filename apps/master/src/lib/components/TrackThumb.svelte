@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { artworkGradient, initials } from '../ui';
+	import { artworkGradientClass, cn } from '@party-player/ui';
+	import { initials } from '../ui';
 
 	interface Props {
 		baseUrl?: string;
@@ -33,8 +34,11 @@
 </script>
 
 <div
-	class="relative flex shrink-0 items-center justify-center overflow-hidden bg-gradient-to-br font-black text-white/90 uppercase select-none {className}"
-	style="background-image: {artworkGradient(label || sourceId || 'track')};"
+	class={cn(
+		'relative flex shrink-0 items-center justify-center overflow-hidden font-black text-white/90 uppercase select-none',
+		artworkGradientClass(label || sourceId || 'track'),
+		className
+	)}
 >
 	<span class={loaded ? 'opacity-0' : 'opacity-100'}>
 		{initials(label)}

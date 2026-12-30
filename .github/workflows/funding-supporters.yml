@@ -1,0 +1,114 @@
+name: Funding supporters
+
+# Refresh the public opt-in supporters snapshot weekly or by manual dispatch.
+# Canonical repository guard: only oopen/party-player runs this workflow.
+# Branch policy: updates target main (the default branch used for releases and docs).
+# Direct commits require main to allow GitHub Actions pushes; otherwise run with
+# use_pr=true to propose the change on a branch and open a pull request.
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      use_pr:
+        description: "Propose a pull request instead of pushing directly to main"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: funding-supporters
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: "26.15.1"
+
+jobs:
+  update:
+    name: Update public supporters snapshot
+    if: ${{ github.repository == 'oopen/party-player' && (github.event_name != 'workflow_dispatch' || !inputs.use_pr) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Refresh public supporters snapshot
+        shell: bash
+        env:
+          FUNDING_SPONSORS_TOKEN: ${{ secrets.FUNDING_SPONSORS_TOKEN }}
+        run: just funding-update
+      - name: Validate funding data
+        shell: bash
+        run: just check-funding
+      - name: Commit and push when changed
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          snapshot_path="apps/master/src/lib/funding/supporters.json"
+          if [[ -z "$(git status --porcelain -- "${snapshot_path}")" ]]; then
+            echo "Supporters snapshot unchanged; skipping commit."
+            exit 0
+          fi
+          git add -- "${snapshot_path}"
+          git commit -m "chore(funding): refresh public supporters snapshot"
+          git push origin HEAD:main
+
+  update-pr:
+    name: Propose public supporters snapshot PR
+    if: ${{ github.repository == 'oopen/party-player' && github.event_name == 'workflow_dispatch' && inputs.use_pr }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Refresh public supporters snapshot
+        shell: bash
+        env:
+          FUNDING_SPONSORS_TOKEN: ${{ secrets.FUNDING_SPONSORS_TOKEN }}
+        run: just funding-update
+      - name: Validate funding data
+        shell: bash
+        run: just check-funding
+      - name: Push branch and open pull request when changed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          snapshot_path="apps/master/src/lib/funding/supporters.json"
+          if [[ -z "$(git status --porcelain -- "${snapshot_path}")" ]]; then
+            echo "Supporters snapshot unchanged; skipping pull request."
+            exit 0
+          fi
+          branch="funding-supporters-${GITHUB_RUN_ID}"
+          git checkout -b "${branch}"
+          git add -- "${snapshot_path}"
+          git commit -m "chore(funding): refresh public supporters snapshot"
+          git push origin "HEAD:refs/heads/${branch}"
+          gh pr create \
+            --base main \
+            --head "${branch}" \
+            --title "chore(funding): refresh public supporters snapshot" \
+            --body "Automated update of the public opt-in supporters snapshot from configured funding sources. Review privacy and opt-in data before merging."

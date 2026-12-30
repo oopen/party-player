@@ -107,6 +107,9 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.10.1")
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.lifecycle:lifecycle-process:2.10.0")
+    // Stable Media3 media session/notification stack (pinned version documented in versions.md).
+    implementation("androidx.media3:media3-session:1.11.2")
+    implementation("androidx.media3:media3-common:1.11.2")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.1.4")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.5.0")

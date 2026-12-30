@@ -1,0 +1,21 @@
+{
+  "style": "echo_out",
+  "outgoing_start_secs": 8.0,
+  "outgoing_end_secs": 10.0,
+  "incoming_play_at_secs": 8.0,
+  "incoming_start_secs": 0.0,
+  "overlap_secs": 2.0,
+  "fade_in_secs": 2.0,
+  "fade_out_secs": 2.0,
+  "crossfade_bars": null,
+  "effects": [
+    { "type": "delay", "delay_secs": 0.25, "feedback": 0.45, "wet_mix": 0.3, "ping_pong": true, "damping_hz": 6000.0 },
+    { "type": "reverb", "room_size": 0.5, "damping": 0.4, "wet_mix": 0.22, "tail_secs": 1.5 }
+  ],
+  "score": 90,
+  "reasons": ["golden new delay/reverb"],
+  "effective_mix_mode": "bold",
+  "mode_source": "forced_override",
+  "recipe": "bold_echo_delay_reverb",
+  "score_components": [{ "name": "base_score", "delta": 90 }]
+}

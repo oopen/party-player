@@ -1,6 +1,6 @@
 {
   "name": "party-player",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "license": "AGPL-3.0-or-later",
   "private": true,
   "description": "Local-first democratic party music player",
@@ -9,6 +9,6 @@
     "node": ">=22.17"
   },
   "scripts": {
-    "test": "node -e \"console.log('M0: JavaScript apps/packages arrive with their own specs')\""
+    "test": "node --test scripts/funding.test.mjs"
   }
 }

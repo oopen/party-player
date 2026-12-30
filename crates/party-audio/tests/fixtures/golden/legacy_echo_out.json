@@ -1,0 +1,20 @@
+{
+  "style": "echo_out",
+  "outgoing_start_secs": 8.0,
+  "outgoing_end_secs": 9.0,
+  "incoming_play_at_secs": 8.0,
+  "incoming_start_secs": 0.0,
+  "overlap_secs": 1.0,
+  "fade_in_secs": 1.0,
+  "fade_out_secs": 1.0,
+  "crossfade_bars": null,
+  "effects": [
+    { "type": "echo_out", "delay_secs": 0.5, "feedback": 0.35, "wet_mix": 0.45 }
+  ],
+  "score": 70,
+  "reasons": ["golden legacy echo out"],
+  "effective_mix_mode": "balanced",
+  "mode_source": "party_setting",
+  "recipe": "balanced_echo_out",
+  "score_components": [{ "name": "base_score", "delta": 70 }]
+}
