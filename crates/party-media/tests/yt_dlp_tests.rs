@@ -95,6 +95,12 @@ not json at all
                 duration_secs: Some(213),
                 url: Some("https://www.youtube.com/watch?v=abc123".to_owned()),
                 thumbnail_url: None,
+                artist: Some("Channel One".to_owned()),
+                album: None,
+                album_artist: None,
+                track_number: None,
+                year: None,
+                quality_hint: None,
             },
             SearchResult {
                 provider: "yt-dlp".to_owned(),
@@ -104,6 +110,12 @@ not json at all
                 duration_secs: Some(95),
                 url: None,
                 thumbnail_url: None,
+                artist: Some("Uploader Two".to_owned()),
+                album: None,
+                album_artist: None,
+                track_number: None,
+                year: None,
+                quality_hint: None,
             },
             SearchResult {
                 provider: "yt-dlp".to_owned(),
@@ -113,6 +125,12 @@ not json at all
                 duration_secs: None,
                 url: None,
                 thumbnail_url: None,
+                artist: Some("Channel Three".to_owned()),
+                album: None,
+                album_artist: None,
+                track_number: None,
+                year: None,
+                quality_hint: None,
             },
         ]
     );

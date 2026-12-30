@@ -83,6 +83,7 @@
 		getTransitionOptions,
 		getUpdateState,
 		installSelfUpdate,
+		historyFromSnapshot,
 		hostAddTrack,
 		hostVoteSkip,
 		kickParticipant,
@@ -103,6 +104,7 @@
 		requestSkipVote,
 		rescanCollectionFolder,
 		resetPreferredPort,
+		resolveMusicQuality,
 		resumePlayback,
 		revokeGuestSessions,
 		rotateInviteToken,
@@ -130,11 +132,11 @@
 		type CollectionTrack,
 		type GuestInviteView,
 		type GuestPresence,
-		type HistoryEntry,
 		type HistoryOutcome,
 		type JoinPolicy,
 		type MemberView,
 		type MusicSearchResult,
+		type SearchSource,
 		type NotificationEntry,
 		type NotificationPreferences,
 		type NotificationState,
@@ -142,7 +144,10 @@
 		type PendingProposalView,
 		type PlaybackStatus,
 		type ProviderHealth,
+		type QualityInfo,
+		type QualityItemRequest,
 		type RuntimeStatus,
+		type SearchSuggestion,
 		type SkipView,
 		type TrackHistoryEntry,
 		type TrackInsight,
@@ -156,12 +161,38 @@
 	import appLogoUrl from '../lib/assets/app-logo.svg';
 	import { EYEBROW, ICON_TILE, buttonClass, clamp01 } from '../lib/ui';
 	import { toasts } from '../lib/toast.svelte';
+	import { t } from '../lib/i18n';
+	import {
+		bestQualityForResult,
+		cleanArtist,
+		cleanText,
+		deriveQueueState,
+		deriveResultQueueState,
+		groupSearchResultRows,
+		isCursorExpiredError,
+		mergeSearchResultPages,
+		normalizeArtistFilter,
+		resultBadgeState,
+		resultIdentity,
+		resultKey,
+		resultMatchesProvider,
+		resultSources,
+		selectSourceForResult,
+		structuredErrorCode,
+		trackKey,
+		type QueueButtonState
+	} from '../lib/discovery';
 	import AnalysisProgress from '../lib/components/AnalysisProgress.svelte';
+	import ArtistIcon from '../lib/components/ArtistIcon.svelte';
+	import ArtistLink from '../lib/components/ArtistLink.svelte';
 	import Avatar from '../lib/components/Avatar.svelte';
 	import ConfirmDialog from '../lib/components/ConfirmDialog.svelte';
 	import InviteCard from '../lib/components/InviteCard.svelte';
 	import NotificationCenter from '../lib/components/NotificationCenter.svelte';
 	import NowPlayingBackdrop from '../lib/components/NowPlayingBackdrop.svelte';
+	import SearchAlbumHeading from '../lib/components/SearchAlbumHeading.svelte';
+	import SearchArtistChip from '../lib/components/SearchArtistChip.svelte';
+	import SearchQualityBadge from '../lib/components/SearchQualityBadge.svelte';
 	import SearchSourceBadges from '../lib/components/SearchSourceBadges.svelte';
 	import Toasts from '../lib/components/Toasts.svelte';
 	import TrackStatusBadges from '../lib/components/TrackStatusBadges.svelte';
@@ -178,7 +209,9 @@
 	type CollectionSort = 'title' | 'artist' | 'duration' | 'bpm' | 'recent';
 	type SearchSuggestionItem =
 		| { kind: 'collection'; key: string; track: CollectionTrack }
-		| { kind: 'query'; key: string; value: string };
+		| { kind: 'artist'; key: string; suggestion: SearchSuggestion }
+		| { kind: 'query'; key: string; suggestion: SearchSuggestion };
+	type QualityUiStatus = 'loading' | 'resolved' | 'unavailable' | 'unsupported';
 	type ShareMobileTab = 'invite' | 'tv';
 	type RuntimeAction = 'start' | 'stop' | 'restart';
 	type ConfirmRuntimeAction = 'stop' | 'restart';
@@ -415,6 +448,9 @@
 	// Unique search input + Search workspace state
 	let query = $state('');
 	let submittedQuery = $state('');
+	let submittedArtist = $state<string | null>(null);
+	let artistFilter = $state<string | null>(null);
+	let artistFilterMeta = $state<{ provider: string | null; icon_url: string | null } | null>(null);
 	let results = $state<MusicSearchResult[]>([]);
 	let nextCursor = $state<string | null>(null);
 	let searched = $state(false);
@@ -423,8 +459,11 @@
 	let loadMoreError = $state<string | null>(null);
 	let searchError = $state<string | null>(null);
 	let searchLoadMorePaused = $state(false);
+	let searchRefreshedNotice = $state(false);
+	let searchLiveMessage = $state('');
+	let artistFilterLiveMessage = $state('');
+	let qualityLiveMessage = $state('');
 	let searchSentinelEl = $state<HTMLElement | null>(null);
-	const MAX_SEARCH_RESULTS = 120;
 	const DEFAULT_SEARCH_DURATION_MINUTES = 8;
 	const MAX_SEARCH_DURATION_MINUTES = 240;
 	const SEARCH_PAGE_SIZE = 12;
@@ -436,21 +475,37 @@
 	let lastLoadMoreAt = 0;
 	let seenSearchCursors = new Set<string>();
 	let searchAutoFillQueued = false;
+	let cursorRestartAttempted = false;
 	let providerFilter = $state<ProviderFilter>('all');
-	let suggestions = $state<string[]>([]);
+	let suggestions = $state<SearchSuggestion[]>([]);
 	let activeSuggestion = $state(-1);
 	let suggestionsOpen = $state(false);
 	let searchFocused = $state(false);
 	let searchHistory = $state<string[]>([]);
 	let knownDurations = $state<Record<string, number>>({});
-	let addingKey = $state<string | null>(null);
-	let addedKeys = $state<Set<string>>(new Set());
+	let submittingKey = $state<string | null>(null);
+	let collapsedAlbumKeys = $state<Set<string>>(new Set());
+	let selectedSourceKeys = $state<Record<string, string>>({});
 	let suggestTimer: ReturnType<typeof setTimeout> | undefined;
 	let suggestSeq = 0;
 	let searchSeq = 0;
 	let searchInputEl = $state<HTMLInputElement | null>(null);
 	let searchWrapEl = $state<HTMLDivElement | null>(null);
 	let mainEl = $state<HTMLElement | null>(null);
+
+	// Lazy quality resolution (visible rows only, debounced batches <= 20, shared cache)
+	let qualityCache = $state<Record<string, QualityInfo>>({});
+	let qualityStates = $state<Record<string, QualityUiStatus>>({});
+	const QUALITY_BATCH_SIZE = 20;
+	const QUALITY_DEBOUNCE_MS = 120;
+	const QUALITY_PROVIDERS = new Set(['youtube', 'soundcloud', 'local']);
+	const qualityQueue: QualityItemRequest[] = [];
+	const qualityQueuedKeys = new Set<string>();
+	const qualityInFlightKeys = new Set<string>();
+	const qualityNodeItems = new WeakMap<Element, MusicSearchResult>();
+	let qualityFlushTimer: ReturnType<typeof setTimeout> | undefined;
+	let qualityFlushing = false;
+	let qualityObserver: IntersectionObserver | null = null;
 
 	// Per-track analysis/cache/transition insights (keyed provider:source_id)
 	let trackInsights = $state<Record<string, TrackInsight>>({});
@@ -979,8 +1034,11 @@
 	const filteredResults = $derived(
 		providerFilter === 'all'
 			? durationFilteredResults
-			: durationFilteredResults.filter((item) => item.provider === providerFilter)
+			: durationFilteredResults.filter((item) => resultMatchesProvider(item, providerFilter))
 	);
+	const groupedResultRows = $derived(groupSearchResultRows(filteredResults));
+	const artistChipProvider = $derived(artistFilterMeta?.provider ?? null);
+	const artistChipIconUrl = $derived(artistFilterMeta?.icon_url ?? null);
 
 	const deduplicatedHistory = $derived.by<TrackHistoryEntry[]>(() => {
 		const seen = new Set<string>();
@@ -1066,26 +1124,55 @@
 			})
 			.slice(0, 4);
 	});
+	const remoteArtistSuggestions = $derived(
+		suggestions.filter(
+			(suggestion) =>
+				suggestion.kind === 'artist' && Boolean(cleanArtist(suggestion.artist ?? suggestion.text))
+		)
+	);
 	const filteredQuerySuggestions = $derived(
-		suggestions.filter((value) => {
-			const lower = value.trim().toLowerCase();
+		suggestions.filter((suggestion) => {
+			if (suggestion.kind === 'artist') return false;
+			const lower = suggestion.text.trim().toLowerCase();
+			if (!lower) return false;
 			return !collectionSearchSuggestions.some(
 				(track) => track.title.trim().toLowerCase() === lower
 			);
 		})
 	);
-	const combinedSuggestions = $derived.by<SearchSuggestionItem[]>(() => [
-		...collectionSearchSuggestions.map((track) => ({
-			kind: 'collection' as const,
-			key: `collection:${track.key}`,
-			track
-		})),
-		...filteredQuerySuggestions.map((value) => ({
-			kind: 'query' as const,
-			key: `query:${value}`,
-			value
-		}))
-	]);
+	const combinedSuggestions = $derived.by<SearchSuggestionItem[]>(() => {
+		const items: SearchSuggestionItem[] = [];
+		for (const track of collectionSearchSuggestions) {
+			items.push({
+				kind: 'collection',
+				key: `collection:${track.key}`,
+				track
+			});
+		}
+		for (const suggestion of remoteArtistSuggestions) {
+			const artist = cleanArtist(suggestion.artist ?? suggestion.text) ?? suggestion.text.trim();
+			items.push({
+				kind: 'artist',
+				key: `artist:${artist.toLowerCase()}`,
+				suggestion: {
+					...suggestion,
+					kind: 'artist',
+					artist,
+					text: suggestion.text.trim() || artist
+				}
+			});
+		}
+		for (const suggestion of filteredQuerySuggestions) {
+			const text = suggestion.text.trim();
+			if (!text) continue;
+			items.push({
+				kind: 'query',
+				key: `query:${text.toLowerCase()}`,
+				suggestion: { ...suggestion, kind: 'query', text }
+			});
+		}
+		return items;
+	});
 	const hasSuggestionDropdown = $derived(suggestionsOpen && combinedSuggestions.length > 0);
 	const collectionPendingCount = $derived(collection?.pending_count ?? 0);
 	const collectionAnalyzingCount = $derived(collection?.analyzing_count ?? 0);
@@ -1206,8 +1293,7 @@
 		return sorted;
 	});
 
-	const hasMoreResults = $derived(Boolean(nextCursor) && results.length < MAX_SEARCH_RESULTS);
-	const searchResultsCapped = $derived(Boolean(nextCursor) && results.length >= MAX_SEARCH_RESULTS);
+	const hasMoreResults = $derived(Boolean(nextCursor));
 
 	const selectedProviderLabel = $derived(
 		PROVIDERS.find((provider) => provider.value === providerFilter)?.label ?? 'All'
@@ -1431,28 +1517,6 @@
 		const sourceId = entry.source_id?.trim() ?? '';
 		if (sourceId) return `${provider}:${sourceId}`;
 		return `${entry.title.trim().toLowerCase()}|${(entry.artist ?? '').trim().toLowerCase()}`;
-	}
-
-	function historyFromSnapshot(entries: HistoryEntry[] | undefined): TrackHistoryEntry[] {
-		return (entries ?? []).map((entry, index) => ({
-			id: `snapshot:${entry.playback_id}:${index}`,
-			played_at_secs: 0,
-			playback_id: entry.playback_id,
-			round: entry.round,
-			participant: entry.participant,
-			display_name: entry.display_name,
-			title: entry.title,
-			provider: entry.provider,
-			source_id: entry.source_id,
-			artist: entry.artist ?? null,
-			cached: false,
-			outcome: 'completed' as const,
-			liked: false,
-			like_count: 0,
-			skip_yes: null,
-			skip_no: null,
-			skip_eligible: null
-		}));
 	}
 
 	function historyOutcome(entry: TrackHistoryEntry): HistoryOutcome {
@@ -1887,6 +1951,10 @@
 			if (suggestTimer) clearTimeout(suggestTimer);
 			if (lyricsManualScrollTimer) clearTimeout(lyricsManualScrollTimer);
 			if (updateAutoTimer) clearTimeout(updateAutoTimer);
+			if (qualityFlushTimer) clearTimeout(qualityFlushTimer);
+			qualityFlushTimer = undefined;
+			qualityObserver?.disconnect();
+			qualityObserver = null;
 			cancelScheduledLoadMore();
 			unlistenEvents?.();
 			unlistenEvents = null;
@@ -2155,7 +2223,9 @@
 					},
 					onHistory: (next) => {
 						if (disposed) return;
-						history = sortHistoryNewestFirst(Array.isArray(next) ? next : []);
+						history = sortHistoryNewestFirst(
+							Array.isArray(next) ? next : historyFromSnapshot(snapshot?.history)
+						);
 					},
 					onProviderHealth: (next) => {
 						if (disposed) return;
@@ -4007,10 +4077,6 @@
 		suggestionsOpen = false;
 	}
 
-	function resultKey(item: MusicSearchResult): string {
-		return `${item.provider}:${item.source_id}`;
-	}
-
 	function normalizeSearchCursor(value: unknown): string | null {
 		return typeof value === 'string' && value.length > 0 ? value : null;
 	}
@@ -4049,18 +4115,270 @@
 		existing: MusicSearchResult[],
 		incoming: MusicSearchResult[]
 	): { items: MusicSearchResult[]; added: number } {
-		const seen = new Set(existing.map(resultKey));
-		const items = [...existing];
-		let added = 0;
-		for (const item of incoming) {
-			if (items.length >= MAX_SEARCH_RESULTS) break;
-			const key = resultKey(item);
-			if (seen.has(key)) continue;
-			seen.add(key);
-			items.push(item);
-			added += 1;
+		return mergeSearchResultPages(existing, incoming);
+	}
+
+	function searchErrorText(error: unknown): string {
+		const code = structuredErrorCode(error);
+		if (code === 'cursor_expired') return t('search.cursorExpired');
+		if (code === 'invalid_artist') return t('search.invalidArtist');
+		return errorMessage(error);
+	}
+
+	function resultsLiveMessage(count: number): string {
+		return count === 1 ? t('search.resultsLoadedOne') : t('search.resultsLoaded', { count });
+	}
+
+	function albumBodyId(key: string): string {
+		let hash = 0;
+		for (let index = 0; index < key.length; index += 1) {
+			hash = (hash * 31 + key.charCodeAt(index)) | 0;
 		}
-		return { items, added };
+		return `search-album-body-${Math.abs(hash)}`;
+	}
+
+	function toggleAlbumRow(key: string) {
+		const next = new Set(collapsedAlbumKeys);
+		if (next.has(key)) next.delete(key);
+		else next.add(key);
+		collapsedAlbumKeys = next;
+	}
+
+	function selectResultSource(
+		item: MusicSearchResult,
+		source: { provider: string; source_id: string }
+	) {
+		selectedSourceKeys = {
+			...selectedSourceKeys,
+			[resultIdentity(item)]: trackKey(source.provider, source.source_id)
+		};
+	}
+
+	// --- Lazy quality resolution -------------------------------------------------
+
+	function qualityForResult(item: MusicSearchResult): QualityInfo | null {
+		return bestQualityForResult(item, qualityCache);
+	}
+
+	function qualityRowStatus(item: MusicSearchResult): QualityUiStatus | null {
+		const keys = new Set<string>([resultKey(item)]);
+		for (const source of resultSources(item)) {
+			keys.add(trackKey(source.provider, source.source_id));
+		}
+		for (const key of keys) {
+			const state = qualityStates[key];
+			if (state === 'loading') return 'loading';
+		}
+		return null;
+	}
+
+	function sourceNeedsQualityResolution(source: {
+		provider: string;
+		source_id: string;
+		cached?: boolean;
+		origin?: string | null;
+		quality?: QualityInfo | null;
+	}): boolean {
+		if (!QUALITY_PROVIDERS.has(source.provider)) return false;
+		if (source.quality && qualityLabelDescriptorFor(source.quality)) return false;
+		const key = trackKey(source.provider, source.source_id);
+		if (
+			qualityCache[key] ||
+			qualityStates[key] ||
+			qualityInFlightKeys.has(key) ||
+			qualityQueuedKeys.has(key)
+		) {
+			return false;
+		}
+		return true;
+	}
+
+	// Local wrapper keeps quality import out of the hot path while validating hints.
+	function qualityLabelDescriptorFor(quality: QualityInfo | null | undefined): boolean {
+		if (!quality) return false;
+		const tier = quality.tier ?? 'unknown';
+		if (tier !== 'unknown') return true;
+		return Boolean(
+			(quality.codec && quality.codec.trim()) ||
+			(quality.container && quality.container.trim()) ||
+			(typeof quality.bitrate_kbps === 'number' && quality.bitrate_kbps > 0) ||
+			(quality.protocol && quality.protocol.trim())
+		);
+	}
+
+	function shouldResolveQuality(item: MusicSearchResult): boolean {
+		if (qualityForResult(item)) return false;
+		return resultSources(item).some((source) => sourceNeedsQualityResolution(source));
+	}
+
+	function ensureQualityObserver(): IntersectionObserver | null {
+		if (typeof IntersectionObserver !== 'function') return null;
+		if (!qualityObserver) {
+			qualityObserver = new IntersectionObserver(
+				(entries) => {
+					for (const entry of entries) {
+						if (!entry.isIntersecting) continue;
+						const item = qualityNodeItems.get(entry.target);
+						qualityObserver?.unobserve(entry.target);
+						if (item) enqueueResultQuality(item);
+					}
+				},
+				{
+					root: mainEl,
+					rootMargin: '120px 0px',
+					threshold: 0.01
+				}
+			);
+		}
+		return qualityObserver;
+	}
+
+	function observeSearchQuality(node: HTMLElement, item: MusicSearchResult) {
+		const configure = (next: MusicSearchResult) => {
+			qualityNodeItems.set(node, next);
+			if (shouldResolveQuality(next)) {
+				const observer = ensureQualityObserver();
+				if (observer) observer.observe(node);
+			} else {
+				qualityObserver?.unobserve(node);
+			}
+		};
+		configure(item);
+		return {
+			update(next: MusicSearchResult) {
+				configure(next);
+			},
+			destroy() {
+				qualityObserver?.unobserve(node);
+				qualityNodeItems.delete(node);
+			}
+		};
+	}
+
+	function enqueueResultQuality(item: MusicSearchResult) {
+		if (disposed || qualityForResult(item)) return;
+		let changed = false;
+		const nextStates = { ...qualityStates };
+		for (const source of resultSources(item)) {
+			if (!sourceNeedsQualityResolution(source)) continue;
+			const key = trackKey(source.provider, source.source_id);
+			if (qualityQueuedKeys.has(key) || qualityInFlightKeys.has(key) || qualityStates[key]) {
+				continue;
+			}
+			qualityQueuedKeys.add(key);
+			qualityQueue.push({ provider: source.provider, source_id: source.source_id });
+			nextStates[key] = 'loading';
+			changed = true;
+		}
+		if (changed) {
+			qualityStates = nextStates;
+			scheduleQualityFlush();
+		}
+	}
+
+	function scheduleQualityFlush() {
+		if (disposed || qualityFlushTimer) return;
+		qualityFlushTimer = setTimeout(() => {
+			qualityFlushTimer = undefined;
+			void flushQualityQueue();
+		}, QUALITY_DEBOUNCE_MS);
+	}
+
+	function clearPendingQualityQueue() {
+		if (qualityFlushTimer) {
+			clearTimeout(qualityFlushTimer);
+			qualityFlushTimer = undefined;
+		}
+		if (qualityQueuedKeys.size === 0) {
+			qualityQueue.length = 0;
+			return;
+		}
+		const nextStates = { ...qualityStates };
+		for (const key of qualityQueuedKeys) {
+			if (nextStates[key] === 'loading') delete nextStates[key];
+		}
+		qualityQueuedKeys.clear();
+		qualityQueue.length = 0;
+		qualityStates = nextStates;
+	}
+
+	function applyQualityResolutions(
+		batch: QualityItemRequest[],
+		resolutions: Awaited<ReturnType<typeof resolveMusicQuality>>
+	) {
+		const nextCache = { ...qualityCache };
+		const nextStates = { ...qualityStates };
+		const byKey = new Map(
+			resolutions.map((entry) => [trackKey(entry.provider, entry.source_id), entry])
+		);
+		let resolvedCount = 0;
+		for (const request of batch) {
+			const key = trackKey(request.provider, request.source_id);
+			const resolution = byKey.get(key);
+			if (!resolution) {
+				nextStates[key] = 'unavailable';
+				continue;
+			}
+			if (resolution.status === 'resolved' && resolution.quality) {
+				nextCache[key] = resolution.quality;
+				nextStates[key] = 'resolved';
+				resolvedCount += 1;
+			} else {
+				nextStates[key] = resolution.status;
+			}
+		}
+		qualityCache = nextCache;
+		qualityStates = nextStates;
+		if (resolvedCount > 0) {
+			qualityLiveMessage = t('quality.batchResolved', { count: resolvedCount });
+		}
+	}
+
+	async function flushQualityQueue() {
+		if (qualityFlushing) return;
+		qualityFlushing = true;
+		try {
+			while (!disposed && qualityQueue.length > 0) {
+				const batch: QualityItemRequest[] = [];
+				while (batch.length < QUALITY_BATCH_SIZE && qualityQueue.length > 0) {
+					const next = qualityQueue.shift();
+					if (!next) break;
+					const key = trackKey(next.provider, next.source_id);
+					qualityQueuedKeys.delete(key);
+					if (
+						qualityInFlightKeys.has(key) ||
+						qualityCache[key] ||
+						qualityStates[key] === 'resolved' ||
+						qualityStates[key] === 'unavailable' ||
+						qualityStates[key] === 'unsupported'
+					) {
+						continue;
+					}
+					qualityInFlightKeys.add(key);
+					batch.push(next);
+				}
+				if (batch.length === 0) continue;
+				try {
+					const resolutions = await resolveMusicQuality(batch);
+					if (disposed) return;
+					applyQualityResolutions(batch, resolutions);
+				} catch {
+					if (disposed) return;
+					const nextStates = { ...qualityStates };
+					for (const request of batch) {
+						nextStates[trackKey(request.provider, request.source_id)] = 'unavailable';
+					}
+					qualityStates = nextStates;
+				} finally {
+					for (const request of batch) {
+						qualityInFlightKeys.delete(trackKey(request.provider, request.source_id));
+					}
+				}
+			}
+		} finally {
+			qualityFlushing = false;
+			if (!disposed && qualityQueue.length > 0) scheduleQualityFlush();
+		}
 	}
 
 	function cancelScheduledLoadMore() {
@@ -4077,6 +4395,7 @@
 	function resetSearchState() {
 		searchSeq += 1;
 		cancelScheduledLoadMore();
+		clearPendingQualityQueue();
 		loadingMore = false;
 		searching = false;
 		loadMoreError = null;
@@ -4084,13 +4403,21 @@
 		seenSearchCursors = new Set();
 		lastLoadMoreAt = 0;
 		submittedQuery = '';
+		submittedArtist = null;
+		artistFilter = null;
+		artistFilterMeta = null;
+		searchRefreshedNotice = false;
+		searchLiveMessage = '';
+		artistFilterLiveMessage = '';
+		qualityLiveMessage = '';
+		cursorRestartAttempted = false;
 		results = [];
 		nextCursor = null;
 		searched = false;
 		searchError = null;
+		collapsedAlbumKeys = new Set();
 		providerFilter = youtubeUnavailable ? 'soundcloud' : 'all';
 		providerForcedByHealth = youtubeUnavailable;
-		addedKeys = new Set();
 		closeSuggestions();
 	}
 
@@ -4196,7 +4523,8 @@
 			if (picked) {
 				event.preventDefault();
 				if (picked.kind === 'collection') chooseCollectionSuggestion(picked.track);
-				else chooseSuggestion(picked.value);
+				else if (picked.kind === 'artist') chooseArtistSuggestion(picked.suggestion);
+				else chooseSuggestion(picked.suggestion);
 			}
 		}
 	}
@@ -4248,31 +4576,68 @@
 		if (changed) knownDurations = next;
 	}
 
-	function queueState(provider: string, sourceId: string): 'playing' | 'queued' | 'added' | 'idle' {
-		const key = `${provider}:${sourceId}`;
-		if (current && current.provider === provider && current.source_id === sourceId) {
-			return 'playing';
-		}
-		if (
-			pendingProposals.some(
-				(proposal) => proposal.provider === provider && proposal.source_id === sourceId
-			)
-		) {
-			return 'queued';
-		}
-		return addedKeys.has(key) ? 'added' : 'idle';
+	function queueState(provider: string, sourceId: string): QueueButtonState {
+		return deriveQueueState(provider, sourceId, snapshot, submittingKey);
 	}
 
-	function trackState(item: MusicSearchResult): 'playing' | 'queued' | 'added' | 'idle' {
-		return queueState(item.provider, item.source_id);
+	function artistSuggestionName(suggestion: SearchSuggestion): string {
+		return cleanArtist(suggestion.artist ?? suggestion.text) ?? suggestion.text.trim();
 	}
 
-	function chooseSuggestion(value: string) {
-		query = value;
+	function chooseSuggestion(suggestion: SearchSuggestion | string) {
+		const text = typeof suggestion === 'string' ? suggestion.trim() : suggestion.text.trim();
+		if (!text) return;
+		query = text;
 		searchFocused = false;
 		dismissKeyboard();
 		closeSuggestions();
 		submitSearch();
+	}
+
+	function chooseArtistSuggestion(suggestion: SearchSuggestion) {
+		const artist = normalizeArtistFilter(suggestion.artist ?? suggestion.text);
+		if (!artist) return;
+		artistFilter = artist;
+		artistFilterMeta = {
+			provider: suggestion.provider ?? (suggestion.local ? 'local' : null),
+			icon_url: suggestion.icon_url ?? null
+		};
+		query = suggestion.artist?.trim() || suggestion.text.trim() || artist;
+		searchFocused = false;
+		dismissKeyboard();
+		closeSuggestions();
+		selectWorkspace('search');
+		artistFilterLiveMessage = t('discovery.artistChipApplied', { artist });
+		void runSearch(query, { artist });
+	}
+
+	function openArtist(raw: string | null | undefined) {
+		const artist = normalizeArtistFilter(raw);
+		if (!artist) return;
+		if (expandedOpen) closeExpandedNowPlaying({ restoreFocus: false });
+		mobileQueueOpen = false;
+		dismissKeyboard();
+		closeSuggestions();
+		if (workspace !== 'search') selectWorkspace('search');
+		artistFilter = artist;
+		artistFilterMeta = null;
+		query = artist;
+		searchFocused = false;
+		artistFilterLiveMessage = t('discovery.artistChipApplied', { artist });
+		void runSearch(artist, { artist });
+	}
+
+	function removeArtistFilter() {
+		const nextQuery = (submittedQuery || query).trim();
+		artistFilter = null;
+		artistFilterMeta = null;
+		artistFilterLiveMessage = t('discovery.artistChipRemoved');
+		if (nextQuery) {
+			query = nextQuery;
+			void runSearch(nextQuery, { artist: null });
+		} else {
+			resetSearchState();
+		}
 	}
 
 	function chooseCollectionSuggestion(track: CollectionTrack) {
@@ -4304,13 +4669,30 @@
 		void runSearch(trimmed);
 	}
 
-	async function runSearch(raw: string) {
+	async function runSearch(
+		raw: string,
+		options: {
+			artist?: string | null;
+			preserveNotice?: boolean;
+			isCursorRestart?: boolean;
+			remember?: boolean;
+		} = {}
+	) {
 		const trimmed = raw.trim();
 		if (!trimmed) return;
+		const artist = normalizeArtistFilter(
+			options.artist !== undefined ? options.artist : artistFilter
+		);
 		cancelScheduledLoadMore();
+		clearPendingQualityQueue();
 		const seq = ++searchSeq;
 		submittedQuery = trimmed;
-		rememberSearch(trimmed);
+		submittedArtist = artist;
+		artistFilter = artist;
+		if (artist === null) artistFilterMeta = null;
+		if (!options.preserveNotice) searchRefreshedNotice = false;
+		if (!options.isCursorRestart) cursorRestartAttempted = false;
+		if (options.remember !== false) rememberSearch(trimmed);
 		searching = true;
 		loadingMore = false;
 		loadMoreError = null;
@@ -4321,6 +4703,11 @@
 		results = [];
 		nextCursor = null;
 		searched = false;
+		collapsedAlbumKeys = new Set();
+		qualityLiveMessage = '';
+		searchLiveMessage = artist
+			? t('search.loadingArtistStatus', { artist })
+			: t('search.loadingStatus', { query: trimmed });
 		if (youtubeUnavailable) {
 			if (providerFilter !== 'soundcloud') {
 				providerFilter = 'soundcloud';
@@ -4330,19 +4717,20 @@
 			providerFilter = 'all';
 			providerForcedByHealth = false;
 		}
-		addedKeys = new Set();
 		void tick().then(() => mainEl?.scrollTo({ top: 0 }));
 		try {
-			const page = await searchMusicPage(trimmed, null, SEARCH_PAGE_SIZE);
+			const page = await searchMusicPage(trimmed, null, SEARCH_PAGE_SIZE, artist);
 			if (disposed || seq !== searchSeq) return;
 			const incoming = Array.isArray(page.results) ? page.results : [];
 			results = mergeSearchResults([], incoming).items;
 			nextCursor = normalizeSearchCursor(page.next_cursor);
 			searched = true;
 			rememberResultDurations(incoming);
+			searchLiveMessage = resultsLiveMessage(results.length);
 		} catch (err) {
 			if (disposed || seq !== searchSeq) return;
-			searchError = errorMessage(err);
+			searchError = searchErrorText(err);
+			searchLiveMessage = searchError;
 			results = [];
 			nextCursor = null;
 			searched = true;
@@ -4356,7 +4744,6 @@
 
 	async function loadMore(options: { auto?: boolean } = {}) {
 		if (loadingMore || searching || !nextCursor || !submittedQuery) return;
-		if (results.length >= MAX_SEARCH_RESULTS) return;
 		if (options.auto) {
 			if (loadMoreError || searchLoadMorePaused) return;
 			const elapsed = Date.now() - lastLoadMoreAt;
@@ -4374,6 +4761,7 @@
 			loadMoreTimer = undefined;
 		}
 		const seq = searchSeq;
+		const artist = submittedArtist;
 		let cursor = nextCursor;
 		let addedTotal = 0;
 		let pagesFetched = 0;
@@ -4385,7 +4773,7 @@
 			while (pagesFetched < MAX_EMPTY_SEARCH_PAGES_PER_LOAD) {
 				pagesFetched += 1;
 				seenSearchCursors.add(cursor);
-				const page = await searchMusicPage(submittedQuery, cursor, SEARCH_PAGE_SIZE);
+				const page = await searchMusicPage(submittedQuery, cursor, SEARCH_PAGE_SIZE, artist);
 				if (disposed || seq !== searchSeq) return;
 				const incoming = Array.isArray(page.results) ? page.results : [];
 				const { items, added } = mergeSearchResults(results, incoming);
@@ -4398,7 +4786,7 @@
 					break;
 				}
 				nextCursor = next;
-				if (results.length >= MAX_SEARCH_RESULTS || added > 0) break;
+				if (added > 0) break;
 				cursor = next;
 				if (pagesFetched >= MAX_EMPTY_SEARCH_PAGES_PER_LOAD) {
 					// Keep the cursor, but require an explicit retry instead of spinning forever.
@@ -4408,7 +4796,21 @@
 			}
 		} catch (err) {
 			if (disposed || seq !== searchSeq) return;
-			loadMoreError = errorMessage(err);
+			if (isCursorExpiredError(err) && !cursorRestartAttempted) {
+				cursorRestartAttempted = true;
+				searchRefreshedNotice = true;
+				searchLiveMessage = t('search.resultsRefreshedDetail');
+				const restartQuery = submittedQuery;
+				const restartArtist = submittedArtist;
+				void runSearch(restartQuery, {
+					artist: restartArtist,
+					preserveNotice: true,
+					isCursorRestart: true,
+					remember: false
+				});
+				return;
+			}
+			loadMoreError = isCursorExpiredError(err) ? t('search.cursorExpired') : searchErrorText(err);
 		} finally {
 			if (seq === searchSeq) {
 				loadingMore = false;
@@ -4421,14 +4823,7 @@
 
 	function handleMainScroll(event: Event) {
 		if (workspace !== 'search') return;
-		if (
-			loadingMore ||
-			searching ||
-			loadMoreError ||
-			searchLoadMorePaused ||
-			!nextCursor ||
-			results.length >= MAX_SEARCH_RESULTS
-		) {
+		if (loadingMore || searching || loadMoreError || searchLoadMorePaused || !nextCursor) {
 			return;
 		}
 		const node = event.currentTarget as HTMLElement;
@@ -4492,6 +4887,48 @@
 		return `${chars.slice(0, MAX_PROPOSAL_TITLE_CHARS - 1).join('')}…`;
 	}
 
+	const QUEUE_ADD_TIMEOUT_MS = 15_000;
+
+	function queueStateLabel(state: QueueButtonState): string {
+		switch (state) {
+			case 'submitting':
+				return t('queue.adding');
+			case 'queued':
+				return t('queue.queued');
+			case 'playing':
+				return t('queue.playing');
+			default:
+				return t('queue.add');
+		}
+	}
+
+	function queueStateAria(title: string, state: QueueButtonState): string {
+		switch (state) {
+			case 'submitting':
+				return t('queue.addingAria', { title });
+			case 'queued':
+				return t('queue.queuedAria', { title });
+			case 'playing':
+				return t('queue.playingAria', { title });
+			default:
+				return t('queue.addAria', { title });
+		}
+	}
+
+	function replayStateLabel(state: QueueButtonState, blocked: boolean): string {
+		if (blocked) return t('queue.offline');
+		switch (state) {
+			case 'submitting':
+				return t('queue.adding');
+			case 'queued':
+				return t('queue.queued');
+			case 'playing':
+				return t('queue.playing');
+			default:
+				return t('queue.replay');
+		}
+	}
+
 	async function queueTrack(
 		provider: string,
 		sourceId: string,
@@ -4505,54 +4942,75 @@
 		} = {}
 	) {
 		const key = `${provider}:${sourceId}`;
-		if (addingKey) return;
+		if (submittingKey === key) return;
 		const state = queueState(provider, sourceId);
 		if (state === 'playing' || state === 'queued') {
-			toasts.info(state === 'playing' ? 'Already playing' : 'Already in the queue', title);
+			toasts.info(
+				state === 'playing' ? t('queue.alreadyPlaying') : t('queue.alreadyQueued'),
+				title
+			);
 			return;
 		}
-		addingKey = key;
+		if (submittingKey != null) return;
+		submittingKey = key;
+		let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
 		try {
 			const proposalTitle = truncateProposalTitle(title);
-			const next = await hostAddTrack(provider, sourceId, proposalTitle, options.artist ?? null);
+			const next = await Promise.race([
+				hostAddTrack(provider, sourceId, proposalTitle, cleanArtist(options.artist) ?? null),
+				new Promise<never>((_resolve, reject) => {
+					timeoutHandle = setTimeout(
+						() => reject(new Error('queue-add-timeout')),
+						QUEUE_ADD_TIMEOUT_MS
+					);
+				})
+			]);
+			if (disposed) return;
 			snapshot = next;
-			addedKeys = new Set([...addedKeys, key]);
 			if (options.durationSecs != null && options.durationSecs > 0) {
 				knownDurations = { ...knownDurations, [key]: options.durationSecs };
 			}
-			toasts.success(options.successTitle ?? 'Added to the queue', title);
+			toasts.success(options.successTitle ?? t('queue.added'), title);
 		} catch (err) {
-			if (options.offlineSensitive) {
+			if (disposed) return;
+			const timedOut = err instanceof Error && err.message === 'queue-add-timeout';
+			if (timedOut) {
+				toasts.error(t('queue.timeoutTitle'), t('queue.timeoutDetail'));
+			} else if (options.offlineSensitive) {
 				toasts.error(
-					options.errorTitle ?? "Couldn't replay that track",
-					"This track isn't cached and couldn't be fetched. Check your connection and try again."
+					options.errorTitle ?? t('queue.couldNotReplay'),
+					t('queue.offlineReplayDetail')
 				);
 			} else {
-				toasts.error(options.errorTitle ?? "Couldn't add that track", err);
+				toasts.error(options.errorTitle ?? t('queue.couldNotAdd'), err);
 			}
 		} finally {
-			addingKey = null;
+			if (timeoutHandle) clearTimeout(timeoutHandle);
+			if (submittingKey === key) submittingKey = null;
 		}
 	}
 
-	function addTrack(item: MusicSearchResult) {
+	function addTrack(item: MusicSearchResult, sourceOverride?: SearchSource | null) {
 		dismissKeyboard();
-		void queueTrack(item.provider, item.source_id, item.title, {
+		const source =
+			sourceOverride ?? selectSourceForResult(item, selectedSourceKeys[resultIdentity(item)]);
+		if (deriveResultQueueState(item, source, snapshot, submittingKey) !== 'idle') return;
+		void queueTrack(source.provider, source.source_id, item.title, {
 			durationSecs: item.duration_secs,
-			artist: item.author ?? null
+			artist: cleanArtist(item.artist) ?? null
 		});
 	}
 
 	function replayHistoryEntry(entry: TrackHistoryEntry) {
 		dismissKeyboard();
 		if (!entry.cached && !browserOnline) {
-			toasts.warning("This track isn't cached", 'Connect to the internet to replay it.');
+			toasts.warning(t('queue.offlineReplayTitle'), t('queue.offlineReplayDetail'));
 			return;
 		}
 		void queueTrack(entry.provider, entry.source_id, entry.title, {
-			artist: entry.artist ?? null,
-			errorTitle: "Couldn't replay that track",
-			successTitle: 'Re-added to the queue',
+			artist: cleanArtist(entry.artist) ?? null,
+			errorTitle: t('queue.couldNotReplay'),
+			successTitle: t('queue.replayAdded'),
 			offlineSensitive: !entry.cached
 		});
 	}
@@ -5248,7 +5706,7 @@
 				value={query}
 				type="search"
 				maxlength="200"
-				placeholder="Search a song, artist or collection…"
+				placeholder={t('search.placeholder')}
 				autocomplete="off"
 				autocapitalize="none"
 				autocorrect="off"
@@ -5256,7 +5714,7 @@
 				inputmode="search"
 				enterkeyhint="search"
 				role="combobox"
-				aria-label="Search music"
+				aria-label={t('search.ariaLabel')}
 				aria-autocomplete="list"
 				aria-controls="master-search-suggestions"
 				aria-expanded={hasSuggestionDropdown ||
@@ -5288,15 +5746,15 @@
 					type="button"
 					class="absolute top-1/2 right-1.5 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full text-white/45 transition hover:bg-white/[0.08] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
 					onclick={clearSearch}
-					aria-label="Clear search"
-					title="Clear search"
+					aria-label={t('search.clear')}
+					title={t('search.clearTitle')}
 				>
 					<X class="h-3.5 w-3.5" />
 				</button>
 			{:else if !mobile}
 				<kbd
 					class="pointer-events-none absolute top-1/2 right-2.5 hidden -translate-y-1/2 items-center rounded-md border border-white/10 bg-white/[0.05] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white/40 sm:inline-flex"
-					title="Focus search (Ctrl/Cmd+K or /)"
+					title={t('search.focusHint')}
 				>
 					Ctrl/Cmd+K
 				</kbd>
@@ -5308,13 +5766,13 @@
 				id="master-search-suggestions"
 				class="absolute inset-x-0 top-full z-50 mt-2 max-h-[min(60dvh,420px)] overflow-y-auto rounded-2xl border border-white/10 bg-[#15111f] p-1.5 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.9)]"
 				role="listbox"
-				aria-label="Search suggestions"
+				aria-label={t('search.suggestionsLabel')}
 			>
 				{#if collectionSearchSuggestions.length > 0}
 					<li
 						class="px-3 pt-1.5 pb-1 text-[10px] font-bold tracking-[0.16em] text-white/35 uppercase"
 					>
-						From your collection
+						{t('discovery.suggestions.collection')}
 					</li>
 					{#each collectionSearchSuggestions as track, index (track.key)}
 						<li
@@ -5322,54 +5780,111 @@
 							role="option"
 							aria-selected={index === activeSuggestion}
 						>
+							<div
+								class="rounded-xl transition {index === activeSuggestion
+									? 'bg-white/[0.09]'
+									: 'hover:bg-white/[0.06]'}"
+							>
+								<button
+									type="button"
+									class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
+									onmousedown={(event) => event.preventDefault()}
+									onclick={() => chooseCollectionSuggestion(track)}
+								>
+									<span
+										class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/[0.07] bg-white/[0.04] {track.origin ===
+										'cache'
+											? 'text-sky-200'
+											: 'text-violet-200'}"
+									>
+										{#if track.origin === 'cache'}
+											<HardDrive class="h-3.5 w-3.5" />
+										{:else}
+											<FolderOpen class="h-3.5 w-3.5" />
+										{/if}
+									</span>
+									<span class="min-w-0 flex-1">
+										<span class="flex min-w-0 items-center gap-1.5">
+											<span class="min-w-0 flex-1 truncate text-sm font-semibold text-white/90">
+												{track.title}
+											</span>
+											<SearchSourceBadges
+												cached={track.origin === 'cache'}
+												local={track.origin === 'folder'}
+												compact
+											/>
+										</span>
+										<span class="mt-0.5 block truncate text-[11px] text-white/45">
+											{track.origin === 'cache'
+												? t('discovery.origin.cached')
+												: t('discovery.origin.local')}
+										</span>
+									</span>
+									<span
+										class="shrink-0 rounded-full border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 text-[9.5px] font-semibold text-white/45"
+									>
+										{t('discovery.suggestions.queue')}
+									</span>
+								</button>
+								{#if cleanArtist(track.artist)}
+									<div class="flex items-center gap-1.5 px-3 pb-2 text-[11px] text-white/45">
+										<ArtistLink
+											artist={track.artist}
+											onopen={openArtist}
+											class="max-w-full text-white/65"
+										/>
+									</div>
+								{/if}
+							</div>
+						</li>
+					{/each}
+				{/if}
+				{#if remoteArtistSuggestions.length > 0}
+					<li
+						class="px-3 pt-1.5 pb-1 text-[10px] font-bold tracking-[0.16em] text-white/35 uppercase {collectionSearchSuggestions.length >
+						0
+							? 'mt-1 border-t border-white/[0.06] pt-2.5'
+							: ''}"
+					>
+						{t('discovery.suggestions.artists')}
+					</li>
+					{#each remoteArtistSuggestions as suggestion, artistIndex (artistSuggestionName(suggestion))}
+						{const suggestionIndex = $derived(collectionSearchSuggestions.length + artistIndex)}
+						{const displayArtist = $derived(artistSuggestionName(suggestion))}
+						<li
+							id="master-search-suggestion-{suggestionIndex}"
+							role="option"
+							aria-selected={suggestionIndex === activeSuggestion}
+						>
 							<button
 								type="button"
-								class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left transition {index ===
+								class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none {suggestionIndex ===
 								activeSuggestion
 									? 'bg-white/[0.09]'
 									: 'hover:bg-white/[0.06]'}"
 								onmousedown={(event) => event.preventDefault()}
-								onclick={() => chooseCollectionSuggestion(track)}
+								onclick={() => chooseArtistSuggestion(suggestion)}
 							>
-								<span
-									class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/[0.07] bg-white/[0.04] {track.origin ===
-									'cache'
-										? 'text-sky-200'
-										: 'text-violet-200'}"
-								>
-									{#if track.origin === 'cache'}
-										<HardDrive class="h-3.5 w-3.5" />
-									{:else}
-										<FolderOpen class="h-3.5 w-3.5" />
-									{/if}
-								</span>
+								<ArtistIcon
+									name={displayArtist}
+									provider={suggestion.provider ?? (suggestion.local ? 'local' : null)}
+									iconUrl={suggestion.icon_url ?? null}
+									baseUrl={localBaseUrl}
+									size="sm"
+								/>
 								<span class="min-w-0 flex-1">
-									<span class="flex min-w-0 items-center gap-1.5">
-										<span class="min-w-0 flex-1 truncate text-sm font-semibold text-white/90">
-											{track.title}
-										</span>
-										<SearchSourceBadges
-											cached={track.origin === 'cache'}
-											local={track.origin === 'folder'}
-											compact
-										/>
+									<span class="block truncate text-sm font-semibold text-white/90">
+										{displayArtist}
 									</span>
-									<span
-										class="mt-0.5 flex min-w-0 flex-wrap items-center gap-1.5 text-[11px] text-white/45"
-									>
-										{#if track.artist?.trim()}
-											<span class="truncate">{track.artist.trim()}</span>
+									<span class="mt-0.5 flex items-center gap-1.5 text-[10.5px] text-white/45">
+										<span>{t('discovery.suggestions.artistHint')}</span>
+										{#if suggestion.provider}
+											<span aria-hidden="true">·</span>
+											<span>{providerLabel(suggestion.provider)}</span>
 										{/if}
-										<span class="truncate">
-											{track.origin === 'cache' ? 'Cached offline' : 'Local folder'}
-										</span>
 									</span>
 								</span>
-								<span
-									class="shrink-0 rounded-full border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 text-[9.5px] font-semibold text-white/45"
-								>
-									Queue
-								</span>
+								<SearchSourceBadges cached={suggestion.cached} local={suggestion.local} compact />
 							</button>
 						</li>
 					{/each}
@@ -5377,22 +5892,24 @@
 				{#if filteredQuerySuggestions.length > 0}
 					<li
 						class="px-3 pt-1.5 pb-1 text-[10px] font-bold tracking-[0.16em] text-white/35 uppercase {collectionSearchSuggestions.length >
-						0
+							0 || remoteArtistSuggestions.length > 0
 							? 'mt-1 border-t border-white/[0.06] pt-2.5'
 							: ''}"
 					>
-						Search online
+						{t('discovery.suggestions.online')}
 					</li>
-					{#each filteredQuerySuggestions as suggestion, queryIndex (suggestion)}
+					{#each filteredQuerySuggestions as suggestion, queryIndex (suggestion.text)}
+						{const suggestionIndex = $derived(
+							collectionSearchSuggestions.length + remoteArtistSuggestions.length + queryIndex
+						)}
 						<li
-							id="master-search-suggestion-{collectionSearchSuggestions.length + queryIndex}"
+							id="master-search-suggestion-{suggestionIndex}"
 							role="option"
-							aria-selected={collectionSearchSuggestions.length + queryIndex === activeSuggestion}
+							aria-selected={suggestionIndex === activeSuggestion}
 						>
 							<button
 								type="button"
-								class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-sm text-white/85 transition {collectionSearchSuggestions.length +
-									queryIndex ===
+								class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-sm text-white/85 transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none {suggestionIndex ===
 								activeSuggestion
 									? 'bg-white/[0.09]'
 									: 'hover:bg-white/[0.06]'}"
@@ -5400,7 +5917,8 @@
 								onclick={() => chooseSuggestion(suggestion)}
 							>
 								<Search class="h-3.5 w-3.5 shrink-0 text-white/35" />
-								<span class="truncate">{suggestion}</span>
+								<span class="min-w-0 flex-1 truncate">{suggestion.text}</span>
+								<SearchSourceBadges cached={suggestion.cached} local={suggestion.local} compact />
 							</button>
 						</li>
 					{/each}
@@ -5409,18 +5927,18 @@
 		{:else if searchFocused && !query.trim() && searchHistory.length > 0}
 			<ul
 				class="absolute inset-x-0 top-full z-50 mt-2 overflow-hidden rounded-2xl border border-white/10 bg-[#15111f] p-1.5 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.9)]"
-				aria-label="Recent searches"
+				aria-label={t('search.recentSearches')}
 			>
 				<li
 					class="px-3 pt-1.5 pb-1 text-[10px] font-bold tracking-[0.16em] text-white/35 uppercase"
 				>
-					Recent searches
+					{t('search.recentSearches')}
 				</li>
 				{#each searchHistory as term (term)}
 					<li>
 						<button
 							type="button"
-							class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm text-white/80 transition hover:bg-white/[0.06]"
+							class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm text-white/80 transition hover:bg-white/[0.06] focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
 							onmousedown={(event) => event.preventDefault()}
 							onclick={() => chooseRecentSearch(term)}
 						>
@@ -5467,6 +5985,134 @@
 			{/if}
 		</div>
 	{/if}
+{/snippet}
+
+{#snippet searchResultRow(item: MusicSearchResult)}
+	{const identity = $derived(resultIdentity(item))}
+	{const selectedSource = $derived(
+		selectSourceForResult(item, selectedSourceKeys[identity] ?? null)
+	)}
+	{const itemState = $derived(
+		deriveResultQueueState(item, selectedSource, snapshot, submittingKey)
+	)}
+	{const sources = $derived(resultSources(item))}
+	{const merged = $derived(sources.length > 1)}
+	{const itemQuality = $derived(qualityForResult(item))}
+	{const qualityLoading = $derived(!itemQuality && qualityRowStatus(item) === 'loading')}
+	{const sourceBadges = $derived(resultBadgeState(item, selectedSource))}
+	{const artistName = $derived(cleanArtist(item.artist))}
+	{const albumName = $derived(cleanText(item.album))}
+	<article
+		use:observeSearchQuality={item}
+		class="flex items-center gap-2.5 rounded-2xl border border-white/[0.05] bg-white/[0.03] p-2 transition hover:border-white/[0.09] hover:bg-white/[0.05] sm:gap-3.5 sm:p-2.5"
+	>
+		<TrackThumb
+			baseUrl={localBaseUrl}
+			provider={selectedSource.provider}
+			sourceId={selectedSource.source_id}
+			label={item.title}
+			class="h-12 w-12 rounded-xl text-sm sm:h-[68px] sm:w-[68px] sm:rounded-2xl sm:text-lg"
+		/>
+		<div class="min-w-0 flex-1">
+			<div class="flex min-w-0 items-start gap-2">
+				<p
+					class="line-clamp-2 min-w-0 flex-1 text-[13px] leading-snug font-semibold text-white/95 sm:text-sm"
+					title={item.title}
+				>
+					{item.title}
+				</p>
+				<SearchSourceBadges
+					cached={sourceBadges.cached}
+					local={sourceBadges.local}
+					origin={sourceBadges.origin}
+					compact
+					class="mt-0.5"
+				/>
+			</div>
+			<div
+				class="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-white/45 sm:mt-1 sm:text-xs"
+			>
+				{#if artistName}
+					<ArtistLink
+						artist={item.artist}
+						onopen={openArtist}
+						class="max-w-full min-w-0 text-white/65"
+					/>
+					<span aria-hidden="true" class="text-white/25">·</span>
+				{/if}
+				<span class="shrink-0">
+					{item.duration_secs != null ? formatDuration(item.duration_secs) : '—'}
+				</span>
+				{#if !merged}
+					<span aria-hidden="true" class="text-white/25">·</span>
+					<span class="shrink-0 font-semibold text-white/60">
+						{providerLabel(selectedSource.provider)}
+					</span>
+				{/if}
+				{#if albumName}
+					<span aria-hidden="true" class="text-white/25">·</span>
+					<span class="max-w-[16rem] min-w-0 truncate text-white/35">
+						{albumName}{#if item.year != null}&nbsp;· {item.year}{/if}
+					</span>
+				{/if}
+				<SearchQualityBadge quality={itemQuality} loading={qualityLoading} compact />
+			</div>
+			{#if merged}
+				<div
+					class="mt-1 flex flex-wrap items-center gap-1"
+					role="group"
+					aria-label={t('discovery.sources.select', { title: item.title })}
+				>
+					<span class="sr-only">{t('discovery.sources.label')}</span>
+					{#each sources as source (trackKey(source.provider, source.source_id))}
+						{const sourceKey = $derived(trackKey(source.provider, source.source_id))}
+						{const selected = $derived(
+							trackKey(selectedSource.provider, selectedSource.source_id) === sourceKey
+						)}
+						<button
+							type="button"
+							class="inline-flex h-6 items-center gap-1 rounded-full border px-2 text-[10px] font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none {selected
+								? 'border-fuchsia-300/30 bg-fuchsia-500/15 text-fuchsia-100'
+								: 'border-white/[0.08] bg-white/[0.04] text-white/55 hover:border-white/20 hover:text-white'}"
+							aria-pressed={selected}
+							title={t('discovery.sources.use', { provider: providerLabel(source.provider) })}
+							onclick={() => selectResultSource(item, source)}
+						>
+							{providerLabel(source.provider)}
+							{#if source.cached}
+								<HardDrive class="h-2.5 w-2.5" aria-hidden="true" />
+							{/if}
+						</button>
+					{/each}
+				</div>
+			{/if}
+		</div>
+		<button
+			type="button"
+			class={buttonClass(itemState === 'idle' ? 'primary' : 'success', 'sm', 'min-w-[72px]')}
+			disabled={submittingKey != null || itemState !== 'idle'}
+			onclick={() => void addTrack(item, selectedSource)}
+			aria-label={queueStateAria(item.title, itemState)}
+			title={itemState === 'playing'
+				? t('queue.playingTitle')
+				: itemState === 'queued'
+					? t('queue.alreadyQueuedTitle')
+					: itemState === 'submitting'
+						? t('queue.adding')
+						: t('queue.addToQueueTitle')}
+		>
+			{#if itemState === 'submitting'}
+				<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+			{:else if itemState === 'playing'}
+				<Play class="h-3.5 w-3.5 fill-current" />
+			{:else if itemState === 'queued'}
+				<Check class="h-3.5 w-3.5" />
+			{:else}
+				<Plus class="h-3.5 w-3.5" />
+			{/if}
+			{queueStateLabel(itemState)}
+		</button>
+	</article>
 {/snippet}
 
 <div
@@ -5795,15 +6441,15 @@
 											class="flex flex-wrap items-center justify-between gap-2 sm:items-end sm:gap-3"
 										>
 											<div class="min-w-0">
-												<p class={EYEBROW}>Search</p>
+												<p class={EYEBROW}>{t('search.eyebrow')}</p>
 												<h2
 													class="mt-0.5 text-xl font-extrabold tracking-tight text-white sm:mt-1 sm:text-2xl"
 												>
-													Search music
+													{t('search.title')}
 												</h2>
 												{#if submittedQuery}
 													<p class="mt-1 truncate text-xs text-white/50 sm:text-sm">
-														Results for
+														{t('search.resultsFor')}
 														<span class="font-semibold text-white/85">“{submittedQuery}”</span>
 													</p>
 												{/if}
@@ -5812,14 +6458,14 @@
 												<div
 													class="flex w-full max-w-full items-center gap-1 overflow-x-auto rounded-full border border-white/[0.07] bg-black/25 p-1 sm:w-auto"
 													role="group"
-													aria-label="Filter results by provider"
+													aria-label={t('search.filterProviderGroup')}
 												>
 													{#each PROVIDERS as provider (provider.value)}
 														{const count = $derived(
 															provider.value === 'all'
 																? durationFilteredResults.length
-																: durationFilteredResults.filter(
-																		(item) => item.provider === provider.value
+																: durationFilteredResults.filter((item) =>
+																		resultMatchesProvider(item, provider.value)
 																	).length
 														)}
 														{const providerUnavailable = $derived(
@@ -5836,12 +6482,16 @@
 															aria-pressed={providerFilter === provider.value &&
 																!providerUnavailable}
 															aria-label={providerUnavailable
-																? `${provider.label} unavailable`
+																? t('search.providerUnavailable', { provider: provider.label })
 																: undefined}
 															disabled={providerUnavailable}
 															title={providerUnavailable
-																? `${provider.label} is temporarily unavailable`
-																: `Show ${provider.label} results`}
+																? t('search.providerUnavailableTitle', {
+																		provider: provider.label
+																	})
+																: t('search.showProviderResults', {
+																		provider: provider.label
+																	})}
 															onclick={() => selectProviderFilter(provider.value)}
 														>
 															{provider.label}
@@ -5849,7 +6499,7 @@
 																<span
 																	class="text-[9px] font-bold tracking-wide uppercase opacity-75"
 																>
-																	Unavailable
+																	{t('search.unavailable')}
 																</span>
 															{:else}
 																<span class="font-mono text-[10px] tabular-nums opacity-70">
@@ -5861,6 +6511,104 @@
 												</div>
 											{/if}
 										</header>
+
+										<p class="sr-only" role="status" aria-live="polite">{searchLiveMessage}</p>
+										<p class="sr-only" role="status" aria-live="polite">
+											{artistFilterLiveMessage}
+										</p>
+										<p class="sr-only" role="status" aria-live="polite">
+											{qualityLiveMessage}
+										</p>
+
+										{#if artistFilter}
+											<div
+												class="mt-3 flex flex-wrap items-center gap-2 rounded-2xl border border-fuchsia-300/15 bg-fuchsia-500/[0.06] px-2.5 py-2 sm:px-3"
+												role="group"
+												aria-label={t('search.artistFilterGroup')}
+											>
+												<SearchArtistChip
+													artist={artistFilter}
+													provider={artistChipProvider}
+													iconUrl={artistChipIconUrl}
+													baseUrl={localBaseUrl}
+													onremove={removeArtistFilter}
+												/>
+												<span class="min-w-0 flex-1 text-[11px] text-white/45">
+													{t('search.artistFilterHint')}
+												</span>
+											</div>
+										{/if}
+
+										{#if submittedArtist && (searching || searched || results.length > 0)}
+											<div
+												class="mt-3 flex flex-wrap items-center gap-2.5 rounded-2xl border border-fuchsia-300/15 bg-fuchsia-500/[0.05] px-3 py-2"
+											>
+												<ArtistIcon
+													name={submittedArtist}
+													provider={artistChipProvider}
+													iconUrl={artistChipIconUrl}
+													baseUrl={localBaseUrl}
+													size="sm"
+												/>
+												<div class="min-w-0 flex-1">
+													<p
+														class="text-[9.5px] font-bold tracking-[0.16em] text-fuchsia-200/80 uppercase"
+													>
+														{t('search.artistResultsEyebrow')}
+													</p>
+													<p class="truncate text-sm font-extrabold tracking-tight text-white">
+														{t('search.artistResultsTitle', { artist: submittedArtist })}
+													</p>
+												</div>
+												{#if searching && results.length === 0}
+													<span
+														class="inline-flex max-w-full min-w-0 items-center gap-1.5 text-[11px] text-white/55"
+													>
+														<LoaderCircle class="h-3.5 w-3.5 shrink-0 animate-spin" />
+														<span class="truncate">
+															{t('search.artistResultsLoading', {
+																artist: submittedArtist
+															})}
+														</span>
+													</span>
+												{:else}
+													<span
+														class="inline-flex h-6 shrink-0 items-center rounded-full border border-white/[0.08] bg-black/20 px-2 font-mono text-[10px] font-semibold text-white/65 tabular-nums"
+													>
+														{filteredResults.length === 1
+															? t('search.artistResultsCountOne')
+															: t('search.artistResultsCount', {
+																	count: filteredResults.length
+																})}
+													</span>
+												{/if}
+											</div>
+										{/if}
+
+										{#if searchRefreshedNotice}
+											<div
+												class="mt-3 flex items-start gap-2 rounded-2xl border border-sky-400/20 bg-sky-500/[0.08] px-3 py-2.5 text-xs leading-relaxed text-sky-50"
+												role="status"
+												aria-live="polite"
+											>
+												<RefreshCw class="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+												<div class="min-w-0 flex-1">
+													<p class="font-semibold">{t('search.resultsRefreshed')}</p>
+													<p class="mt-0.5 text-sky-100/75">
+														{t('search.resultsRefreshedDetail')}
+													</p>
+												</div>
+												<button
+													type="button"
+													class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-sky-100/70 transition hover:bg-sky-500/20 hover:text-white focus-visible:ring-2 focus-visible:ring-sky-300 focus-visible:outline-none"
+													onclick={() => (searchRefreshedNotice = false)}
+													aria-label={t('search.dismissNotice')}
+													title={t('search.dismissNotice')}
+												>
+													<X class="h-3.5 w-3.5" />
+												</button>
+											</div>
+										{/if}
 
 										{#if providerBannerVisible}
 											<div
@@ -5906,7 +6654,7 @@
 												<div
 													class="rounded-2xl border border-rose-400/20 bg-rose-500/[0.08] px-3 py-3 text-sm leading-relaxed text-rose-100/85 sm:px-4 sm:py-3.5"
 												>
-													<p class="font-semibold">Search failed</p>
+													<p class="font-semibold">{t('search.searchFailed')}</p>
 													<p class="mt-1 text-xs leading-relaxed text-rose-100/75">{searchError}</p>
 													<button
 														type="button"
@@ -5919,11 +6667,14 @@
 														{:else}
 															<RefreshCw class="h-3.5 w-3.5" />
 														{/if}
-														Try again
+														{t('search.tryAgain')}
 													</button>
 												</div>
 											{:else if searching && results.length === 0}
-												<div class="space-y-2 sm:space-y-2.5" aria-label="Searching">
+												<div
+													class="space-y-2 sm:space-y-2.5"
+													aria-label={t('search.searchingAria')}
+												>
 													{#each [0, 1, 2, 3, 4] as index (index)}
 														<div
 															class="flex items-center gap-2.5 rounded-2xl border border-white/[0.05] bg-white/[0.025] p-2 sm:gap-3.5 sm:p-2.5"
@@ -5953,12 +6704,10 @@
 													<h3
 														class="mt-2.5 text-[15px] font-bold tracking-tight text-white sm:mt-3 sm:text-base"
 													>
-														Find a song for the queue
+														{t('search.findTitle')}
 													</h3>
 													<p class="mt-1 max-w-sm text-xs leading-relaxed text-white/45">
-														Type a song or artist in the search bar above. Suggestions include
-														tracks from your collection, and online results load here from YouTube
-														and SoundCloud.
+														{t('search.findDetail')}
 													</p>
 													<button
 														type="button"
@@ -5966,7 +6715,7 @@
 														onclick={focusSearch}
 													>
 														<Search class="h-4 w-4" />
-														Search a track
+														{t('search.searchTrack')}
 													</button>
 												</div>
 											{:else if results.length === 0}
@@ -5974,10 +6723,15 @@
 													<div
 														class="rounded-2xl border border-dashed border-white/10 px-3 py-7 text-center sm:px-4 sm:py-10"
 													>
-														<p class="text-sm font-semibold text-white/75">No results</p>
+														<p class="text-sm font-semibold text-white/75">
+															{t('search.noResults')}
+														</p>
 														<p class="mt-1 text-xs text-white/40">
-															Nothing matched “{submittedQuery}”. Try an artist name, a song title
-															or a different vibe.
+															{#if artistFilter}
+																{t('search.artistResultsEmpty', { artist: artistFilter })}
+															{:else}
+																{t('search.noResultsDetail', { query: submittedQuery })}
+															{/if}
 														</p>
 														<button
 															type="button"
@@ -5985,7 +6739,7 @@
 															onclick={focusSearch}
 														>
 															<Search class="h-3.5 w-3.5" />
-															Edit search
+															{t('search.editSearch')}
 														</button>
 													</div>
 												{/if}
@@ -5996,175 +6750,131 @@
 													>
 														{#if searchDurationFilterEnabled && durationFilteredResults.length === 0 && results.length > 0}
 															<p class="text-sm font-semibold text-white/75">
-																No results under {normalizedSearchDurationMinutes} min
+																{t('search.noDurationResults', {
+																	minutes: normalizedSearchDurationMinutes
+																})}
 															</p>
 															<p class="mt-1 text-xs text-white/40">
-																{durationHiddenResultCount} loaded result{durationHiddenResultCount ===
-																1
-																	? ''
-																	: 's'} hidden (longer than {normalizedSearchDurationMinutes} min or
-																unknown duration). {hasMoreResults
-																	? 'Load more results or raise the limit.'
-																	: 'Raise the limit or disable the duration filter.'}
+																{t('search.durationHidden', {
+																	count: durationHiddenResultCount,
+																	s: durationHiddenResultCount === 1 ? '' : 's',
+																	minutes: normalizedSearchDurationMinutes
+																})}
+																{hasMoreResults
+																	? t('search.loadMoreOrRaise')
+																	: t('search.raiseOrDisable')}
 															</p>
 														{:else}
 															<p class="text-sm font-semibold text-white/75">
-																No {selectedProviderLabel} results loaded
+																{t('search.noProviderResults', {
+																	provider: selectedProviderLabel
+																})}
 															</p>
 															<p class="mt-1 text-xs text-white/40">
 																{hasMoreResults
-																	? 'Try another filter or load more results.'
-																	: 'Try another filter.'}
+																	? t('search.tryFilterOrLoadMore')
+																	: t('search.tryAnotherFilter')}
 															</p>
 														{/if}
 													</div>
 												{:else}
-													<ul class="space-y-2">
-														{#each filteredResults as item (item.provider + ':' + item.source_id)}
-															{const key = $derived(item.provider + ':' + item.source_id)}
-															{const itemState = $derived(trackState(item))}
-															{const busy = $derived(addingKey === key)}
-															<li
-																class="flex items-center gap-2.5 rounded-2xl border border-white/[0.05] bg-white/[0.03] p-2 transition hover:border-white/[0.09] hover:bg-white/[0.05] sm:gap-3.5 sm:p-2.5"
-															>
-																<TrackThumb
-																	baseUrl={localBaseUrl}
-																	provider={item.provider}
-																	sourceId={item.source_id}
-																	label={item.title}
-																	class="h-12 w-12 rounded-xl text-sm sm:h-[68px] sm:w-[68px] sm:rounded-2xl sm:text-lg"
-																/>
-																<div class="min-w-0 flex-1">
-																	<div class="flex min-w-0 items-start gap-2">
-																		<p
-																			class="line-clamp-2 min-w-0 flex-1 text-[13px] leading-snug font-semibold text-white/95 sm:text-sm"
-																			title={item.title}
-																		>
-																			{item.title}
-																		</p>
-																		{#if item.provider === 'local'}
-																			<SearchSourceBadges local compact class="mt-0.5" />
-																		{:else if item.cached}
-																			<SearchSourceBadges cached compact class="mt-0.5" />
-																		{/if}
-																	</div>
-																	<p
-																		class="mt-0.5 truncate text-[11px] text-white/45 sm:mt-1 sm:text-xs"
-																	>
-																		{#if item.author}{item.author} ·
-																		{/if}
-																		{item.duration_secs != null
-																			? formatDuration(item.duration_secs)
-																			: '—'}
-																		·
-																		<span class="font-semibold text-white/60">
-																			{providerLabel(item.provider)}
-																		</span>
-																	</p>
-																</div>
-																<button
-																	type="button"
-																	class={buttonClass(
-																		itemState === 'idle' ? 'primary' : 'success',
-																		'sm',
-																		'min-w-[72px]'
-																	)}
-																	disabled={addingKey != null ||
-																		itemState === 'playing' ||
-																		itemState === 'queued'}
-																	onclick={() => void addTrack(item)}
-																	aria-label={itemState === 'playing'
-																		? `${item.title} is playing`
-																		: itemState === 'queued' || itemState === 'added'
-																			? `${item.title} is already queued`
-																			: `Add ${item.title} to queue`}
-																	title={itemState === 'playing'
-																		? 'Currently playing'
-																		: itemState === 'queued' || itemState === 'added'
-																			? 'Already in the queue'
-																			: 'Add to the queue'}
+													<div class="space-y-2">
+														{#each groupedResultRows as row (row.key)}
+															{#if row.kind === 'album'}
+																{const collapsed = $derived(collapsedAlbumKeys.has(row.key))}
+																<section
+																	class="rounded-[22px] border border-white/[0.07] bg-white/[0.02] p-1.5 sm:p-2"
+																	aria-label={t('discovery.albumSection', {
+																		album: row.album
+																	})}
 																>
-																	{#if busy}
-																		<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-																	{:else if itemState !== 'idle'}
-																		<Check class="h-3.5 w-3.5" />
-																	{:else}
-																		<Plus class="h-3.5 w-3.5" />
+																	<SearchAlbumHeading
+																		album={row.album}
+																		artist={row.artist}
+																		trackCount={row.items.length}
+																		year={row.year}
+																		baseUrl={localBaseUrl}
+																		provider={row.items[0]?.provider ?? null}
+																		sourceId={row.items[0]?.source_id ?? null}
+																		bodyId={albumBodyId(row.key)}
+																		expanded={!collapsed}
+																		ontoggle={() => toggleAlbumRow(row.key)}
+																		onopenartist={openArtist}
+																		cached={Boolean(row.items[0]?.cached)}
+																		local={Boolean(
+																			row.items[0]?.local || row.items[0]?.origin === 'folder'
+																		)}
+																		origin={row.items[0]?.origin ?? null}
+																	/>
+																	{#if !collapsed}
+																		<div
+																			id={albumBodyId(row.key)}
+																			class="mt-1.5 space-y-1.5 sm:mt-2"
+																		>
+																			{#each row.items as item (resultIdentity(item))}
+																				{@render searchResultRow(item)}
+																			{/each}
+																		</div>
 																	{/if}
-																	{itemState === 'playing'
-																		? 'Playing'
-																		: itemState === 'queued'
-																			? 'Queued'
-																			: itemState === 'added'
-																				? 'Added'
-																				: 'Add'}
-																</button>
-															</li>
+																</section>
+															{:else}
+																{@render searchResultRow(row.item)}
+															{/if}
 														{/each}
-													</ul>
-												{/if}
-
-												{#if hasMoreResults}
-													<div class="mt-3 flex flex-col items-center gap-2 sm:mt-4">
-														{#if loadMoreError}
-															<p
-																class="text-center text-xs leading-relaxed text-rose-100/80"
-																role="alert"
-															>
-																Couldn't load more results: {loadMoreError}
-															</p>
-															<button
-																type="button"
-																class={buttonClass('secondary', 'sm')}
-																disabled={loadingMore}
-																onclick={() => void loadMore()}
-															>
-																{#if loadingMore}
-																	<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-																{/if}
-																{loadingMore ? 'Loading…' : 'Try again'}
-															</button>
-														{:else if searchLoadMorePaused}
-															<p class="text-center text-xs leading-relaxed text-white/45">
-																More results are available.
-															</p>
-															<button
-																type="button"
-																class={buttonClass('secondary', 'sm')}
-																disabled={loadingMore}
-																onclick={() => void loadMore()}
-															>
-																{#if loadingMore}
-																	<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-																{/if}
-																{loadingMore ? 'Loading…' : 'Load more'}
-															</button>
-														{:else if loadingMore}
-															<p
-																class="inline-flex items-center gap-2 text-xs text-white/45"
-																role="status"
-																aria-live="polite"
-															>
-																<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-																Loading more results…
-															</p>
-														{:else}
-															<p class="sr-only" role="status" aria-live="polite">
-																More results load automatically as you scroll.
-															</p>
-														{/if}
-														<div
-															bind:this={searchSentinelEl}
-															class="h-px w-full"
-															aria-hidden="true"
-														></div>
 													</div>
-												{:else if searchResultsCapped}
-													<p class="mt-3 text-center text-[11px] text-white/35 sm:mt-4">
-														Showing the first {MAX_SEARCH_RESULTS} results. Refine your search to see
-														more.
-													</p>
 												{/if}
+											{/if}
+
+											{#if hasMoreResults}
+												<div class="mt-3 flex flex-col items-center gap-2 sm:mt-4">
+													{#if loadMoreError}
+														<p
+															class="text-center text-xs leading-relaxed text-rose-100/80"
+															role="alert"
+														>
+															{t('search.loadMoreError', { error: loadMoreError })}
+														</p>
+													{:else if searchLoadMorePaused}
+														<p class="text-center text-xs leading-relaxed text-white/45">
+															{t('search.moreAvailable')}
+														</p>
+													{/if}
+													<button
+														type="button"
+														class={buttonClass('secondary', 'sm')}
+														disabled={loadingMore || searching}
+														onclick={() => void loadMore()}
+														aria-label={loadMoreError ? t('search.tryAgain') : t('search.loadMore')}
+													>
+														{#if loadingMore}
+															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+														{/if}
+														{loadingMore
+															? t('search.loadingMoreButton')
+															: loadMoreError
+																? t('search.tryAgain')
+																: t('search.loadMore')}
+													</button>
+													{#if loadingMore}
+														<p
+															class="inline-flex items-center gap-2 text-xs text-white/45"
+															role="status"
+															aria-live="polite"
+														>
+															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+															{t('search.loadingMoreStatus')}
+														</p>
+													{:else}
+														<p class="sr-only" role="status" aria-live="polite">
+															{t('search.autoScrollHint')}
+														</p>
+													{/if}
+													<div
+														bind:this={searchSentinelEl}
+														class="h-px w-full"
+														aria-hidden="true"
+													></div>
+												</div>
 											{/if}
 										</div>
 									</div>
@@ -6591,9 +7301,7 @@
 												<ul class="divide-y divide-white/[0.06]">
 													{#each filteredCollectionTracks as track (track.key)}
 														{const qState = $derived(queueState(track.provider, track.source_id))}
-														{const queueBusy = $derived(
-															addingKey === `${track.provider}:${track.source_id}`
-														)}
+														{const queueBusy = $derived(qState === 'submitting')}
 														{const reanalyzing = $derived(collectionTrackBusyId === track.key)}
 														<li
 															class="flex flex-wrap items-start gap-3 px-3 py-3 sm:flex-nowrap sm:px-4 sm:py-3.5"
@@ -6629,9 +7337,17 @@
 																<p
 																	class="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] text-white/55"
 																>
-																	<span class="truncate text-white/75">
-																		{track.artist || 'Unknown artist'}
-																	</span>
+																	{#if cleanArtist(track.artist)}
+																		<ArtistLink
+																			artist={track.artist}
+																			onopen={openArtist}
+																			class="max-w-full text-white/75"
+																		/>
+																	{:else}
+																		<span class="truncate text-white/75">
+																			{t('discovery.unknownArtist')}
+																		</span>
+																	{/if}
 																	<span aria-hidden="true" class="text-white/25">·</span>
 																	<span class="truncate">
 																		{track.origin === 'cache'
@@ -6771,23 +7487,24 @@
 																	)}
 																	onclick={() => queueCollectionTrackAction(track)}
 																	disabled={!track.cached ||
-																		qState === 'playing' ||
-																		qState === 'queued' ||
-																		queueBusy}
+																		submittingKey != null ||
+																		qState !== 'idle'}
 																	title={!track.cached
-																		? 'File missing from disk'
+																		? t('queue.missingFile')
 																		: qState === 'playing'
-																			? 'Currently playing'
+																			? t('queue.playingTitle')
 																			: qState === 'queued'
-																				? 'Already in the queue'
-																				: 'Add to the party queue'}
+																				? t('queue.alreadyQueuedTitle')
+																				: t('queue.addToQueueTitle')}
 																	aria-label={qState === 'playing'
-																		? `${track.title} is playing`
+																		? t('queue.playingAria', { title: track.title })
 																		: qState === 'queued'
-																			? `${track.title} is already queued`
-																			: `Queue ${track.title}`}
+																			? t('queue.queuedAria', { title: track.title })
+																			: qState === 'submitting'
+																				? t('queue.addingAria', { title: track.title })
+																				: t('queue.addAria', { title: track.title })}
 																>
-																	{#if queueBusy}
+																	{#if queueBusy || qState === 'submitting'}
 																		<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
 																	{:else if qState === 'playing'}
 																		<Play class="h-3.5 w-3.5 fill-current" />
@@ -6796,15 +7513,13 @@
 																	{:else}
 																		<Plus class="h-3.5 w-3.5" />
 																	{/if}
-																	{queueBusy
-																		? 'Adding…'
+																	{queueBusy || qState === 'submitting'
+																		? t('queue.adding')
 																		: qState === 'playing'
-																			? 'Playing'
+																			? t('queue.playing')
 																			: qState === 'queued'
-																				? 'Queued'
-																				: !track.cached
-																					? 'Missing'
-																					: 'Queue'}
+																				? t('queue.queued')
+																				: t('queue.add')}
 																</button>
 															</div>
 														</li>
@@ -6976,9 +7691,7 @@
 												<ol class="divide-y divide-white/[0.06]">
 													{#each filteredHistory as entry (entry.id)}
 														{const state = $derived(queueState(entry.provider, entry.source_id))}
-														{const busy = $derived(
-															addingKey === `${entry.provider}:${entry.source_id}`
-														)}
+														{const busy = $derived(state === 'submitting')}
 														{const playedLabel = $derived(
 															formatHistoryTimestamp(entry.played_at_secs)
 														)}
@@ -7016,10 +7729,12 @@
 																<p
 																	class="mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] text-white/50"
 																>
-																	{#if entry.artist?.trim()}
-																		<span class="truncate text-white/70">
-																			{entry.artist.trim()}
-																		</span>
+																	{#if cleanArtist(entry.artist)}
+																		<ArtistLink
+																			artist={entry.artist}
+																			onopen={openArtist}
+																			class="max-w-full text-white/70"
+																		/>
 																		<span aria-hidden="true" class="text-white/25">·</span>
 																	{/if}
 																	<span class="truncate">
@@ -7044,16 +7759,20 @@
 																	>
 																		{outcomeLabel}
 																	</span>
-																	<span
-																		class="inline-flex h-5 items-center gap-1 rounded-full border px-2 text-[10px] font-semibold {entry.cached
-																			? 'border-emerald-400/20 bg-emerald-500/10 text-emerald-100'
-																			: 'border-white/[0.08] bg-white/[0.04] text-white/45'}"
-																		title={entry.cached
-																			? 'Cached — available offline'
-																			: 'Not cached — needs the internet to replay'}
-																	>
-																		{entry.cached ? 'Offline ready' : 'Not cached'}
-																	</span>
+																	{#if entry.cached || entry.origin === 'folder'}
+																		<SearchSourceBadges
+																			cached={entry.cached}
+																			origin={entry.origin ?? null}
+																			local={entry.origin === 'folder'}
+																		/>
+																	{:else}
+																		<span
+																			class="inline-flex h-5 items-center gap-1 rounded-full border border-white/[0.08] bg-white/[0.04] px-2 text-[10px] font-semibold text-white/45"
+																			title={t('badges.notCachedTitle')}
+																		>
+																			{t('badges.notCached')}
+																		</span>
+																	{/if}
 																	{#if entry.liked || likeCount > 0}
 																		<span
 																			class="inline-flex h-5 items-center gap-1 rounded-full border px-2 text-[10px] font-semibold {entry.liked
@@ -7071,27 +7790,32 @@
 															<button
 																type="button"
 																class={buttonClass(
-																	state === 'idle' || state === 'added' ? 'primary' : 'success',
+																	state === 'idle' ? 'primary' : 'success',
 																	'sm',
 																	'h-11 px-3.5 sm:h-9 sm:px-3'
 																)}
-																disabled={addingKey != null ||
-																	state === 'playing' ||
-																	state === 'queued' ||
+																disabled={submittingKey != null ||
+																	state !== 'idle' ||
 																	replayBlocked}
 																onclick={() => replayHistoryEntry(entry)}
 																aria-label={replayBlocked
-																	? `${entry.title} is not cached — connect to the internet to replay`
-																	: state === 'playing' || state === 'queued'
-																		? `${entry.title} is already ${state}`
-																		: `Replay ${entry.title}`}
+																	? t('queue.notCachedOfflineAria', { title: entry.title })
+																	: state === 'submitting'
+																		? t('queue.addingAria', { title: entry.title })
+																		: state === 'playing'
+																			? t('queue.playingAria', { title: entry.title })
+																			: state === 'queued'
+																				? t('queue.queuedAria', { title: entry.title })
+																				: t('queue.replayAria', { title: entry.title })}
 																title={replayBlocked
-																	? 'Not cached — connect to the internet to replay'
-																	: state === 'playing' || state === 'queued'
-																		? 'Already in the queue'
-																		: entry.cached
-																			? 'Replay from history (offline ready)'
-																			: 'Replay from history (needs the internet)'}
+																	? t('queue.offlineReplayTitle')
+																	: state === 'playing'
+																		? t('queue.playingTitle')
+																		: state === 'queued'
+																			? t('queue.alreadyQueuedTitle')
+																			: state === 'submitting'
+																				? t('queue.adding')
+																				: t('queue.replay')}
 															>
 																{#if busy}
 																	<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
@@ -7100,13 +7824,7 @@
 																{:else}
 																	<Plus class="h-3.5 w-3.5" />
 																{/if}
-																{replayBlocked
-																	? 'Offline'
-																	: state === 'playing'
-																		? 'Playing'
-																		: state === 'queued'
-																			? 'Queued'
-																			: 'Replay'}
+																{replayStateLabel(state, replayBlocked)}
 															</button>
 														</li>
 													{/each}
@@ -8397,6 +9115,14 @@
 														<p
 															class="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] leading-snug text-white/65"
 														>
+															{#if cleanArtist(current.artist)}
+																<ArtistLink
+																	artist={current.artist}
+																	onopen={openArtist}
+																	class="max-w-full min-w-0 text-white/85"
+																/>
+																<span class="text-white/30" aria-hidden="true">·</span>
+															{/if}
 															<span class="min-w-0 truncate">
 																Proposed by
 																<span class="font-semibold text-white/85">
@@ -8407,6 +9133,15 @@
 															<span class="shrink-0">{providerLabel(current.provider)}</span>
 															<span class="text-white/30" aria-hidden="true">·</span>
 															<span class="shrink-0">Round {current.round}</span>
+															{#if current.cached || current.origin}
+																<span class="text-white/30" aria-hidden="true">·</span>
+																<SearchSourceBadges
+																	cached={Boolean(current.cached)}
+																	origin={current.origin ?? null}
+																	local={current.origin === 'folder'}
+																	compact
+																/>
+															{/if}
 															<span class="text-white/30" aria-hidden="true">·</span>
 															<span
 																class={audioState === 'playing'
@@ -8727,16 +9462,34 @@
 												{current.title}
 											</p>
 											<p
-												class="mt-0.5 truncate text-[11px] leading-tight text-white/65 max-[349px]:hidden"
+												class="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] leading-tight text-white/65"
 											>
+												{#if cleanArtist(current.artist)}
+													<ArtistLink
+														artist={current.artist}
+														onopen={openArtist}
+														class="max-w-full text-white/80"
+													/>
+													<span aria-hidden="true" class="text-white/30">·</span>
+												{/if}
 												{#if audioState === 'loading'}
 													{preparingLabel}
 												{:else}
-													{current.display_name ?? 'a guest'}<span
-														class="hidden min-[380px]:inline"
-													>
-														· {providerLabel(current.provider)}
+													<span class="truncate">
+														{current.display_name ?? 'a guest'}<span
+															class="hidden min-[380px]:inline"
+														>
+															· {providerLabel(current.provider)}
+														</span>
 													</span>
+												{/if}
+												{#if current.cached || current.origin}
+													<SearchSourceBadges
+														cached={Boolean(current.cached)}
+														origin={current.origin ?? null}
+														local={current.origin === 'folder'}
+														compact
+													/>
 												{/if}
 											</p>
 										</div>
@@ -8990,6 +9743,25 @@
 											>
 												{proposal.title}
 											</p>
+											{#if cleanArtist(proposal.artist) || proposal.cached || proposal.origin}
+												<div
+													class="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-white/55"
+												>
+													{#if cleanArtist(proposal.artist)}
+														<ArtistLink
+															artist={proposal.artist}
+															onopen={openArtist}
+															class="max-w-full text-white/70"
+														/>
+													{/if}
+													<SearchSourceBadges
+														cached={Boolean(proposal.cached)}
+														origin={proposal.origin ?? null}
+														local={proposal.origin === 'folder'}
+														compact
+													/>
+												</div>
+											{/if}
 											<p class="mt-1 flex min-w-0 items-center gap-1.5 text-[11.5px] text-white/60">
 												<span class="shrink-0 font-mono text-[10px] text-white/45 tabular-nums">
 													{String(itemIndex + 1).padStart(2, '0')}
@@ -9468,6 +10240,24 @@
 							>
 								{current.title}
 							</h2>
+							{#if cleanArtist(current.artist) || current.cached || current.origin}
+								<div
+									class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs sm:mt-2 sm:text-sm"
+								>
+									{#if cleanArtist(current.artist)}
+										<ArtistLink
+											artist={current.artist}
+											onopen={openArtist}
+											class="max-w-full font-semibold text-white/90"
+										/>
+									{/if}
+									<SearchSourceBadges
+										cached={Boolean(current.cached)}
+										origin={current.origin ?? null}
+										local={current.origin === 'folder'}
+									/>
+								</div>
+							{/if}
 							<div
 								class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-white/55 sm:mt-2 sm:gap-x-2.5 sm:gap-y-1.5 sm:text-sm"
 							>

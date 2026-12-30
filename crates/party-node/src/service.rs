@@ -24,8 +24,68 @@ pub const MAX_PROPOSAL_TITLE_CHARS: usize = 120;
 /// Maximum number of playback history entries retained in memory (newest first).
 pub const MAX_PLAYBACK_HISTORY_ENTRIES: usize = 50;
 
+/// Maximum number of host-verified track metadata records kept in memory.
+pub const MAX_TRACK_METADATA_ENTRIES: usize = 4_096;
+
+/// Maximum length (Unicode scalar values) of a stored track artist string.
+pub const MAX_TRACK_ARTIST_CHARS: usize = 200;
+
 /// Reserved stable participant identifier of the party host.
 pub const HOST_PARTICIPANT_ID: &str = "host";
+
+/// Host-verified metadata for one media track key (`provider`, `source_id`).
+///
+/// All fields are optional/defaulted so old persisted snapshots and callers that only know an
+/// artist keep working. Values are host-authoritative: guest submissions may supply a bounded
+/// artist fallback, but cached/local availability is only ever written by the host.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackMetadata {
+    /// Canonical artist/channel metadata when known.
+    #[serde(default)]
+    pub artist: Option<String>,
+    /// Whether host-verified cached audio exists for this track.
+    #[serde(default)]
+    pub cached: bool,
+    /// Host-verified origin: `"cache"`, `"folder"` or `None` when unknown.
+    #[serde(default)]
+    pub origin: Option<String>,
+}
+
+impl From<&str> for TrackMetadata {
+    fn from(artist: &str) -> Self {
+        Self {
+            artist: Some(artist.to_owned()),
+            ..Self::default()
+        }
+    }
+}
+
+impl From<String> for TrackMetadata {
+    fn from(artist: String) -> Self {
+        Self {
+            artist: Some(artist),
+            ..Self::default()
+        }
+    }
+}
+
+impl From<Option<&str>> for TrackMetadata {
+    fn from(artist: Option<&str>) -> Self {
+        Self {
+            artist: artist.map(str::to_owned),
+            ..Self::default()
+        }
+    }
+}
+
+impl From<Option<String>> for TrackMetadata {
+    fn from(artist: Option<String>) -> Self {
+        Self {
+            artist,
+            ..Self::default()
+        }
+    }
+}
 
 /// Final outcome of a playback tracked in the in-memory history.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +225,15 @@ pub struct PendingProposalView {
     /// Global analysis confidence `0.0..=1.0`.
     #[serde(default)]
     pub analysis_confidence: f32,
+    /// Canonical artist/channel metadata when known (host-verified or bounded guest fallback).
+    #[serde(default)]
+    pub artist: Option<String>,
+    /// Whether host-verified cached audio exists for this track.
+    #[serde(default)]
+    pub cached: bool,
+    /// Host-verified origin: `"cache"`, `"folder"` or `None` when unknown.
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 /// Currently playing track view.
@@ -192,6 +261,15 @@ pub struct PlaybackView {
     /// Sorted participant identifiers of participants who liked this track.
     #[serde(default)]
     pub liked_by: Vec<String>,
+    /// Canonical artist/channel metadata when known.
+    #[serde(default)]
+    pub artist: Option<String>,
+    /// Whether host-verified cached audio exists for this track.
+    #[serde(default)]
+    pub cached: bool,
+    /// Host-verified origin: `"cache"`, `"folder"` or `None` when unknown.
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 /// One in-memory playback history entry, newest first in the snapshot.
@@ -223,6 +301,15 @@ pub struct PlaybackHistoryEntry {
     /// Eligible voter count when a skip vote passed.
     #[serde(default)]
     pub skip_eligible: Option<u32>,
+    /// Canonical artist/channel metadata when known.
+    #[serde(default)]
+    pub artist: Option<String>,
+    /// Whether host-verified cached audio exists for this track.
+    #[serde(default)]
+    pub cached: bool,
+    /// Host-verified origin: `"cache"`, `"folder"` or `None` when unknown.
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 /// Skip motion view.
@@ -306,7 +393,7 @@ pub struct PartyService {
     scheduler: FairTurnScheduler,
     display_names: BTreeMap<ParticipantId, String>,
     proposal_titles: BTreeMap<ProposalId, String>,
-    track_artists: BTreeMap<(String, String), String>,
+    track_metadata: BTreeMap<(String, String), TrackMetadata>,
     audit: AuditLog,
     host_participant: Option<ParticipantId>,
     next_participant_seq: u64,
@@ -363,7 +450,7 @@ impl PartyService {
             scheduler: FairTurnScheduler::default(),
             display_names: BTreeMap::new(),
             proposal_titles: BTreeMap::new(),
-            track_artists: BTreeMap::new(),
+            track_metadata: BTreeMap::new(),
             audit: AuditLog::new(),
             host_participant: None,
             next_participant_seq: 0,
@@ -1005,8 +1092,9 @@ impl PartyService {
 
     /// Submits an external proposal together with optional provider artist/channel metadata.
     ///
-    /// The artist is kept in an in-memory track metadata map keyed by provider/source id (used by
-    /// lyrics lookup and persisted history replay) and does not alter the public proposal view.
+    /// The artist is kept in the host-verified track metadata map keyed by provider/source id
+    /// (used by lyrics lookup, snapshot views and persisted history replay). When host metadata
+    /// already exists for the track it is never overwritten by the guest-supplied fallback.
     pub fn submit_external_proposal_with_artist(
         &mut self,
         participant: &ParticipantId,
@@ -1016,43 +1104,160 @@ impl PartyService {
         artist: Option<&str>,
     ) -> Result<Proposal, ServiceError> {
         let proposal = self.submit_external_proposal(participant, title, provider, source_id)?;
-        if let Some(artist) = artist {
+        if let Some(artist) = artist
+            && self
+                .track_artist(&proposal.track.provider, &proposal.track.source_id)
+                .is_none()
+        {
             self.set_track_artist(&proposal.track.provider, &proposal.track.source_id, artist);
         }
         Ok(proposal)
     }
 
-    /// Stores bounded artist/channel metadata for a track key.
-    pub fn set_track_artist(&mut self, provider: &str, source_id: &str, artist: &str) {
+    fn normalized_track_key(provider: &str, source_id: &str) -> Option<(String, String)> {
         let provider = provider.trim().to_ascii_lowercase();
         let source_id = source_id.trim();
-        let artist = artist.trim();
         if provider.is_empty()
+            || provider.chars().count() > 32
+            || provider.chars().any(char::is_control)
             || source_id.is_empty()
-            || artist.is_empty()
-            || artist.chars().count() > 200
-            || artist.chars().any(char::is_control)
+            || source_id.chars().count() > 256
+            || source_id.chars().any(char::is_control)
         {
+            return None;
+        }
+        Some((provider, source_id.to_owned()))
+    }
+
+    fn sanitize_track_artist(artist: &str) -> Option<String> {
+        let trimmed = artist.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().count() > MAX_TRACK_ARTIST_CHARS
+            || trimmed.chars().any(char::is_control)
+        {
+            return None;
+        }
+        Some(trimmed.to_owned())
+    }
+
+    fn sanitize_track_origin(origin: Option<&str>) -> Option<String> {
+        let normalized = origin?.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "cache" | "folder" => Some(normalized),
+            _ => None,
+        }
+    }
+
+    fn sanitize_track_metadata(mut metadata: TrackMetadata) -> TrackMetadata {
+        metadata.artist = metadata
+            .artist
+            .as_deref()
+            .and_then(Self::sanitize_track_artist);
+        metadata.origin = Self::sanitize_track_origin(metadata.origin.as_deref());
+        metadata
+    }
+
+    fn insert_track_metadata(&mut self, key: (String, String), metadata: TrackMetadata) {
+        let metadata = Self::sanitize_track_metadata(metadata);
+        if metadata.artist.is_none() && !metadata.cached && metadata.origin.is_none() {
+            self.track_metadata.remove(&key);
             return;
         }
-        self.track_artists
-            .insert((provider, source_id.to_owned()), artist.to_owned());
+        if !self.track_metadata.contains_key(&key)
+            && self.track_metadata.len() >= MAX_TRACK_METADATA_ENTRIES
+            && let Some(oldest) = self.track_metadata.keys().next().cloned()
+        {
+            self.track_metadata.remove(&oldest);
+        }
+        self.track_metadata.insert(key, metadata);
+    }
+
+    /// Stores bounded host-verified metadata for a track key.
+    ///
+    /// Invalid provider/source keys are ignored. Blank or control-only artists and unknown
+    /// origin values are sanitized away instead of being stored.
+    pub fn set_track_metadata<M: Into<TrackMetadata>>(
+        &mut self,
+        provider: &str,
+        source_id: &str,
+        metadata: M,
+    ) {
+        let Some(key) = Self::normalized_track_key(provider, source_id) else {
+            return;
+        };
+        self.insert_track_metadata(key, metadata.into());
+    }
+
+    /// Stores host-verified cache/local availability for a track key without touching its artist.
+    pub fn set_track_availability(
+        &mut self,
+        provider: &str,
+        source_id: &str,
+        cached: bool,
+        origin: Option<&str>,
+    ) {
+        let Some(key) = Self::normalized_track_key(provider, source_id) else {
+            return;
+        };
+        let mut metadata = self.track_metadata.get(&key).cloned().unwrap_or_default();
+        metadata.cached = cached;
+        metadata.origin = Self::sanitize_track_origin(origin);
+        self.insert_track_metadata(key, metadata);
+    }
+
+    /// Stores bounded artist/channel metadata for a track key.
+    pub fn set_track_artist(&mut self, provider: &str, source_id: &str, artist: &str) {
+        let Some(key) = Self::normalized_track_key(provider, source_id) else {
+            return;
+        };
+        let Some(artist) = Self::sanitize_track_artist(artist) else {
+            return;
+        };
+        let mut metadata = self.track_metadata.get(&key).cloned().unwrap_or_default();
+        metadata.artist = Some(artist);
+        self.insert_track_metadata(key, metadata);
     }
 
     /// Returns stored artist/channel metadata for a track key, when known.
     #[must_use]
     pub fn track_artist(&self, provider: &str, source_id: &str) -> Option<&str> {
-        let key = (
-            provider.trim().to_ascii_lowercase(),
-            source_id.trim().to_owned(),
-        );
-        self.track_artists.get(&key).map(String::as_str)
+        let key = Self::normalized_track_key(provider, source_id)?;
+        self.track_metadata
+            .get(&key)
+            .and_then(|metadata| metadata.artist.as_deref())
+    }
+
+    /// Returns host-verified metadata for a track key, when known.
+    #[must_use]
+    pub fn track_metadata(&self, provider: &str, source_id: &str) -> Option<&TrackMetadata> {
+        let key = Self::normalized_track_key(provider, source_id)?;
+        self.track_metadata.get(&key)
     }
 
     /// Returns a snapshot of all known track artist metadata (used when persisting history).
     #[must_use]
     pub fn track_artists_snapshot(&self) -> BTreeMap<(String, String), String> {
-        self.track_artists.clone()
+        self.track_metadata
+            .iter()
+            .filter_map(|(key, metadata)| {
+                metadata
+                    .artist
+                    .as_ref()
+                    .map(|artist| (key.clone(), artist.clone()))
+            })
+            .collect()
+    }
+
+    /// Returns a snapshot of all host-verified track metadata records.
+    #[must_use]
+    pub fn track_metadata_snapshot(&self) -> BTreeMap<(String, String), TrackMetadata> {
+        self.track_metadata.clone()
+    }
+
+    fn metadata_for_snapshot(&self, provider: &str, source_id: &str) -> TrackMetadata {
+        self.track_metadata(provider, source_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Updates analysis features for a media track and re-sorts affected rounds.
@@ -1284,6 +1489,10 @@ impl PartyService {
             .cloned()
             .unwrap_or_else(|| turn.proposal.track.source_id.clone());
         let display_name = self.display_names.get(&turn.proposal.participant).cloned();
+        let metadata = self.metadata_for_snapshot(
+            &turn.proposal.track.provider,
+            &turn.proposal.track.source_id,
+        );
         self.history.push_front(PlaybackHistoryEntry {
             playback_id: playback_id.clone(),
             round: turn.round,
@@ -1296,6 +1505,9 @@ impl PartyService {
             skip_yes: None,
             skip_no: None,
             skip_eligible: None,
+            artist: metadata.artist,
+            cached: metadata.cached,
+            origin: metadata.origin,
         });
         self.history.truncate(MAX_PLAYBACK_HISTORY_ENTRIES);
         self.current_playback = Some(PlaybackState {
@@ -1769,6 +1981,8 @@ impl PartyService {
                         proposal.track.source_id.clone(),
                     ))
                 });
+                let metadata =
+                    self.metadata_for_snapshot(&proposal.track.provider, &proposal.track.source_id);
                 PendingProposalView {
                     played_count: self
                         .scheduler
@@ -1787,6 +2001,9 @@ impl PartyService {
                         .map(|features| features.style_tags.clone())
                         .unwrap_or_default(),
                     analysis_confidence: features.map_or(0.0, |features| features.confidence),
+                    artist: metadata.artist,
+                    cached: metadata.cached,
+                    origin: metadata.origin,
                 }
             })
             .collect();
@@ -1801,6 +2018,7 @@ impl PartyService {
                 .map(|participant| participant.as_str().to_owned())
                 .collect();
             let like_count = u32::try_from(liked_by.len()).unwrap_or(u32::MAX);
+            let metadata = self.metadata_for_snapshot(&provider, &source_id);
             PlaybackView {
                 playback_id: playback.playback_id.clone(),
                 round: playback.round,
@@ -1828,6 +2046,9 @@ impl PartyService {
                     .unwrap_or(0),
                 like_count,
                 liked_by,
+                artist: metadata.artist,
+                cached: metadata.cached,
+                origin: metadata.origin,
             }
         });
         let skip = self.skip.as_ref().map(|motion| SkipView {
@@ -1865,7 +2086,19 @@ impl PartyService {
             pending_proposals,
             current_round,
             current_playback,
-            history: self.history.iter().cloned().collect(),
+            history: self
+                .history
+                .iter()
+                .map(|entry| {
+                    let metadata = self.metadata_for_snapshot(&entry.provider, &entry.source_id);
+                    PlaybackHistoryEntry {
+                        artist: metadata.artist,
+                        cached: metadata.cached,
+                        origin: metadata.origin,
+                        ..(*entry).clone()
+                    }
+                })
+                .collect(),
             skip,
             audit: self.audit.entries().to_vec(),
         }
@@ -3893,6 +4126,168 @@ mod tests {
         service
             .submit_proposal(&host, "Manual")
             .expect("manual proposal");
+    }
+
+    #[test]
+    fn track_metadata_and_availability_propagate_to_snapshot_views() {
+        let mut service = PartyService::new("Metadata Party");
+        service.ensure_host_member("Host").expect("host");
+        let alice = service.request_join("Alice").expect("join").participant;
+        let provider = "youtube";
+        let source_id = "meta-video";
+
+        service.set_track_artist(provider, source_id, "Host Artist");
+        // A guest fallback artist never overrides authoritative host metadata.
+        service
+            .submit_external_proposal_with_artist(
+                &alice,
+                "Metadata Song",
+                provider,
+                source_id,
+                Some("Guest Artist"),
+            )
+            .expect("proposal");
+        assert_eq!(
+            service.track_artist(provider, source_id),
+            Some("Host Artist")
+        );
+
+        service.set_track_availability(provider, source_id, true, Some("cache"));
+        let metadata = service
+            .track_metadata(provider, source_id)
+            .cloned()
+            .expect("metadata");
+        assert_eq!(metadata.artist.as_deref(), Some("Host Artist"));
+        assert!(metadata.cached);
+        assert_eq!(metadata.origin.as_deref(), Some("cache"));
+
+        let pending = service.snapshot();
+        let proposal = pending
+            .pending_proposals
+            .iter()
+            .find(|proposal| proposal.source_id == source_id)
+            .expect("pending proposal");
+        assert_eq!(proposal.artist.as_deref(), Some("Host Artist"));
+        assert!(proposal.cached);
+        assert_eq!(proposal.origin.as_deref(), Some("cache"));
+
+        service.start_next_round().expect("round");
+        service.next_turn().expect("turn").expect("turn exists");
+        let playing = service.snapshot();
+        let current = playing.current_playback.expect("current playback");
+        assert_eq!(current.artist.as_deref(), Some("Host Artist"));
+        assert!(current.cached);
+        assert_eq!(current.origin.as_deref(), Some("cache"));
+        let history = playing.history.first().expect("history entry");
+        assert_eq!(history.artist.as_deref(), Some("Host Artist"));
+        assert!(history.cached);
+        assert_eq!(history.origin.as_deref(), Some("cache"));
+
+        // Clearing availability updates both current playback and history while preserving artist.
+        service.set_track_availability(provider, source_id, false, Some("not-an-origin"));
+        let cleared = service.snapshot();
+        let current = cleared.current_playback.expect("current playback");
+        assert_eq!(current.artist.as_deref(), Some("Host Artist"));
+        assert!(!current.cached);
+        assert_eq!(current.origin, None);
+        let history = cleared.history.first().expect("history entry");
+        assert_eq!(history.artist.as_deref(), Some("Host Artist"));
+        assert!(!history.cached);
+        assert_eq!(history.origin, None);
+
+        // Invalid artists/keys/origins are ignored or sanitized.
+        service.set_track_artist(provider, source_id, "bad\nartist");
+        assert_eq!(
+            service.track_artist(provider, source_id),
+            Some("Host Artist")
+        );
+        service.set_track_metadata(
+            provider,
+            "bad-origin",
+            TrackMetadata {
+                artist: Some("  ".to_owned()),
+                cached: false,
+                origin: Some("remote".to_owned()),
+            },
+        );
+        assert_eq!(service.track_metadata(provider, "bad-origin"), None);
+        service.set_track_metadata("", "id", TrackMetadata::default());
+        assert_eq!(service.track_metadata("", "id"), None);
+    }
+
+    #[test]
+    fn track_metadata_storage_is_bounded_and_old_snapshots_still_deserialize() {
+        let mut service = PartyService::new("Bounded Metadata");
+        for index in 0..(MAX_TRACK_METADATA_ENTRIES + 25) {
+            service.set_track_artist("youtube", &format!("video-{index}"), "Artist");
+        }
+        assert_eq!(
+            service.track_metadata_snapshot().len(),
+            MAX_TRACK_METADATA_ENTRIES
+        );
+        assert!(service.track_metadata("youtube", "video-0").is_none());
+        assert!(
+            service
+                .track_metadata(
+                    "youtube",
+                    &format!("video-{}", MAX_TRACK_METADATA_ENTRIES + 24)
+                )
+                .is_some()
+        );
+
+        let old_pending: PendingProposalView = serde_json::from_value(serde_json::json!({
+            "participant": "p-1",
+            "display_name": "Alice",
+            "proposal_id": "proposal-0",
+            "title": "Song",
+            "submitted_seq": 1,
+            "provider": "youtube",
+            "source_id": "vid-1",
+            "played_count": 0,
+            "round": 1,
+            "bpm": null,
+            "style_tags": [],
+            "analysis_confidence": 0.0
+        }))
+        .expect("old pending view");
+        assert_eq!(old_pending.artist, None);
+        assert!(!old_pending.cached);
+        assert_eq!(old_pending.origin, None);
+
+        let old_playback: PlaybackView = serde_json::from_value(serde_json::json!({
+            "playback_id": "playback-1",
+            "round": 1,
+            "participant": "p-1",
+            "display_name": "Alice",
+            "title": "Song",
+            "provider": "youtube",
+            "source_id": "vid-1",
+            "played_count": 0,
+            "like_count": 0,
+            "liked_by": []
+        }))
+        .expect("old playback view");
+        assert_eq!(old_playback.artist, None);
+        assert!(!old_playback.cached);
+        assert_eq!(old_playback.origin, None);
+
+        let old_history: PlaybackHistoryEntry = serde_json::from_value(serde_json::json!({
+            "playback_id": "playback-1",
+            "round": 1,
+            "participant": "p-1",
+            "display_name": "Alice",
+            "title": "Song",
+            "provider": "youtube",
+            "source_id": "vid-1",
+            "outcome": "playing",
+            "skip_yes": null,
+            "skip_no": null,
+            "skip_eligible": null
+        }))
+        .expect("old history view");
+        assert_eq!(old_history.artist, None);
+        assert!(!old_history.cached);
+        assert_eq!(old_history.origin, None);
     }
 
     #[test]

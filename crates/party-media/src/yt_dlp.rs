@@ -229,18 +229,25 @@ fn parse_json_lines(stdout: &str, limit: usize) -> Vec<SearchResult> {
         let Some(title) = non_empty_str(object.get("title")) else {
             continue;
         };
-        let author =
-            non_empty_str(object.get("channel")).or_else(|| non_empty_str(object.get("uploader")));
+        let author = non_empty_str(object.get("channel"))
+            .or_else(|| non_empty_str(object.get("uploader")))
+            .map(str::to_owned);
         let duration_secs = object.get("duration").and_then(value_to_u64);
-        let url = non_empty_str(object.get("webpage_url"));
+        let url = non_empty_str(object.get("webpage_url")).map(str::to_owned);
         results.push(SearchResult {
             provider: PROVIDER_NAME.to_owned(),
             source_id: source_id.to_owned(),
             title: title.to_owned(),
-            author: author.map(str::to_owned),
+            artist: author.clone(),
+            author,
             duration_secs,
-            url: url.map(str::to_owned),
+            url,
             thumbnail_url: None,
+            album: None,
+            album_artist: None,
+            track_number: None,
+            year: None,
+            quality_hint: None,
         });
     }
     results

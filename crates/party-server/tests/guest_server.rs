@@ -16,9 +16,11 @@ use party_core::events::{DomainEvent, DomainEventKind, REMOVAL_REASON_OFFLINE_GR
 use party_node::{PartyService, PartySnapshot, PlaybackOutcome};
 use party_server::{
     GUEST_PROTOCOL_VERSION, GuestInviteView, GuestLyrics, GuestLyricsLine, GuestLyricsProvider,
-    GuestPlaybackView, GuestPresence, GuestSearchItem, GuestSearchPage, GuestSearchProvider,
+    GuestPlaybackView, GuestPresence, GuestQualityInfo, GuestQualityItem, GuestQualityResult,
+    GuestQualityTier, GuestSearchItem, GuestSearchPage, GuestSearchProvider, GuestSearchSource,
     GuestServer, GuestServerConfig, GuestServerHandle, GuestServerInfo, GuestServerTimings,
-    GuestThumbnail, GuestThumbnailProvider, GuestWaveformView, SharedParty, qr_svg,
+    GuestSuggestion, GuestThumbnail, GuestThumbnailProvider, GuestTrackBadges, GuestWaveformView,
+    SharedParty, qr_svg,
 };
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -265,6 +267,38 @@ impl TestServer {
         self.post_search_raw(cookie, &body.to_string())
     }
 
+    fn post_quality_raw(
+        &self,
+        cookie: Option<&str>,
+        body: &str,
+    ) -> ureq::http::Response<ureq::Body> {
+        let mut request = self
+            .agent
+            .post(&self.url("/api/quality"))
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json");
+        if let Some(cookie) = cookie {
+            request = request.header("Cookie", cookie);
+        }
+        request.send(body).expect("POST /api/quality")
+    }
+
+    fn post_quality(&self, cookie: Option<&str>, body: &Value) -> ureq::http::Response<ureq::Body> {
+        self.post_quality_raw(cookie, &body.to_string())
+    }
+
+    fn get_with_cookie(
+        &self,
+        path: &str,
+        cookie: Option<&str>,
+    ) -> ureq::http::Response<ureq::Body> {
+        let mut request = self.agent.get(&self.url(path));
+        if let Some(cookie) = cookie {
+            request = request.header("Cookie", cookie);
+        }
+        request.call().expect("GET endpoint")
+    }
+
     fn lyrics_current(&self, cookie: Option<&str>) -> ureq::http::Response<ureq::Body> {
         let mut request = self.agent.get(&self.url("/api/lyrics/current"));
         if let Some(cookie) = cookie {
@@ -328,10 +362,12 @@ fn sample_item(
         provider: "youtube".to_owned(),
         source_id: source_id.to_owned(),
         title: title.to_owned(),
-        author: author.map(str::to_owned),
+        artist: author.map(str::to_owned),
         duration_secs,
         thumbnail_url: None,
         cached: false,
+        merge_key: format!("youtube:{source_id}"),
+        ..GuestSearchItem::default()
     }
 }
 
@@ -800,6 +836,10 @@ fn guest_page_is_embedded_self_contained_and_hardened() {
         assert!(body.contains("Keep"));
         // Guest search pagination, serialization and result badges.
         assert!(body.contains("id=\"search-sentinel\""));
+        assert!(body.contains("<button id=\"search-sentinel\""));
+        assert!(body.contains("id=\"search-sentinel\" class=\"search-sentinel\" type=\"button\""));
+        assert!(body.contains("var MESSAGES = {"));
+        assert!(body.contains("function t(key, params)"));
         assert!(body.contains("IntersectionObserver"));
         assert!(body.contains("function maybeLoadMoreResults"));
         assert!(body.contains("function sentinelIsNearViewport"));
@@ -810,16 +850,45 @@ fn guest_page_is_embedded_self_contained_and_hardened() {
         assert!(body.contains("state.searchSeq"));
         assert!(body.contains("state.searchMoreBusy"));
         assert!(body.contains("seenSearchKeys"));
+        assert!(body.contains("seenMergeKeys"));
         assert!(body.contains("response.status === 429"));
         assert!(body.contains("state.searchRetryTimer"));
         assert!(body.contains("searchSentinel.addEventListener('keydown'"));
         assert!(!body.contains("a search is already in progress"));
-        assert!(body.contains("result.cached === true"));
-        assert!(body.contains("createSearchBadge('Cached', 'cached')"));
-        assert!(body.contains("createSearchBadge('Local', 'local')"));
+        assert!(body.contains("raw.cached === true"));
+        assert!(body.contains("createSearchBadge(t('badges.cached')"));
+        assert!(body.contains("createSearchBadge(t('badges.local')"));
         assert!(body.contains("normalizeSuggestion"));
+        assert!(body.contains("createSuggestionIcon"));
+        assert!(body.contains("provider-logo-youtube"));
         assert!(body.contains("Only YouTube and SoundCloud tracks can be queued from a guest."));
         assert!(body.contains("Local only"));
+        // Search discovery: artist chip/results, quality batches, albums, cursor recovery.
+        assert!(body.contains("id=\"artist-chip-row\""));
+        assert!(body.contains("id=\"artist-chip\""));
+        assert!(body.contains("id=\"search-live\""));
+        assert!(body.contains("function openArtist"));
+        assert!(body.contains("function clearArtistFilter"));
+        assert!(body.contains("function renderArtistFilter"));
+        assert!(body.contains("payload.artist = state.artistFilter"));
+        assert!(body.contains("/api/quality"));
+        assert!(body.contains("QUALITY_BATCH_MAX = 20"));
+        assert!(body.contains("function flushQualityQueue"));
+        assert!(body.contains("quality-badge"));
+        assert!(body.contains("normalizeQualityInfo"));
+        assert!(body.contains("qualityLabelFor"));
+        assert!(body.contains("album-group"));
+        assert!(body.contains("albumGroupPlan"));
+        assert!(body.contains("discovery.albumHeadingAria"));
+        assert!(body.contains("cursor_expired"));
+        assert!(body.contains("EMPTY_PAGE_AUTO_LIMIT"));
+        assert!(body.contains("emptyPageCount"));
+        assert!(body.contains("id=\"bar-artist\""));
+        assert!(body.contains("id=\"sheet-badges\""));
+        assert!(body.contains("appendHostBadges"));
+        assert!(body.contains("submittingKeys"));
+        assert!(body.contains("QUEUE_SUBMIT_TIMEOUT_MS"));
+        assert!(body.contains("queueSubmitTimers"));
         // Skip-vote broadcast toast and requester metadata.
         assert!(body.contains("id=\"skip-notice\""));
         assert!(body.contains("id=\"skip-notice-yes\""));
@@ -1594,9 +1663,12 @@ async fn join_and_approve(
         .expect("approve");
     server.handle().notify_state_changed();
     let approved = expect_snapshot(stream).await;
-    assert_eq!(approved.members.len(), 1);
-    assert_eq!(approved.members[0].participant, participant);
-    assert_eq!(approved.members[0].display_name, display_name);
+    let member = approved
+        .members
+        .iter()
+        .find(|member| member.participant == participant)
+        .expect("approved member present");
+    assert_eq!(member.display_name, display_name);
     participant
 }
 
@@ -1692,8 +1764,13 @@ fn search_returns_provider_results_with_limit_and_trimmed_query() {
         ]
     );
     assert_eq!(body["results"][0]["source_id"], "A2VpR8HahKc");
-    assert_eq!(body["results"][0]["author"], "Daft Punk");
+    assert_eq!(body["results"][0]["artist"], "Daft Punk");
+    assert!(body["results"][0].get("author").is_none());
     assert_eq!(body["results"][0]["duration_secs"], 321);
+    assert!(
+        body.get("artist_filter")
+            .is_some_and(|value| value.is_null())
+    );
     assert!(body["results"][1]["duration_secs"].is_null());
 
     // Results beyond the limit of 8 are truncated even if the provider over-returns.
@@ -1766,7 +1843,7 @@ fn search_rejects_invalid_queries_malformed_bodies_and_oversized_bodies() {
     assert_eq!(ok.status(), 200);
     assert_eq!(
         json_body(&mut ok),
-        json!({ "results": [], "next_cursor": null })
+        json!({ "results": [], "next_cursor": null, "artist_filter": null })
     );
     assert_eq!(provider.calls(), vec![(boundary, 8)]);
 }
@@ -2473,9 +2550,38 @@ fn screen_page_is_public_read_only_and_uses_session_and_playback_apis() {
         "TV screen must not display a raw invite URL"
     );
     assert!(
-        !body.contains("/api/search"),
-        "TV screen must not expose search or write actions"
+        body.contains("/api/search"),
+        "TV screen read-only artist overlay uses session-authenticated search"
     );
+    assert!(
+        body.contains("/api/quality"),
+        "TV screen overlay resolves quality through the protected endpoint"
+    );
+    assert!(body.contains("id=\"artist-overlay\""));
+    assert!(body.contains("id=\"artist-overlay-panel\""));
+    assert!(body.contains("id=\"overlay-artist-chip\""));
+    assert!(body.contains("id=\"overlay-load-more\""));
+    assert!(body.contains("id=\"overlay-results\""));
+    assert!(body.contains("role=\"dialog\""));
+    assert!(body.contains("openArtistOverlay"));
+    assert!(body.contains("closeArtistOverlay"));
+    assert!(body.contains("Escape"));
+    assert!(body.contains("BrowserBack"));
+    assert!(body.contains("popstate"));
+    assert!(body.contains("var MESSAGES = {"));
+    assert!(body.contains("function t(key, params)"));
+    assert!(body.contains("album-set"));
+    assert!(body.contains("overlay-quality-badge"));
+    assert!(
+        !body.contains("submit_proposal"),
+        "TV overlay must not expose queue/write actions"
+    );
+    assert!(
+        !body.contains("queue-btn"),
+        "TV overlay rows must not expose queue buttons"
+    );
+    assert!(!body.contains("toggle_like"));
+    assert!(!body.contains("request_skip"));
     assert!(!body.contains("img.hidden = true"));
     assert!(!body.contains("loading = 'lazy'"));
     assert!(!body.contains("loading=\"lazy\""));
@@ -2513,10 +2619,11 @@ impl GuestSearchProvider for PaginatedSearchProvider {
                     provider: "soundcloud".to_owned(),
                     source_id: "123".to_owned(),
                     title: "Second page track".to_owned(),
-                    author: Some("Artist".to_owned()),
+                    artist: Some("Artist".to_owned()),
                     duration_secs: Some(200),
                     thumbnail_url: Some("/api/thumbnail/soundcloud/123".to_owned()),
                     cached: false,
+                    ..GuestSearchItem::default()
                 }],
                 None,
             )
@@ -2526,10 +2633,11 @@ impl GuestSearchProvider for PaginatedSearchProvider {
                     provider: "youtube".to_owned(),
                     source_id: "A2VpR8HahKc".to_owned(),
                     title: "First page track".to_owned(),
-                    author: Some("Daft Punk".to_owned()),
+                    artist: Some("Daft Punk".to_owned()),
                     duration_secs: Some(321),
                     thumbnail_url: Some("/api/thumbnail/youtube/A2VpR8HahKc".to_owned()),
                     cached: true,
+                    ..GuestSearchItem::default()
                 }],
                 Some("page-2".to_owned()),
             )
@@ -2593,16 +2701,24 @@ fn search_pages_forward_cursor_and_include_thumbnails_plus_suggestions() {
     assert_eq!(body["results"][0]["cached"], false);
     assert!(body["next_cursor"].is_null());
 
-    // Older providers/clients that omit `cached` deserialize as not cached.
+    // Older providers/clients that omit new fields deserialize with defaults and `author` aliases
+    // the canonical `artist` field.
     let legacy: GuestSearchItem = serde_json::from_value(json!({
         "provider": "youtube",
         "source_id": "legacy-id",
         "title": "Legacy",
-        "author": null,
+        "author": "Legacy Artist",
         "duration_secs": null,
     }))
     .expect("legacy result");
     assert!(!legacy.cached);
+    assert_eq!(legacy.artist.as_deref(), Some("Legacy Artist"));
+    assert_eq!(legacy.origin, None);
+    assert!(!legacy.local);
+    assert_eq!(legacy.album, None);
+    assert_eq!(legacy.quality, None);
+    assert!(legacy.sources.is_empty());
+    assert_eq!(legacy.merge_key, "");
 
     let mut third = server.post_search(Some(&cookie), &json!({ "query": "daft punk" }));
     assert_eq!(third.status(), 200);
@@ -2645,7 +2761,10 @@ fn search_pages_forward_cursor_and_include_thumbnails_plus_suggestions() {
     let body = json_body(&mut suggestions);
     let values = body["suggestions"].as_array().expect("suggestions array");
     assert_eq!(values.len(), 8);
-    assert_eq!(values[0], "daft punk one more time");
+    assert_eq!(values[0]["kind"], "query");
+    assert_eq!(values[0]["text"], "daft punk one more time");
+    assert_eq!(values[0]["cached"], false);
+    assert_eq!(values[0]["local"], false);
     assert_eq!(
         provider
             .suggestion_calls
@@ -2663,6 +2782,605 @@ fn search_pages_forward_cursor_and_include_thumbnails_plus_suggestions() {
         .send(&json!({ "query": "   " }).to_string())
         .expect("POST /api/suggest empty");
     assert_eq!(empty.status(), 400);
+}
+
+struct ArtistSearchProvider {
+    #[allow(clippy::type_complexity)]
+    calls: Mutex<Vec<(String, Option<String>, Option<String>, usize)>>,
+}
+
+impl GuestSearchProvider for ArtistSearchProvider {
+    fn search(&self, _query: &str, _limit: usize) -> Result<Vec<GuestSearchItem>, String> {
+        Err("search() should be bypassed by search_page_with_artist()".to_owned())
+    }
+
+    fn search_page_with_artist(
+        &self,
+        query: &str,
+        artist: Option<&str>,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<GuestSearchPage, String> {
+        self.calls.lock().expect("artist search calls").push((
+            query.to_owned(),
+            artist.map(str::to_owned),
+            cursor.map(str::to_owned),
+            limit,
+        ));
+        if cursor == Some("expired") {
+            return Err("cursor_expired: state evicted for secret daft punk".to_owned());
+        }
+        if cursor == Some("loop") {
+            return Ok(GuestSearchPage {
+                results: Vec::new(),
+                next_cursor: Some("loop".to_owned()),
+            });
+        }
+        let quality = GuestQualityInfo {
+            tier: GuestQualityTier::High,
+            codec: Some("opus".to_owned()),
+            container: Some("webm".to_owned()),
+            bitrate_kbps: Some(160),
+            protocol: None,
+        };
+        Ok(GuestSearchPage {
+            results: vec![GuestSearchItem {
+                provider: "youtube".to_owned(),
+                source_id: "A2VpR8HahKc".to_owned(),
+                title: "One More Time".to_owned(),
+                artist: Some("Daft Punk".to_owned()),
+                duration_secs: Some(320),
+                thumbnail_url: Some("/api/thumbnail/youtube/A2VpR8HahKc".to_owned()),
+                cached: true,
+                origin: Some("cache".to_owned()),
+                local: false,
+                album: Some("Discovery".to_owned()),
+                album_artist: Some("Daft Punk".to_owned()),
+                track_number: Some(1),
+                year: Some(2001),
+                merge_key: "daft punk|one more time".to_owned(),
+                sources: vec![GuestSearchSource {
+                    provider: "youtube".to_owned(),
+                    source_id: "A2VpR8HahKc".to_owned(),
+                    cached: true,
+                    origin: Some("cache".to_owned()),
+                    quality: Some(quality.clone()),
+                }],
+                quality: Some(quality),
+            }],
+            next_cursor: Some("page-2".to_owned()),
+        })
+    }
+}
+
+#[test]
+fn search_forwards_artist_filter_and_returns_structured_metadata() {
+    let provider = Arc::new(ArtistSearchProvider {
+        calls: Mutex::new(Vec::new()),
+    });
+    let server = TestServer::start_search(provider.clone());
+    let cookie = server.create_session();
+
+    let mut response = server.post_search(
+        Some(&cookie),
+        &json!({ "query": "  daft punk ", "artist": "  Daft Punk  " }),
+    );
+    assert_eq!(response.status(), 200);
+    let body = json_body(&mut response);
+    assert_eq!(body["artist_filter"], "Daft Punk");
+    assert_eq!(body["next_cursor"], "page-2");
+    assert_eq!(body["results"][0]["artist"], "Daft Punk");
+    assert_eq!(body["results"][0]["album"], "Discovery");
+    assert_eq!(body["results"][0]["album_artist"], "Daft Punk");
+    assert_eq!(body["results"][0]["track_number"], 1);
+    assert_eq!(body["results"][0]["year"], 2001);
+    assert_eq!(body["results"][0]["origin"], "cache");
+    assert_eq!(body["results"][0]["cached"], true);
+    assert_eq!(body["results"][0]["local"], false);
+    assert_eq!(body["results"][0]["merge_key"], "daft punk|one more time");
+    assert_eq!(body["results"][0]["quality"]["tier"], "high");
+    assert_eq!(body["results"][0]["quality"]["codec"], "opus");
+    assert_eq!(body["results"][0]["quality"]["bitrate_kbps"], 160);
+    assert_eq!(body["results"][0]["sources"][0]["provider"], "youtube");
+    assert_eq!(body["results"][0]["sources"][0]["quality"]["codec"], "opus");
+    assert_eq!(
+        provider.calls.lock().expect("calls").as_slice(),
+        &[(
+            "daft punk".to_owned(),
+            Some("Daft Punk".to_owned()),
+            None,
+            8
+        )]
+    );
+
+    // Blank artist filters are forwarded as None and echoed as null.
+    let mut blank = server.post_search(
+        Some(&cookie),
+        &json!({ "query": "daft punk", "artist": "   " }),
+    );
+    assert_eq!(blank.status(), 200);
+    let blank_body = json_body(&mut blank);
+    assert!(blank_body["artist_filter"].is_null());
+    assert_eq!(provider.calls.lock().expect("calls")[1].1, None);
+
+    // Invalid artist filters are rejected before calling the provider.
+    let long_artist = "x".repeat(201);
+    for (artist, expected_error) in [
+        (
+            "bad\nartist",
+            "artist filter must not contain control characters",
+        ),
+        (
+            long_artist.as_str(),
+            "artist filter must be at most 200 characters",
+        ),
+    ] {
+        let mut invalid = server.post_search(
+            Some(&cookie),
+            &json!({ "query": "daft punk", "artist": artist }),
+        );
+        assert_eq!(invalid.status(), 400);
+        let body = json_body(&mut invalid);
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["code"], "invalid_artist");
+        assert_eq!(body["error"], expected_error);
+    }
+    assert_eq!(provider.calls.lock().expect("calls").len(), 2);
+
+    // A repeated cursor echoed by a provider is dropped defensively.
+    let mut looped = server.post_search(
+        Some(&cookie),
+        &json!({ "query": "daft punk", "cursor": "loop" }),
+    );
+    assert_eq!(looped.status(), 200);
+    assert!(json_body(&mut looped)["next_cursor"].is_null());
+
+    // Provider cursor expiry is exposed as HTTP 409 with a structured code and safe message.
+    let mut expired = server.post_search(
+        Some(&cookie),
+        &json!({ "query": "daft punk", "cursor": "expired" }),
+    );
+    assert_eq!(expired.status(), 409);
+    let body = json_body(&mut expired);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["code"], "cursor_expired");
+    assert_eq!(
+        body["error"],
+        "search results expired — please search again"
+    );
+    assert!(!body["error"].as_str().unwrap_or("").contains("secret"));
+}
+
+struct QualityProvider {
+    calls: Mutex<Vec<Vec<GuestQualityItem>>>,
+    fail: bool,
+}
+
+impl GuestSearchProvider for QualityProvider {
+    fn search(&self, _query: &str, _limit: usize) -> Result<Vec<GuestSearchItem>, String> {
+        Err("not used".to_owned())
+    }
+
+    fn quality_batch(&self, items: &[GuestQualityItem]) -> Result<Vec<GuestQualityResult>, String> {
+        self.calls
+            .lock()
+            .expect("quality calls")
+            .push(items.to_vec());
+        if self.fail {
+            return Err("upstream failed at https://signed.example/stream?token=secret".to_owned());
+        }
+        Ok(items
+            .iter()
+            .map(|item| match item.source_id.as_str() {
+                "resolved" => GuestQualityResult {
+                    provider: item.provider.clone(),
+                    source_id: item.source_id.clone(),
+                    status: "resolved".to_owned(),
+                    quality: Some(GuestQualityInfo {
+                        tier: GuestQualityTier::High,
+                        codec: Some("opus".to_owned()),
+                        container: Some("webm".to_owned()),
+                        bitrate_kbps: Some(160),
+                        protocol: Some("hls".to_owned()),
+                    }),
+                },
+                "empty" => GuestQualityResult {
+                    provider: item.provider.clone(),
+                    source_id: item.source_id.clone(),
+                    status: "resolved".to_owned(),
+                    quality: Some(GuestQualityInfo::default()),
+                },
+                _ => GuestQualityResult {
+                    provider: item.provider.clone(),
+                    source_id: item.source_id.clone(),
+                    status: "unavailable".to_owned(),
+                    quality: None,
+                },
+            })
+            .collect())
+    }
+}
+
+#[test]
+fn quality_endpoint_requires_session_validates_batches_and_sanitizes_results() {
+    let provider = Arc::new(QualityProvider {
+        calls: Mutex::new(Vec::new()),
+        fail: false,
+    });
+    let server = TestServer::start_search(provider.clone());
+    let cookie = server.create_session();
+
+    let anonymous = server.post_quality(
+        None,
+        &json!({
+            "items": [{ "provider": "youtube", "source_id": "resolved" }]
+        }),
+    );
+    assert_eq!(anonymous.status(), 401);
+
+    let too_many: Vec<Value> = (0..21)
+        .map(|index| json!({ "provider": "youtube", "source_id": format!("v{index}") }))
+        .collect();
+    for invalid in [
+        json!({ "items": [] }),
+        json!({ "items": too_many }),
+        json!({ "items": [{ "provider": "spotify", "source_id": "abc" }] }),
+        json!({ "items": [{ "provider": "youtube", "source_id": "bad/source" }] }),
+    ] {
+        let mut response = server.post_quality(Some(&cookie), &invalid);
+        assert_eq!(response.status(), 400);
+        let body = json_body(&mut response);
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["code"], "invalid_quality_batch");
+        assert!(body["error"].is_string());
+    }
+    assert!(provider.calls.lock().expect("calls").is_empty());
+
+    let oversized = json!({ "items": [], "padding": "x".repeat(17 * 1024) }).to_string();
+    let mut too_large = server.post_quality_raw(Some(&cookie), &oversized);
+    assert_eq!(too_large.status(), 413);
+    assert_eq!(json_body(&mut too_large)["error"], "request body too large");
+
+    let mut valid = server.post_quality(
+        Some(&cookie),
+        &json!({
+            "items": [
+                { "provider": " YouTube ", "source_id": "resolved" },
+                { "provider": "soundcloud", "source_id": "123:456" },
+                { "provider": "local", "source_id": "empty" }
+            ]
+        }),
+    );
+    assert_eq!(valid.status(), 200);
+    let body = json_body(&mut valid);
+    let results = body["results"].as_array().expect("quality results");
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["provider"], "youtube");
+    assert_eq!(results[0]["source_id"], "resolved");
+    assert_eq!(results[0]["status"], "resolved");
+    assert_eq!(results[0]["quality"]["tier"], "high");
+    assert_eq!(results[0]["quality"]["codec"], "opus");
+    assert_eq!(results[0]["quality"]["bitrate_kbps"], 160);
+    assert_eq!(results[0]["quality"]["protocol"], "hls");
+    assert_eq!(results[1]["provider"], "soundcloud");
+    assert_eq!(results[1]["status"], "unavailable");
+    assert!(results[1]["quality"].is_null());
+    assert_eq!(results[2]["provider"], "local");
+    assert_eq!(results[2]["status"], "unavailable");
+    assert!(results[2]["quality"].is_null());
+    assert_eq!(
+        provider.calls.lock().expect("calls").as_slice(),
+        &[vec![
+            GuestQualityItem {
+                provider: "youtube".to_owned(),
+                source_id: "resolved".to_owned(),
+            },
+            GuestQualityItem {
+                provider: "soundcloud".to_owned(),
+                source_id: "123:456".to_owned(),
+            },
+            GuestQualityItem {
+                provider: "local".to_owned(),
+                source_id: "empty".to_owned(),
+            },
+        ]]
+    );
+
+    // Legacy/default providers report every item as unsupported.
+    let default_provider = FakeSearchProvider::new(|_, _| Ok(Vec::new()));
+    let default_server = TestServer::start_search(default_provider);
+    let default_cookie = default_server.create_session();
+    let mut unsupported = default_server.post_quality(
+        Some(&default_cookie),
+        &json!({ "items": [{ "provider": "youtube", "source_id": "vid-1" }] }),
+    );
+    assert_eq!(unsupported.status(), 200);
+    let body = json_body(&mut unsupported);
+    assert_eq!(body["results"][0]["status"], "unsupported");
+    assert!(body["results"][0]["quality"].is_null());
+
+    // Missing provider returns 503; provider errors are sanitized without leaking URLs.
+    let no_provider = TestServer::start();
+    let no_provider_cookie = no_provider.create_session();
+    let mut unavailable = no_provider.post_quality(
+        Some(&no_provider_cookie),
+        &json!({ "items": [{ "provider": "youtube", "source_id": "vid-1" }] }),
+    );
+    assert_eq!(unavailable.status(), 503);
+    assert_eq!(
+        json_body(&mut unavailable)["error"],
+        "quality is not configured"
+    );
+
+    let failing = Arc::new(QualityProvider {
+        calls: Mutex::new(Vec::new()),
+        fail: true,
+    });
+    let failing_server = TestServer::start_search(failing);
+    let failing_cookie = failing_server.create_session();
+    let mut failed = failing_server.post_quality(
+        Some(&failing_cookie),
+        &json!({ "items": [{ "provider": "youtube", "source_id": "resolved" }] }),
+    );
+    assert_eq!(failed.status(), 502);
+    let body = json_body(&mut failed);
+    assert_eq!(body["ok"], false);
+    let error = body["error"].as_str().expect("error");
+    assert!(!error.contains("https://"));
+    assert!(!error.contains("token=secret"));
+}
+
+struct SuggestionProvider;
+
+impl GuestSearchProvider for SuggestionProvider {
+    fn search(&self, _query: &str, _limit: usize) -> Result<Vec<GuestSearchItem>, String> {
+        Ok(Vec::new())
+    }
+
+    fn suggest_structured(
+        &self,
+        _query: &str,
+        _limit: usize,
+    ) -> Result<Vec<GuestSuggestion>, String> {
+        Ok(vec![
+            GuestSuggestion {
+                kind: "artist".to_owned(),
+                text: "Daft Punk".to_owned(),
+                artist: Some("Daft Punk".to_owned()),
+                provider: Some("youtube".to_owned()),
+                icon_url: Some("/api/artist-avatar/youtube/abc".to_owned()),
+                cached: true,
+                local: false,
+            },
+            GuestSuggestion {
+                kind: "artist".to_owned(),
+                text: "External".to_owned(),
+                artist: Some("External".to_owned()),
+                provider: Some("soundcloud".to_owned()),
+                icon_url: Some("https://evil.example/avatar.png".to_owned()),
+                cached: false,
+                local: false,
+            },
+            GuestSuggestion {
+                kind: "query".to_owned(),
+                text: "daft punk live".to_owned(),
+                provider: Some("local".to_owned()),
+                local: true,
+                ..GuestSuggestion::default()
+            },
+        ])
+    }
+}
+
+#[test]
+fn structured_suggestions_sanitize_icons_and_preserve_badges() {
+    let server = TestServer::start_search(Arc::new(SuggestionProvider));
+    let cookie = server.create_session();
+    let mut response = server
+        .agent
+        .post(&server.url("/api/suggest"))
+        .header("Content-Type", "application/json")
+        .header("Cookie", &cookie)
+        .send(&json!({ "query": "daft" }).to_string())
+        .expect("POST /api/suggest");
+    assert_eq!(response.status(), 200);
+    let body = json_body(&mut response);
+    let suggestions = body["suggestions"].as_array().expect("suggestions");
+    assert_eq!(suggestions.len(), 3);
+    assert_eq!(suggestions[0]["kind"], "artist");
+    assert_eq!(suggestions[0]["text"], "Daft Punk");
+    assert_eq!(suggestions[0]["artist"], "Daft Punk");
+    assert_eq!(suggestions[0]["provider"], "youtube");
+    assert_eq!(suggestions[0]["icon_url"], "/api/artist-avatar/youtube/abc");
+    assert_eq!(suggestions[0]["cached"], true);
+    assert_eq!(suggestions[0]["local"], false);
+    assert_eq!(suggestions[1]["kind"], "artist");
+    assert!(suggestions[1]["icon_url"].is_null());
+    assert_eq!(suggestions[2]["kind"], "query");
+    assert_eq!(suggestions[2]["provider"], "local");
+    assert_eq!(suggestions[2]["local"], true);
+    assert!(!body.to_string().contains("evil.example"));
+}
+
+struct BadgeProvider {
+    calls: Mutex<Vec<(String, String)>>,
+}
+
+impl GuestSearchProvider for BadgeProvider {
+    fn search(&self, _query: &str, _limit: usize) -> Result<Vec<GuestSearchItem>, String> {
+        Ok(Vec::new())
+    }
+
+    fn track_badges(&self, provider: &str, source_id: &str) -> Option<GuestTrackBadges> {
+        self.calls
+            .lock()
+            .expect("badge calls")
+            .push((provider.to_owned(), source_id.to_owned()));
+        match source_id {
+            "host-cached" => Some(GuestTrackBadges {
+                cached: true,
+                origin: Some("cache".to_owned()),
+            }),
+            _ => Some(GuestTrackBadges {
+                cached: false,
+                origin: None,
+            }),
+        }
+    }
+}
+
+#[tokio::test]
+async fn guest_proposal_snapshot_uses_host_badges_and_ignores_guest_spoofing() {
+    let provider = Arc::new(BadgeProvider {
+        calls: Mutex::new(Vec::new()),
+    });
+    let server = TestServer::start_search(provider.clone());
+    let alice_cookie = server.create_session();
+    let mut alice = connect_ws(server.port(), &alice_cookie).await;
+    expect_snapshot(&mut alice).await;
+    let _alice_id = join_and_approve(&server, &mut alice, "Alice").await;
+
+    send_json(
+        &mut alice,
+        json!({
+            "type": "submit_proposal",
+            "title": "Host Metadata Track",
+            "source_id": "host-cached",
+            "provider": "youtube",
+            "artist": "Guest Artist",
+            "cached": true,
+            "origin": "cache",
+            "local": true
+        }),
+    )
+    .await;
+    let snapshot = expect_snapshot(&mut alice).await;
+    let proposal = snapshot
+        .pending_proposals
+        .iter()
+        .find(|proposal| proposal.source_id == "host-cached")
+        .expect("host-cached proposal");
+    assert_eq!(proposal.artist.as_deref(), Some("Guest Artist"));
+    assert!(proposal.cached);
+    assert_eq!(proposal.origin.as_deref(), Some("cache"));
+    assert!(
+        provider
+            .calls
+            .lock()
+            .expect("calls")
+            .contains(&("youtube".to_owned(), "host-cached".to_owned()))
+    );
+
+    // HTTP state and sync snapshots carry the same host-verified metadata fields.
+    let mut state_response = server.state(Some(&alice_cookie));
+    assert_eq!(state_response.status(), 200);
+    let state_body = json_body(&mut state_response);
+    let state_proposal = state_body["pending_proposals"]
+        .as_array()
+        .expect("pending proposals")
+        .iter()
+        .find(|proposal| proposal["source_id"] == "host-cached")
+        .expect("state proposal");
+    assert_eq!(state_proposal["artist"], "Guest Artist");
+    assert_eq!(state_proposal["cached"], true);
+    assert_eq!(state_proposal["origin"], "cache");
+
+    let mut sync_response = server.get_with_cookie("/api/sync", Some(&alice_cookie));
+    assert_eq!(sync_response.status(), 200);
+    let sync_body = json_body(&mut sync_response);
+    let sync_proposal = sync_body["snapshot"]["pending_proposals"]
+        .as_array()
+        .expect("sync proposals")
+        .iter()
+        .find(|proposal| proposal["source_id"] == "host-cached")
+        .expect("sync proposal");
+    assert_eq!(sync_proposal["artist"], "Guest Artist");
+    assert_eq!(sync_proposal["cached"], true);
+    assert_eq!(sync_proposal["origin"], "cache");
+
+    // A guest cannot spoof cached/local flags: only the host hook decides availability.
+    let bob_cookie = server.create_session();
+    let mut bob = connect_ws(server.port(), &bob_cookie).await;
+    expect_snapshot(&mut bob).await;
+    let _bob_id = join_and_approve(&server, &mut bob, "Bob").await;
+    send_json(
+        &mut bob,
+        json!({
+            "type": "submit_proposal",
+            "title": "Spoof Track",
+            "source_id": "spoofed",
+            "provider": "youtube",
+            "artist": "  Spoof Artist  ",
+            "cached": true,
+            "origin": "folder",
+            "local": true,
+            "quality": { "tier": "lossless", "codec": "flac" }
+        }),
+    )
+    .await;
+    let snapshot = expect_snapshot(&mut bob).await;
+    let spoof = snapshot
+        .pending_proposals
+        .iter()
+        .find(|proposal| proposal.source_id == "spoofed")
+        .expect("spoofed proposal");
+    assert_eq!(spoof.artist.as_deref(), Some("Spoof Artist"));
+    assert!(!spoof.cached);
+    assert_eq!(spoof.origin, None);
+}
+
+#[test]
+fn embedded_pages_catalog_keys_exist_for_every_literal_t_call() {
+    let server = TestServer::start();
+    for (name, path) in [("guest", "/"), ("screen", "/screen")] {
+        let mut response = server.get_with_cookie(path, None);
+        let html = response.body_mut().read_to_string().expect("page body");
+        let start = html.find("var MESSAGES = {").expect("messages catalog");
+        let end = html[start..]
+            .find("\n  };")
+            .map(|offset| start + offset)
+            .expect("messages catalog end");
+        let block = &html[start..end];
+        let mut catalog = std::collections::HashSet::new();
+        for line in block.lines() {
+            let line = line.trim();
+            let Some(rest) = line.strip_prefix('\'') else {
+                continue;
+            };
+            let Some(key_end) = rest.find('\'') else {
+                continue;
+            };
+            if line.contains("':") {
+                catalog.insert(rest[..key_end].to_owned());
+            }
+        }
+        assert!(!catalog.is_empty(), "{name} catalog should not be empty");
+        let mut cursor = 0usize;
+        let bytes = html.as_bytes();
+        while let Some(found) = html[cursor..].find("t('") {
+            let idx = cursor + found;
+            let previous = idx.checked_sub(1).and_then(|pos| bytes.get(pos)).copied();
+            let boundary = previous
+                .is_none_or(|byte| !byte.is_ascii_alphanumeric() && byte != b'_' && byte != b'.');
+            if boundary {
+                let after = &html[idx + 3..];
+                if let Some(key_end) = after.find('\'') {
+                    let key = &after[..key_end];
+                    if !key.is_empty()
+                        && key
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '.' || ch == '_')
+                    {
+                        assert!(
+                            catalog.contains(key),
+                            "{name} page uses t('{key}') missing from MESSAGES"
+                        );
+                    }
+                }
+            }
+            cursor = idx + 3;
+        }
+    }
 }
 
 struct FakeThumbnails;

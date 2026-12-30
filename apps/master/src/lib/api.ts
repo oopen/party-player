@@ -1,5 +1,6 @@
 import { invoke, Channel } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { normalizeSuggestions } from './discovery';
 
 // ---------------------------------------------------------------------------
 // Contract types (nested fields snake_case, mirrored from the Tauri backend)
@@ -7,6 +8,34 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 
 export type JoinPolicy = 'open' | 'approval_required' | 'closed';
 export type VoteOutcome = 'open' | 'passed' | 'rejected' | 'expired';
+export type SearchOrigin = 'cache' | 'folder';
+export type QualityTier = 'lossless' | 'high' | 'medium' | 'low' | 'unknown';
+
+export interface QualityInfo {
+	tier: QualityTier;
+	codec?: string | null;
+	container?: string | null;
+	bitrate_kbps?: number | null;
+	protocol?: string | null;
+}
+
+export type QualityResolutionStatus = 'resolved' | 'unavailable' | 'unsupported';
+
+export interface QualityItemRequest {
+	provider: string;
+	source_id: string;
+}
+
+export interface QualityResolution {
+	provider: string;
+	source_id: string;
+	status: QualityResolutionStatus;
+	quality?: QualityInfo | null;
+}
+
+export interface QualityResolutionResponse {
+	results: QualityResolution[];
+}
 
 export interface PendingJoinView {
 	participant: string;
@@ -30,6 +59,9 @@ export interface PendingProposalView {
 	submitted_seq: number;
 	provider?: string;
 	source_id?: string;
+	artist?: string | null;
+	cached?: boolean;
+	origin?: SearchOrigin | null;
 	played_count?: number;
 	round?: number;
 	bpm?: number | null;
@@ -100,6 +132,9 @@ export interface PlaybackView {
 	title: string;
 	provider: string;
 	source_id: string;
+	artist?: string | null;
+	cached?: boolean;
+	origin?: SearchOrigin | null;
 	played_count?: number;
 	like_count: number;
 	liked_by: string[];
@@ -114,6 +149,8 @@ export interface HistoryEntry {
 	provider: string;
 	source_id: string;
 	artist?: string | null;
+	cached?: boolean;
+	origin?: SearchOrigin | null;
 }
 
 export type HistoryOutcome =
@@ -131,6 +168,7 @@ export interface TrackHistoryEntry {
 	source_id: string;
 	artist?: string | null;
 	cached: boolean;
+	origin?: SearchOrigin | null;
 	outcome: HistoryOutcome;
 	liked: boolean;
 	like_count: number;
@@ -279,20 +317,51 @@ export interface PlaybackStatus {
 	seekable?: boolean;
 }
 
+export interface SearchSource {
+	provider: string;
+	source_id: string;
+	cached: boolean;
+	origin?: SearchOrigin | null;
+	quality?: QualityInfo | null;
+}
+
 export interface MusicSearchResult {
 	provider: string;
 	source_id: string;
 	title: string;
-	author: string | null;
+	/** Canonical artist field from the host discovery contract (legacy `author` is a backend alias). */
+	artist: string | null;
 	duration_secs: number | null;
 	thumbnail_url: string | null;
-	/** Whether the result's audio is already cached on this device. */
-	cached?: boolean;
+	/** Whether the result's audio is already cached on this device (host-verified). */
+	cached: boolean;
+	origin?: SearchOrigin | null;
+	/** Whether the result comes from a local folder/library source. */
+	local: boolean;
+	album?: string | null;
+	album_artist?: string | null;
+	track_number?: number | null;
+	year?: number | null;
+	merge_key: string;
+	sources: SearchSource[];
+	quality?: QualityInfo | null;
 }
 
 export interface MusicSearchPage {
 	results: MusicSearchResult[];
 	next_cursor: string | null;
+	artist_filter?: string | null;
+	duration_filter?: { enabled: boolean; minutes: number } | null;
+}
+
+export interface SearchSuggestion {
+	kind: 'artist' | 'query';
+	text: string;
+	artist?: string | null;
+	provider?: string | null;
+	icon_url?: string | null;
+	cached: boolean;
+	local: boolean;
 }
 
 export interface Waveform {
@@ -511,10 +580,45 @@ export const hostAddTrack = (
 ) => invoke<PartySnapshot>('host_add_track', { provider, sourceId, title, artist });
 export const removePendingProposal = (proposalId: string) =>
 	invoke<PartySnapshot>('remove_pending_proposal', { proposalId });
-export const searchMusicPage = (query: string, cursor: string | null = null, limit = 8) =>
-	invoke<MusicSearchPage>('search_music_page', { query, cursor, limit });
-export const searchMusicSuggestions = (query: string) =>
-	invoke<string[]>('search_music_suggestions', { query });
+export const searchMusicPage = (
+	query: string,
+	cursor: string | null = null,
+	limit = 8,
+	artist: string | null = null
+) => invoke<MusicSearchPage>('search_music_page', { query, cursor, limit, artist });
+export async function searchMusicSuggestions(query: string): Promise<SearchSuggestion[]> {
+	const response = await invoke<unknown>('search_music_suggestions', { query });
+	return normalizeSuggestions(response);
+}
+export async function resolveMusicQuality(
+	items: QualityItemRequest[]
+): Promise<QualityResolution[]> {
+	const response = await invoke<QualityResolutionResponse | QualityResolution[]>(
+		'resolve_music_quality',
+		{ items }
+	);
+	const results = Array.isArray(response)
+		? response
+		: Array.isArray(response?.results)
+			? response.results
+			: [];
+	return results
+		.filter(
+			(entry): entry is QualityResolution =>
+				Boolean(entry) && typeof entry.provider === 'string' && typeof entry.source_id === 'string'
+		)
+		.map((entry) => ({
+			provider: entry.provider,
+			source_id: entry.source_id,
+			status:
+				entry.status === 'resolved' ||
+				entry.status === 'unavailable' ||
+				entry.status === 'unsupported'
+					? entry.status
+					: 'unavailable',
+			quality: entry.quality ?? null
+		}));
+}
 export const setJoinPolicy = (policy: JoinPolicy) =>
 	invoke<PartySnapshot>('set_join_policy', { policy });
 export const kickParticipant = (participant: string) =>
@@ -739,13 +843,38 @@ export function formatDuration(seconds: number | null | undefined): string {
 		: `${minutes}:${String(secs).padStart(2, '0')}`;
 }
 
+/** Maps snapshot history entries (without persisted timestamps) to history rows. */
+export function historyFromSnapshot(entries: HistoryEntry[] | undefined): TrackHistoryEntry[] {
+	return (entries ?? []).map((entry, index) => ({
+		id: `snapshot:${entry.playback_id}:${index}`,
+		played_at_secs: 0,
+		playback_id: entry.playback_id,
+		round: entry.round,
+		participant: entry.participant,
+		display_name: entry.display_name,
+		title: entry.title,
+		provider: entry.provider,
+		source_id: entry.source_id,
+		artist: entry.artist ?? null,
+		cached: Boolean(entry.cached),
+		origin: entry.origin ?? null,
+		outcome: 'completed' as const,
+		liked: false,
+		like_count: 0,
+		skip_yes: null,
+		skip_no: null,
+		skip_eligible: null
+	}));
+}
+
 /** Extracts a human-readable message from an unknown thrown value. */
 export function errorMessage(error: unknown): string {
 	if (typeof error === 'string') return error.trim() || 'Something went wrong.';
 	if (error instanceof Error) return error.message.trim() || 'Something went wrong.';
-	if (error && typeof error === 'object' && 'message' in error) {
-		const message = (error as { message?: unknown }).message;
-		if (typeof message === 'string' && message.trim()) return message.trim();
+	if (error && typeof error === 'object') {
+		const record = error as { message?: unknown; error?: unknown };
+		if (typeof record.message === 'string' && record.message.trim()) return record.message.trim();
+		if (typeof record.error === 'string' && record.error.trim()) return record.error.trim();
 	}
 	try {
 		const text = JSON.stringify(error);

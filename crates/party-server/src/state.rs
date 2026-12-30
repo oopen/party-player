@@ -527,6 +527,7 @@ pub(crate) struct AppState {
     pub(crate) thumbnails: Option<Arc<dyn GuestThumbnailProvider>>,
     pub(crate) lyrics: Option<Arc<dyn GuestLyricsProvider>>,
     pub(crate) search_gate: SearchGate,
+    pub(crate) quality_gate: SearchGate,
     pub(crate) timings: GuestServerTimings,
     pub(crate) connections: ConnectionRegistry,
     pub(crate) known_approved: Arc<Mutex<HashSet<String>>>,

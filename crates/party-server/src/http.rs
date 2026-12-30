@@ -23,8 +23,12 @@ use crate::GUEST_PROTOCOL_VERSION;
 use crate::GuestServerTimings;
 use crate::actions::{ActionOutcome, ServerMessage, encode_server_message, handle_guest_message};
 use crate::search::{
-    GuestSearchDurationFilter, GuestSearchItem, SEARCH_RESULT_LIMIT, sanitize_provider_error,
-    validate_query, validate_source_id,
+    ERROR_CODE_CURSOR_EXPIRED, ERROR_CODE_INVALID_ARTIST, ERROR_CODE_INVALID_QUALITY_BATCH,
+    GuestQualityRequest, GuestQualityResponse, GuestQualityResult, GuestSearchDurationFilter,
+    GuestSearchItem, GuestSuggestion, SEARCH_RESULT_LIMIT, provider_error_code,
+    sanitize_provider_error, sanitize_quality_result, sanitize_search_item, sanitize_suggestion,
+    validate_artist_filter, validate_cursor, validate_quality_batch, validate_query,
+    validate_source_id,
 };
 use crate::session::{SessionId, session_id_from_headers};
 use crate::state::{AppState, CLOSE_STALE_HEARTBEAT, collect_presence};
@@ -58,6 +62,8 @@ struct OkResponse {
 struct ErrorResponse {
     ok: bool,
     error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -75,12 +81,15 @@ struct SearchRequest {
     query: String,
     #[serde(default)]
     cursor: Option<String>,
+    #[serde(default)]
+    artist: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 struct SearchResponse {
     results: Vec<GuestSearchItem>,
     next_cursor: Option<String>,
+    artist_filter: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     duration_filter: Option<GuestSearchDurationFilter>,
 }
@@ -92,18 +101,51 @@ struct SuggestRequest {
 
 #[derive(Debug, Serialize)]
 struct SuggestResponse {
-    suggestions: Vec<String>,
+    suggestions: Vec<GuestSuggestion>,
 }
 
 fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
+    error_response_with_code(status, None, message)
+}
+
+fn error_response_with_code(
+    status: StatusCode,
+    code: Option<&str>,
+    message: impl Into<String>,
+) -> Response {
     (
         status,
         Json(ErrorResponse {
             ok: false,
             error: message.into(),
+            code: code.map(str::to_owned),
         }),
     )
         .into_response()
+}
+
+fn provider_failure_response(message: &str, query: &str) -> Response {
+    match provider_error_code(message) {
+        Some(code) if code == ERROR_CODE_CURSOR_EXPIRED => error_response_with_code(
+            StatusCode::CONFLICT,
+            Some(ERROR_CODE_CURSOR_EXPIRED),
+            "search results expired — please search again",
+        ),
+        Some(code) if code == ERROR_CODE_INVALID_ARTIST => error_response_with_code(
+            StatusCode::BAD_REQUEST,
+            Some(ERROR_CODE_INVALID_ARTIST),
+            "invalid artist filter",
+        ),
+        Some(code) if code == ERROR_CODE_INVALID_QUALITY_BATCH => error_response_with_code(
+            StatusCode::BAD_REQUEST,
+            Some(ERROR_CODE_INVALID_QUALITY_BATCH),
+            "invalid quality request",
+        ),
+        _ => error_response(
+            StatusCode::BAD_GATEWAY,
+            sanitize_provider_error(message, query),
+        ),
+    }
 }
 
 fn unauthorized() -> Response {
@@ -124,6 +166,7 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .route("/api/qr", get(api_qr))
         .route("/api/search", post(api_search))
         .route("/api/suggest", post(api_suggest))
+        .route("/api/quality", post(api_quality))
         .route("/ws", get(ws_handler))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -397,15 +440,32 @@ async fn api_search(
     };
     let query = match validate_query(&request.query) {
         Ok(query) => query,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+        Err(message) => {
+            return error_response_with_code(
+                StatusCode::BAD_REQUEST,
+                Some("invalid_query"),
+                message,
+            );
+        }
     };
-    let cursor = match request.cursor.as_deref().map(str::trim) {
-        Some("") | None => None,
-        Some(cursor) => {
-            if cursor.len() > 1024 || cursor.chars().any(char::is_control) {
-                return error_response(StatusCode::BAD_REQUEST, "invalid search cursor");
-            }
-            Some(cursor.to_owned())
+    let artist = match validate_artist_filter(request.artist.as_deref()) {
+        Ok(artist) => artist,
+        Err(message) => {
+            return error_response_with_code(
+                StatusCode::BAD_REQUEST,
+                Some(ERROR_CODE_INVALID_ARTIST),
+                message,
+            );
+        }
+    };
+    let cursor = match validate_cursor(request.cursor.as_deref()) {
+        Ok(cursor) => cursor,
+        Err(message) => {
+            return error_response_with_code(
+                StatusCode::BAD_REQUEST,
+                Some("invalid_cursor"),
+                message,
+            );
         }
     };
     let Some(provider) = state.search.clone() else {
@@ -423,24 +483,38 @@ async fn api_search(
         );
     };
     let provider_query = query.clone();
+    let provider_artist = artist.clone();
+    let provider_cursor = cursor.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        provider.search_page(&provider_query, cursor.as_deref(), SEARCH_RESULT_LIMIT)
+        provider.search_page_with_artist(
+            &provider_query,
+            provider_artist.as_deref(),
+            provider_cursor.as_deref(),
+            SEARCH_RESULT_LIMIT,
+        )
     })
     .await;
     match outcome {
         Ok(Ok(mut page)) => {
-            page.results.truncate(SEARCH_RESULT_LIMIT);
+            // Guards against a provider echoing the exact same cursor forever.
+            if cursor.is_some() && page.next_cursor.as_deref() == cursor.as_deref() {
+                page.next_cursor = None;
+            }
+            let results = page
+                .results
+                .into_iter()
+                .take(SEARCH_RESULT_LIMIT)
+                .filter_map(sanitize_search_item)
+                .collect();
             Json(SearchResponse {
-                results: page.results,
+                results,
                 next_cursor: page.next_cursor,
+                artist_filter: artist,
                 duration_filter,
             })
             .into_response()
         }
-        Ok(Err(message)) => error_response(
-            StatusCode::BAD_GATEWAY,
-            sanitize_provider_error(&message, &query),
-        ),
+        Ok(Err(message)) => provider_failure_response(&message, &query),
         Err(_) => error_response(StatusCode::BAD_GATEWAY, "search provider failed"),
     }
 }
@@ -479,17 +553,85 @@ async fn api_suggest(
     };
     let provider_query = query.clone();
     let outcome =
-        tokio::task::spawn_blocking(move || provider.suggestions(&provider_query, 8)).await;
+        tokio::task::spawn_blocking(move || provider.suggest_structured(&provider_query, 8)).await;
     match outcome {
-        Ok(Ok(mut suggestions)) => {
-            suggestions.truncate(8);
+        Ok(Ok(suggestions)) => {
+            let suggestions = suggestions
+                .into_iter()
+                .filter_map(sanitize_suggestion)
+                .take(8)
+                .collect();
             Json(SuggestResponse { suggestions }).into_response()
         }
-        Ok(Err(message)) => error_response(
-            StatusCode::BAD_GATEWAY,
-            sanitize_provider_error(&message, &query),
-        ),
+        Ok(Err(message)) => provider_failure_response(&message, &query),
         Err(_) => error_response(StatusCode::BAD_GATEWAY, "suggestion provider failed"),
+    }
+}
+
+/// Resolves structured quality metadata for a validated batch of at most 20 guest items.
+async fn api_quality(
+    Extension(session_id): Extension<SessionId>,
+    State(state): State<AppState>,
+    payload: Result<Json<GuestQualityRequest>, JsonRejection>,
+) -> Response {
+    let Json(request) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => {
+            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+            }
+            return error_response_with_code(
+                StatusCode::BAD_REQUEST,
+                Some(ERROR_CODE_INVALID_QUALITY_BATCH),
+                "invalid request body",
+            );
+        }
+    };
+    let items = match validate_quality_batch(&request.items) {
+        Ok(items) => items,
+        Err(message) => {
+            return error_response_with_code(
+                StatusCode::BAD_REQUEST,
+                Some(ERROR_CODE_INVALID_QUALITY_BATCH),
+                message,
+            );
+        }
+    };
+    let Some(provider) = state.search.clone() else {
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, "quality is not configured");
+    };
+    let Some(_permit) = state
+        .quality_gate
+        .acquire(&session_id.0, SEARCH_GATE_WAIT_TIMEOUT)
+        .await
+    else {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "quality is busy right now — try again",
+        );
+    };
+    let batch = items.clone();
+    let outcome = tokio::task::spawn_blocking(move || provider.quality_batch(&batch)).await;
+    match outcome {
+        Ok(Ok(results)) => {
+            let mut lookup: HashMap<(String, String), GuestQualityResult> = HashMap::new();
+            for result in results {
+                let provider_key = result.provider.trim().to_ascii_lowercase();
+                let source_key = result.source_id.trim().to_owned();
+                lookup.insert((provider_key, source_key), result);
+            }
+            let resolved = items
+                .iter()
+                .map(|item| {
+                    let key = (item.provider.clone(), item.source_id.clone());
+                    let result = lookup.get(&key).cloned();
+                    sanitize_quality_result(item, result)
+                })
+                .collect();
+            Json(GuestQualityResponse { results: resolved }).into_response()
+        }
+        Ok(Err(message)) => provider_failure_response(&message, ""),
+        Err(_) => error_response(StatusCode::BAD_GATEWAY, "quality provider failed"),
     }
 }
 

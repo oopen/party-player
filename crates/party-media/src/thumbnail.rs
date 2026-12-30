@@ -6,8 +6,9 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::http::{HttpProfile, shared_http_agent, status_is_success};
 use crate::innertube::normalize_video_id;
 use crate::provider::MediaError;
 
@@ -88,6 +89,21 @@ pub fn download_thumbnail_to_file(
     dest: &Path,
     max_bytes: u64,
 ) -> Result<u64, MediaError> {
+    download_thumbnail_to_file_with_agent(
+        url,
+        dest,
+        max_bytes,
+        shared_http_agent(HttpProfile::Thumbnail),
+    )
+}
+
+/// Downloads a thumbnail using an injected/shared pooled agent.
+pub fn download_thumbnail_to_file_with_agent(
+    url: &str,
+    dest: &Path,
+    max_bytes: u64,
+    agent: &ureq::Agent,
+) -> Result<u64, MediaError> {
     validate_thumbnail_url(url)?;
     if dest.as_os_str().is_empty() {
         return Err(MediaError::InvalidConfig(
@@ -103,10 +119,6 @@ pub fn download_thumbnail_to_file(
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     let temp_path = parent.join(format!(".thumb-{}-{nonce}.part", std::process::id()));
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(20)))
-        .build()
-        .into();
     let result = (|| -> Result<u64, MediaError> {
         let mut response = agent
             .get(url)
@@ -115,6 +127,12 @@ pub fn download_thumbnail_to_file(
             .map_err(|error| {
                 MediaError::Transport(format!("thumbnail download failed: {error}"))
             })?;
+        let status = response.status().as_u16();
+        if !status_is_success(status) {
+            return Err(MediaError::Transport(format!(
+                "thumbnail download failed: http status: {status}"
+            )));
+        }
         let mut reader = response.body_mut().as_reader();
         let mut file = File::create(&temp_path).map_err(io_error)?;
         let mut buffer = [0_u8; COPY_BUFFER_BYTES];

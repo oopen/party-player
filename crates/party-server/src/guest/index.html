@@ -655,6 +655,145 @@
   }
   .search-sentinel:not([hidden]):hover { color: var(--text); }
   .search-sentinel:focus-visible { outline: 2px solid var(--fuchsia); outline-offset: -2px; }
+  .search-sentinel:disabled { opacity: 0.62; cursor: wait; }
+  .artist-chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .artist-results-title {
+    color: var(--muted);
+    font-size: 0.78rem;
+    font-weight: 700;
+  }
+  .artist-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    min-height: 36px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(232, 121, 249, 0.4);
+    background: rgba(217, 70, 239, 0.16);
+    color: #f5d0fe;
+    font-size: 0.78rem;
+    font-weight: 750;
+  }
+  .artist-chip:hover { background: rgba(217, 70, 239, 0.24); }
+  .artist-chip:focus-visible { outline: 2px solid var(--fuchsia); outline-offset: 2px; }
+  .artist-chip-icon {
+    display: inline-flex;
+    width: 20px;
+    height: 20px;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    overflow: hidden;
+    background: rgba(255, 255, 255, 0.1);
+    flex-shrink: 0;
+  }
+  .artist-chip-icon img, .artist-chip-icon svg { width: 100%; height: 100%; display: block; object-fit: cover; }
+  .artist-chip-icon-fallback { font-size: 0.62rem; font-weight: 800; }
+  .artist-chip-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .artist-chip-remove { font-weight: 800; opacity: 0.82; }
+  .artist-link {
+    display: inline;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: #f0abfc;
+    font: inherit;
+    font-weight: 650;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+  }
+  .artist-link:hover { color: #fff; }
+  .artist-link:focus-visible { outline: 2px solid var(--fuchsia); outline-offset: 2px; border-radius: 4px; }
+  .quality-badge {
+    display: inline-flex;
+    align-items: center;
+    min-height: 18px;
+    padding: 0 7px;
+    border-radius: 999px;
+    border: 1px solid rgba(125, 211, 252, 0.3);
+    background: rgba(14, 165, 233, 0.12);
+    color: #bae6fd;
+    font-size: 0.62rem;
+    font-weight: 750;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+  }
+  .suggestion-icon {
+    position: relative;
+    width: 24px;
+    height: 24px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    border-radius: 50%;
+    overflow: hidden;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--muted);
+  }
+  .suggestion-icon img { width: 100%; height: 100%; display: block; object-fit: cover; }
+  .suggestion-icon svg { width: 16px; height: 16px; display: block; }
+  .suggestion-icon-fallback { font-size: 0.66rem; font-weight: 800; }
+  .suggestion-kind {
+    color: var(--faint);
+    font-size: 0.64rem;
+    font-weight: 750;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    flex-shrink: 0;
+  }
+  .album-group {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .album-heading {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    padding: 10px 12px;
+    border-radius: 16px;
+    border: 1px solid rgba(232, 121, 249, 0.2);
+    background: rgba(217, 70, 239, 0.07);
+  }
+  .album-heading-title { font-size: 0.88rem; font-weight: 800; overflow-wrap: anywhere; }
+  .album-heading-meta { color: var(--muted); font-size: 0.74rem; }
+  .album-heading-badges { display: inline-flex; flex-wrap: wrap; gap: 4px; margin-left: auto; }
+  .album-group-items { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  .search-item-extra { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-top: 2px; }
+  .queue-item .artist-link { font-size: 0.74rem; }
+  .bar-artist {
+    flex-shrink: 1;
+    max-width: 32%;
+    min-height: 36px;
+    padding: 0 9px;
+    border-radius: 999px;
+    border: 1px solid rgba(232, 121, 249, 0.28);
+    background: rgba(217, 70, 239, 0.1);
+    color: #f5d0fe;
+    font-size: 0.7rem;
+    font-weight: 700;
+    text-decoration: none;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .bar-badges, .sheet-badges { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+  .bar-badges { margin-top: 1px; }
+  #sheet-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+  .provider-sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
 
   /* ---------- Turn card ---------- */
   .turn-card {
@@ -834,7 +973,7 @@
     text-transform: uppercase;
   }
   .q-next::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: #e879f9; }
-  .item-meta { margin-top: 2px; color: var(--muted); font-size: 0.76rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .item-meta { margin-top: 2px; color: var(--muted); font-size: 0.76rem; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; overflow-wrap: anywhere; }
   .queue-badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
   .queue-badges:empty { display: none; }
   .qbadge {
@@ -1508,10 +1647,15 @@
           <button type="button" class="chip" data-provider="youtube" aria-pressed="false">YouTube</button>
           <button type="button" class="chip" data-provider="soundcloud" aria-pressed="false">SoundCloud</button>
         </div>
+        <div id="artist-chip-row" class="artist-chip-row" hidden>
+          <span id="artist-results-title" class="artist-results-title"></span>
+          <button id="artist-chip" class="artist-chip" type="button" aria-pressed="true"></button>
+        </div>
       </div>
       <p id="search-status" class="search-status" role="status" aria-live="polite"></p>
+      <p id="search-live" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></p>
       <ul id="search-results" class="list search-results" aria-label="Search results"></ul>
-      <div id="search-sentinel" class="search-sentinel" role="button" tabindex="0" aria-label="Load more search results" hidden>Load more…</div>
+      <button id="search-sentinel" class="search-sentinel" type="button" aria-label="Load more search results" hidden>Load more…</button>
       <p id="search-hint" class="hint" hidden></p>
     </section>
 
@@ -1608,8 +1752,10 @@
         <span class="bar-body">
           <span id="now-playing-title" class="bar-title">Nothing playing</span>
           <span id="now-playing-meta" class="bar-meta">Waiting for the first track</span>
+          <span id="bar-badges" class="bar-badges"></span>
         </span>
       </button>
+      <button id="bar-artist" class="artist-link bar-artist" type="button" hidden></button>
       <button id="bar-likes" class="bar-likes" type="button" hidden aria-pressed="false" aria-label="Like this track" title="Like this track"><span class="bar-heart" aria-hidden="true">♥</span><span id="bar-like-count">0</span></button>
       <button id="bar-skip" class="bar-skip" type="button" disabled>Skip</button>
       <div id="bar-progress-wrap" class="bar-progress-wrap" role="progressbar" aria-label="Playback progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden>
@@ -1641,7 +1787,8 @@
       <div id="sheet-art" class="sheet-art is-idle" aria-hidden="true"><img id="sheet-art-img" alt=""><span id="sheet-initial">♪</span></div>
       <div class="sheet-info">
         <h2 id="sheet-title" class="sheet-title">Nothing playing</h2>
-        <p id="sheet-meta" class="track-meta"></p>
+        <div id="sheet-meta" class="track-meta"></div>
+        <span id="sheet-badges" class="sheet-badges"></span>
         <span id="sheet-state-pill" class="pill pill-muted">Idle</span>
       </div>
     </div>
@@ -1703,9 +1850,97 @@
   </section>
 </div>
 
+<svg class="provider-sprite" aria-hidden="true" focusable="false" width="0" height="0">
+  <defs>
+    <symbol id="provider-logo-youtube" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="4" fill="currentColor"/><path d="M10 9l6 3-6 3z" fill="#120c1e"/></symbol>
+    <symbol id="provider-logo-soundcloud" viewBox="0 0 24 24"><path d="M4 16a4 4 0 0 1 3.4-3.95A5 5 0 0 1 17 11.2a3.4 3.4 0 0 1 3 3.4 2.4 2.4 0 0 1-2.4 2.4H5.5A1.5 1.5 0 0 1 4 16z" fill="currentColor"/><path d="M3 12v4M5.5 9v7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></symbol>
+    <symbol id="provider-logo-local" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" fill="currentColor"/></symbol>
+  </defs>
+</svg>
 <script>
 (function () {
   'use strict';
+
+  var MESSAGES = {
+    'badges.cached': 'Cached',
+    'badges.local': 'Local',
+    'badges.cachedAria': 'Cached on host',
+    'badges.localAria': 'From local library',
+    'quality.lossless': 'Lossless',
+    'quality.losslessCodec': '{codec} lossless',
+    'quality.codecBitrate': '{codec} {kbps} kbps',
+    'quality.bitrate': '{kbps} kbps',
+    'quality.withContainer': '{label} {container}',
+    'quality.hlsPrefix': 'HLS {label}',
+    'quality.dashPrefix': 'DASH {label}',
+    'quality.unavailable': 'Quality unavailable',
+    'quality.tierHigh': 'High quality',
+    'quality.tierMedium': 'Medium quality',
+    'quality.tierLow': 'Low quality',
+    'quality.aria': 'Audio quality: {label}',
+    'search.loadMore': 'Load more',
+    'search.loadingMore': 'Loading…',
+    'search.loadMoreRetry': 'Load more (retry)',
+    'search.loadMoreAria': 'Load more search results',
+    'search.resultsRefreshed': 'Results refreshed',
+    'search.searching': 'Searching YouTube & SoundCloud…',
+    'search.busyAppend': 'Search is busy right now — scroll or tap Load more to retry.',
+    'search.busyInitial': 'Search is busy right now. Try again in a moment.',
+    'search.failed': 'Search failed. Try again in a moment.',
+    'search.loadMoreFailed': 'Could not load more results — tap Load more to retry.',
+    'search.noResults': 'No results for "{query}". Try something else.',
+    'search.noResultsFiltered': 'No results under {minutes} min · {hidden} hidden',
+    'search.resultsCount': '{visible} results',
+    'search.resultsCountOne': '{visible} result',
+    'search.hiddenResults': '{hidden} hidden',
+    'search.scrollForMore': 'scroll for more',
+    'search.searchButton': 'Search',
+    'search.searchingButton': 'Searching…',
+    'search.emptyQuery': 'Type what you want to hear first.',
+    'search.queryTooLong': 'Search terms must be 200 characters or fewer.',
+    'search.networkError': 'Network hiccup while searching. Check your connection and try again.',
+    'search.artistResultsTitle': 'Results for {artist}',
+    'search.removeArtistFilter': 'Remove artist filter: {artist}',
+    'search.artistFilterApplied': 'Filtered by artist {artist}',
+    'search.artistFilterRemoved': 'Artist filter removed',
+    'search.artistChipIcon': 'Artist',
+    'search.querySuggestionKind': 'Query',
+    'discovery.artistSuggestionKind': 'Artist',
+    'discovery.openArtistAria': 'View tracks by {artist}',
+    'discovery.artistSuggestionAria': 'Artist suggestion: {name}',
+    'discovery.querySuggestionAria': 'Search suggestion: {text}',
+    'discovery.albumTracks': '{count} tracks',
+    'discovery.albumTracksOne': '1 track',
+    'discovery.albumTrackMeta': 'Album: {album}',
+    'discovery.albumHeadingAria': 'Album {album} by {artist}',
+    'queue.adding': 'Adding…',
+    'queue.queued': 'Queued',
+    'queue.playing': 'Playing',
+    'queue.queue': 'Queue',
+    'queue.localOnly': 'Local only',
+    'queue.unavailable': 'Unavailable',
+    'queue.addAria': 'Add {title} to the queue',
+    'queue.localOnlyTitle': 'Local tracks can only be queued on the host',
+    'queue.unavailableTitle': 'This source cannot be queued from a guest',
+    'queue.submitTimeout': 'No response for your queue request. Try again in a moment.',
+    'queue.onlyProviders': 'Only YouTube and SoundCloud tracks can be queued from a guest.',
+    'queue.waitApproval': 'You can queue tracks once the host approves you.',
+    'queue.noTitle': 'This track has no usable title.',
+    'errors.cursorExpired': 'Search results expired — refreshing…',
+    'errors.cursorExpiredRetry': 'Results could not be refreshed. Tap Load more to retry.',
+    'errors.invalidArtist': 'Invalid artist filter.',
+    'errors.invalidQualityBatch': 'Quality request was invalid.',
+    'errors.qualityUnavailable': 'Quality information is unavailable right now.'
+  };
+
+  function t(key, params) {
+    var template = MESSAGES[key];
+    if (typeof template !== 'string') return key;
+    if (!params) return template;
+    return template.replace(/\{(\w+)\}/g, function (_match, name) {
+      return params[name] == null ? '' : String(params[name]);
+    });
+  }
 
   var PARTICIPANT_KEY = 'party-player.participant-id';
   var NICKNAME_KEY = 'party-player.nickname';
@@ -1722,8 +1957,13 @@
   var SKIP_NOTICE_TIMEOUT_MS = 12000;
   var SKIP_NOTICE_STORAGE_KEY = 'party-player.skip-notice-playback';
   var LIKE_TIMEOUT_MS = 6000;
+  var QUEUE_SUBMIT_TIMEOUT_MS = 6000;
+  var EMPTY_PAGE_AUTO_LIMIT = 2;
+  var QUALITY_BATCH_MAX = 20;
+  var QUALITY_DEBOUNCE_MS = 120;
   var LYRICS_RETRY_MS = 5000;
   var MAX_LYRICS_CACHE = 40;
+  var SVG_NS = ['http', '://www.w3.org/2000/svg'].join('');
   var ART_GRADIENTS = [
     'linear-gradient(140deg, #7c3aed 0%, #d946ef 55%, #fb923c 115%)',
     'linear-gradient(140deg, #4f46e5 0%, #a855f7 50%, #ec4899 110%)',
@@ -1774,10 +2014,14 @@
     searchButton: document.getElementById('search-button'),
     searchSuggestions: document.getElementById('search-suggestions'),
     searchStatus: document.getElementById('search-status'),
+    searchLive: document.getElementById('search-live'),
     searchResults: document.getElementById('search-results'),
     searchSentinel: document.getElementById('search-sentinel'),
     searchHint: document.getElementById('search-hint'),
     providerChips: document.getElementById('provider-chips'),
+    artistChipRow: document.getElementById('artist-chip-row'),
+    artistResultsTitle: document.getElementById('artist-results-title'),
+    artistChip: document.getElementById('artist-chip'),
     turnCard: document.getElementById('turn-card'),
     turnTitle: document.getElementById('turn-title'),
     turnSub: document.getElementById('turn-sub'),
@@ -1814,6 +2058,8 @@
     barInitial: document.getElementById('np-initial'),
     nowPlayingTitle: document.getElementById('now-playing-title'),
     nowPlayingMeta: document.getElementById('now-playing-meta'),
+    barBadges: document.getElementById('bar-badges'),
+    barArtist: document.getElementById('bar-artist'),
     barProgressWrap: document.getElementById('bar-progress-wrap'),
     barWave: document.getElementById('bar-wave'),
     barProgress: document.getElementById('bar-progress'),
@@ -1831,6 +2077,7 @@
     sheetInitial: document.getElementById('sheet-initial'),
     sheetTitle: document.getElementById('sheet-title'),
     sheetMeta: document.getElementById('sheet-meta'),
+    sheetBadges: document.getElementById('sheet-badges'),
     sheetStatePill: document.getElementById('sheet-state-pill'),
     sheetProgressWrap: document.getElementById('sheet-progress-wrap'),
     sheetWave: document.getElementById('sheet-wave'),
@@ -1930,6 +2177,24 @@
     searchRetryCount: 0,
     searchRetryTimer: null,
     seenSearchKeys: new Set(),
+    seenMergeKeys: new Set(),
+    seenCursors: new Set(),
+    emptyPageCount: 0,
+    searchAutoPaused: false,
+    searchRestartUsed: false,
+    searchNeedsRestart: false,
+    artistFilter: null,
+    artistFilterProvider: null,
+    searchItems: [],
+    qualityCache: new Map(),
+    qualityInFlight: new Set(),
+    qualityQueue: [],
+    qualityTimer: null,
+    qualityFlushing: false,
+    qualityObserved: new Map(),
+    qualityObserver: null,
+    submittingKeys: new Set(),
+    queueSubmitTimers: new Map(),
     skipNoticeKey: '',
     skipNoticeTimer: null,
     errorTimer: null,
@@ -2243,22 +2508,48 @@
 
   function authoritativeQueuedStatuses(data) {
     var statuses = {};
-    if (!data || !state.myParticipantId) return statuses;
+    if (!data) return statuses;
     var pending = Array.isArray(data.pending_proposals) ? data.pending_proposals : [];
     pending.forEach(function (proposal) {
-      if (!proposal || proposal.participant !== state.myParticipantId) return;
+      if (!proposal) return;
       var provider = providerFor(proposal);
       var sourceId = typeof proposal.source_id === 'string' ? proposal.source_id : '';
       if (!sourceId) return;
       statuses[queueTrackKey(provider, sourceId)] = 'queued';
     });
     var current = data.current_playback;
-    if (current && current.participant === state.myParticipantId) {
+    if (current) {
       var provider = providerFor(current);
       var sourceId = typeof current.source_id === 'string' ? current.source_id : '';
       if (sourceId) statuses[queueTrackKey(provider, sourceId)] = 'playing';
     }
     return statuses;
+  }
+
+  function clearQueueSubmitTimer(key) {
+    var timer = state.queueSubmitTimers.get(key);
+    if (timer) {
+      clearTimeout(timer);
+      state.queueSubmitTimers.delete(key);
+    }
+  }
+
+  function clearAllQueueSubmitTimers() {
+    state.queueSubmitTimers.forEach(function (timer) { clearTimeout(timer); });
+    state.queueSubmitTimers.clear();
+  }
+
+  function markQueueSubmitting(trackKey) {
+    state.submittingKeys.add(trackKey);
+    clearQueueSubmitTimer(trackKey);
+    var timer = setTimeout(function () {
+      state.queueSubmitTimers.delete(trackKey);
+      if (!state.submittingKeys.has(trackKey)) return;
+      state.submittingKeys.delete(trackKey);
+      syncQueueButtons();
+      showError(t('queue.submitTimeout'));
+    }, QUEUE_SUBMIT_TIMEOUT_MS);
+    state.queueSubmitTimers.set(trackKey, timer);
   }
 
   function reconcileQueuedTracks(data) {
@@ -2267,35 +2558,42 @@
     Object.keys(statuses).forEach(function (key) {
       next.set(key, statuses[key]);
     });
-    state.queuedTracks.forEach(function (status, key) {
-      if (next.has(key)) return;
-      // Optimistic submissions stay locked until the server acknowledges them with an error;
-      // confirmed queued/playing entries unlock only once absent from the authoritative state.
-      if (status === 'pending') next.set(key, 'pending');
-    });
     state.queuedTracks = next;
+    Array.from(state.submittingKeys).forEach(function (key) {
+      if (next.has(key)) {
+        state.submittingKeys.delete(key);
+        clearQueueSubmitTimer(key);
+      }
+    });
+  }
+
+  function queueButtonStatusFor(key) {
+    var authoritative = state.queuedTracks.get(key) || '';
+    if (authoritative === 'playing' || authoritative === 'queued') return authoritative;
+    if (state.submittingKeys.has(key)) return 'submitting';
+    return '';
   }
 
   function queueButtonLabelFor(status) {
-    if (status === 'pending') return 'Adding…';
-    if (status === 'queued') return 'Queued';
-    if (status === 'playing') return 'Playing';
-    return 'Queue';
+    if (status === 'pending' || status === 'submitting') return t('queue.adding');
+    if (status === 'queued') return t('queue.queued');
+    if (status === 'playing') return t('queue.playing');
+    return t('queue.queue');
   }
 
   function syncQueueButton(button) {
     if (!button || button.dataset.queueable !== 'true') return;
-    var status = state.queuedTracks.get(button.dataset.queueKey || '') || '';
-    var queued = Boolean(status);
-    button.disabled = queued;
-    button.classList.toggle('is-queued', queued);
+    var status = queueButtonStatusFor(button.dataset.queueKey || '');
+    var locked = Boolean(status);
+    button.disabled = locked;
+    button.classList.toggle('is-queued', locked);
     button.textContent = queueButtonLabelFor(status);
-    if (queued) button.setAttribute('aria-disabled', 'true');
+    if (locked) button.setAttribute('aria-disabled', 'true');
     else button.removeAttribute('aria-disabled');
     if (button.dataset.baseAriaLabel) {
       button.setAttribute(
         'aria-label',
-        queued
+        locked
           ? button.dataset.baseAriaLabel + ' — ' + queueButtonLabelFor(status)
           : button.dataset.baseAriaLabel
       );
@@ -2310,12 +2608,11 @@
     }
   }
 
+
+
   function clearPendingQueueSubmissions() {
-    var next = new Map();
-    state.queuedTracks.forEach(function (status, key) {
-      if (status !== 'pending') next.set(key, status);
-    });
-    state.queuedTracks = next;
+    state.submittingKeys.clear();
+    clearAllQueueSubmitTimers();
     syncQueueButtons();
   }
 
@@ -2660,8 +2957,17 @@
       el.nowPlayingMeta.title = '';
       el.sheetTitle.textContent = 'Nothing playing';
       el.sheetTitle.title = '';
-      el.sheetMeta.textContent = 'Queue a track to start the party.';
-      el.sheetMeta.title = '';
+      clearChildren(el.sheetMeta);
+      var idleMeta = document.createElement('span');
+      idleMeta.className = 'track-meta-text';
+      idleMeta.textContent = 'Queue a track to start the party.';
+      el.sheetMeta.appendChild(idleMeta);
+      if (el.barArtist) {
+        el.barArtist.hidden = true;
+        el.barArtist.textContent = '';
+      }
+      if (el.barBadges) clearChildren(el.barBadges);
+      if (el.sheetBadges) clearChildren(el.sheetBadges);
       paintArt(el.barArt, el.barArtImg, el.barInitial, null, '');
       paintArt(el.sheetArt, el.sheetArtImg, el.sheetInitial, null, '');
       renderLikes(null);
@@ -2671,11 +2977,12 @@
     var owner = playback.display_name ? String(playback.display_name) : 'A guest';
     var title = playback.title ? String(playback.title) : 'Untitled';
     var provider = typeof playback.provider === 'string' ? playback.provider : '';
-    var providerLabel = provider === 'soundcloud' ? 'SoundCloud' : provider === 'youtube' ? 'YouTube' : provider === 'local' ? 'Local' : (provider || 'media');
+    var providerLabel = providerLabelFor(provider);
     var round = typeof playback.round === 'number' ? playback.round : null;
     var roundLabel = round != null ? ' · Round ' + round : '';
     var meta = 'Proposed by ' + owner + roundLabel;
     var sheetMeta = 'Proposed by ' + owner + ' · ' + providerLabel + roundLabel;
+    var artist = artistNameFor(playback);
     setHidden(el.playerBar, false);
     el.nowPlayingTitle.textContent = title;
     el.nowPlayingTitle.title = title;
@@ -2683,8 +2990,34 @@
     el.nowPlayingMeta.title = meta;
     el.sheetTitle.textContent = title;
     el.sheetTitle.title = title;
-    el.sheetMeta.textContent = sheetMeta;
+    clearChildren(el.sheetMeta);
+    var sheetMetaText = document.createElement('span');
+    sheetMetaText.className = 'track-meta-text';
+    sheetMetaText.textContent = sheetMeta;
+    el.sheetMeta.appendChild(sheetMetaText);
+    if (artist) {
+      var sheetArtistLink = createArtistLink(artist);
+      if (sheetArtistLink) el.sheetMeta.appendChild(sheetArtistLink);
+    }
     el.sheetMeta.title = sheetMeta;
+    if (el.barArtist) {
+      if (artist) {
+        el.barArtist.hidden = false;
+        el.barArtist.textContent = artist;
+        el.barArtist.setAttribute('aria-label', t('discovery.openArtistAria', { artist: artist }));
+      } else {
+        el.barArtist.hidden = true;
+        el.barArtist.textContent = '';
+      }
+    }
+    if (el.barBadges) {
+      clearChildren(el.barBadges);
+      appendHostBadges(el.barBadges, playback);
+    }
+    if (el.sheetBadges) {
+      clearChildren(el.sheetBadges);
+      appendHostBadges(el.sheetBadges, playback);
+    }
     paintArt(el.barArt, el.barArtImg, el.barInitial, playback, owner);
     paintArt(el.sheetArt, el.sheetArtImg, el.sheetInitial, playback, owner);
     renderLikes(playback);
@@ -3489,12 +3822,24 @@
     var owner = proposal.display_name ? String(proposal.display_name) : 'Guest';
     if (isMine) owner += ' (you)';
     var meta = 'Proposed by ' + owner;
-    parts.meta.textContent = meta;
+    clearChildren(parts.meta);
+    var metaText = document.createElement('span');
+    metaText.textContent = meta;
+    parts.meta.appendChild(metaText);
+    var proposalArtist = artistNameFor(proposal);
+    if (proposalArtist) {
+      var proposalArtistLink = createArtistLink(proposalArtist);
+      if (proposalArtistLink) {
+        parts.meta.appendChild(document.createTextNode(' · '));
+        parts.meta.appendChild(proposalArtistLink);
+      }
+    }
     parts.meta.title = meta;
     parts.fallback.textContent = initialsFor(title);
     setThumbImage(parts.img, providerFor(proposal), typeof proposal.source_id === 'string' ? proposal.source_id : '');
 
     clearChildren(parts.badges);
+    appendHostBadges(parts.badges, proposal);
     if (typeof proposal.bpm === 'number' && isFinite(proposal.bpm) && proposal.bpm > 0) {
       var bpm = document.createElement('span');
       bpm.className = 'qbadge qbadge-bpm';
@@ -3741,15 +4086,577 @@
     });
   }
 
-  function createSearchBadge(label, kind) {
+  function createSearchBadge(label, kind, ariaLabel) {
     var badge = document.createElement('span');
     badge.className = 'search-badge is-' + kind;
     badge.textContent = label;
+    if (ariaLabel) {
+      badge.title = ariaLabel;
+      badge.setAttribute('aria-label', ariaLabel);
+    }
     return badge;
+  }
+
+  function announceSearch(message) {
+    if (!el.searchLive) return;
+    el.searchLive.textContent = '';
+    if (message) {
+      setTimeout(function () {
+        if (el.searchLive) el.searchLive.textContent = message;
+      }, 20);
+    }
+  }
+
+  function normalizeArtistName(raw) {
+    if (typeof raw !== 'string') return '';
+    var clean = raw.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!clean || Array.from(clean).length > 200) return '';
+    return clean;
+  }
+
+  function artistNameFor(item) {
+    if (!item || typeof item !== 'object') return '';
+    var raw = typeof item.artist === 'string' ? item.artist : (typeof item.author === 'string' ? item.author : '');
+    return normalizeArtistName(raw);
+  }
+
+  function providerLabelFor(provider) {
+    var key = String(provider || '').trim().toLowerCase();
+    if (key === 'soundcloud') return 'SoundCloud';
+    if (key === 'youtube') return 'YouTube';
+    if (key === 'local') return 'Local';
+    return key || 'media';
+  }
+
+  function isSafeSameOriginIcon(url) {
+    if (typeof url !== 'string') return false;
+    var trimmed = url.trim();
+    if (!trimmed || trimmed.length > 512 || trimmed.indexOf('//') === 0) return false;
+    if (/[\u0000-\u001f\u007f\s\\]/.test(trimmed)) return false;
+    return trimmed.charAt(0) === '/';
+  }
+
+  function createProviderLogoSvg(provider) {
+    var id = provider === 'soundcloud'
+      ? 'provider-logo-soundcloud'
+      : provider === 'local' ? 'provider-logo-local' : 'provider-logo-youtube';
+    var svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    var use = document.createElementNS(SVG_NS, 'use');
+    use.setAttribute('href', '#' + id);
+    svg.appendChild(use);
+    return svg;
+  }
+
+  function setNodeShown(node, shown) {
+    if (!node) return;
+    if (shown) node.removeAttribute('hidden');
+    else node.setAttribute('hidden', '');
+  }
+
+  function createSuggestionIcon(suggestion) {
+    var icon = document.createElement('span');
+    icon.className = 'suggestion-icon';
+    icon.setAttribute('aria-hidden', 'true');
+    if (suggestion.kind !== 'artist') {
+      var queryIcon = document.createElement('span');
+      queryIcon.className = 'suggestion-icon-fallback';
+      queryIcon.textContent = '↗';
+      icon.appendChild(queryIcon);
+      return icon;
+    }
+    var provider = suggestion.provider || '';
+    var hasLogo = provider === 'youtube' || provider === 'soundcloud' || provider === 'local';
+    var fallback;
+    if (hasLogo) {
+      fallback = createProviderLogoSvg(provider);
+    } else {
+      fallback = document.createElement('span');
+      fallback.className = 'suggestion-icon-fallback';
+      fallback.textContent = initialsFor(suggestion.artist || suggestion.text);
+    }
+    if (suggestion.icon_url && isSafeSameOriginIcon(suggestion.icon_url)) {
+      var img = document.createElement('img');
+      img.alt = '';
+      img.decoding = 'async';
+      img.src = suggestion.icon_url;
+      setNodeShown(fallback, false);
+      img.addEventListener('error', function () {
+        if (img.parentNode) img.parentNode.removeChild(img);
+        setNodeShown(fallback, true);
+      });
+      icon.appendChild(fallback);
+      icon.appendChild(img);
+    } else {
+      icon.appendChild(fallback);
+    }
+    return icon;
+  }
+
+  function appendHostBadges(container, item) {
+    if (!container || !item) return;
+    var provider = providerFor(item);
+    var origin = typeof item.origin === 'string' ? item.origin.trim().toLowerCase() : '';
+    var isLocal = item.local === true || origin === 'folder' || provider === 'local';
+    if (isLocal) {
+      container.appendChild(createSearchBadge(t('badges.local'), 'local', t('badges.localAria')));
+    }
+    if (item.cached === true) {
+      container.appendChild(createSearchBadge(t('badges.cached'), 'cached', t('badges.cachedAria')));
+    }
+  }
+
+  function createArtistLink(artist, extraClass) {
+    var name = normalizeArtistName(artist);
+    if (!name) return null;
+    var button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'artist-link' + (extraClass ? ' ' + extraClass : '');
+    button.textContent = name;
+    button.setAttribute('aria-label', t('discovery.openArtistAria', { artist: name }));
+    button.addEventListener('click', function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      openArtist(name, button);
+    });
+    return button;
+  }
+
+  function normalizeQualityInfo(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var tiers = { lossless: true, high: true, medium: true, low: true, unknown: true };
+    var tier = typeof raw.tier === 'string' && tiers[raw.tier.trim().toLowerCase()]
+      ? raw.tier.trim().toLowerCase()
+      : 'unknown';
+    function cleanQualityText(value, max) {
+      if (typeof value !== 'string') return null;
+      var clean = value.trim().toLowerCase();
+      if (!clean || clean.length > max || /[\u0000-\u001f\u007f]/.test(clean)) return null;
+      return clean;
+    }
+    var codec = cleanQualityText(raw.codec, 32);
+    var container = cleanQualityText(raw.container, 16);
+    var protocol = cleanQualityText(raw.protocol, 32);
+    var bitrate = null;
+    if (typeof raw.bitrate_kbps === 'number' && isFinite(raw.bitrate_kbps)) {
+      var rounded = Math.round(raw.bitrate_kbps);
+      if (rounded >= 1 && rounded <= 10000) bitrate = rounded;
+    }
+    if (tier === 'unknown' && !codec && !container && !bitrate && !protocol) return null;
+    return {
+      tier: tier,
+      codec: codec,
+      container: container,
+      bitrate_kbps: bitrate,
+      protocol: protocol
+    };
+  }
+
+  function qualityLabelFor(info) {
+    if (!info || typeof info !== 'object') return '';
+    var tier = typeof info.tier === 'string' ? info.tier : 'unknown';
+    var codec = typeof info.codec === 'string' && info.codec ? info.codec.toUpperCase() : '';
+    var container = typeof info.container === 'string' && info.container ? info.container.toUpperCase() : '';
+    var protocol = typeof info.protocol === 'string' && info.protocol ? info.protocol.toUpperCase() : '';
+    var bitrate = typeof info.bitrate_kbps === 'number' && info.bitrate_kbps > 0 ? info.bitrate_kbps : null;
+    var label = '';
+    if (tier === 'lossless') {
+      label = codec ? t('quality.losslessCodec', { codec: codec }) : t('quality.lossless');
+    } else if (codec && bitrate) {
+      label = t('quality.codecBitrate', { codec: codec, kbps: bitrate });
+    } else if (bitrate) {
+      label = t('quality.bitrate', { kbps: bitrate });
+    } else if (codec) {
+      label = codec;
+    } else if (container) {
+      label = container;
+    } else if (tier === 'high') {
+      label = t('quality.tierHigh');
+    } else if (tier === 'medium') {
+      label = t('quality.tierMedium');
+    } else if (tier === 'low') {
+      label = t('quality.tierLow');
+    }
+    if (!label) return '';
+    if (codec && container && container !== codec && (container === 'M4A' || container === 'MP4')) {
+      label = t('quality.withContainer', { label: label, container: container });
+    }
+    if (protocol === 'HLS' || protocol === 'M3U8') {
+      label = t('quality.hlsPrefix', { label: label });
+    } else if (protocol === 'DASH') {
+      label = t('quality.dashPrefix', { label: label });
+    }
+    return label;
+  }
+
+  function qualityKeyForItem(item) {
+    return queueTrackKey(providerFor(item), typeof item.source_id === 'string' ? item.source_id : '');
+  }
+
+  function parseQualityKey(key) {
+    var text = String(key || '');
+    var index = text.indexOf(':');
+    if (index <= 0 || index >= text.length - 1) return null;
+    return { provider: text.slice(0, index), sourceId: text.slice(index + 1) };
+  }
+
+  function renderQualityBadgeElement(badge, key) {
+    if (!badge) return;
+    var entry = state.qualityCache.get(key);
+    var info = entry && entry.status === 'resolved' ? entry.quality : null;
+    var label = info ? qualityLabelFor(info) : '';
+    if (!label) {
+      badge.hidden = true;
+      badge.textContent = '';
+      badge.removeAttribute('title');
+      badge.removeAttribute('aria-label');
+      return;
+    }
+    var aria = t('quality.aria', { label: label });
+    badge.hidden = false;
+    badge.textContent = label;
+    badge.title = aria;
+    badge.setAttribute('aria-label', aria);
+  }
+
+  function updateQualityBadgesForKey(key) {
+    if (!el.searchResults) return;
+    var badges = el.searchResults.querySelectorAll('.quality-badge');
+    for (var i = 0; i < badges.length; i += 1) {
+      if (badges[i].dataset.qualityKey === key) renderQualityBadgeElement(badges[i], key);
+    }
+  }
+
+  function enqueueQualityKey(key) {
+    if (!key || state.qualityCache.has(key) || state.qualityInFlight.has(key)) return;
+    if (state.qualityQueue.indexOf(key) >= 0) return;
+    state.qualityQueue.push(key);
+    if (!state.qualityTimer) {
+      state.qualityTimer = setTimeout(function () {
+        state.qualityTimer = null;
+        void flushQualityQueue();
+      }, QUALITY_DEBOUNCE_MS);
+    }
+  }
+
+  function initQualityObserver() {
+    if (state.qualityObserver || typeof IntersectionObserver !== 'function') return;
+    state.qualityObserver = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (!entry.isIntersecting) return;
+        var node = entry.target;
+        if (!node) return;
+        state.qualityObserver.unobserve(node);
+        enqueueQualityKey(node.dataset.qualityKey || '');
+      });
+    }, { root: null, rootMargin: '160px 0px', threshold: 0 });
+  }
+
+  function observeQualityRow(node) {
+    if (!node) return;
+    var key = node.dataset.qualityKey || '';
+    if (!key) return;
+    var badge = node.querySelector('.quality-badge');
+    if (state.qualityCache.has(key)) {
+      renderQualityBadgeElement(badge, key);
+      return;
+    }
+    if (state.qualityInFlight.has(key) || state.qualityQueue.indexOf(key) >= 0) return;
+    if (state.qualityObserver) state.qualityObserver.observe(node);
+    else enqueueQualityKey(key);
+  }
+
+  async function flushQualityQueue() {
+    if (state.qualityFlushing || !state.sessionReady) return;
+    state.qualityFlushing = true;
+    try {
+      while (state.qualityQueue.length > 0 && state.sessionReady) {
+        var batch = [];
+        while (batch.length < QUALITY_BATCH_MAX && state.qualityQueue.length > 0) {
+          var key = state.qualityQueue.shift();
+          if (!key || state.qualityCache.has(key) || state.qualityInFlight.has(key)) continue;
+          if (!parseQualityKey(key)) continue;
+          state.qualityInFlight.add(key);
+          batch.push(key);
+        }
+        if (batch.length === 0) continue;
+        var items = batch.map(function (key) {
+          var parsed = parseQualityKey(key);
+          return { provider: parsed.provider, source_id: parsed.sourceId };
+        });
+        var response = null;
+        try {
+          response = await fetch('/api/quality', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+            body: JSON.stringify({ items: items })
+          });
+        } catch (err) {
+          response = null;
+        }
+        if (response && response.status === 401) {
+          batch.forEach(function (key) { state.qualityInFlight.delete(key); });
+          stopSession('Your session has ended. Scan the QR code again to rejoin.');
+          break;
+        }
+        if (response && response.status === 429) {
+          batch.forEach(function (key) { state.qualityInFlight.delete(key); });
+          await sleep(600);
+          batch.forEach(function (key) {
+            if (!state.qualityCache.has(key)) state.qualityQueue.unshift(key);
+          });
+          if (!state.qualityTimer) {
+            state.qualityTimer = setTimeout(function () {
+              state.qualityTimer = null;
+              void flushQualityQueue();
+            }, 800);
+          }
+          break;
+        }
+        if (!response || !response.ok) {
+          batch.forEach(function (key) { state.qualityInFlight.delete(key); });
+          break;
+        }
+        var data = await response.json().catch(function () { return null; });
+        var results = data && Array.isArray(data.results) ? data.results : [];
+        var byKey = {};
+        results.forEach(function (result) {
+          if (!result || typeof result !== 'object') return;
+          var provider = typeof result.provider === 'string' ? result.provider.trim().toLowerCase() : '';
+          var sourceId = typeof result.source_id === 'string' ? result.source_id.trim() : '';
+          if (!provider || !sourceId) return;
+          byKey[queueTrackKey(provider, sourceId)] = result;
+        });
+        batch.forEach(function (key) {
+          state.qualityInFlight.delete(key);
+          var rawResult = byKey[key];
+          var status = rawResult && typeof rawResult.status === 'string'
+            ? rawResult.status.trim().toLowerCase()
+            : 'unavailable';
+          var quality = status === 'resolved' && rawResult
+            ? normalizeQualityInfo(rawResult.quality)
+            : null;
+          if (status !== 'resolved' || !quality) {
+            status = status === 'unsupported' ? 'unsupported' : 'unavailable';
+            quality = null;
+          }
+          state.qualityCache.set(key, { status: status, quality: quality });
+          updateQualityBadgesForKey(key);
+        });
+      }
+    } finally {
+      state.qualityFlushing = false;
+    }
+  }
+
+  function normalizeTextKey(value) {
+    var text = String(value || '');
+    if (typeof text.normalize === 'function') {
+      text = text.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    }
+    return text.toLowerCase().replace(/\s+/g, ' ').trim();
+  }
+
+  function albumGroupKeyFor(item) {
+    if (!item || !item.album || !item.artist) return '';
+    var albumKey = normalizeTextKey(item.album);
+    var artistKey = normalizeTextKey(item.artist);
+    if (!albumKey || !artistKey) return '';
+    return albumKey + '|' + artistKey;
+  }
+
+  function albumGroupPlan(items) {
+    var counts = {};
+    var meta = {};
+    items.forEach(function (item) {
+      var key = albumGroupKeyFor(item);
+      if (!key) return;
+      counts[key] = (counts[key] || 0) + 1;
+      if (!meta[key]) meta[key] = { key: key, album: item.album, artist: item.artist };
+    });
+    var grouped = {};
+    Object.keys(counts).forEach(function (key) {
+      if (counts[key] >= 2) grouped[key] = meta[key];
+    });
+    return grouped;
+  }
+
+  function createSearchResultNode(item, index) {
+    var provider = item.provider;
+    var sourceId = item.source_id;
+    var title = item.title;
+    var itemNode = document.createElement('li');
+    itemNode.className = 'search-item';
+    itemNode.dataset.provider = provider;
+    itemNode.dataset.providers = item.providers.join(',');
+    itemNode.dataset.cached = item.cached ? 'true' : 'false';
+    itemNode.dataset.duration = typeof item.duration_secs === 'number' && isFinite(item.duration_secs)
+      ? String(item.duration_secs)
+      : '';
+    itemNode.dataset.qualityKey = item.qualityKey;
+    itemNode.dataset.mergeKey = item.merge_key || '';
+
+    var thumb = document.createElement('div');
+    thumb.className = 'search-thumb';
+    var fallback = document.createElement('span');
+    fallback.className = 'search-rank';
+    fallback.textContent = String(index + 1);
+    var img = document.createElement('img');
+    img.alt = '';
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    bindThumbImage(img);
+    setThumbImage(img, provider, sourceId);
+    thumb.appendChild(fallback);
+    thumb.appendChild(img);
+
+    var main = document.createElement('div');
+    main.className = 'search-item-main';
+    var titleNode = document.createElement('div');
+    titleNode.className = 'search-item-title';
+    titleNode.textContent = title;
+    main.appendChild(titleNode);
+
+    var metaNode = document.createElement('div');
+    metaNode.className = 'search-item-meta';
+    var metaText = document.createElement('span');
+    metaText.className = 'search-item-meta-text';
+    metaText.appendChild(document.createTextNode(providerLabelFor(provider)));
+    if (item.artist) {
+      metaText.appendChild(document.createTextNode(' · '));
+      var artistLink = createArtistLink(item.artist);
+      if (artistLink) metaText.appendChild(artistLink);
+    }
+    var duration = formatDuration(item.duration_secs);
+    if (duration) metaText.appendChild(document.createTextNode(' · ' + duration));
+    metaNode.appendChild(metaText);
+    var badgesNode = document.createElement('span');
+    badgesNode.className = 'search-item-extra';
+    appendHostBadges(badgesNode, item);
+    metaNode.appendChild(badgesNode);
+    main.appendChild(metaNode);
+
+    if (item.album) {
+      var albumMeta = document.createElement('div');
+      albumMeta.className = 'search-item-extra';
+      var albumText = document.createElement('span');
+      albumText.className = 'search-item-meta-text';
+      albumText.textContent = t('discovery.albumTrackMeta', { album: item.album });
+      albumMeta.appendChild(albumText);
+      main.appendChild(albumMeta);
+    }
+
+    var qualityBadge = document.createElement('span');
+    qualityBadge.className = 'quality-badge';
+    qualityBadge.dataset.qualityKey = item.qualityKey;
+    qualityBadge.hidden = true;
+    metaNode.appendChild(qualityBadge);
+    renderQualityBadgeElement(qualityBadge, item.qualityKey);
+
+    var queueButton = document.createElement('button');
+    queueButton.type = 'button';
+    queueButton.className = 'queue-btn';
+    if (provider === 'youtube' || provider === 'soundcloud') {
+      queueButton.dataset.queueable = 'true';
+      queueButton.dataset.queueKey = queueTrackKey(provider, sourceId);
+      queueButton.dataset.baseAriaLabel = t('queue.addAria', { title: title });
+      queueButton.textContent = t('queue.queue');
+      queueButton.setAttribute('aria-label', queueButton.dataset.baseAriaLabel);
+      syncQueueButton(queueButton);
+      queueButton.addEventListener('click', function () {
+        queueResult(title, sourceId, provider, queueButton, item.artist);
+      });
+    } else {
+      queueButton.disabled = true;
+      queueButton.textContent = item.local ? t('queue.localOnly') : t('queue.unavailable');
+      queueButton.title = item.local
+        ? t('queue.localOnlyTitle')
+        : t('queue.unavailableTitle');
+      queueButton.setAttribute('aria-label', title + ' — ' + queueButton.title);
+    }
+
+    itemNode.appendChild(thumb);
+    itemNode.appendChild(main);
+    itemNode.appendChild(queueButton);
+    applySearchFiltersToItem(itemNode);
+    return itemNode;
+  }
+
+  function createAlbumGroupNode(group, entries) {
+    var groupNode = document.createElement('li');
+    groupNode.className = 'album-group';
+    var heading = document.createElement('div');
+    heading.className = 'album-heading';
+    heading.setAttribute('role', 'heading');
+    heading.setAttribute('aria-level', '3');
+    heading.setAttribute('aria-label', t('discovery.albumHeadingAria', {
+      album: group.album,
+      artist: group.artist
+    }));
+    var title = document.createElement('span');
+    title.className = 'album-heading-title';
+    title.textContent = group.album;
+    var meta = document.createElement('span');
+    meta.className = 'album-heading-meta';
+    meta.textContent = group.artist + ' · ' + (entries.length === 1
+      ? t('discovery.albumTracksOne')
+      : t('discovery.albumTracks', { count: entries.length }));
+    heading.appendChild(title);
+    heading.appendChild(meta);
+    var badges = document.createElement('span');
+    badges.className = 'album-heading-badges';
+    var allCached = entries.length > 0 && entries.every(function (entry) { return entry.item.cached === true; });
+    var allLocal = entries.length > 0 && entries.every(function (entry) {
+      return entry.item.local === true || entry.item.origin === 'folder' || entry.item.provider === 'local';
+    });
+    if (allLocal) badges.appendChild(createSearchBadge(t('badges.local'), 'local', t('badges.localAria')));
+    if (allCached) badges.appendChild(createSearchBadge(t('badges.cached'), 'cached', t('badges.cachedAria')));
+    heading.appendChild(badges);
+    groupNode.appendChild(heading);
+    var list = document.createElement('ul');
+    list.className = 'album-group-items';
+    entries.forEach(function (entry) {
+      list.appendChild(createSearchResultNode(entry.item, entry.index));
+    });
+    groupNode.appendChild(list);
+    return groupNode;
+  }
+
+  function renderSearchResultsList() {
+    if (!el.searchResults) return;
+    if (state.qualityObserver) state.qualityObserver.disconnect();
+    clearChildren(el.searchResults);
+    var grouped = albumGroupPlan(state.searchItems);
+    var emitted = {};
+    state.searchItems.forEach(function (item, index) {
+      var groupKey = albumGroupKeyFor(item);
+      if (groupKey && grouped[groupKey]) {
+        if (emitted[groupKey]) return;
+        emitted[groupKey] = true;
+        var entries = [];
+        state.searchItems.forEach(function (candidate, candidateIndex) {
+          if (albumGroupKeyFor(candidate) === groupKey) {
+            entries.push({ item: candidate, index: candidateIndex });
+          }
+        });
+        el.searchResults.appendChild(createAlbumGroupNode(grouped[groupKey], entries));
+      } else {
+        el.searchResults.appendChild(createSearchResultNode(item, index));
+      }
+    });
+    var rows = el.searchResults.querySelectorAll('.search-item');
+    for (var i = 0; i < rows.length; i += 1) {
+      observeQualityRow(rows[i]);
+    }
   }
 
   function clearSearchRetry() {
     state.searchRetryCount = 0;
+    state.emptyPageCount = 0;
+    state.searchAutoPaused = false;
     if (state.searchRetryTimer) {
       clearTimeout(state.searchRetryTimer);
       state.searchRetryTimer = null;
@@ -3758,11 +4665,81 @@
 
   function clearSearchResults() {
     clearChildren(el.searchResults);
+    state.searchItems = [];
     state.resultsCount = 0;
     state.nextCursor = null;
     state.seenSearchKeys.clear();
+    state.seenMergeKeys.clear();
+    state.seenCursors.clear();
+    state.qualityQueue = [];
+    state.searchNeedsRestart = false;
+    if (state.qualityTimer) {
+      clearTimeout(state.qualityTimer);
+      state.qualityTimer = null;
+    }
+    if (state.qualityObserver) state.qualityObserver.disconnect();
     clearSearchRetry();
     el.searchSentinel.hidden = true;
+  }
+
+  function normalizeSearchResult(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var title = typeof raw.title === 'string' ? raw.title.trim() : '';
+    var sourceId = typeof raw.source_id === 'string' ? raw.source_id.trim() : '';
+    if (!title || !sourceId) return null;
+    var provider = providerFor(raw);
+    var origin = raw.origin === 'cache' || raw.origin === 'folder' ? raw.origin : null;
+    var local = raw.local === true || origin === 'folder' || provider === 'local';
+    var cached = raw.cached === true;
+    var album = typeof raw.album === 'string' ? raw.album.trim() : '';
+    var albumArtist = typeof raw.album_artist === 'string' ? raw.album_artist.trim() : '';
+    var quality = normalizeQualityInfo(raw.quality);
+    if (!quality && Array.isArray(raw.sources)) {
+      for (var i = 0; i < raw.sources.length; i += 1) {
+        var candidateQuality = raw.sources[i] && normalizeQualityInfo(raw.sources[i].quality);
+        if (candidateQuality) {
+          quality = candidateQuality;
+          break;
+        }
+      }
+    }
+    var mergeKey = typeof raw.merge_key === 'string' && raw.merge_key.trim()
+      ? raw.merge_key.trim()
+      : provider + ':' + sourceId;
+    var dedupeKey = provider + ':' + sourceId;
+    var providers = [provider];
+    if (Array.isArray(raw.sources)) {
+      raw.sources.forEach(function (source) {
+        if (!source || typeof source !== 'object') return;
+        var sourceProvider = providerFor(source);
+        if (sourceProvider && providers.indexOf(sourceProvider) < 0) providers.push(sourceProvider);
+      });
+    }
+    var item = {
+      provider: provider,
+      providers: providers,
+      source_id: sourceId,
+      title: title,
+      artist: artistNameFor(raw),
+      duration_secs: typeof raw.duration_secs === 'number' && isFinite(raw.duration_secs)
+        ? raw.duration_secs
+        : null,
+      cached: cached,
+      origin: origin,
+      local: local,
+      album: album || null,
+      album_artist: albumArtist || null,
+      track_number: typeof raw.track_number === 'number' ? raw.track_number : null,
+      year: typeof raw.year === 'number' ? raw.year : null,
+      merge_key: mergeKey,
+      dedupeKey: dedupeKey,
+      qualityKey: queueTrackKey(provider, sourceId),
+      quality: quality
+    };
+    if (quality) {
+      state.qualityCache.set(item.qualityKey, { status: 'resolved', quality: quality });
+    }
+    return item;
   }
 
   function clearSuggestions() {
@@ -3774,8 +4751,16 @@
 
   function normalizeSuggestion(item) {
     if (typeof item === 'string') {
-      var text = item.trim();
-      return text ? { text: text, cached: false, provider: '' } : null;
+      var legacyText = item.trim();
+      return legacyText ? {
+        kind: 'query',
+        text: legacyText,
+        artist: null,
+        cached: false,
+        local: false,
+        provider: '',
+        icon_url: null
+      } : null;
     }
     if (!item || typeof item !== 'object') return null;
     var raw = typeof item.text === 'string'
@@ -3783,10 +4768,19 @@
       : (typeof item.label === 'string' ? item.label : (typeof item.query === 'string' ? item.query : ''));
     var clean = raw.trim();
     if (!clean) return null;
+    var kind = typeof item.kind === 'string' && item.kind.trim().toLowerCase() === 'artist' ? 'artist' : 'query';
+    var provider = typeof item.provider === 'string' ? item.provider.trim().toLowerCase() : '';
+    if (provider !== 'youtube' && provider !== 'soundcloud' && provider !== 'local') provider = '';
+    var artist = normalizeArtistName(item.artist);
+    if (kind === 'artist' && !artist) artist = normalizeArtistName(clean);
     return {
+      kind: kind,
       text: clean,
+      artist: artist || null,
       cached: item.cached === true,
-      provider: typeof item.provider === 'string' ? item.provider.trim().toLowerCase() : ''
+      local: item.local === true || provider === 'local',
+      provider: provider,
+      icon_url: isSafeSameOriginIcon(item.icon_url) ? item.icon_url.trim() : null
     };
   }
 
@@ -3810,21 +4804,38 @@
       button.className = 'suggestion-item';
       button.setAttribute('role', 'option');
       button.dataset.index = String(index);
-      var icon = document.createElement('span');
-      icon.className = 'suggestion-icon';
-      icon.textContent = '↗';
+      if (suggestion.kind === 'artist') {
+        button.setAttribute('aria-label', t('discovery.artistSuggestionAria', {
+          name: suggestion.artist || suggestion.text
+        }));
+      } else {
+        button.setAttribute('aria-label', t('discovery.querySuggestionAria', { text: suggestion.text }));
+      }
+      button.appendChild(createSuggestionIcon(suggestion));
+      if (suggestion.kind === 'artist') {
+        var kindLabel = document.createElement('span');
+        kindLabel.className = 'suggestion-kind';
+        kindLabel.setAttribute('aria-hidden', 'true');
+        kindLabel.textContent = t('discovery.artistSuggestionKind');
+        button.appendChild(kindLabel);
+      }
       var label = document.createElement('span');
       label.className = 'suggestion-label';
-      label.textContent = suggestion.text;
-      button.appendChild(icon);
+      label.textContent = suggestion.kind === 'artist'
+        ? (suggestion.artist || suggestion.text)
+        : suggestion.text;
       button.appendChild(label);
-      if (suggestion.provider === 'local') {
-        button.appendChild(createSearchBadge('Local', 'local'));
+      if (suggestion.local) {
+        button.appendChild(createSearchBadge(t('badges.local'), 'local', t('badges.localAria')));
       }
       if (suggestion.cached) {
-        button.appendChild(createSearchBadge('Cached', 'cached'));
+        button.appendChild(createSearchBadge(t('badges.cached'), 'cached', t('badges.cachedAria')));
       }
       button.addEventListener('pointerdown', function (event) {
+        event.preventDefault();
+        chooseSuggestion(index);
+      });
+      button.addEventListener('click', function (event) {
         event.preventDefault();
         chooseSuggestion(index);
       });
@@ -3844,12 +4855,81 @@
   function chooseSuggestion(index) {
     if (index < 0 || index >= state.suggestions.length) return;
     var suggestion = state.suggestions[index];
-    el.searchQuery.value = suggestion && typeof suggestion === 'object' ? suggestion.text : suggestion;
+    if (!suggestion) return;
+    if (suggestion.kind === 'artist') {
+      clearSuggestions();
+      openArtist(suggestion.artist || suggestion.text, suggestion.provider || null);
+      return;
+    }
+    el.searchQuery.value = suggestion.text;
     clearSuggestions();
     if (typeof el.searchForm.requestSubmit === 'function') {
       el.searchForm.requestSubmit();
     } else {
       runSearch(new Event('submit'));
+    }
+  }
+
+  function renderArtistFilter() {
+    if (!el.artistChipRow || !el.artistChip) return;
+    var artist = state.artistFilter;
+    if (!artist) {
+      el.artistChipRow.hidden = true;
+      if (el.artistResultsTitle) el.artistResultsTitle.textContent = '';
+      clearChildren(el.artistChip);
+      return;
+    }
+    if (el.artistResultsTitle) {
+      el.artistResultsTitle.textContent = t('search.artistResultsTitle', { artist: artist });
+    }
+    el.artistChipRow.hidden = false;
+    clearChildren(el.artistChip);
+    var icon = document.createElement('span');
+    icon.className = 'artist-chip-icon';
+    icon.setAttribute('aria-hidden', 'true');
+    if (state.artistFilterProvider) {
+      icon.appendChild(createProviderLogoSvg(state.artistFilterProvider));
+    } else {
+      var fallback = document.createElement('span');
+      fallback.className = 'artist-chip-icon-fallback';
+      fallback.textContent = initialsFor(artist);
+      icon.appendChild(fallback);
+    }
+    var name = document.createElement('span');
+    name.className = 'artist-chip-name';
+    name.textContent = artist;
+    var remove = document.createElement('span');
+    remove.className = 'artist-chip-remove';
+    remove.setAttribute('aria-hidden', 'true');
+    remove.textContent = '×';
+    el.artistChip.appendChild(icon);
+    el.artistChip.appendChild(name);
+    el.artistChip.appendChild(remove);
+    el.artistChip.setAttribute('aria-label', t('search.removeArtistFilter', { artist: artist }));
+    el.artistChip.setAttribute('aria-pressed', 'true');
+  }
+
+  function openArtist(artist, provider) {
+    var clean = normalizeArtistName(artist);
+    if (!clean) return;
+    if (state.sheetOpen) closeSheet(false);
+    switchTab('search');
+    el.searchQuery.value = clean;
+    state.artistFilter = clean;
+    state.artistFilterProvider = provider || null;
+    renderArtistFilter();
+    announceSearch(t('search.artistFilterApplied', { artist: clean }));
+    runSearch(null);
+  }
+
+  function clearArtistFilter(rerun) {
+    if (!state.artistFilter) return;
+    state.artistFilter = null;
+    state.artistFilterProvider = null;
+    renderArtistFilter();
+    announceSearch(t('search.artistFilterRemoved'));
+    if (rerun && (state.currentQuery || el.searchQuery.value.trim())) {
+      runSearch(null);
     }
   }
 
@@ -3903,8 +4983,10 @@
   }
 
   function applySearchFiltersToItem(item) {
-    var provider = item.dataset.provider || 'youtube';
-    var providerHidden = state.providerFilter !== 'all' && provider !== state.providerFilter;
+    var providers = String(item.dataset.providers || item.dataset.provider || 'youtube')
+      .split(',')
+      .filter(Boolean);
+    var providerHidden = state.providerFilter !== 'all' && providers.indexOf(state.providerFilter) < 0;
     var rawDuration = item.dataset.duration;
     var durationSecs = rawDuration === '' || rawDuration == null ? null : Number(rawDuration);
     var durationHidden = !passesDurationFilter(durationSecs);
@@ -3935,18 +5017,22 @@
     var visible = visibleSearchCount();
     var hiddenCount = state.resultsCount - visible;
     if (visible === 0 && state.durationFilterEnabled) {
-      var emptyMessage = 'No results under ' + normalizeDurationMinutes(state.durationFilterMinutes) +
-        ' min · ' + hiddenCount + ' hidden';
-      if (state.nextCursor) emptyMessage += ' · scroll for more';
+      var emptyMessage = t('search.noResultsFiltered', {
+        minutes: normalizeDurationMinutes(state.durationFilterMinutes),
+        hidden: hiddenCount
+      });
+      if (state.nextCursor) emptyMessage += ' · ' + t('search.scrollForMore');
       setSearchStatus(emptyMessage, false);
       return;
     }
-    var message = visible + (visible === 1 ? ' result' : ' results');
+    var message = visible === 1
+      ? t('search.resultsCountOne', { visible: visible })
+      : t('search.resultsCount', { visible: visible });
     if (hiddenCount > 0) {
-      message += ' · ' + hiddenCount + (hiddenCount === 1 ? ' hidden' : ' hidden');
+      message += ' · ' + t('search.hiddenResults', { hidden: hiddenCount });
     }
     if (state.nextCursor) {
-      message += ' · scroll for more';
+      message += ' · ' + t('search.scrollForMore');
     }
     setSearchStatus(message, false);
   }
@@ -3965,105 +5051,18 @@
 
   function appendSearchResults(results) {
     var shown = 0;
-    results.slice(0, 8).forEach(function (result) {
-      if (!result || typeof result !== 'object') {
-        return;
-      }
-      var title = typeof result.title === 'string' ? result.title : '';
-      var sourceId = typeof result.source_id === 'string' ? result.source_id : '';
-      if (!title || !sourceId) {
-        return;
-      }
-      var provider = providerFor(result);
-      var dedupeKey = provider + ':' + sourceId;
-      if (state.seenSearchKeys.has(dedupeKey)) {
-        return;
-      }
+    (results || []).forEach(function (raw) {
+      var result = normalizeSearchResult(raw);
+      if (!result) return;
+      var dedupeKey = result.dedupeKey;
+      if (state.seenSearchKeys.has(dedupeKey)) return;
+      if (result.merge_key && state.seenMergeKeys.has(result.merge_key)) return;
       state.seenSearchKeys.add(dedupeKey);
-      var isLocal = provider === 'local';
-      var providerLabel = provider === 'soundcloud' ? 'SoundCloud' : isLocal ? 'Local' : 'YouTube';
-      var isCached = result.cached === true;
-
-      var item = document.createElement('li');
-      item.className = 'search-item';
-      item.dataset.provider = provider;
-      item.dataset.cached = isCached ? 'true' : 'false';
-      item.dataset.duration = typeof result.duration_secs === 'number' && isFinite(result.duration_secs)
-        ? String(result.duration_secs)
-        : '';
-
-      var thumb = document.createElement('div');
-      thumb.className = 'search-thumb';
-      var fallback = document.createElement('span');
-      fallback.className = 'search-rank';
-      fallback.textContent = String(state.resultsCount + shown + 1);
-      var img = document.createElement('img');
-      img.alt = '';
-      img.loading = 'lazy';
-      img.decoding = 'async';
-      bindThumbImage(img);
-      setThumbImage(img, provider, sourceId);
-      thumb.appendChild(fallback);
-      thumb.appendChild(img);
-
-      var main = document.createElement('div');
-      main.className = 'search-item-main';
-      var titleNode = document.createElement('div');
-      titleNode.className = 'search-item-title';
-      titleNode.textContent = title;
-      main.appendChild(titleNode);
-
-      var metaParts = [providerLabel];
-      if (typeof result.author === 'string' && result.author) {
-        metaParts.push(result.author);
-      }
-      var duration = formatDuration(result.duration_secs);
-      if (duration) {
-        metaParts.push(duration);
-      }
-      var metaNode = document.createElement('div');
-      metaNode.className = 'search-item-meta';
-      var metaText = document.createElement('span');
-      metaText.className = 'search-item-meta-text';
-      metaText.textContent = metaParts.join(' · ');
-      metaNode.appendChild(metaText);
-      if (isLocal) {
-        metaNode.appendChild(createSearchBadge('Local', 'local'));
-      }
-      if (isCached) {
-        metaNode.appendChild(createSearchBadge('Cached', 'cached'));
-      }
-      main.appendChild(metaNode);
-
-      var queueButton = document.createElement('button');
-      queueButton.type = 'button';
-      queueButton.className = 'queue-btn';
-      if (provider === 'youtube' || provider === 'soundcloud') {
-        queueButton.dataset.queueable = 'true';
-        queueButton.dataset.queueKey = queueTrackKey(provider, sourceId);
-        queueButton.dataset.baseAriaLabel = 'Add ' + title + ' to the queue';
-        queueButton.textContent = 'Queue';
-        queueButton.setAttribute('aria-label', 'Add ' + title + ' to the queue');
-        syncQueueButton(queueButton);
-        queueButton.addEventListener('click', function () {
-          queueResult(title, sourceId, provider, queueButton, result.author);
-        });
-      } else {
-        queueButton.disabled = true;
-        queueButton.textContent = isLocal ? 'Local only' : 'Unavailable';
-        queueButton.title = isLocal
-          ? 'Local tracks can only be queued on the host'
-          : 'This source cannot be queued from a guest';
-        queueButton.setAttribute('aria-label', title + ' — ' + queueButton.title);
-      }
-
-      item.appendChild(thumb);
-      item.appendChild(main);
-      item.appendChild(queueButton);
-      applySearchFiltersToItem(item);
-      el.searchResults.appendChild(item);
+      if (result.merge_key) state.seenMergeKeys.add(result.merge_key);
+      state.searchItems.push(result);
       shown += 1;
     });
+    if (shown > 0) renderSearchResultsList();
     return shown;
   }
 
@@ -4080,8 +5079,9 @@
     if (state.searchBusy || state.searchMoreBusy || !state.nextCursor || !state.currentQuery || !state.sessionReady) {
       return;
     }
+    if (state.searchAutoPaused || state.searchRetryTimer) return;
     if (!sentinelIsNearViewport()) return;
-    void loadMoreResults();
+    void loadMoreResults(false);
   }
 
   function scheduleSentinelCheck() {
@@ -4099,28 +5099,46 @@
   }
 
   function updateSearchSentinel() {
-    var visible = Boolean(state.nextCursor && state.resultsCount > 0);
+    var visible = Boolean(state.nextCursor || state.searchNeedsRestart);
     el.searchSentinel.hidden = !visible;
-    el.searchSentinel.textContent = state.searchMoreBusy ? 'Loading…' : (state.searchRetryCount > 0 ? 'Load more (retry)' : 'Load more');
+    el.searchSentinel.disabled = Boolean(state.searchBusy || state.searchMoreBusy);
+    el.searchSentinel.textContent = state.searchMoreBusy
+      ? t('search.loadingMore')
+      : (state.searchRetryCount > 0 || state.searchAutoPaused || state.searchNeedsRestart
+        ? t('search.loadMoreRetry')
+        : t('search.loadMore'));
+    el.searchSentinel.setAttribute('aria-label', t('search.loadMoreAria'));
     el.searchSentinel.setAttribute('aria-busy', state.searchMoreBusy ? 'true' : 'false');
+  }
+
+  function searchErrorMessage(data, fallbackKey) {
+    var code = data && typeof data.code === 'string' ? data.code : '';
+    if (code === 'cursor_expired') return t('errors.cursorExpired');
+    if (code === 'invalid_artist') return t('errors.invalidArtist');
+    if (code === 'invalid_quality_batch') return t('errors.invalidQualityBatch');
+    if (data && typeof data.error === 'string' && data.error) return data.error;
+    return t(fallbackKey);
   }
 
   async function loadSearchPage(query, cursor, append, seq) {
     if (seq !== state.searchSeq || !state.sessionReady) {
-      return { shown: 0, ok: false, stale: true };
+      return { shown: 0, ok: false, stale: true, cursorExpired: false };
     }
+    var payload = { query: query };
+    if (state.artistFilter) payload.artist = state.artistFilter;
+    if (cursor) payload.cursor = cursor;
     var response = await postSearchJson(
       '/api/search',
-      cursor ? { query: query, cursor: cursor } : { query: query },
+      payload,
       function () { return seq !== state.searchSeq || !state.sessionReady; }
     );
-    if (!response) return { shown: 0, ok: false, stale: true };
+    if (!response) return { shown: 0, ok: false, stale: true, cursorExpired: false };
     if (response.status === 401) {
       stopSession('Your session has ended. Scan the QR code again to rejoin.');
-      return { shown: 0, ok: false, stale: false };
+      return { shown: 0, ok: false, stale: false, cursorExpired: false };
     }
     if (seq !== state.searchSeq || !state.sessionReady) {
-      return { shown: 0, ok: false, stale: true };
+      return { shown: 0, ok: false, stale: true, cursorExpired: false };
     }
     var data = null;
     try {
@@ -4129,25 +5147,24 @@
       data = null;
     }
     if (seq !== state.searchSeq || !state.sessionReady) {
-      return { shown: 0, ok: false, stale: true };
+      return { shown: 0, ok: false, stale: true, cursorExpired: false };
     }
     if (!response.ok) {
+      var code = data && typeof data.code === 'string' ? data.code : '';
+      if (response.status === 409 || code === 'cursor_expired') {
+        return { shown: 0, ok: false, stale: false, cursorExpired: true };
+      }
       if (response.status === 429) {
         setSearchStatus(
-          append
-            ? 'Search is busy right now — scroll or tap Load more to retry.'
-            : 'Search is busy right now. Try again in a moment.',
+          append ? t('search.busyAppend') : t('search.busyInitial'),
           true
         );
       } else if (!append) {
-        var message = data && typeof data.error === 'string' && data.error
-          ? data.error
-          : 'Search failed. Try again in a moment.';
-        setSearchStatus(message, true);
+        setSearchStatus(searchErrorMessage(data, 'search.failed'), true);
       } else {
-        setSearchStatus('Could not load more results — scroll or tap Load more to retry.', true);
+        setSearchStatus(t('search.loadMoreFailed'), true);
       }
-      return { shown: 0, ok: false, stale: false };
+      return { shown: 0, ok: false, stale: false, cursorExpired: false };
     }
     var durationFilter = data && data.duration_filter && typeof data.duration_filter === 'object'
       ? data.duration_filter
@@ -4166,26 +5183,30 @@
       // Guard against a provider repeating the same cursor forever.
       nextCursor = null;
     }
+    if (nextCursor && state.seenCursors.has(nextCursor)) {
+      nextCursor = null;
+    }
+    if (append && cursor) state.seenCursors.add(cursor);
     state.nextCursor = nextCursor;
     var shown = appendSearchResults(results);
     state.resultsCount += shown;
-    if (shown === 0) {
-      // Stop pagination on an empty page even if the provider returned a cursor.
-      state.nextCursor = null;
-    }
     if (state.resultsCount > 0) {
       updateSearchSummary();
-    } else if (!append) {
-      state.nextCursor = null;
-      setSearchStatus('No results for \"' + query + '\". Try something else.', false);
+    } else if (!append && !nextCursor) {
+      setSearchStatus(t('search.noResults', { query: query }), false);
     }
     updateSearchSentinel();
-    return { shown: shown, ok: true, stale: false };
+    return { shown: shown, ok: true, stale: false, cursorExpired: false };
   }
 
-  async function loadMoreResults() {
+  async function loadMoreResults(manual) {
     if (state.searchBusy || state.searchMoreBusy || !state.nextCursor || !state.currentQuery || !state.sessionReady) {
       return false;
+    }
+    if (manual) {
+      state.searchAutoPaused = false;
+      state.emptyPageCount = 0;
+      state.searchRetryCount = 0;
     }
     if (state.searchRetryTimer) {
       clearTimeout(state.searchRetryTimer);
@@ -4198,24 +5219,64 @@
     var outcome = null;
     try {
       outcome = await loadSearchPage(state.currentQuery, cursor, true, seq);
+      if (seq === state.searchSeq && outcome && outcome.cursorExpired) {
+        if (!state.searchRestartUsed) {
+          state.searchRestartUsed = true;
+          clearSearchResults();
+          setSearchStatus(t('errors.cursorExpired'), false);
+          announceSearch(t('errors.cursorExpired'));
+          outcome = await loadSearchPage(state.currentQuery, null, false, seq);
+          if (seq === state.searchSeq && outcome && outcome.ok) {
+            setSearchStatus(t('search.resultsRefreshed'), false);
+            announceSearch(t('search.resultsRefreshed'));
+          } else if (seq === state.searchSeq) {
+            state.searchNeedsRestart = true;
+            setSearchStatus(t('errors.cursorExpiredRetry'), true);
+            outcome = { shown: 0, ok: false, stale: false, cursorExpired: true };
+          }
+        } else {
+          state.searchNeedsRestart = true;
+          setSearchStatus(t('errors.cursorExpiredRetry'), true);
+          outcome = { shown: 0, ok: false, stale: false, cursorExpired: true };
+        }
+      }
     } catch (err) {
       if (seq === state.searchSeq) {
-        setSearchStatus('Could not load more results — scroll or tap Load more to retry.', true);
+        setSearchStatus(t('search.loadMoreFailed'), true);
       }
     } finally {
       if (seq === state.searchSeq) {
         state.searchMoreBusy = false;
         var progressed = Boolean(outcome && outcome.ok && outcome.shown > 0);
+        var okEmpty = Boolean(outcome && outcome.ok && outcome.shown === 0 && state.nextCursor);
         if (progressed) {
           state.searchRetryCount = 0;
-        } else if (state.nextCursor && !(outcome && outcome.stale)) {
+          state.emptyPageCount = 0;
+          state.searchAutoPaused = false;
+        } else if (okEmpty) {
+          state.emptyPageCount += 1;
           state.searchRetryCount += 1;
-          if (state.searchRetryCount <= 2) {
-            var retryDelay = 900 * state.searchRetryCount;
+          if (state.emptyPageCount > EMPTY_PAGE_AUTO_LIMIT || manual) {
+            state.searchAutoPaused = true;
+          } else {
+            var emptyDelay = 400 * Math.pow(2, Math.min(state.emptyPageCount - 1, 3));
             state.searchRetryTimer = setTimeout(function () {
               state.searchRetryTimer = null;
               if (seq === state.searchSeq) scheduleSentinelCheck();
-            }, retryDelay);
+            }, emptyDelay);
+          }
+        } else if (state.nextCursor && !(outcome && outcome.stale)) {
+          state.searchRetryCount += 1;
+          if (!manual) {
+            if (state.searchRetryCount <= 2) {
+              var retryDelay = 700 * Math.pow(2, Math.min(state.searchRetryCount - 1, 2));
+              state.searchRetryTimer = setTimeout(function () {
+                state.searchRetryTimer = null;
+                if (seq === state.searchSeq) scheduleSentinelCheck();
+              }, retryDelay);
+            } else {
+              state.searchAutoPaused = true;
+            }
           }
         }
         updateSearchSentinel();
@@ -4249,39 +5310,37 @@
 
   function queueResult(title, sourceId, provider, button, artist) {
     if (provider !== 'youtube' && provider !== 'soundcloud') {
-      showError('Only YouTube and SoundCloud tracks can be queued from a guest.');
+      showError(t('queue.onlyProviders'));
       return;
     }
     if (!state.isMember) {
-      showError("You can queue tracks once the host approves you.");
+      showError(t('queue.waitApproval'));
       return;
     }
     var proposalTitle = truncateProposalTitle(title);
     if (!proposalTitle) {
-      showError("This track has no usable title.");
+      showError(t('queue.noTitle'));
       return;
     }
     var trackKey = queueTrackKey(provider, sourceId);
-    if (state.queuedTracks.has(trackKey)) {
+    if (state.submittingKeys.has(trackKey) || state.queuedTracks.has(trackKey)) {
       syncQueueButtons();
       return;
     }
     var authoritative = authoritativeQueuedStatuses(state.snapshot);
     if (authoritative[trackKey]) {
-      state.queuedTracks.set(trackKey, authoritative[trackKey]);
+      reconcileQueuedTracks(state.snapshot);
       syncQueueButtons();
       return;
     }
-    var artistValue = typeof artist === 'string' ? artist.trim() : '';
+    var artistValue = normalizeArtistName(artist);
     var payload = { type: 'submit_proposal', title: proposalTitle, source_id: sourceId, provider: provider };
-    if (artistValue && Array.from(artistValue).length <= 200) {
+    if (artistValue) {
       payload.artist = artistValue;
     }
     if (sendMessage(payload)) {
       tapFeedback(10);
-      // Stay locked based on authoritative snapshot state until the track is played or removed;
-      // there is intentionally no timed unlock timer.
-      state.queuedTracks.set(trackKey, 'pending');
+      markQueueSubmitting(trackKey);
       syncQueueButtons();
       if (button) syncQueueButton(button);
     }
@@ -4291,17 +5350,24 @@
     if (event && typeof event.preventDefault === 'function') event.preventDefault();
     var query = el.searchQuery.value.trim();
     if (!query) {
-      showError("Type what you want to hear first.");
+      if (state.artistFilter) {
+        state.artistFilter = null;
+        state.artistFilterProvider = null;
+        renderArtistFilter();
+      }
+      showError(t('search.emptyQuery'));
       return;
     }
-    if (query.length > 200) {
-      showError('Search terms must be 200 characters or fewer.');
+    if (Array.from(query).length > 200) {
+      showError(t('search.queryTooLong'));
       return;
     }
     var seq = ++state.searchSeq;
     state.searchBusy = true;
-    state.currentQuery = query;
     state.searchMoreBusy = false;
+    state.searchRestartUsed = false;
+    state.currentQuery = query;
+    clearSearchRetry();
     if (state.suggestTimer) {
       clearTimeout(state.suggestTimer);
       state.suggestTimer = null;
@@ -4310,21 +5376,24 @@
     clearSuggestions();
     el.searchButton.disabled = true;
     el.searchButton.classList.add('is-busy');
-    el.searchButton.textContent = 'Searching…';
-    setSearchStatus('Searching YouTube & SoundCloud…', false);
+    el.searchButton.textContent = t('search.searchingButton');
+    setSearchStatus(t('search.searching'), false);
     clearSearchResults();
     try {
-      await loadSearchPage(query, null, false, seq);
+      var outcome = await loadSearchPage(query, null, false, seq);
+      if (seq === state.searchSeq && outcome && outcome.cursorExpired) {
+        setSearchStatus(t('errors.cursorExpiredRetry'), true);
+      }
     } catch (err) {
       if (seq === state.searchSeq && state.sessionReady) {
-        setSearchStatus('Network hiccup while searching. Check your connection and try again.', true);
+        setSearchStatus(t('search.networkError'), true);
       }
     } finally {
       if (seq === state.searchSeq) {
         state.searchBusy = false;
         el.searchButton.disabled = false;
         el.searchButton.classList.remove('is-busy');
-        el.searchButton.textContent = 'Search';
+        el.searchButton.textContent = t('search.searchButton');
         updateSearchSentinel();
         scheduleSentinelCheck();
       }
@@ -4681,6 +5750,17 @@
     state.searchSeq += 1;
     state.searchBusy = false;
     state.searchMoreBusy = false;
+    state.artistFilter = null;
+    state.artistFilterProvider = null;
+    renderArtistFilter();
+    clearAllQueueSubmitTimers();
+    state.submittingKeys.clear();
+    state.qualityQueue = [];
+    state.qualityInFlight.clear();
+    if (state.qualityTimer) {
+      clearTimeout(state.qualityTimer);
+      state.qualityTimer = null;
+    }
     clearSearchRetry();
     hideSkipNotice();
     if (state.skipNoticeKey) {
@@ -4711,6 +5791,7 @@
     state.inviteToken = null;
     state.inviteHash = '';
     state.queuedTracks = new Map();
+    state.qualityCache.clear();
     updateScreenLinks();
   }
 
@@ -4743,6 +5824,7 @@
     renderSkip();
     renderQueue([]);
     renderMembers();
+    renderArtistFilter();
     clearSearchResults();
     clearSuggestions();
     state.currentQuery = '';
@@ -5479,7 +6561,24 @@
 
   el.searchForm.addEventListener('submit', runSearch);
   el.searchQuery.addEventListener('input', function () {
-    scheduleSuggestions(el.searchQuery.value.trim());
+    var value = el.searchQuery.value.trim();
+    if (!value) {
+      if (state.artistFilter) {
+        state.artistFilter = null;
+        state.artistFilterProvider = null;
+        renderArtistFilter();
+      }
+      if (state.currentQuery) {
+        state.searchSeq += 1;
+        state.searchBusy = false;
+        state.searchMoreBusy = false;
+        state.currentQuery = '';
+        clearSearchResults();
+        clearSuggestions();
+        setSearchStatus('', false);
+      }
+    }
+    scheduleSuggestions(value);
   });
   el.searchQuery.addEventListener('keydown', function (event) {
     if (el.searchSuggestions.hidden || state.suggestions.length === 0) return;
@@ -5506,24 +6605,47 @@
     if (!target) return;
     setProviderFilter(target.dataset.provider || 'all');
   });
+  if (el.artistChip) {
+    el.artistChip.addEventListener('click', function () {
+      clearArtistFilter(true);
+    });
+  }
+  function manualSearchRetry() {
+    if (state.searchNeedsRestart) {
+      state.searchNeedsRestart = false;
+      runSearch(null);
+      return;
+    }
+    void loadMoreResults(true);
+  }
   el.searchSentinel.addEventListener('click', function () {
-    void loadMoreResults();
+    manualSearchRetry();
   });
   el.searchSentinel.addEventListener('keydown', function (event) {
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
-      void loadMoreResults();
+      manualSearchRetry();
     }
   });
   initSearchObserver();
+  initQualityObserver();
 
   el.playerOpen.addEventListener('click', function () {
     openSheet();
   });
+  if (el.barArtist) {
+    el.barArtist.addEventListener('click', function (event) {
+      event.stopPropagation();
+      var playback = state.snapshot && state.snapshot.current_playback;
+      var artist = artistNameFor(playback);
+      if (artist) openArtist(artist);
+    });
+  }
   el.playerBar.addEventListener('click', function (event) {
     var target = event.target;
     if (target && target.closest && (
-      target.closest('#bar-skip') || target.closest('#player-open') || target.closest('#bar-likes')
+      target.closest('#bar-skip') || target.closest('#player-open') ||
+      target.closest('#bar-likes') || target.closest('#bar-artist')
     )) {
       return;
     }

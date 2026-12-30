@@ -12,7 +12,15 @@
 //!   `peaks` for the current track.
 //! - `GET /api/presence` returns the lightweight online/last-seen list for approved members.
 //! - `POST /api/search` runs a guest query through an optional host-provided
-//!   [`GuestSearchProvider`] (or returns 503 when none is configured).
+//!   [`GuestSearchProvider`] (or returns 503 when none is configured), forwarding the optional
+//!   validated artist filter and cursor and returning merged structured metadata plus an
+//!   `artist_filter` echo. Expired/mismatched cursors surface as HTTP 409 with
+//!   `code: "cursor_expired"`.
+//! - `POST /api/suggest` returns up to 8 structured [`GuestSuggestion`] items (legacy string
+//!   providers are mapped to plain query suggestions by the trait default).
+//! - `POST /api/quality` is a session-authenticated, body-limited batch endpoint for at most 20
+//!   allowlisted `youtube`/`soundcloud`/`local` track keys returning structured quality or
+//!   `resolved`/`unavailable`/`unsupported` statuses (never signed stream URLs).
 //! - `GET /api/lyrics/current` returns lyrics for the currently playing track through an
 //!   optional host-provided [`GuestLyricsProvider`] (or returns 503 when none is configured).
 //! - `GET /ws` upgrades to a WebSocket that pushes snapshots and accepts guest actions: `join`,
@@ -88,8 +96,13 @@ pub use error::ServerError;
 pub use lyrics::{GuestLyrics, GuestLyricsLine, GuestLyricsProvider};
 pub use qr::qr_svg;
 pub use search::{
-    GuestSearchDurationFilter, GuestSearchItem, GuestSearchPage, GuestSearchProvider,
-    GuestThumbnail, GuestThumbnailProvider,
+    ERROR_CODE_CURSOR_EXPIRED, ERROR_CODE_INVALID_ARTIST, ERROR_CODE_INVALID_QUALITY_BATCH,
+    GuestQualityInfo, GuestQualityItem, GuestQualityRequest, GuestQualityResponse,
+    GuestQualityResult, GuestQualityTier, GuestSearchDurationFilter, GuestSearchItem,
+    GuestSearchPage, GuestSearchProvider, GuestSearchSource, GuestSuggestion, GuestThumbnail,
+    GuestThumbnailProvider, GuestTrackBadges, MAX_ARTIST_FILTER_CHARS, MAX_QUALITY_BATCH_ITEMS,
+    MAX_SEARCH_CURSOR_CHARS, QUALITY_PROVIDERS, validate_artist_filter, validate_cursor,
+    validate_quality_batch,
 };
 pub use state::SharedParty;
 
@@ -767,6 +780,7 @@ impl GuestServer {
             thumbnails,
             lyrics,
             search_gate: search::SearchGate::new(),
+            quality_gate: search::SearchGate::new(),
             timings: timings.clone(),
             connections: ConnectionRegistry::new(),
             known_approved,
@@ -1095,6 +1109,15 @@ mod tests {
         assert_send_sync::<GuestPlaybackView>();
         assert_send_sync::<GuestWaveformView>();
         assert_send_sync::<GuestSyncView>();
+        assert_send_sync::<GuestQualityInfo>();
+        assert_send_sync::<GuestQualityItem>();
+        assert_send_sync::<GuestQualityRequest>();
+        assert_send_sync::<GuestQualityResponse>();
+        assert_send_sync::<GuestQualityResult>();
+        assert_send_sync::<GuestSearchItem>();
+        assert_send_sync::<GuestSearchPage>();
+        assert_send_sync::<GuestSuggestion>();
+        assert_send_sync::<GuestTrackBadges>();
         assert_send_sync::<GuestLyrics>();
         assert_send_sync::<GuestLyricsLine>();
         assert_send_sync::<ServerError>();

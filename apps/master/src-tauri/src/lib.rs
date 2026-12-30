@@ -17,8 +17,8 @@ mod update;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use collection::{
     CollectionAnalysisSummary, CollectionJob, CollectionManager, CollectionSnapshotDto,
@@ -40,20 +40,23 @@ use party_core::{
 };
 use party_media::{
     DownloadProgress, GrowingFile, InnertubeDownloadJob, InnertubeProvider, LyricsClient,
-    LyricsResult, LyricsStatus, MAX_AUDIO_BYTES, MAX_THUMBNAIL_BYTES, MediaError, SearchRequest,
-    SoundCloudAnonDownload, SoundCloudAnonProvider, SoundCloudDownloadJob, SoundCloudDownloadStart,
-    WaitOutcome, cleanup_partial_downloads, download_thumbnail_to_file,
-    fetch_youtube_track_metadata, normalize_video_id, thumbnail_content_type,
-    youtube_thumbnail_urls,
+    LyricsResult, LyricsStatus, MAX_AUDIO_BYTES, MAX_QUERY_CHARS, MAX_THUMBNAIL_BYTES, MediaError,
+    MergeCandidate, MergedResult, ProviderSuggestionItem, QualityInfo, SearchPage, SearchRequest,
+    SearchResult, SoundCloudAnonDownload, SoundCloudAnonProvider, SoundCloudDownloadJob,
+    SoundCloudDownloadStart, WaitOutcome, artist_matches, best_quality, build_merged_result,
+    cleanup_partial_downloads, download_thumbnail_to_file, fetch_youtube_track_metadata,
+    normalize_artist_key, normalize_video_id, normalize_words, quality_from_extension,
+    thumbnail_content_type, youtube_thumbnail_urls,
 };
 use party_node::{
     MAX_PROPOSAL_TITLE_CHARS, PartyService, PartySnapshot, PlaybackOutcome, PlaybackView,
 };
 use party_server::{
     GuestLyrics, GuestLyricsLine, GuestLyricsProvider, GuestPlaybackView, GuestPresence,
-    GuestSearchDurationFilter, GuestSearchItem, GuestSearchPage, GuestSearchProvider, GuestServer,
-    GuestServerConfig, GuestServerHandle, GuestServerInfo, GuestThumbnail, GuestThumbnailProvider,
-    GuestWaveformView,
+    GuestQualityInfo, GuestQualityItem, GuestQualityResult, GuestQualityTier,
+    GuestSearchDurationFilter, GuestSearchItem, GuestSearchPage, GuestSearchProvider,
+    GuestSearchSource, GuestServer, GuestServerConfig, GuestServerHandle, GuestServerInfo,
+    GuestSuggestion, GuestThumbnail, GuestThumbnailProvider, GuestTrackBadges, GuestWaveformView,
 };
 use party_tunnel::{OpenTunnelProvider, TunnelError, TunnelManager, TunnelStatus};
 use serde::{Deserialize, Serialize};
@@ -116,6 +119,8 @@ struct AppState {
     likes: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
     likes_path: Arc<OnceLock<PathBuf>>,
     provider_health: Arc<Mutex<ProviderHealthState>>,
+    discovery: Arc<DiscoveryService>,
+    discovery_cache_dir: Arc<OnceLock<PathBuf>>,
     /// User volume saved while Android audio focus ducks the Rust playback path.
     audio_duck_saved_volume: Arc<Mutex<Option<f32>>>,
     /// Generation counter used to coalesce Android network-change reconciliations.
@@ -154,6 +159,8 @@ struct TrackHistoryEntryDto {
     skip_no: Option<u32>,
     #[serde(default)]
     skip_eligible: Option<u32>,
+    #[serde(default)]
+    origin: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,12 +277,6 @@ fn lock_provider_health(state: &AppState) -> std::sync::MutexGuard<'_, ProviderH
         .provider_health
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn provider_slot_available(slot: &Arc<Mutex<ProviderHealthState>>, provider: &str) -> bool {
-    slot.lock()
-        .map(|health| health.provider_available(provider))
-        .unwrap_or(true)
 }
 
 fn provider_available(state: &AppState, provider: &str) -> bool {
@@ -949,22 +950,163 @@ struct AppInfoDto {
     git_branch: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
-struct MusicSearchItemDto {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct QualityInfoDto {
+    tier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    container: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bitrate_kbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<String>,
+}
+
+impl From<&QualityInfo> for QualityInfoDto {
+    fn from(quality: &QualityInfo) -> Self {
+        Self {
+            tier: quality.tier.as_str().to_owned(),
+            codec: quality.codec.clone(),
+            container: quality.container.clone(),
+            bitrate_kbps: quality.bitrate_kbps,
+            protocol: quality.protocol.clone(),
+        }
+    }
+}
+
+impl From<QualityInfo> for QualityInfoDto {
+    fn from(quality: QualityInfo) -> Self {
+        Self::from(&quality)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct MusicSearchSourceDto {
+    #[serde(default)]
     provider: String,
+    #[serde(default)]
     source_id: String,
+    #[serde(default)]
+    cached: bool,
+    #[serde(default)]
+    origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quality: Option<QualityInfoDto>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct MusicSearchItemDto {
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    source_id: String,
+    #[serde(default)]
     title: String,
-    author: Option<String>,
+    /// Canonical artist field; legacy payloads with `author` deserialize into `artist`.
+    #[serde(default, alias = "author")]
+    artist: Option<String>,
+    #[serde(default)]
     duration_secs: Option<u64>,
+    #[serde(default)]
     thumbnail_url: Option<String>,
     #[serde(default)]
     cached: bool,
+    #[serde(default)]
+    origin: Option<String>,
+    #[serde(default)]
+    local: bool,
+    #[serde(default)]
+    album: Option<String>,
+    #[serde(default)]
+    album_artist: Option<String>,
+    #[serde(default)]
+    track_number: Option<u32>,
+    #[serde(default)]
+    year: Option<u32>,
+    #[serde(default)]
+    merge_key: String,
+    #[serde(default)]
+    sources: Vec<MusicSearchSourceDto>,
+    #[serde(default)]
+    quality: Option<QualityInfoDto>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct MusicSearchPageDto {
     results: Vec<MusicSearchItemDto>,
     next_cursor: Option<String>,
+    #[serde(default)]
+    artist_filter: Option<String>,
+    #[serde(default)]
+    duration_filter: Option<GuestSearchDurationFilter>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct MusicSuggestionDto {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    artist: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    icon_url: Option<String>,
+    #[serde(default)]
+    cached: bool,
+    #[serde(default)]
+    local: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct QualityRequestItemDto {
+    provider: String,
+    source_id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum QualityResolutionStatus {
+    Resolved,
+    Unavailable,
+    Unsupported,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct QualityResolutionItemDto {
+    provider: String,
+    source_id: String,
+    status: QualityResolutionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quality: Option<QualityInfoDto>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct QualityResolutionDto {
+    results: Vec<QualityResolutionItemDto>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct SearchCommandError {
+    code: String,
+    error: String,
+}
+
+impl SearchCommandError {
+    fn new(code: &str, error: impl Into<String>) -> Self {
+        Self {
+            code: code.to_owned(),
+            error: error.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for SearchCommandError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.code, self.error)
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1033,10 +1175,27 @@ impl AppState {
                 ))))
             })
             .collect();
+        let innertube: InnertubeSlot = Arc::new(Mutex::new(None));
+        let soundcloud: SoundCloudSlot = Arc::new(Mutex::new(None));
+        let provider_health = Arc::new(Mutex::new(ProviderHealthState::default()));
+        let cache_dir = Arc::new(OnceLock::new());
+        let discovery_cache_dir = Arc::new(OnceLock::new());
+        let collection = Arc::new(CollectionManager::new());
+        let history = Arc::new(Mutex::new(Vec::new()));
+        let discovery = Arc::new(DiscoveryService::new(DiscoveryDeps {
+            innertube: Arc::clone(&innertube),
+            soundcloud: Arc::clone(&soundcloud),
+            provider_health: Arc::clone(&provider_health),
+            settings: Arc::clone(&settings),
+            audio_cache_dir: Arc::clone(&cache_dir),
+            discovery_cache_dir: Arc::clone(&discovery_cache_dir),
+            collection: Arc::clone(&collection),
+            history: Arc::clone(&history),
+        }));
         Self {
             party: Arc::new(Mutex::new(service)),
-            innertube: Arc::new(Mutex::new(None)),
-            soundcloud: Arc::new(Mutex::new(None)),
+            innertube,
+            soundcloud,
             audio: AudioPlayer::new(),
             guest_server: Arc::new(Mutex::new(None)),
             guest_state_path: Arc::new(OnceLock::new()),
@@ -1052,7 +1211,8 @@ impl AppState {
             prefetch_cancel: Arc::new(Mutex::new(None)),
             prefetch: Arc::new(Mutex::new(PrefetchState::default())),
             prefetch_notify: Arc::new(tokio::sync::Notify::new()),
-            cache_dir: Arc::new(OnceLock::new()),
+            cache_dir,
+            discovery_cache_dir,
             thumbnail_dir: Arc::new(OnceLock::new()),
             host_participant,
             waveform: Arc::new(Mutex::new(WaveformState::default())),
@@ -1070,19 +1230,20 @@ impl AppState {
             analysis_store_dir: Arc::new(OnceLock::new()),
             analysis_notify: Arc::new(tokio::sync::Notify::new()),
             heavy_cpu: Arc::new(tokio::sync::Semaphore::new(ANALYSIS_LANE_COUNT)),
-            collection: Arc::new(CollectionManager::new()),
+            collection,
             lyrics: Arc::new(Mutex::new(LyricsClient::new())),
             settings,
             settings_path: Arc::new(OnceLock::new()),
             planned_mixes: Arc::new(Mutex::new(HashMap::new())),
             transition_override: Arc::new(Mutex::new(None)),
-            history: Arc::new(Mutex::new(Vec::new())),
+            history,
             history_path: Arc::new(OnceLock::new()),
             history_seq: Arc::new(AtomicU64::new(0)),
             session_seen_playbacks: Arc::new(Mutex::new(HashMap::new())),
             likes: Arc::new(Mutex::new(BTreeMap::new())),
             likes_path: Arc::new(OnceLock::new()),
-            provider_health: Arc::new(Mutex::new(ProviderHealthState::default())),
+            provider_health,
+            discovery,
             audio_duck_saved_volume: Arc::new(Mutex::new(None)),
             network_reconcile_generation: Arc::new(AtomicU64::new(0)),
             app,
@@ -1311,122 +1472,1320 @@ fn runtime_active(state: &AppState) -> bool {
         .unwrap_or(false)
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct CompositeCursor {
-    #[serde(default)]
-    yt: Option<String>,
-    #[serde(default)]
-    sc: Option<String>,
+/// Search query-state LRU defaults: 64 states, 10-minute idle TTL, 2,000 merged results.
+const DISCOVERY_SEARCH_CACHE_MAX_STATES: usize = 64;
+const DISCOVERY_SEARCH_CACHE_TTL_SECS: u64 = 10 * 60;
+const DISCOVERY_SEARCH_CACHE_MAX_RESULTS: usize = 2_000;
+/// Suggestion LRU defaults: 256 prefixes, 5-minute TTL, maximum 8 items per response.
+const DISCOVERY_SUGGESTION_CACHE_MAX: usize = 256;
+const DISCOVERY_SUGGESTION_CACHE_TTL_SECS: u64 = 5 * 60;
+const DISCOVERY_MAX_SUGGESTIONS: usize = 8;
+/// Quality metadata cache defaults: 4,096 keys, 24-hour positive TTL, 10-minute negative TTL.
+const DISCOVERY_QUALITY_CACHE_MAX: usize = 4_096;
+const DISCOVERY_QUALITY_POSITIVE_TTL_SECS: u64 = 24 * 60 * 60;
+const DISCOVERY_QUALITY_NEGATIVE_TTL_SECS: u64 = 10 * 60;
+/// Artist metadata cache defaults: 2,048 entries, 7-day positive TTL, 10-minute negative TTL.
+const DISCOVERY_ARTIST_CACHE_MAX: usize = 2_048;
+const DISCOVERY_ARTIST_CACHE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+const DISCOVERY_ARTIST_NEGATIVE_TTL_SECS: u64 = 10 * 60;
+/// Validation/page/refill constants for discovery requests.
+const DISCOVERY_MAX_ARTIST_CHARS: usize = 200;
+const DISCOVERY_MAX_QUALITY_SOURCE_ID_CHARS: usize = 128;
+const DISCOVERY_MAX_CURSOR_LEN: usize = 512;
+const DISCOVERY_DEFAULT_MASTER_LIMIT: usize = 12;
+const DISCOVERY_REFILL_MAX_CALLS: usize = 4;
+/// Quality batch and provider-concurrency limits (max 20 items, 2 concurrent lookups/provider).
+const DISCOVERY_QUALITY_BATCH_MAX: usize = party_media::discovery::QUALITY_BATCH_MAX;
+const DISCOVERY_PROVIDER_CONCURRENCY: usize = party_media::discovery::PROVIDER_LOOKUP_CONCURRENCY;
+/// Cursor format version and single-flight waiter bounds.
+const DISCOVERY_CURSOR_VERSION: u32 = 1;
+const DISCOVERY_SEARCH_INFLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
+const DISCOVERY_SUGGESTION_INFLIGHT_TIMEOUT: Duration = Duration::from_secs(20);
+const DISCOVERY_QUALITY_INFLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
+const DISCOVERY_ARTIST_INFLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Persisted JSON cache schema versions (future/unknown schemas are ignored safely).
+const QUALITY_CACHE_VERSION: u32 = 1;
+const ARTIST_CACHE_VERSION: u32 = 1;
+/// Bound for recent-search authors feeding structured suggestions.
+const DISCOVERY_RECENT_AUTHORS_MAX: usize = 256;
+
+fn lock_unpoison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Bridges the guest server and Master search commands to the shared lazy `innertube-rs` and
-/// `rsoundcloud` clients, interleaving results from both providers with pagination and
-/// suggestions. Callers invoke it from blocking worker threads.
-struct CompositeGuestSearch {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiscoveryError {
+    code: &'static str,
+    message: String,
+}
+
+impl DiscoveryError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn invalid_query(message: impl Into<String>) -> Self {
+        Self::new("invalid_query", message)
+    }
+
+    fn invalid_artist() -> Self {
+        Self::new(
+            "invalid_artist",
+            "artist filter must be non-empty, at most 200 characters and free of control characters",
+        )
+    }
+
+    fn invalid_cursor() -> Self {
+        Self::new("invalid_cursor", "invalid search cursor")
+    }
+
+    fn cursor_expired() -> Self {
+        Self::new(
+            "cursor_expired",
+            "search results expired; restart the query from the first page",
+        )
+    }
+
+    fn invalid_quality_batch(message: impl Into<String>) -> Self {
+        Self::new("invalid_quality_batch", message)
+    }
+
+    fn provider_failed() -> Self {
+        Self::new("provider_error", "Search provider failed")
+    }
+
+    fn suggestion_invalid() -> Self {
+        Self::new(
+            "invalid_query",
+            "suggestion query must be non-empty, bounded and free of control characters",
+        )
+    }
+}
+
+impl From<DiscoveryError> for SearchCommandError {
+    fn from(error: DiscoveryError) -> Self {
+        Self::new(error.code, error.message)
+    }
+}
+
+fn validate_discovery_query(raw: &str) -> Result<String, DiscoveryError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DiscoveryError::invalid_query("query must not be empty"));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(DiscoveryError::invalid_query(
+            "query must not contain control characters",
+        ));
+    }
+    let count = trimmed.chars().count();
+    if count > MAX_QUERY_CHARS {
+        return Err(DiscoveryError::invalid_query(format!(
+            "query must be at most {MAX_QUERY_CHARS} characters"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_discovery_artist(raw: &str) -> Result<String, DiscoveryError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > DISCOVERY_MAX_ARTIST_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(DiscoveryError::invalid_artist());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn sanitize_discovery_text(raw: Option<&str>, max_chars: usize) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > max_chars
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn base64url_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied();
+        let third = chunk.get(2).copied();
+        output.push(TABLE[(first >> 2) as usize] as char);
+        output.push(TABLE[(((first & 0x03) << 4) | (second.unwrap_or(0) >> 4)) as usize] as char);
+        if let Some(second) = second {
+            output
+                .push(TABLE[(((second & 0x0f) << 2) | (third.unwrap_or(0) >> 6)) as usize] as char);
+        }
+        if let Some(third) = third {
+            output.push(TABLE[(third & 0x3f) as usize] as char);
+        }
+    }
+    output
+}
+
+fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+    let mut values = Vec::with_capacity(input.len());
+    for byte in input.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            b'=' => break,
+            _ => return None,
+        };
+        values.push(value);
+    }
+    if values.len() % 4 == 1 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(values.len() * 3 / 4);
+    for chunk in values.chunks(4) {
+        match chunk.len() {
+            2 => {
+                let (a, b) = (chunk[0], chunk[1]);
+                bytes.push((a << 2) | (b >> 4));
+            }
+            3 => {
+                let (a, b, c) = (chunk[0], chunk[1], chunk[2]);
+                bytes.push((a << 2) | (b >> 4));
+                bytes.push((b << 4) | (c >> 2));
+            }
+            4 => {
+                let (a, b, c, d) = (chunk[0], chunk[1], chunk[2], chunk[3]);
+                bytes.push((a << 2) | (b >> 4));
+                bytes.push((b << 4) | (c >> 2));
+                bytes.push((c << 6) | d);
+            }
+            _ => {}
+        }
+    }
+    Some(bytes)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DiscoveryCursorToken {
+    v: u32,
+    sid: String,
+    fp: String,
+    offset: usize,
+    rev: u64,
+}
+
+fn encode_discovery_cursor(token: &DiscoveryCursorToken) -> String {
+    let bytes = serde_json::to_vec(token).unwrap_or_default();
+    base64url_encode(&bytes)
+}
+
+fn decode_discovery_cursor(
+    cursor: Option<&str>,
+) -> Result<Option<DiscoveryCursorToken>, DiscoveryError> {
+    let Some(cursor) = cursor.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    if cursor.len() > DISCOVERY_MAX_CURSOR_LEN {
+        return Err(DiscoveryError::invalid_cursor());
+    }
+    let bytes = base64url_decode(cursor).ok_or_else(DiscoveryError::invalid_cursor)?;
+    let token: DiscoveryCursorToken =
+        serde_json::from_slice(&bytes).map_err(|_| DiscoveryError::invalid_cursor())?;
+    if token.v != DISCOVERY_CURSOR_VERSION
+        || token.sid.is_empty()
+        || token.sid.len() > 64
+        || !token
+            .sid
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        || token.fp.is_empty()
+        || token.fp.len() > 128
+    {
+        return Err(DiscoveryError::invalid_cursor());
+    }
+    Ok(Some(token))
+}
+
+fn search_query_key(
+    normalized_query: &str,
+    normalized_artist: Option<&str>,
+    provider_mask: u8,
+) -> String {
+    let artist = normalized_artist.unwrap_or_default();
+    format!("q={normalized_query}\u{1f}a={artist}\u{1f}p={provider_mask}")
+}
+
+fn search_fingerprint(
+    normalized_query: &str,
+    normalized_artist: Option<&str>,
+    provider_mask: u8,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"discovery-search-v1");
+    hasher.update(normalized_query.as_bytes());
+    hasher.update([0x1f]);
+    hasher.update(normalized_artist.unwrap_or_default().as_bytes());
+    hasher.update([0x1f]);
+    hasher.update([provider_mask]);
+    hex::encode(&hasher.finalize()[..16])
+}
+
+fn generate_discovery_sid() -> String {
+    use sha2::{Digest, Sha256};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = Sha256::new();
+    hasher.update(unix_nanos_now().to_le_bytes());
+    hasher.update(counter.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    hex::encode(&hasher.finalize()[..16])
+}
+
+fn quality_cache_key(provider: &str, source_id: &str) -> String {
+    format!("{provider}:{source_id}")
+}
+
+fn validate_quality_item(item: &QualityRequestItemDto) -> Result<(String, String), DiscoveryError> {
+    let provider = item.provider.trim().to_ascii_lowercase();
+    if !matches!(provider.as_str(), "youtube" | "soundcloud" | "local") {
+        return Err(DiscoveryError::invalid_quality_batch(
+            "quality provider must be youtube, soundcloud or local",
+        ));
+    }
+    let source_id = item.source_id.trim();
+    if source_id.is_empty()
+        || source_id.len() > DISCOVERY_MAX_QUALITY_SOURCE_ID_CHARS
+        || !source_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':'))
+    {
+        return Err(DiscoveryError::invalid_quality_batch(
+            "quality source id is invalid",
+        ));
+    }
+    Ok((provider, source_id.to_owned()))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum QualityOutcome {
+    Resolved(QualityInfo),
+    Unavailable,
+    Unsupported,
+}
+
+impl QualityOutcome {
+    fn status(&self) -> QualityResolutionStatus {
+        match self {
+            Self::Resolved(_) => QualityResolutionStatus::Resolved,
+            Self::Unavailable => QualityResolutionStatus::Unavailable,
+            Self::Unsupported => QualityResolutionStatus::Unsupported,
+        }
+    }
+
+    fn quality(&self) -> Option<QualityInfoDto> {
+        match self {
+            Self::Resolved(quality) => Some(QualityInfoDto::from(quality)),
+            Self::Unavailable | Self::Unsupported => None,
+        }
+    }
+}
+
+trait DiscoveryBackend: Send + Sync {
+    fn search_page(
+        &self,
+        query: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<SearchPage, String>;
+    fn suggestions(&self, query: &str) -> Result<Vec<ProviderSuggestionItem>, String>;
+    fn quality_summary(&self, source_id: &str) -> Result<QualityInfo, String>;
+}
+
+struct InnertubeDiscoveryBackend {
+    provider: Arc<InnertubeProvider>,
+}
+
+impl DiscoveryBackend for InnertubeDiscoveryBackend {
+    fn search_page(
+        &self,
+        query: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<SearchPage, String> {
+        self.provider
+            .search_page(SearchRequest::new(query, limit), cursor)
+            .map_err(|error| error.to_string())
+    }
+
+    fn suggestions(&self, query: &str) -> Result<Vec<ProviderSuggestionItem>, String> {
+        self.provider
+            .search_suggestion_items(query)
+            .map_err(|error| error.to_string())
+    }
+
+    fn quality_summary(&self, source_id: &str) -> Result<QualityInfo, String> {
+        self.provider
+            .audio_quality_summary(source_id)
+            .map_err(|error| error.to_string())
+    }
+}
+
+struct SoundCloudDiscoveryBackend {
+    provider: Arc<SoundCloudAnonProvider>,
+}
+
+impl DiscoveryBackend for SoundCloudDiscoveryBackend {
+    fn search_page(
+        &self,
+        query: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<SearchPage, String> {
+        self.provider
+            .search_page(SearchRequest::new(query, limit), cursor)
+            .map_err(|error| error.to_string())
+    }
+
+    fn suggestions(&self, _query: &str) -> Result<Vec<ProviderSuggestionItem>, String> {
+        Ok(Vec::new())
+    }
+
+    fn quality_summary(&self, source_id: &str) -> Result<QualityInfo, String> {
+        self.provider
+            .audio_quality_summary(source_id)
+            .map_err(|error| error.to_string())
+    }
+}
+
+#[derive(Clone)]
+struct FlightSlot<T> {
+    #[allow(clippy::type_complexity)]
+    outcome: Arc<(Mutex<Option<Result<T, DiscoveryError>>>, Condvar)>,
+}
+
+struct SingleFlight<T> {
+    entries: Mutex<HashMap<String, FlightSlot<T>>>,
+}
+
+impl<T> SingleFlight<T> {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<T> Default for SingleFlight<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Clone> SingleFlight<T> {
+    fn run<F>(&self, key: &str, wait_timeout: Duration, operation: F) -> Result<T, DiscoveryError>
+    where
+        F: FnOnce() -> Result<T, DiscoveryError>,
+    {
+        let (slot, is_leader) = {
+            let mut entries = lock_unpoison(&self.entries);
+            if let Some(existing) = entries.get(key) {
+                (existing.clone(), false)
+            } else {
+                let slot = FlightSlot {
+                    outcome: Arc::new((Mutex::new(None), Condvar::new())),
+                };
+                entries.insert(key.to_owned(), slot.clone());
+                (slot, true)
+            }
+        };
+        if is_leader {
+            let outcome = operation();
+            {
+                let (mutex, ready) = &*slot.outcome;
+                *lock_unpoison(mutex) = Some(outcome.clone());
+                ready.notify_all();
+            }
+            let mut entries = lock_unpoison(&self.entries);
+            let remove = entries
+                .get(key)
+                .is_some_and(|existing| Arc::ptr_eq(&existing.outcome, &slot.outcome));
+            if remove {
+                entries.remove(key);
+            }
+            outcome
+        } else {
+            let deadline = Instant::now() + wait_timeout;
+            let (mutex, ready) = &*slot.outcome;
+            let mut guard = lock_unpoison(mutex);
+            loop {
+                if let Some(outcome) = guard.as_ref() {
+                    return outcome.clone();
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(DiscoveryError::new("timeout", "request timed out"));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let (next, _) = match ready.wait_timeout(guard, remaining) {
+                    Ok(pair) => pair,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                guard = next;
+            }
+        }
+    }
+}
+
+struct ProviderGate {
+    active: Mutex<HashMap<String, usize>>,
+    ready: Condvar,
+}
+
+impl Default for ProviderGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProviderGate {
+    fn new() -> Self {
+        Self {
+            active: Mutex::new(HashMap::new()),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn acquire(self: &Arc<Self>, provider: &str) -> ProviderPermit {
+        let mut active = lock_unpoison(&self.active);
+        loop {
+            let count = active.get(provider).copied().unwrap_or(0);
+            if count < DISCOVERY_PROVIDER_CONCURRENCY {
+                *active.entry(provider.to_owned()).or_default() += 1;
+                return ProviderPermit {
+                    gate: Arc::clone(self),
+                    provider: provider.to_owned(),
+                };
+            }
+            active = match self.ready.wait(active) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+    }
+}
+
+struct ProviderPermit {
+    gate: Arc<ProviderGate>,
+    provider: String,
+}
+
+impl Drop for ProviderPermit {
+    fn drop(&mut self) {
+        let mut active = lock_unpoison(&self.gate.active);
+        if let Some(count) = active.get_mut(&self.provider) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                active.remove(&self.provider);
+            }
+        }
+        self.gate.ready.notify_all();
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ProviderPagination {
+    started: bool,
+    exhausted: bool,
+    next_cursor: Option<String>,
+    seen_cursors: HashSet<String>,
+}
+
+impl ProviderPagination {
+    fn is_active(&self) -> bool {
+        !self.exhausted
+    }
+
+    fn request_cursor(&self) -> Option<String> {
+        if self.started {
+            self.next_cursor.clone()
+        } else {
+            None
+        }
+    }
+
+    fn apply_page(&mut self, previous_request_cursor: Option<&str>, next_cursor: Option<String>) {
+        self.started = true;
+        let Some(next_cursor) = next_cursor.filter(|value| !value.is_empty()) else {
+            self.exhausted = true;
+            self.next_cursor = None;
+            return;
+        };
+        let repeated = previous_request_cursor == Some(next_cursor.as_str())
+            || self.seen_cursors.contains(&next_cursor)
+            || self.next_cursor.as_deref() == Some(next_cursor.as_str());
+        if repeated {
+            self.exhausted = true;
+            self.next_cursor = None;
+            return;
+        }
+        self.seen_cursors.insert(next_cursor.clone());
+        self.next_cursor = Some(next_cursor);
+    }
+
+    fn mark_failed(&mut self) {
+        self.exhausted = true;
+        self.next_cursor = None;
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SearchQueryState {
+    sid: String,
+    fingerprint: String,
+    key: String,
+    provider_query: String,
+    revision: u64,
+    next_order: u64,
+    provider_rounds: u32,
+    candidates: Vec<MergeCandidate>,
+    merged: Vec<MergedResult>,
+    seen_sources: HashSet<String>,
+    youtube: ProviderPagination,
+    soundcloud: ProviderPagination,
+}
+
+struct SearchCacheMeta {
+    sid: String,
+    last_access_secs: u64,
+    last_access_seq: u64,
+    result_count: usize,
+}
+
+struct SearchStateCache {
+    states: HashMap<String, Arc<Mutex<SearchQueryState>>>,
+    sid_to_key: HashMap<String, String>,
+    meta: HashMap<String, SearchCacheMeta>,
+    access_seq: u64,
+    total_results: usize,
+}
+
+impl SearchStateCache {
+    fn new() -> Self {
+        Self {
+            states: HashMap::new(),
+            sid_to_key: HashMap::new(),
+            meta: HashMap::new(),
+            access_seq: 0,
+            total_results: 0,
+        }
+    }
+
+    fn remove_key(&mut self, key: &str) {
+        if let Some(meta) = self.meta.remove(key) {
+            self.total_results = self.total_results.saturating_sub(meta.result_count);
+            self.sid_to_key.remove(&meta.sid);
+        }
+        self.states.remove(key);
+    }
+
+    fn prune_expired(&mut self, now: u64) {
+        let expired: Vec<String> = self
+            .meta
+            .iter()
+            .filter(|(_, meta)| {
+                now.saturating_sub(meta.last_access_secs) >= DISCOVERY_SEARCH_CACHE_TTL_SECS
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in expired {
+            self.remove_key(&key);
+        }
+    }
+
+    fn enforce_limits(&mut self) {
+        while (self.states.len() > DISCOVERY_SEARCH_CACHE_MAX_STATES
+            || self.total_results > DISCOVERY_SEARCH_CACHE_MAX_RESULTS)
+            && self.states.len() > 1
+        {
+            let Some(oldest_key) = self
+                .meta
+                .iter()
+                .min_by_key(|(_, meta)| meta.last_access_seq)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.remove_key(&oldest_key);
+        }
+    }
+
+    fn touch(&mut self, key: &str, now: u64) {
+        self.access_seq = self.access_seq.saturating_add(1);
+        let seq = self.access_seq;
+        if let Some(meta) = self.meta.get_mut(key) {
+            meta.last_access_secs = now;
+            meta.last_access_seq = seq;
+        }
+    }
+
+    fn get_by_key(&mut self, key: &str, now: u64) -> Option<Arc<Mutex<SearchQueryState>>> {
+        self.prune_expired(now);
+        let state = self.states.get(key).cloned()?;
+        self.touch(key, now);
+        Some(state)
+    }
+
+    fn get_by_sid(
+        &mut self,
+        sid: &str,
+        now: u64,
+    ) -> Option<(String, Arc<Mutex<SearchQueryState>>)> {
+        self.prune_expired(now);
+        let key = self.sid_to_key.get(sid).cloned()?;
+        let state = self.states.get(&key).cloned()?;
+        self.touch(&key, now);
+        Some((key, state))
+    }
+
+    fn insert(
+        &mut self,
+        key: String,
+        sid: String,
+        state: Arc<Mutex<SearchQueryState>>,
+        result_count: usize,
+        now: u64,
+    ) {
+        self.access_seq = self.access_seq.saturating_add(1);
+        let seq = self.access_seq;
+        if let Some(old) = self.meta.get(&key) {
+            self.total_results = self.total_results.saturating_sub(old.result_count);
+        }
+        self.states.insert(key.clone(), state);
+        self.sid_to_key.insert(sid.clone(), key.clone());
+        self.meta.insert(
+            key,
+            SearchCacheMeta {
+                sid,
+                last_access_secs: now,
+                last_access_seq: seq,
+                result_count,
+            },
+        );
+        self.total_results = self.total_results.saturating_add(result_count);
+        self.enforce_limits();
+    }
+
+    fn update_result_count(&mut self, key: &str, result_count: usize, now: u64) {
+        self.access_seq = self.access_seq.saturating_add(1);
+        let seq = self.access_seq;
+        if let Some(meta) = self.meta.get_mut(key) {
+            self.total_results = self
+                .total_results
+                .saturating_sub(meta.result_count)
+                .saturating_add(result_count);
+            meta.result_count = result_count;
+            meta.last_access_secs = now;
+            meta.last_access_seq = seq;
+        }
+        self.enforce_limits();
+    }
+}
+
+struct SuggestionCacheEntry {
+    suggestions: Vec<MusicSuggestionDto>,
+    last_access_secs: u64,
+    last_access_seq: u64,
+}
+
+struct SuggestionCache {
+    entries: HashMap<String, SuggestionCacheEntry>,
+    access_seq: u64,
+}
+
+impl SuggestionCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            access_seq: 0,
+        }
+    }
+
+    fn get(&mut self, key: &str, now: u64) -> Option<Vec<MusicSuggestionDto>> {
+        self.prune(now);
+        self.access_seq = self.access_seq.saturating_add(1);
+        let seq = self.access_seq;
+        let entry = self.entries.get_mut(key)?;
+        entry.last_access_secs = now;
+        entry.last_access_seq = seq;
+        Some(entry.suggestions.clone())
+    }
+
+    fn insert(&mut self, key: String, suggestions: Vec<MusicSuggestionDto>, now: u64) {
+        self.prune(now);
+        self.access_seq = self.access_seq.saturating_add(1);
+        let seq = self.access_seq;
+        self.entries.insert(
+            key,
+            SuggestionCacheEntry {
+                suggestions,
+                last_access_secs: now,
+                last_access_seq: seq,
+            },
+        );
+        while self.entries.len() > DISCOVERY_SUGGESTION_CACHE_MAX {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_access_seq)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn prune(&mut self, now: u64) {
+        self.entries.retain(|_, entry| {
+            now.saturating_sub(entry.last_access_secs) < DISCOVERY_SUGGESTION_CACHE_TTL_SECS
+        });
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct QualityCacheEntry {
+    provider: String,
+    source_id: String,
+    #[serde(default)]
+    quality: Option<QualityInfo>,
+    #[serde(default)]
+    negative: bool,
+    #[serde(default)]
+    fetched_at_secs: u64,
+    #[serde(default)]
+    last_access: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct QualityCacheFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    entries: Vec<QualityCacheEntry>,
+}
+
+struct PersistentQualityCache {
+    loaded_path: Option<PathBuf>,
+    entries: HashMap<String, QualityCacheEntry>,
+    access_seq: u64,
+    dirty: bool,
+}
+
+impl PersistentQualityCache {
+    fn new() -> Self {
+        Self {
+            loaded_path: None,
+            entries: HashMap::new(),
+            access_seq: 0,
+            dirty: false,
+        }
+    }
+
+    fn ensure_loaded(&mut self, path: Option<&Path>) {
+        let Some(path) = path else {
+            return;
+        };
+        if self.loaded_path.as_deref() == Some(path) {
+            return;
+        }
+        self.loaded_path = Some(path.to_path_buf());
+        self.entries.clear();
+        let Ok(text) = fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(file) = serde_json::from_str::<QualityCacheFile>(&text) else {
+            return;
+        };
+        if file.version != QUALITY_CACHE_VERSION {
+            return;
+        }
+        let mut entries: Vec<QualityCacheEntry> = file
+            .entries
+            .into_iter()
+            .filter(|entry| {
+                !entry.provider.trim().is_empty()
+                    && !entry.source_id.trim().is_empty()
+                    && entry.fetched_at_secs > 0
+            })
+            .collect();
+        if entries.len() > DISCOVERY_QUALITY_CACHE_MAX {
+            entries.sort_by_key(|entry| entry.last_access);
+            let remove_count = entries.len() - DISCOVERY_QUALITY_CACHE_MAX;
+            entries.drain(..remove_count);
+        }
+        for entry in entries {
+            self.access_seq = self.access_seq.max(entry.last_access);
+            self.entries
+                .insert(quality_cache_key(&entry.provider, &entry.source_id), entry);
+        }
+    }
+
+    fn is_expired(entry: &QualityCacheEntry, now: u64) -> bool {
+        let ttl = if entry.negative {
+            DISCOVERY_QUALITY_NEGATIVE_TTL_SECS
+        } else {
+            DISCOVERY_QUALITY_POSITIVE_TTL_SECS
+        };
+        now.saturating_sub(entry.fetched_at_secs) >= ttl
+    }
+
+    fn lookup(&mut self, provider: &str, source_id: &str, now: u64) -> Option<QualityCacheEntry> {
+        let key = quality_cache_key(provider, source_id);
+        let expired = self
+            .entries
+            .get(&key)
+            .is_some_and(|entry| Self::is_expired(entry, now));
+        if expired {
+            self.entries.remove(&key);
+            return None;
+        }
+        self.access_seq = self.access_seq.saturating_add(1);
+        let seq = self.access_seq;
+        let entry = self.entries.get_mut(&key)?;
+        entry.last_access = seq;
+        Some(entry.clone())
+    }
+
+    fn insert(&mut self, provider: &str, source_id: &str, outcome: &QualityOutcome, now: u64) {
+        let (quality, negative) = match outcome {
+            QualityOutcome::Resolved(quality) => (Some(quality.clone()), false),
+            QualityOutcome::Unavailable => (None, true),
+            QualityOutcome::Unsupported => return,
+        };
+        let key = quality_cache_key(provider, source_id);
+        self.access_seq = self.access_seq.saturating_add(1);
+        let seq = self.access_seq;
+        self.entries.insert(
+            key,
+            QualityCacheEntry {
+                provider: provider.to_owned(),
+                source_id: source_id.to_owned(),
+                quality,
+                negative,
+                fetched_at_secs: now,
+                last_access: seq,
+            },
+        );
+        self.enforce_max();
+        self.dirty = true;
+    }
+
+    fn enforce_max(&mut self) {
+        while self.entries.len() > DISCOVERY_QUALITY_CACHE_MAX {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_access)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn persist_if_dirty(&mut self, path: Option<&Path>) {
+        let Some(path) = path else {
+            return;
+        };
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        let mut entries: Vec<QualityCacheEntry> = self.entries.values().cloned().collect();
+        entries.sort_by(|left, right| {
+            left.provider
+                .cmp(&right.provider)
+                .then_with(|| left.source_id.cmp(&right.source_id))
+        });
+        let file = QualityCacheFile {
+            version: QUALITY_CACHE_VERSION,
+            entries,
+        };
+        if let Ok(bytes) = serde_json::to_vec(&file) {
+            let _ = write_json_atomic(path, &bytes);
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ArtistMetadataRecord {
+    key: String,
+    display_name: String,
+    #[serde(default)]
+    providers: Vec<String>,
+    #[serde(default)]
+    aliases: Vec<String>,
+    #[serde(default)]
+    avatar_ref: Option<String>,
+    #[serde(default)]
+    fetched_at_secs: u64,
+    #[serde(default)]
+    negative: bool,
+    #[serde(default)]
+    last_access: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ArtistCacheFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    entries: Vec<ArtistMetadataRecord>,
+}
+
+struct PersistentArtistCache {
+    loaded_path: Option<PathBuf>,
+    entries: HashMap<String, ArtistMetadataRecord>,
+    access_seq: u64,
+    dirty: bool,
+}
+
+impl PersistentArtistCache {
+    fn new() -> Self {
+        Self {
+            loaded_path: None,
+            entries: HashMap::new(),
+            access_seq: 0,
+            dirty: false,
+        }
+    }
+
+    fn ensure_loaded(&mut self, path: Option<&Path>) {
+        let Some(path) = path else {
+            return;
+        };
+        if self.loaded_path.as_deref() == Some(path) {
+            return;
+        }
+        self.loaded_path = Some(path.to_path_buf());
+        self.entries.clear();
+        let Ok(text) = fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(file) = serde_json::from_str::<ArtistCacheFile>(&text) else {
+            return;
+        };
+        if file.version != ARTIST_CACHE_VERSION {
+            return;
+        }
+        let mut entries: Vec<ArtistMetadataRecord> = file
+            .entries
+            .into_iter()
+            .filter(|entry| !entry.key.is_empty() && !entry.display_name.trim().is_empty())
+            .collect();
+        if entries.len() > DISCOVERY_ARTIST_CACHE_MAX {
+            entries.sort_by_key(|entry| entry.last_access);
+            let remove_count = entries.len() - DISCOVERY_ARTIST_CACHE_MAX;
+            entries.drain(..remove_count);
+        }
+        for entry in entries {
+            self.access_seq = self.access_seq.max(entry.last_access);
+            self.entries.insert(entry.key.clone(), entry);
+        }
+    }
+
+    fn is_expired(entry: &ArtistMetadataRecord, now: u64) -> bool {
+        let ttl = if entry.negative {
+            DISCOVERY_ARTIST_NEGATIVE_TTL_SECS
+        } else {
+            DISCOVERY_ARTIST_CACHE_TTL_SECS
+        };
+        now.saturating_sub(entry.fetched_at_secs) >= ttl
+    }
+
+    fn lookup(&mut self, key: &str, now: u64) -> Option<ArtistMetadataRecord> {
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|entry| Self::is_expired(entry, now));
+        if expired {
+            self.entries.remove(key);
+            return None;
+        }
+        self.access_seq = self.access_seq.saturating_add(1);
+        let seq = self.access_seq;
+        let entry = self.entries.get_mut(key)?;
+        entry.last_access = seq;
+        Some(entry.clone())
+    }
+
+    fn upsert(&mut self, mut record: ArtistMetadataRecord, now: u64) {
+        self.access_seq = self.access_seq.saturating_add(1);
+        let seq = self.access_seq;
+        record.last_access = seq;
+        if record.fetched_at_secs == 0 {
+            record.fetched_at_secs = now;
+        }
+        if let Some(existing) = self.entries.get(&record.key) {
+            // Preserve previously observed aliases/providers and avatar references.
+            for provider in &existing.providers {
+                if !record.providers.contains(provider) {
+                    record.providers.push(provider.clone());
+                }
+            }
+            for alias in &existing.aliases {
+                if !record.aliases.contains(alias) {
+                    record.aliases.push(alias.clone());
+                }
+            }
+            if record.avatar_ref.is_none() {
+                record.avatar_ref = existing.avatar_ref.clone();
+            }
+        }
+        self.entries.insert(record.key.clone(), record);
+        while self.entries.len() > DISCOVERY_ARTIST_CACHE_MAX {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_access)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.dirty = true;
+    }
+
+    fn persist_if_dirty(&mut self, path: Option<&Path>) {
+        let Some(path) = path else {
+            return;
+        };
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        let mut entries: Vec<ArtistMetadataRecord> = self.entries.values().cloned().collect();
+        entries.sort_by(|left, right| left.key.cmp(&right.key));
+        let file = ArtistCacheFile {
+            version: ARTIST_CACHE_VERSION,
+            entries,
+        };
+        if let Ok(bytes) = serde_json::to_vec(&file) {
+            let _ = write_json_atomic(path, &bytes);
+        }
+    }
+}
+
+fn write_json_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "cache path has no parent".to_owned())?;
+    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("cache.json");
+    let temp = path.with_file_name(format!(
+        ".{file_name}-{}-{}.part",
+        std::process::id(),
+        unix_nanos_now()
+    ));
+    fs::write(&temp, bytes).map_err(|error| error.to_string())?;
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+struct RecentAuthorInfo {
+    display_name: String,
+    provider: String,
+    cached: bool,
+    local: bool,
+}
+
+type DiscoveryClock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+struct DiscoveryDeps {
     innertube: InnertubeSlot,
     soundcloud: SoundCloudSlot,
     provider_health: Arc<Mutex<ProviderHealthState>>,
     settings: Arc<Mutex<AppSettings>>,
-    cache_dir: PathBuf,
+    audio_cache_dir: Arc<OnceLock<PathBuf>>,
+    discovery_cache_dir: Arc<OnceLock<PathBuf>>,
     collection: Arc<CollectionManager>,
+    history: Arc<Mutex<Vec<TrackHistoryEntryDto>>>,
 }
 
-impl CompositeGuestSearch {
-    fn decode_cursor(cursor: Option<&str>) -> Result<CompositeCursor, String> {
-        let Some(cursor) = cursor.map(str::trim).filter(|value| !value.is_empty()) else {
-            return Ok(CompositeCursor::default());
-        };
-        serde_json::from_str(cursor).map_err(|_| "invalid search cursor".to_owned())
-    }
+#[derive(Clone, Debug)]
+struct DiscoveryPage {
+    results: Vec<MergedResult>,
+    next_cursor: Option<String>,
+    artist_filter: Option<String>,
+}
 
-    fn encode_cursor(cursor: CompositeCursor) -> Option<String> {
-        if cursor.yt.is_none() && cursor.sc.is_none() {
-            None
-        } else {
-            serde_json::to_string(&cursor).ok()
+/// Shared discovery service used by Master commands and the guest server.
+///
+/// It owns the bounded search/suggestion LRU caches, persisted quality/artist metadata caches,
+/// in-flight request coalescing and provider concurrency gates for one Master process.
+struct DiscoveryService {
+    innertube: InnertubeSlot,
+    soundcloud: SoundCloudSlot,
+    provider_health: Arc<Mutex<ProviderHealthState>>,
+    settings: Arc<Mutex<AppSettings>>,
+    audio_cache_dir: Arc<OnceLock<PathBuf>>,
+    discovery_cache_dir: Arc<OnceLock<PathBuf>>,
+    collection: Arc<CollectionManager>,
+    history: Arc<Mutex<Vec<TrackHistoryEntryDto>>>,
+    clock: Mutex<DiscoveryClock>,
+    search_cache: Mutex<SearchStateCache>,
+    suggestion_cache: Mutex<SuggestionCache>,
+    quality_cache: Mutex<PersistentQualityCache>,
+    artist_cache: Mutex<PersistentArtistCache>,
+    search_inflight: SingleFlight<DiscoveryPage>,
+    suggestion_inflight: SingleFlight<Vec<MusicSuggestionDto>>,
+    quality_inflight: SingleFlight<QualityOutcome>,
+    artist_inflight: SingleFlight<ArtistMetadataRecord>,
+    provider_gate: Arc<ProviderGate>,
+    recent_authors: Mutex<BTreeMap<String, RecentAuthorInfo>>,
+    test_backends: Mutex<HashMap<String, Arc<dyn DiscoveryBackend>>>,
+}
+
+impl DiscoveryService {
+    fn new(deps: DiscoveryDeps) -> Self {
+        let clock: DiscoveryClock = Arc::new(unix_secs_now);
+        Self {
+            innertube: deps.innertube,
+            soundcloud: deps.soundcloud,
+            provider_health: deps.provider_health,
+            settings: deps.settings,
+            audio_cache_dir: deps.audio_cache_dir,
+            discovery_cache_dir: deps.discovery_cache_dir,
+            collection: deps.collection,
+            history: deps.history,
+            clock: Mutex::new(clock),
+            search_cache: Mutex::new(SearchStateCache::new()),
+            suggestion_cache: Mutex::new(SuggestionCache::new()),
+            quality_cache: Mutex::new(PersistentQualityCache::new()),
+            artist_cache: Mutex::new(PersistentArtistCache::new()),
+            search_inflight: SingleFlight::new(),
+            suggestion_inflight: SingleFlight::new(),
+            quality_inflight: SingleFlight::new(),
+            artist_inflight: SingleFlight::new(),
+            provider_gate: Arc::new(ProviderGate::new()),
+            recent_authors: Mutex::new(BTreeMap::new()),
+            test_backends: Mutex::new(HashMap::new()),
         }
     }
 
-    fn youtube_page(
+    #[cfg(test)]
+    fn set_clock(&self, clock: DiscoveryClock) {
+        *lock_unpoison(&self.clock) = clock;
+    }
+
+    #[cfg(test)]
+    fn set_test_backend(&self, provider: &str, backend: Arc<dyn DiscoveryBackend>) {
+        lock_unpoison(&self.test_backends).insert(provider.to_owned(), backend);
+    }
+
+    fn now(&self) -> u64 {
+        let clock = lock_unpoison(&self.clock).clone();
+        clock()
+    }
+
+    fn audio_cache_path(&self) -> PathBuf {
+        self.audio_cache_dir
+            .get()
+            .cloned()
+            .unwrap_or_else(|| std::env::temp_dir().join("party-player-audio"))
+    }
+
+    fn discovery_dir(&self) -> Option<PathBuf> {
+        if let Some(path) = self.discovery_cache_dir.get() {
+            return Some(path.clone());
+        }
+        let audio = self.audio_cache_dir.get()?;
+        let base = if audio.file_name().and_then(|name| name.to_str()) == Some("audio") {
+            audio.parent().unwrap_or(audio).to_path_buf()
+        } else {
+            audio.clone()
+        };
+        Some(base.join("discovery"))
+    }
+
+    fn quality_cache_path(&self) -> Option<PathBuf> {
+        Some(self.discovery_dir()?.join("quality-cache.json"))
+    }
+
+    fn artist_cache_path(&self) -> Option<PathBuf> {
+        Some(self.discovery_dir()?.join("artist-cache.json"))
+    }
+
+    fn provider_mask(&self) -> u8 {
+        let health = lock_unpoison(&self.provider_health);
+        let mut mask = 0_u8;
+        if health.provider_available("youtube") {
+            mask |= 1;
+        }
+        if health.provider_available("soundcloud") {
+            mask |= 2;
+        }
+        mask
+    }
+
+    fn provider_is_available(&self, provider: &str) -> bool {
+        lock_unpoison(&self.provider_health).provider_available(provider)
+    }
+
+    fn backend(&self, provider: &str) -> Result<Arc<dyn DiscoveryBackend>, DiscoveryError> {
+        if let Some(backend) = lock_unpoison(&self.test_backends).get(provider).cloned() {
+            return Ok(backend);
+        }
+        match provider {
+            "youtube" => {
+                let provider = innertube_from_slot(&self.innertube)
+                    .map_err(|_| DiscoveryError::provider_failed())?;
+                Ok(Arc::new(InnertubeDiscoveryBackend { provider }))
+            }
+            "soundcloud" => {
+                let provider = soundcloud_from_slot(&self.soundcloud)
+                    .map_err(|_| DiscoveryError::provider_failed())?;
+                Ok(Arc::new(SoundCloudDiscoveryBackend { provider }))
+            }
+            _ => Err(DiscoveryError::new(
+                "provider_error",
+                "Unsupported search provider",
+            )),
+        }
+    }
+
+    fn fetch_backend_page(
         &self,
+        provider: &str,
         query: &str,
         cursor: Option<&str>,
         limit: usize,
-    ) -> Result<GuestSearchPage, String> {
-        let provider = innertube_from_slot(&self.innertube)?;
-        let page = provider
-            .search_page(SearchRequest::new(query, limit), cursor)
-            .map_err(|error| error.to_string())?;
-        Ok(GuestSearchPage {
-            results: page
-                .results
-                .into_iter()
-                .map(|result| {
-                    let cached = cached_audio_path_in(
-                        &self.cache_dir,
-                        &self.collection,
-                        "youtube",
-                        &result.source_id,
-                    )
-                    .is_some();
-                    GuestSearchItem {
-                        thumbnail_url: Some(format!("/api/thumbnail/youtube/{}", result.source_id)),
-                        provider: "youtube".to_owned(),
-                        source_id: result.source_id,
-                        title: result.title,
-                        author: result.author,
-                        duration_secs: result.duration_secs,
-                        cached,
-                    }
-                })
-                .collect(),
-            next_cursor: page.next_cursor,
-        })
+    ) -> Result<SearchPage, String> {
+        let backend = self.backend(provider).map_err(|error| error.message)?;
+        backend.search_page(query, cursor, limit)
     }
 
-    fn soundcloud_page(
-        &self,
-        query: &str,
-        cursor: Option<&str>,
-        limit: usize,
-    ) -> Result<GuestSearchPage, String> {
-        let provider = soundcloud_from_slot(&self.soundcloud)?;
-        let page = provider
-            .search_page(SearchRequest::new(query, limit), cursor)
-            .map_err(|error| error.to_string())?;
-        Ok(GuestSearchPage {
-            results: page
-                .results
-                .into_iter()
-                .map(|result| {
-                    let cached = cached_audio_path_in(
-                        &self.cache_dir,
-                        &self.collection,
-                        "soundcloud",
-                        &result.source_id,
-                    )
-                    .is_some();
-                    GuestSearchItem {
-                        thumbnail_url: Some(format!(
-                            "/api/thumbnail/soundcloud/{}",
-                            result.source_id
-                        )),
-                        provider: "soundcloud".to_owned(),
-                        source_id: result.source_id,
-                        title: result.title,
-                        author: result.author,
-                        duration_secs: result.duration_secs,
-                        cached,
-                    }
-                })
-                .collect(),
-            next_cursor: page.next_cursor,
-        })
-    }
-}
-
-impl GuestSearchProvider for CompositeGuestSearch {
-    fn duration_filter(&self) -> Option<GuestSearchDurationFilter> {
+    fn duration_filter_opt(&self) -> Option<GuestSearchDurationFilter> {
         let settings = self.settings.lock().ok()?;
         Some(GuestSearchDurationFilter {
             enabled: settings.search_duration_filter_enabled,
@@ -1434,8 +2793,1315 @@ impl GuestSearchProvider for CompositeGuestSearch {
         })
     }
 
+    fn record_recent_author(&self, artist: Option<&str>, provider: &str, cached: bool) {
+        let Some(artist) = sanitize_artist_metadata(artist.map(str::to_owned)) else {
+            return;
+        };
+        let key = normalize_artist_key(&artist);
+        if key.is_empty() {
+            return;
+        }
+        let mut authors = lock_unpoison(&self.recent_authors);
+        let entry = authors.entry(key).or_insert_with(|| RecentAuthorInfo {
+            display_name: artist,
+            provider: provider.to_owned(),
+            cached,
+            local: false,
+        });
+        entry.cached |= cached;
+        if authors.len() > DISCOVERY_RECENT_AUTHORS_MAX
+            && let Some(first) = authors.keys().next().cloned()
+        {
+            authors.remove(&first);
+        }
+    }
+
+    fn quality_lookup_positive(&self, provider: &str, source_id: &str) -> Option<QualityInfo> {
+        let now = self.now();
+        let path = self.quality_cache_path();
+        let mut cache = lock_unpoison(&self.quality_cache);
+        cache.ensure_loaded(path.as_deref());
+        let entry = cache.lookup(provider, source_id, now)?;
+        if entry.negative { None } else { entry.quality }
+    }
+
+    fn flush_quality_cache(&self) {
+        let path = self.quality_cache_path();
+        let mut cache = lock_unpoison(&self.quality_cache);
+        cache.ensure_loaded(path.as_deref());
+        cache.persist_if_dirty(path.as_deref());
+    }
+
+    fn flush_artist_cache(&self) {
+        let path = self.artist_cache_path();
+        let mut cache = lock_unpoison(&self.artist_cache);
+        cache.ensure_loaded(path.as_deref());
+        cache.persist_if_dirty(path.as_deref());
+    }
+
+    fn observe_artist(
+        &self,
+        display_name: &str,
+        provider: Option<&str>,
+        cached: bool,
+        local: bool,
+    ) {
+        let Some(display_name) = sanitize_artist_metadata(Some(display_name.to_owned())) else {
+            return;
+        };
+        let key = normalize_artist_key(&display_name);
+        if key.is_empty() {
+            return;
+        }
+        let now = self.now();
+        let path = self.artist_cache_path();
+        let mut cache = lock_unpoison(&self.artist_cache);
+        cache.ensure_loaded(path.as_deref());
+        let existing = cache.lookup(&key, now);
+        let mut providers = existing
+            .as_ref()
+            .map(|entry| entry.providers.clone())
+            .unwrap_or_default();
+        if let Some(provider) = provider {
+            let provider = provider.trim().to_ascii_lowercase();
+            if !provider.is_empty() && !providers.contains(&provider) {
+                providers.push(provider);
+            }
+        }
+        if local && !providers.contains(&"local".to_owned()) {
+            providers.push("local".to_owned());
+        }
+        let mut aliases = existing
+            .as_ref()
+            .map(|entry| entry.aliases.clone())
+            .unwrap_or_default();
+        if let Some(existing) = existing.as_ref()
+            && !existing.display_name.eq_ignore_ascii_case(&display_name)
+            && !aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(&existing.display_name))
+        {
+            aliases.push(existing.display_name.clone());
+        }
+        let _ = cached;
+        let record = ArtistMetadataRecord {
+            key: key.clone(),
+            display_name,
+            providers,
+            aliases,
+            avatar_ref: existing.as_ref().and_then(|entry| entry.avatar_ref.clone()),
+            fetched_at_secs: now,
+            negative: false,
+            last_access: 0,
+        };
+        cache.upsert(record, now);
+    }
+
+    fn local_track_quality(&self, track: &CollectionTrackDto) -> Option<QualityInfo> {
+        let extension = track
+            .file_name
+            .as_deref()
+            .and_then(|name| Path::new(name).extension().and_then(|ext| ext.to_str()))
+            .map(str::to_owned)
+            .or_else(|| {
+                self.collection
+                    .path_for_source(&track.source_id)
+                    .and_then(|path| {
+                        path.extension()
+                            .and_then(|ext| ext.to_str())
+                            .map(str::to_owned)
+                    })
+            });
+        extension.and_then(|extension| quality_from_extension(&extension, None))
+    }
+
+    fn local_search_candidates(
+        &self,
+        normalized_query: &str,
+        artist_filter: Option<&str>,
+    ) -> Vec<MergeCandidate> {
+        let snapshot = self.collection.snapshot();
+        let query_terms: Vec<&str> = normalized_query.split_whitespace().collect();
+        let mut candidates = Vec::new();
+        for track in snapshot.tracks {
+            if track.provider != "local" || !track.cached {
+                continue;
+            }
+            let artist = sanitize_artist_metadata(track.artist.clone());
+            if let Some(filter) = artist_filter
+                && !artist_matches(filter, artist.as_deref().unwrap_or_default())
+            {
+                continue;
+            }
+            let title_key = normalize_words(&track.title);
+            let artist_key = artist
+                .as_deref()
+                .map(normalize_artist_key)
+                .unwrap_or_default();
+            let haystack = format!("{title_key} {artist_key}");
+            let haystack_words: Vec<&str> = haystack.split_whitespace().collect();
+            let matches_query = query_terms.is_empty()
+                || query_terms.iter().all(|term| haystack_words.contains(term));
+            if !matches_query {
+                continue;
+            }
+            let order = candidates.len() as u64;
+            let quality = self.local_track_quality(&track);
+            let mut candidate = MergeCandidate::new("local", track.source_id, track.title, order);
+            candidate.artist = artist;
+            candidate.duration_secs = track
+                .duration_secs
+                .filter(|duration| duration.is_finite() && *duration > 0.0)
+                .map(|duration| duration.round() as u64);
+            candidate.cached = false;
+            candidate.origin = Some("folder".to_owned());
+            candidate.local = true;
+            candidate.quality = quality;
+            candidates.push(candidate);
+        }
+
+        // Host-verified cached tracks from playback history are searchable even when a provider
+        // is unavailable. They are ordinary cached rows and never merge with local-only rows.
+        let history = self
+            .history
+            .lock()
+            .map(|entries| entries.clone())
+            .unwrap_or_default();
+        let mut seen_cached = HashSet::new();
+        for entry in history {
+            let provider = entry.provider.trim().to_ascii_lowercase();
+            if !matches!(provider.as_str(), "youtube" | "soundcloud") {
+                continue;
+            }
+            let source_id = entry.source_id.trim();
+            if source_id.is_empty() || !seen_cached.insert((provider.clone(), source_id.to_owned()))
+            {
+                continue;
+            }
+            let Some(cached_path) = cached_audio_path_in(
+                &self.audio_cache_path(),
+                &self.collection,
+                &provider,
+                source_id,
+            ) else {
+                continue;
+            };
+            let artist = sanitize_artist_metadata(entry.artist.clone());
+            if let Some(filter) = artist_filter
+                && !artist_matches(filter, artist.as_deref().unwrap_or_default())
+            {
+                continue;
+            }
+            let artist_key = artist
+                .as_deref()
+                .map(normalize_artist_key)
+                .unwrap_or_default();
+            let haystack = format!("{} {artist_key}", normalize_words(&entry.title));
+            let haystack_words: Vec<&str> = haystack.split_whitespace().collect();
+            let matches_query = query_terms.is_empty()
+                || query_terms.iter().all(|term| haystack_words.contains(term));
+            if !matches_query {
+                continue;
+            }
+            let quality = cached_path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .and_then(|extension| quality_from_extension(extension, None));
+            let order = candidates.len() as u64;
+            let mut candidate =
+                MergeCandidate::new(provider.clone(), source_id, entry.title, order);
+            candidate.artist = artist;
+            candidate.thumbnail_url = Some(format!("/api/thumbnail/{provider}/{source_id}"));
+            candidate.cached = true;
+            candidate.origin = Some("cache".to_owned());
+            candidate.quality = quality;
+            candidates.push(candidate);
+        }
+        candidates
+    }
+
+    fn new_search_state(
+        &self,
+        query: &str,
+        artist_filter: Option<&str>,
+        normalized_query: &str,
+        normalized_artist: Option<&str>,
+        key: &str,
+        fingerprint: &str,
+    ) -> SearchQueryState {
+        let local_candidates = self.local_search_candidates(normalized_query, artist_filter);
+        let next_order = local_candidates.len() as u64;
+        let merged = build_merged_result(&local_candidates);
+        let provider_query = match artist_filter {
+            Some(artist) => {
+                if normalized_artist == Some(normalized_query) {
+                    artist.to_owned()
+                } else {
+                    format!("{artist} {query}")
+                }
+            }
+            None => query.to_owned(),
+        };
+        SearchQueryState {
+            sid: generate_discovery_sid(),
+            fingerprint: fingerprint.to_owned(),
+            key: key.to_owned(),
+            provider_query,
+            revision: 0,
+            next_order,
+            provider_rounds: 0,
+            candidates: local_candidates,
+            merged,
+            seen_sources: HashSet::new(),
+            youtube: ProviderPagination::default(),
+            soundcloud: ProviderPagination::default(),
+        }
+    }
+
+    fn candidate_from_provider_result(
+        &self,
+        provider: &str,
+        result: SearchResult,
+        order: u64,
+        artist_filter: Option<&str>,
+    ) -> Option<MergeCandidate> {
+        let artist = sanitize_artist_metadata(result.artist.or(result.author));
+        if let Some(filter) = artist_filter
+            && !artist_matches(filter, artist.as_deref().unwrap_or_default())
+        {
+            return None;
+        }
+        let cached_path = cached_audio_path_in(
+            &self.audio_cache_path(),
+            &self.collection,
+            provider,
+            &result.source_id,
+        );
+        let cached = cached_path.is_some();
+        let cached_quality = cached_path
+            .as_deref()
+            .and_then(|path| path.extension().and_then(|ext| ext.to_str()))
+            .and_then(|ext| quality_from_extension(ext, None));
+        let quality = cached_quality.or(result.quality_hint);
+        let thumbnail_url = match provider {
+            "youtube" | "soundcloud" => {
+                Some(format!("/api/thumbnail/{provider}/{}", result.source_id))
+            }
+            _ => None,
+        };
+        self.record_recent_author(artist.as_deref(), provider, cached);
+        Some(MergeCandidate {
+            provider: provider.to_owned(),
+            source_id: result.source_id,
+            title: result.title,
+            artist,
+            duration_secs: result.duration_secs,
+            url: result.url,
+            thumbnail_url,
+            cached,
+            origin: cached.then(|| "cache".to_owned()),
+            local: false,
+            album: sanitize_discovery_text(result.album.as_deref(), 250),
+            album_artist: sanitize_discovery_text(result.album_artist.as_deref(), 250),
+            track_number: result.track_number,
+            year: result.year,
+            quality,
+            order,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_search_page(
+        &self,
+        query: &str,
+        artist_filter: Option<&str>,
+        normalized_query: &str,
+        normalized_artist: Option<&str>,
+        provider_mask: u8,
+        key: &str,
+        fingerprint: &str,
+        token: Option<&DiscoveryCursorToken>,
+        limit: usize,
+    ) -> Result<DiscoveryPage, DiscoveryError> {
+        let now = self.now();
+        let (state_arc, created_new) = if let Some(token) = token {
+            if token.v != DISCOVERY_CURSOR_VERSION || token.fp != fingerprint {
+                return Err(DiscoveryError::cursor_expired());
+            }
+            let found = {
+                let mut cache = lock_unpoison(&self.search_cache);
+                cache.get_by_sid(&token.sid, now)
+            };
+            let Some((state_key, state_arc)) = found else {
+                return Err(DiscoveryError::cursor_expired());
+            };
+            if state_key != key {
+                return Err(DiscoveryError::cursor_expired());
+            }
+            (state_arc, false)
+        } else {
+            let existing = {
+                let mut cache = lock_unpoison(&self.search_cache);
+                cache.get_by_key(key, now)
+            };
+            if let Some(state_arc) = existing {
+                (state_arc, false)
+            } else {
+                let built = self.new_search_state(
+                    query,
+                    artist_filter,
+                    normalized_query,
+                    normalized_artist,
+                    key,
+                    fingerprint,
+                );
+                let built_sid = built.sid.clone();
+                let built_arc = Arc::new(Mutex::new(built));
+                {
+                    let mut cache = lock_unpoison(&self.search_cache);
+                    if let Some(existing) = cache.get_by_key(key, now) {
+                        (existing, false)
+                    } else {
+                        cache.insert(
+                            key.to_owned(),
+                            built_sid,
+                            Arc::clone(&built_arc),
+                            built_arc
+                                .lock()
+                                .map(|state| state.merged.len())
+                                .unwrap_or(0),
+                            now,
+                        );
+                        (built_arc, true)
+                    }
+                }
+            }
+        };
+        let offset = token.map(|token| token.offset).unwrap_or(0);
+        let page_result: Result<(Vec<MergedResult>, Option<String>, usize), DiscoveryError> = {
+            let mut state = lock_unpoison(&state_arc);
+            if state.key != key || state.fingerprint != fingerprint {
+                return Err(DiscoveryError::cursor_expired());
+            }
+            if let Some(token) = token
+                && (token.sid != state.sid || token.fp != state.fingerprint)
+            {
+                return Err(DiscoveryError::cursor_expired());
+            }
+            if offset > state.merged.len() {
+                return Err(DiscoveryError::cursor_expired());
+            }
+            let target = offset.saturating_add(limit);
+            let mut budget = DISCOVERY_REFILL_MAX_CALLS;
+            let mut had_success = false;
+            let mut had_error = false;
+            let refill_allowed = token.is_some() || created_new || state.provider_rounds == 0;
+            while refill_allowed
+                && (state.merged.len() < target || state.provider_rounds == 0)
+                && budget > 0
+            {
+                let youtube_active = (provider_mask & 1 != 0) && state.youtube.is_active();
+                let soundcloud_active = (provider_mask & 2 != 0) && state.soundcloud.is_active();
+                if !youtube_active && !soundcloud_active {
+                    break;
+                }
+                let youtube_cursor = if youtube_active {
+                    state.youtube.request_cursor()
+                } else {
+                    None
+                };
+                let soundcloud_cursor = if soundcloud_active {
+                    state.soundcloud.request_cursor()
+                } else {
+                    None
+                };
+                let provider_query = state.provider_query.clone();
+                let request_limit = limit.clamp(1, 20);
+                let (youtube_result, soundcloud_result) = std::thread::scope(|scope| {
+                    let youtube_handle = if youtube_active {
+                        Some(scope.spawn(|| {
+                            self.fetch_backend_page(
+                                "youtube",
+                                &provider_query,
+                                youtube_cursor.as_deref(),
+                                request_limit,
+                            )
+                        }))
+                    } else {
+                        None
+                    };
+                    let soundcloud_handle = if soundcloud_active {
+                        Some(scope.spawn(|| {
+                            self.fetch_backend_page(
+                                "soundcloud",
+                                &provider_query,
+                                soundcloud_cursor.as_deref(),
+                                request_limit,
+                            )
+                        }))
+                    } else {
+                        None
+                    };
+                    (
+                        youtube_handle.map(|handle| {
+                            handle
+                                .join()
+                                .unwrap_or_else(|_| Err("youtube search task failed".to_owned()))
+                        }),
+                        soundcloud_handle.map(|handle| {
+                            handle
+                                .join()
+                                .unwrap_or_else(|_| Err("soundcloud search task failed".to_owned()))
+                        }),
+                    )
+                });
+                let calls = usize::from(youtube_active) + usize::from(soundcloud_active);
+                budget = budget.saturating_sub(calls);
+                state.provider_rounds = state.provider_rounds.saturating_add(1);
+
+                let youtube_results = match youtube_result {
+                    Some(Ok(page)) => {
+                        had_success = true;
+                        state
+                            .youtube
+                            .apply_page(youtube_cursor.as_deref(), page.next_cursor);
+                        page.results
+                    }
+                    Some(Err(_)) => {
+                        had_error = true;
+                        state.youtube.mark_failed();
+                        Vec::new()
+                    }
+                    None => Vec::new(),
+                };
+                let soundcloud_results = match soundcloud_result {
+                    Some(Ok(page)) => {
+                        had_success = true;
+                        state
+                            .soundcloud
+                            .apply_page(soundcloud_cursor.as_deref(), page.next_cursor);
+                        page.results
+                    }
+                    Some(Err(_)) => {
+                        had_error = true;
+                        state.soundcloud.mark_failed();
+                        Vec::new()
+                    }
+                    None => Vec::new(),
+                };
+
+                let mut youtube_iter = youtube_results.into_iter();
+                let mut soundcloud_iter = soundcloud_results.into_iter();
+                loop {
+                    let mut any = false;
+                    if let Some(result) = youtube_iter.next() {
+                        any = true;
+                        let source_key = format!("youtube:{}", result.source_id.trim());
+                        if state.seen_sources.insert(source_key) {
+                            let order = state.next_order;
+                            if let Some(candidate) = self.candidate_from_provider_result(
+                                "youtube",
+                                result,
+                                order,
+                                artist_filter,
+                            ) {
+                                state.next_order = state.next_order.saturating_add(1);
+                                state.candidates.push(candidate);
+                            }
+                        }
+                    }
+                    if let Some(result) = soundcloud_iter.next() {
+                        any = true;
+                        let source_key = format!("soundcloud:{}", result.source_id.trim());
+                        if state.seen_sources.insert(source_key) {
+                            let order = state.next_order;
+                            if let Some(candidate) = self.candidate_from_provider_result(
+                                "soundcloud",
+                                result,
+                                order,
+                                artist_filter,
+                            ) {
+                                state.next_order = state.next_order.saturating_add(1);
+                                state.candidates.push(candidate);
+                            }
+                        }
+                    }
+                    if !any {
+                        break;
+                    }
+                }
+                let merged = build_merged_result(&state.candidates);
+                state.merged = merged;
+            }
+            if !had_success && had_error && state.merged.is_empty() {
+                Err(DiscoveryError::provider_failed())
+            } else {
+                let merged_len = state.merged.len();
+                let start = offset.min(merged_len);
+                let end = start.saturating_add(limit).min(merged_len);
+                let results = state.merged[start..end].to_vec();
+                let providers_remaining = ((provider_mask & 1 != 0) && state.youtube.is_active())
+                    || ((provider_mask & 2 != 0) && state.soundcloud.is_active());
+                let has_more = end < merged_len || providers_remaining;
+                let next_cursor = if has_more {
+                    state.revision = state.revision.saturating_add(1);
+                    let next = DiscoveryCursorToken {
+                        v: DISCOVERY_CURSOR_VERSION,
+                        sid: state.sid.clone(),
+                        fp: state.fingerprint.clone(),
+                        offset: end,
+                        rev: state.revision,
+                    };
+                    Some(encode_discovery_cursor(&next))
+                } else {
+                    None
+                };
+                Ok((results, next_cursor, merged_len))
+            }
+        };
+        match page_result {
+            Ok((results, next_cursor, result_count)) => {
+                {
+                    let mut cache = lock_unpoison(&self.search_cache);
+                    cache.update_result_count(key, result_count, self.now());
+                }
+                Ok(DiscoveryPage {
+                    results,
+                    next_cursor,
+                    artist_filter: artist_filter.map(str::to_owned),
+                })
+            }
+            Err(error) => {
+                if created_new {
+                    let mut cache = lock_unpoison(&self.search_cache);
+                    cache.remove_key(key);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn search_merged_page(
+        &self,
+        query: &str,
+        cursor: Option<&str>,
+        limit: usize,
+        artist: Option<&str>,
+    ) -> Result<DiscoveryPage, DiscoveryError> {
+        let query = validate_discovery_query(query)?;
+        let artist_filter = match artist {
+            Some(raw) if raw.trim().is_empty() => None,
+            Some(raw) => Some(validate_discovery_artist(raw)?),
+            None => None,
+        };
+        if limit == 0 {
+            return Ok(DiscoveryPage {
+                results: Vec::new(),
+                next_cursor: None,
+                artist_filter,
+            });
+        }
+        let limit = limit.min(20);
+        let token = decode_discovery_cursor(cursor)?;
+        let provider_mask = self.provider_mask();
+        if provider_mask == 0 {
+            return Err(DiscoveryError::new(
+                "providers_unavailable",
+                "Search providers are unavailable",
+            ));
+        }
+        let normalized_query = normalize_words(&query);
+        let normalized_artist = artist_filter
+            .as_deref()
+            .map(normalize_artist_key)
+            .filter(|value| !value.is_empty());
+        let key = search_query_key(
+            &normalized_query,
+            normalized_artist.as_deref(),
+            provider_mask,
+        );
+        let fingerprint = search_fingerprint(
+            &normalized_query,
+            normalized_artist.as_deref(),
+            provider_mask,
+        );
+        let flight_key = format!("{key}\u{1f}{}\u{1f}{limit}", cursor.unwrap_or_default());
+        self.search_inflight
+            .run(&flight_key, DISCOVERY_SEARCH_INFLIGHT_TIMEOUT, || {
+                self.execute_search_page(
+                    &query,
+                    artist_filter.as_deref(),
+                    &normalized_query,
+                    normalized_artist.as_deref(),
+                    provider_mask,
+                    &key,
+                    &fingerprint,
+                    token.as_ref(),
+                    limit,
+                )
+            })
+    }
+
+    fn merged_qualities(
+        &self,
+        merged: &MergedResult,
+    ) -> (Option<QualityInfo>, Vec<Option<QualityInfo>>) {
+        let mut source_qualities = Vec::with_capacity(merged.sources.len());
+        for source in &merged.sources {
+            let resolved = self.quality_lookup_positive(&source.provider, &source.source_id);
+            let quality = best_quality(source.quality.clone().into_iter().chain(resolved));
+            source_qualities.push(quality);
+        }
+        let primary_resolved = self.quality_lookup_positive(&merged.provider, &merged.source_id);
+        let overall = best_quality(
+            merged
+                .quality
+                .clone()
+                .into_iter()
+                .chain(source_qualities.iter().flatten().cloned())
+                .chain(primary_resolved),
+        );
+        (overall, source_qualities)
+    }
+
+    fn merged_result_to_dto(&self, merged: &MergedResult) -> MusicSearchItemDto {
+        let (overall_quality, source_qualities) = self.merged_qualities(merged);
+        let sources = merged
+            .sources
+            .iter()
+            .zip(source_qualities)
+            .map(|(source, quality)| MusicSearchSourceDto {
+                provider: source.provider.clone(),
+                source_id: source.source_id.clone(),
+                cached: source.cached,
+                origin: source.origin.clone(),
+                quality: quality.map(QualityInfoDto::from),
+            })
+            .collect();
+        MusicSearchItemDto {
+            provider: merged.provider.clone(),
+            source_id: merged.source_id.clone(),
+            title: merged.title.clone(),
+            artist: sanitize_artist_metadata(merged.artist.clone()),
+            duration_secs: merged.duration_secs,
+            thumbnail_url: merged.thumbnail_url.clone(),
+            cached: merged.cached,
+            origin: merged.origin.clone(),
+            local: merged.local,
+            album: sanitize_discovery_text(merged.album.as_deref(), 250),
+            album_artist: sanitize_discovery_text(merged.album_artist.as_deref(), 250),
+            track_number: merged.track_number,
+            year: merged.year,
+            merge_key: merged.merge_key.clone(),
+            sources,
+            quality: overall_quality.map(QualityInfoDto::from),
+        }
+    }
+
+    fn search_page_dto(
+        &self,
+        query: &str,
+        cursor: Option<&str>,
+        limit: usize,
+        artist: Option<&str>,
+    ) -> Result<MusicSearchPageDto, DiscoveryError> {
+        let page = self.search_merged_page(query, cursor, limit, artist)?;
+        Ok(MusicSearchPageDto {
+            results: page
+                .results
+                .iter()
+                .map(|merged| self.merged_result_to_dto(merged))
+                .collect(),
+            next_cursor: page.next_cursor,
+            artist_filter: page.artist_filter,
+            duration_filter: self.duration_filter_opt(),
+        })
+    }
+
+    fn suggestion_cache_key(prefix: &str) -> String {
+        format!("s:v1:{prefix}")
+    }
+
+    fn prefix_matches_artist(prefix: &str, display: &str) -> bool {
+        if prefix.is_empty() {
+            return false;
+        }
+        let key = normalize_artist_key(display);
+        if key.is_empty() {
+            return false;
+        }
+        key == prefix
+            || key.starts_with(prefix)
+            || key.split_whitespace().any(|word| word.starts_with(prefix))
+    }
+
+    fn build_suggestions(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<(Vec<MusicSuggestionDto>, bool), DiscoveryError> {
+        let prefix = normalize_words(query);
+        let prefix_key = if prefix.is_empty() {
+            query.trim().to_ascii_lowercase()
+        } else {
+            prefix.clone()
+        };
+        let max_items = limit.min(DISCOVERY_MAX_SUGGESTIONS);
+        let mut suggestions: Vec<MusicSuggestionDto> = Vec::new();
+        let mut seen_artists: HashSet<String> = HashSet::new();
+        let mut seen_texts: HashSet<String> = HashSet::new();
+
+        let push_artist = |suggestions: &mut Vec<MusicSuggestionDto>,
+                           seen_artists: &mut HashSet<String>,
+                           seen_texts: &mut HashSet<String>,
+                           display: &str,
+                           provider: Option<&str>,
+                           cached: bool,
+                           local: bool| {
+            let Some(display) = sanitize_artist_metadata(Some(display.to_owned())) else {
+                return;
+            };
+            if !Self::prefix_matches_artist(&prefix_key, &display) {
+                return;
+            }
+            let key = normalize_artist_key(&display);
+            if key.is_empty()
+                || !seen_artists.insert(key)
+                || !seen_texts.insert(display.to_lowercase())
+            {
+                return;
+            }
+            suggestions.push(MusicSuggestionDto {
+                kind: "artist".to_owned(),
+                text: display.clone(),
+                artist: Some(display),
+                provider: provider.map(str::to_owned),
+                icon_url: None,
+                cached,
+                local,
+            });
+        };
+
+        let collection_snapshot = self.collection.snapshot();
+        for track in &collection_snapshot.tracks {
+            if suggestions.len() >= max_items {
+                break;
+            }
+            if track.provider != "local" {
+                continue;
+            }
+            if let Some(artist) = track.artist.as_deref() {
+                push_artist(
+                    &mut suggestions,
+                    &mut seen_artists,
+                    &mut seen_texts,
+                    artist,
+                    Some("local"),
+                    false,
+                    true,
+                );
+            }
+        }
+
+        if let Ok(history) = self.history.lock() {
+            for entry in history.iter() {
+                if suggestions.len() >= max_items {
+                    break;
+                }
+                if let Some(artist) = entry.artist.as_deref() {
+                    push_artist(
+                        &mut suggestions,
+                        &mut seen_artists,
+                        &mut seen_texts,
+                        artist,
+                        Some(entry.provider.as_str()),
+                        entry.cached,
+                        entry.provider == "local",
+                    );
+                }
+            }
+        }
+
+        for author in lock_unpoison(&self.recent_authors).values() {
+            if suggestions.len() >= max_items {
+                break;
+            }
+            push_artist(
+                &mut suggestions,
+                &mut seen_artists,
+                &mut seen_texts,
+                &author.display_name,
+                Some(author.provider.as_str()),
+                author.cached,
+                author.local,
+            );
+        }
+
+        let mut had_provider_error = false;
+        if self.provider_is_available("youtube") {
+            match self.backend("youtube").and_then(|backend| {
+                backend
+                    .suggestions(query)
+                    .map_err(|_| DiscoveryError::provider_failed())
+            }) {
+                Ok(items) => {
+                    for item in items {
+                        if suggestions.len() >= max_items {
+                            break;
+                        }
+                        let Some(text) = sanitize_artist_metadata(Some(item.text)) else {
+                            continue;
+                        };
+                        if item.is_artist {
+                            push_artist(
+                                &mut suggestions,
+                                &mut seen_artists,
+                                &mut seen_texts,
+                                &text,
+                                Some("youtube"),
+                                false,
+                                false,
+                            );
+                        } else if seen_texts.insert(text.to_lowercase()) {
+                            suggestions.push(MusicSuggestionDto {
+                                kind: "query".to_owned(),
+                                text,
+                                artist: None,
+                                provider: Some("youtube".to_owned()),
+                                icon_url: None,
+                                cached: false,
+                                local: false,
+                            });
+                        }
+                    }
+                }
+                Err(_) => {
+                    had_provider_error = true;
+                }
+            }
+        }
+
+        suggestions.truncate(max_items);
+        Ok((suggestions, had_provider_error))
+    }
+
+    fn suggestions_structured(
+        &self,
+        raw_query: &str,
+        limit: usize,
+    ) -> Result<Vec<MusicSuggestionDto>, DiscoveryError> {
+        let query = raw_query.trim();
+        if query.is_empty()
+            || query.chars().any(char::is_control)
+            || query.chars().count() > MAX_QUERY_CHARS
+        {
+            return Err(DiscoveryError::suggestion_invalid());
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let prefix = normalize_words(query);
+        let prefix_key = if prefix.is_empty() {
+            query.to_ascii_lowercase()
+        } else {
+            prefix
+        };
+        let cache_key = Self::suggestion_cache_key(&format!("{prefix_key}\u{1f}"));
+        let now = self.now();
+        if let Some(cached) = lock_unpoison(&self.suggestion_cache).get(&cache_key, now) {
+            return Ok(cached);
+        }
+        let flight_key = format!("{prefix_key}\u{1f}");
+        let suggestions = self.suggestion_inflight.run(
+            &flight_key,
+            DISCOVERY_SUGGESTION_INFLIGHT_TIMEOUT,
+            || {
+                let now = self.now();
+                if let Some(cached) = lock_unpoison(&self.suggestion_cache).get(&cache_key, now) {
+                    return Ok(cached);
+                }
+                let (suggestions, had_provider_error) = self.build_suggestions(query, limit)?;
+                if had_provider_error && suggestions.is_empty() {
+                    return Err(DiscoveryError::provider_failed());
+                }
+                for suggestion in &suggestions {
+                    if suggestion.kind == "artist" {
+                        let display = suggestion
+                            .artist
+                            .as_deref()
+                            .unwrap_or(suggestion.text.as_str());
+                        self.observe_artist(
+                            display,
+                            suggestion.provider.as_deref(),
+                            suggestion.cached,
+                            suggestion.local,
+                        );
+                    }
+                }
+                if !had_provider_error {
+                    lock_unpoison(&self.suggestion_cache).insert(
+                        cache_key.clone(),
+                        suggestions.clone(),
+                        now,
+                    );
+                }
+                Ok(suggestions)
+            },
+        )?;
+        if !suggestions.is_empty() {
+            self.flush_artist_cache();
+        }
+        Ok(suggestions)
+    }
+
+    #[allow(dead_code)]
+    fn resolve_artist_metadata(
+        &self,
+        raw_artist: &str,
+    ) -> Result<ArtistMetadataRecord, DiscoveryError> {
+        let artist = validate_discovery_artist(raw_artist)?;
+        let key = normalize_artist_key(&artist);
+        if key.is_empty() {
+            return Err(DiscoveryError::invalid_artist());
+        }
+        let flight_key = format!("artist:{key}");
+        let now = self.now();
+        let path = self.artist_cache_path();
+        let record =
+            self.artist_inflight
+                .run(&flight_key, DISCOVERY_ARTIST_INFLIGHT_TIMEOUT, || {
+                    {
+                        let mut cache = lock_unpoison(&self.artist_cache);
+                        cache.ensure_loaded(path.as_deref());
+                        if let Some(entry) = cache.lookup(&key, now) {
+                            return Ok(entry);
+                        }
+                    }
+                    let mut providers = Vec::new();
+                    let mut aliases = Vec::new();
+                    let mut matched = false;
+                    if let Ok(history) = self.history.lock() {
+                        for entry in history.iter() {
+                            if let Some(entry_artist) = entry.artist.as_deref()
+                                && artist_matches(&artist, entry_artist)
+                            {
+                                matched = true;
+                                if !providers.contains(&entry.provider) {
+                                    providers.push(entry.provider.clone());
+                                }
+                                if !aliases
+                                    .iter()
+                                    .any(|alias: &String| alias.eq_ignore_ascii_case(entry_artist))
+                                {
+                                    aliases.push(entry_artist.to_owned());
+                                }
+                            }
+                        }
+                    }
+                    for track in self.collection.snapshot().tracks {
+                        if let Some(track_artist) = track.artist.as_deref()
+                            && artist_matches(&artist, track_artist)
+                        {
+                            matched = true;
+                            if track.provider == "local" && !providers.contains(&"local".to_owned())
+                            {
+                                providers.push("local".to_owned());
+                            }
+                            if !aliases
+                                .iter()
+                                .any(|alias: &String| alias.eq_ignore_ascii_case(track_artist))
+                            {
+                                aliases.push(track_artist.to_owned());
+                            }
+                        }
+                    }
+                    for author in lock_unpoison(&self.recent_authors).values() {
+                        if artist_matches(&artist, &author.display_name) {
+                            matched = true;
+                            if !providers.contains(&author.provider) {
+                                providers.push(author.provider.clone());
+                            }
+                        }
+                    }
+                    let record = ArtistMetadataRecord {
+                        key: key.clone(),
+                        display_name: artist.clone(),
+                        providers,
+                        aliases,
+                        avatar_ref: None,
+                        fetched_at_secs: now,
+                        negative: !matched,
+                        last_access: 0,
+                    };
+                    let mut cache = lock_unpoison(&self.artist_cache);
+                    cache.ensure_loaded(path.as_deref());
+                    cache.upsert(record.clone(), now);
+                    Ok(record)
+                })?;
+        self.flush_artist_cache();
+        Ok(record)
+    }
+
+    fn resolve_local_quality(&self, source_id: &str) -> QualityOutcome {
+        let snapshot = self.collection.snapshot();
+        let Some(track) = snapshot.tracks.iter().find(|track| {
+            track.provider == "local" && track.source_id == source_id && track.cached
+        }) else {
+            return QualityOutcome::Unavailable;
+        };
+        match self.local_track_quality(track) {
+            Some(quality) => QualityOutcome::Resolved(quality),
+            None => QualityOutcome::Unsupported,
+        }
+    }
+
+    fn resolve_quality_key_leader(
+        &self,
+        provider: &str,
+        source_id: &str,
+    ) -> Result<QualityOutcome, DiscoveryError> {
+        let now = self.now();
+        let path = self.quality_cache_path();
+        {
+            let mut cache = lock_unpoison(&self.quality_cache);
+            cache.ensure_loaded(path.as_deref());
+            if let Some(entry) = cache.lookup(provider, source_id, now) {
+                if entry.negative {
+                    return Ok(QualityOutcome::Unavailable);
+                }
+                if let Some(quality) = entry.quality {
+                    return Ok(QualityOutcome::Resolved(quality));
+                }
+            }
+        }
+        let outcome = if provider == "local" {
+            self.resolve_local_quality(source_id)
+        } else {
+            let cached_path = cached_audio_path_in(
+                &self.audio_cache_path(),
+                &self.collection,
+                provider,
+                source_id,
+            );
+            let immediate = cached_path
+                .as_deref()
+                .and_then(|path| path.extension().and_then(|ext| ext.to_str()))
+                .and_then(|ext| quality_from_extension(ext, None));
+            if let Some(quality) = immediate {
+                QualityOutcome::Resolved(quality)
+            } else if !self.provider_is_available(provider) {
+                QualityOutcome::Unavailable
+            } else {
+                match self.backend(provider) {
+                    Ok(backend) => {
+                        let _permit = self.provider_gate.acquire(provider);
+                        match backend.quality_summary(source_id) {
+                            Ok(quality) => QualityOutcome::Resolved(quality),
+                            Err(_) => QualityOutcome::Unavailable,
+                        }
+                    }
+                    Err(_) => QualityOutcome::Unavailable,
+                }
+            }
+        };
+        {
+            let mut cache = lock_unpoison(&self.quality_cache);
+            cache.ensure_loaded(path.as_deref());
+            cache.insert(provider, source_id, &outcome, now);
+        }
+        Ok(outcome)
+    }
+
+    fn resolve_quality_key(
+        &self,
+        provider: &str,
+        source_id: &str,
+    ) -> Result<QualityOutcome, DiscoveryError> {
+        let key = quality_cache_key(provider, source_id);
+        self.quality_inflight
+            .run(&key, DISCOVERY_QUALITY_INFLIGHT_TIMEOUT, || {
+                self.resolve_quality_key_leader(provider, source_id)
+            })
+    }
+
+    fn resolve_quality_batch_checked(
+        &self,
+        items: &[QualityRequestItemDto],
+    ) -> Result<QualityResolutionDto, DiscoveryError> {
+        if items.len() > DISCOVERY_QUALITY_BATCH_MAX {
+            return Err(DiscoveryError::invalid_quality_batch(format!(
+                "quality batch must contain at most {DISCOVERY_QUALITY_BATCH_MAX} items"
+            )));
+        }
+        let mut validated = Vec::with_capacity(items.len());
+        for item in items {
+            validated.push(validate_quality_item(item)?);
+        }
+        if validated.is_empty() {
+            return Ok(QualityResolutionDto {
+                results: Vec::new(),
+            });
+        }
+        let mut unique: Vec<(String, String)> = Vec::new();
+        let mut seen = HashSet::new();
+        for (provider, source_id) in &validated {
+            let key = quality_cache_key(provider, source_id);
+            if seen.insert(key) {
+                unique.push((provider.clone(), source_id.clone()));
+            }
+        }
+        let now = self.now();
+        let path = self.quality_cache_path();
+        let mut outcomes: HashMap<String, QualityOutcome> = HashMap::new();
+        let mut pending: Vec<(String, String)> = Vec::new();
+        {
+            let mut cache = lock_unpoison(&self.quality_cache);
+            cache.ensure_loaded(path.as_deref());
+            for (provider, source_id) in &unique {
+                let key = quality_cache_key(provider, source_id);
+                match cache.lookup(provider, source_id, now) {
+                    Some(entry) if entry.negative => {
+                        outcomes.insert(key, QualityOutcome::Unavailable);
+                    }
+                    Some(entry) => {
+                        if let Some(quality) = entry.quality {
+                            outcomes.insert(key, QualityOutcome::Resolved(quality));
+                        } else {
+                            pending.push((provider.clone(), source_id.clone()));
+                        }
+                    }
+                    None => pending.push((provider.clone(), source_id.clone())),
+                }
+            }
+        }
+        if !pending.is_empty() {
+            let resolved: Vec<(String, QualityOutcome)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = pending
+                    .iter()
+                    .map(|(provider, source_id)| {
+                        let provider = provider.clone();
+                        let source_id = source_id.clone();
+                        scope.spawn(move || {
+                            let key = quality_cache_key(&provider, &source_id);
+                            let outcome = self
+                                .resolve_quality_key(&provider, &source_id)
+                                .unwrap_or(QualityOutcome::Unavailable);
+                            (key, outcome)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| (String::new(), QualityOutcome::Unavailable))
+                    })
+                    .filter(|(key, _)| !key.is_empty())
+                    .collect()
+            });
+            for (key, outcome) in resolved {
+                outcomes.insert(key, outcome);
+            }
+            self.flush_quality_cache();
+        }
+        let results = validated
+            .into_iter()
+            .map(|(provider, source_id)| {
+                let key = quality_cache_key(&provider, &source_id);
+                let outcome = outcomes
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or(QualityOutcome::Unavailable);
+                QualityResolutionItemDto {
+                    provider,
+                    source_id,
+                    status: outcome.status(),
+                    quality: outcome.quality(),
+                }
+            })
+            .collect();
+        Ok(QualityResolutionDto { results })
+    }
+
+    #[cfg(test)]
+    fn clear_search_cache_for_tests(&self) {
+        let mut cache = lock_unpoison(&self.search_cache);
+        let keys: Vec<String> = cache.states.keys().cloned().collect();
+        for key in keys {
+            cache.remove_key(&key);
+        }
+    }
+}
+
+fn guest_error_string(error: DiscoveryError) -> String {
+    let code = error.code;
+    let message = error.message;
+    format!("{code}: {message}")
+}
+
+fn guest_quality_info(quality: &QualityInfoDto) -> GuestQualityInfo {
+    GuestQualityInfo {
+        tier: GuestQualityTier::from_wire(&quality.tier),
+        codec: quality.codec.clone(),
+        container: quality.container.clone(),
+        bitrate_kbps: quality.bitrate_kbps,
+        protocol: quality.protocol.clone(),
+    }
+}
+
+fn guest_search_item_from_dto(dto: MusicSearchItemDto) -> GuestSearchItem {
+    let quality = dto.quality.as_ref().map(guest_quality_info);
+    let sources = dto
+        .sources
+        .into_iter()
+        .map(|source| GuestSearchSource {
+            provider: source.provider,
+            source_id: source.source_id,
+            cached: source.cached,
+            origin: source.origin,
+            quality: source.quality.as_ref().map(guest_quality_info),
+        })
+        .collect();
+    GuestSearchItem {
+        provider: dto.provider,
+        source_id: dto.source_id,
+        title: dto.title,
+        artist: dto.artist,
+        duration_secs: dto.duration_secs,
+        thumbnail_url: dto.thumbnail_url,
+        cached: dto.cached,
+        origin: dto.origin,
+        local: dto.local,
+        album: dto.album,
+        album_artist: dto.album_artist,
+        track_number: dto.track_number,
+        year: dto.year,
+        merge_key: dto.merge_key,
+        sources,
+        quality,
+    }
+}
+
+fn guest_suggestion_from_dto(dto: MusicSuggestionDto) -> GuestSuggestion {
+    GuestSuggestion {
+        kind: dto.kind,
+        text: dto.text,
+        artist: dto.artist,
+        provider: dto.provider,
+        icon_url: dto.icon_url,
+        cached: dto.cached,
+        local: dto.local,
+    }
+}
+
+impl GuestSearchProvider for DiscoveryService {
+    fn duration_filter(&self) -> Option<GuestSearchDurationFilter> {
+        self.duration_filter_opt()
+    }
+
     fn search(&self, query: &str, limit: usize) -> Result<Vec<GuestSearchItem>, String> {
-        self.search_page(query, None, limit)
+        self.search_page_with_artist(query, None, None, limit)
             .map(|page| page.results)
     }
 
@@ -1445,95 +4111,105 @@ impl GuestSearchProvider for CompositeGuestSearch {
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<GuestSearchPage, String> {
-        if limit == 0 {
-            return Ok(GuestSearchPage::default());
-        }
-        let cursor = Self::decode_cursor(cursor)?;
-        let youtube_available = provider_slot_available(&self.provider_health, "youtube");
-        let youtube_limit = (limit / 2).max(1);
-        let soundcloud_limit = if youtube_available {
-            youtube_limit
-        } else {
-            limit
-        };
-        let (youtube, soundcloud) = std::thread::scope(|scope| {
-            let youtube = if youtube_available {
-                Some(scope.spawn(|| self.youtube_page(query, cursor.yt.as_deref(), youtube_limit)))
-            } else {
-                None
-            };
-            let soundcloud =
-                scope.spawn(|| self.soundcloud_page(query, cursor.sc.as_deref(), soundcloud_limit));
-            let youtube = match youtube {
-                Some(handle) => handle
-                    .join()
-                    .unwrap_or_else(|_| Err("YouTube search task failed".to_owned())),
-                None => Ok(GuestSearchPage::default()),
-            };
-            (
-                youtube,
-                soundcloud
-                    .join()
-                    .unwrap_or_else(|_| Err("SoundCloud search task failed".to_owned())),
-            )
-        });
-        let mut errors = Vec::new();
-        let (youtube, next_yt) = match youtube {
-            Ok(page) => (page.results, page.next_cursor),
-            Err(error) => {
-                errors.push(format!("youtube: {error}"));
-                (Vec::new(), None)
-            }
-        };
-        let (soundcloud, next_sc) = match soundcloud {
-            Ok(page) => (page.results, page.next_cursor),
-            Err(error) => {
-                errors.push(format!("soundcloud: {error}"));
-                (Vec::new(), None)
-            }
-        };
-        if youtube.is_empty() && soundcloud.is_empty() && !errors.is_empty() {
-            return Err(errors.join("; "));
-        }
-        let mut youtube = youtube.into_iter();
-        let mut soundcloud = soundcloud.into_iter();
-        let mut combined = Vec::with_capacity(limit);
-        while combined.len() < limit {
-            let mut added = false;
-            if let Some(item) = youtube.next() {
-                combined.push(item);
-                added = true;
-                if combined.len() >= limit {
-                    break;
-                }
-            }
-            if let Some(item) = soundcloud.next() {
-                combined.push(item);
-                added = true;
-            }
-            if !added {
-                break;
-            }
-        }
+        self.search_page_with_artist(query, None, cursor, limit)
+    }
+
+    fn search_page_with_artist(
+        &self,
+        query: &str,
+        artist: Option<&str>,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<GuestSearchPage, String> {
+        let page = self
+            .search_merged_page(query, cursor, limit, artist)
+            .map_err(guest_error_string)?;
         Ok(GuestSearchPage {
-            results: combined,
-            next_cursor: Self::encode_cursor(CompositeCursor {
-                yt: next_yt,
-                sc: next_sc,
-            }),
+            results: page
+                .results
+                .iter()
+                .map(|merged| guest_search_item_from_dto(self.merged_result_to_dto(merged)))
+                .collect(),
+            next_cursor: page.next_cursor,
         })
     }
 
     fn suggestions(&self, query: &str, limit: usize) -> Result<Vec<String>, String> {
-        if !provider_slot_available(&self.provider_health, "youtube") {
-            return Ok(Vec::new());
+        let suggestions = self
+            .suggestions_structured(query, limit)
+            .map_err(guest_error_string)?;
+        Ok(suggestions.into_iter().map(|item| item.text).collect())
+    }
+
+    fn suggest_structured(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<GuestSuggestion>, String> {
+        let suggestions = self
+            .suggestions_structured(query, limit)
+            .map_err(guest_error_string)?;
+        Ok(suggestions
+            .into_iter()
+            .map(guest_suggestion_from_dto)
+            .collect())
+    }
+
+    fn quality_batch(&self, items: &[GuestQualityItem]) -> Result<Vec<GuestQualityResult>, String> {
+        let request: Vec<QualityRequestItemDto> = items
+            .iter()
+            .map(|item| QualityRequestItemDto {
+                provider: item.provider.clone(),
+                source_id: item.source_id.clone(),
+            })
+            .collect();
+        let resolution = self
+            .resolve_quality_batch_checked(&request)
+            .map_err(guest_error_string)?;
+        Ok(resolution
+            .results
+            .into_iter()
+            .map(|result| GuestQualityResult {
+                provider: result.provider,
+                source_id: result.source_id,
+                status: match result.status {
+                    QualityResolutionStatus::Resolved => "resolved".to_owned(),
+                    QualityResolutionStatus::Unavailable => "unavailable".to_owned(),
+                    QualityResolutionStatus::Unsupported => "unsupported".to_owned(),
+                },
+                quality: result.quality.as_ref().map(guest_quality_info),
+            })
+            .collect())
+    }
+
+    fn track_badges(&self, provider: &str, source_id: &str) -> Option<GuestTrackBadges> {
+        let provider = provider.trim().to_ascii_lowercase();
+        let source_id = source_id.trim();
+        if source_id.is_empty() {
+            return None;
         }
-        let provider = innertube_from_slot(&self.innertube)?;
-        let mut suggestions = provider
-            .search_suggestions(query)
-            .map_err(|error| error.to_string())?;
-        suggestions.truncate(limit);
-        Ok(suggestions)
+        if provider == "local" {
+            let info = self.collection.track_info(source_id)?;
+            return info.available.then(|| GuestTrackBadges {
+                cached: false,
+                origin: Some("folder".to_owned()),
+            });
+        }
+        if matches!(provider.as_str(), "youtube" | "soundcloud")
+            && cached_audio_path_in(
+                &self.audio_cache_path(),
+                &self.collection,
+                &provider,
+                source_id,
+            )
+            .is_some()
+        {
+            return Some(GuestTrackBadges {
+                cached: true,
+                origin: Some("cache".to_owned()),
+            });
+        }
+        None
     }
 }
 
@@ -1869,14 +4545,7 @@ fn ensure_guest_server(state: &AppState) -> Result<u16, String> {
     if let Some(handle) = guard.as_ref() {
         return Ok(handle.info().port);
     }
-    let search: Arc<dyn GuestSearchProvider> = Arc::new(CompositeGuestSearch {
-        innertube: Arc::clone(&state.innertube),
-        soundcloud: Arc::clone(&state.soundcloud),
-        provider_health: Arc::clone(&state.provider_health),
-        settings: Arc::clone(&state.settings),
-        cache_dir: audio_cache_dir(state),
-        collection: Arc::clone(&state.collection),
-    });
+    let search: Arc<dyn GuestSearchProvider> = state.discovery.clone();
     let thumbnails: Arc<dyn GuestThumbnailProvider> = Arc::new(HostThumbnails {
         soundcloud: Arc::clone(&state.soundcloud),
         cache_dir: state
@@ -2368,6 +5037,13 @@ fn history_snapshot_with_cache(
         .map(|entry| {
             let mut dto = entry.clone();
             dto.cached = cached_audio_path(state, &entry.provider, &entry.source_id).is_some();
+            dto.origin = if entry.provider.eq_ignore_ascii_case("local") {
+                Some("folder".to_owned())
+            } else if dto.cached {
+                Some("cache".to_owned())
+            } else {
+                None
+            };
             dto
         })
         .collect()
@@ -2439,6 +5115,13 @@ fn sync_history_state(state: &AppState) -> Vec<TrackHistoryEntryDto> {
             let played_at_secs = unix_secs_now();
             let id = unique_history_id(state, played_at_secs, &playback_id, &history);
             let cached = cached_audio_path(state, &entry.provider, &entry.source_id).is_some();
+            let origin = if entry.provider.eq_ignore_ascii_case("local") {
+                Some("folder".to_owned())
+            } else if cached {
+                Some("cache".to_owned())
+            } else {
+                None
+            };
             let like_count = track_like_count(&likes, &entry.provider, &entry.source_id);
             added.push(TrackHistoryEntryDto {
                 id: id.clone(),
@@ -2452,6 +5135,7 @@ fn sync_history_state(state: &AppState) -> Vec<TrackHistoryEntryDto> {
                 source_id: entry.source_id.clone(),
                 artist,
                 cached,
+                origin,
                 outcome,
                 liked: like_count > 0,
                 like_count,
@@ -3193,8 +5877,30 @@ fn build_collection_snapshot(state: &AppState) -> CollectionSnapshotDto {
     snapshot
 }
 
+fn sync_collection_track_metadata(state: &AppState, snapshot: &CollectionSnapshotDto) {
+    let Ok(mut party) = state.party.lock() else {
+        return;
+    };
+    for track in &snapshot.tracks {
+        if track.provider == "local" && track.cached {
+            if let Some(artist) = sanitize_artist_metadata(track.artist.clone()) {
+                party.set_track_artist("local", &track.source_id, &artist);
+            }
+            party.set_track_availability("local", &track.source_id, false, Some("folder"));
+        } else if matches!(track.provider.as_str(), "youtube" | "soundcloud")
+            && track.origin == "cache"
+        {
+            if let Some(artist) = sanitize_artist_metadata(track.artist.clone()) {
+                party.set_track_artist(&track.provider, &track.source_id, &artist);
+            }
+            party.set_track_availability(&track.provider, &track.source_id, true, Some("cache"));
+        }
+    }
+}
+
 fn publish_collection_snapshot(state: &AppState) -> CollectionSnapshotDto {
     let snapshot = build_collection_snapshot(state);
+    sync_collection_track_metadata(state, &snapshot);
     if let Ok(mut monitor) = state.monitor.lock() {
         monitor.last_collection = Some(snapshot.clone());
         monitor.last_collection_scan = Some(std::time::Instant::now());
@@ -3629,7 +6335,7 @@ fn resolve_audio_path(
     if cancel.load(Ordering::SeqCst) {
         return Err(ResolveFailure::Cancelled);
     }
-    match provider {
+    let resolved = match provider {
         "youtube" => download_youtube_audio(state, source_id)
             .map(|path| (path, None))
             .map_err(ResolveFailure::Failed),
@@ -3657,7 +6363,15 @@ fn resolve_audio_path(
         other => Err(ResolveFailure::Failed(format!(
             "provider '{other}' has no playable audio source yet"
         ))),
+    };
+    if resolved.is_ok() {
+        if provider == "local" {
+            record_host_track_state(state, provider, source_id, None, false, Some("folder"));
+        } else {
+            record_host_track_state(state, provider, source_id, None, true, Some("cache"));
+        }
     }
+    resolved
 }
 
 const STREAM_PREBUFFER_BYTES: u64 = 64 * 1024;
@@ -4341,6 +7055,25 @@ async fn fetch_and_play(
             path,
             duration_hint,
         }) => {
+            if playback.provider == "local" {
+                record_host_track_state(
+                    state,
+                    &playback.provider,
+                    &playback.source_id,
+                    None,
+                    false,
+                    Some("folder"),
+                );
+            } else {
+                record_host_track_state(
+                    state,
+                    &playback.provider,
+                    &playback.source_id,
+                    None,
+                    true,
+                    Some("cache"),
+                );
+            }
             let playback_gain =
                 track_playback_gain_for(state, &playback.provider, &playback.source_id);
             return play_complete_file(
@@ -4433,6 +7166,14 @@ async fn fetch_and_play(
                             finish_state
                                 .audio
                                 .relink_stream_path(&finish_temp, &final_path);
+                            record_host_track_state(
+                                &finish_state,
+                                &finish_provider,
+                                &finish_source,
+                                None,
+                                true,
+                                Some("cache"),
+                            );
                             spawn_waveform_task(
                                 &finish_state,
                                 &final_path,
@@ -6476,6 +9217,7 @@ async fn controller_tick(state: AppState) {
     if !runtime_active(&state) {
         return;
     }
+    #[allow(clippy::large_enum_variant)]
     enum Step {
         Idle,
         Play(PlaybackView, Arc<AtomicBool>),
@@ -6913,6 +9655,7 @@ async fn monitor_loop(state: AppState) {
                 Err(_) => false,
             };
             if changed_collection {
+                sync_collection_track_metadata(&state, &snapshot);
                 state.emit_event("party://collection", &snapshot);
             }
         }
@@ -7727,6 +10470,28 @@ fn prepare_host_track(
     Ok((provider, source_id, title, artist))
 }
 
+fn record_host_track_state(
+    state: &AppState,
+    provider: &str,
+    source_id: &str,
+    artist: Option<&str>,
+    cached: bool,
+    origin: Option<&str>,
+) {
+    let provider = provider.trim().to_ascii_lowercase();
+    let source_id = source_id.trim();
+    if provider.is_empty() || source_id.is_empty() {
+        return;
+    }
+    let Ok(mut party) = state.party.lock() else {
+        return;
+    };
+    if let Some(artist) = sanitize_artist_metadata(artist.map(str::to_owned)) {
+        party.set_track_artist(&provider, source_id, &artist);
+    }
+    party.set_track_availability(&provider, source_id, cached, origin);
+}
+
 #[tauri::command]
 fn host_add_track(
     state: State<'_, AppState>,
@@ -7737,7 +10502,18 @@ fn host_add_track(
 ) -> Result<PartySnapshot, String> {
     let (provider, source_id, title, artist) =
         prepare_host_track(&state, &provider, &source_id, title, artist)?;
+    let cached = provider != "local" && cached_audio_path(&state, &provider, &source_id).is_some();
+    let origin = if provider == "local" {
+        Some("folder".to_owned())
+    } else if cached {
+        Some("cache".to_owned())
+    } else {
+        None
+    };
     let host = state.host_participant.clone();
+    let provider_for_meta = provider.clone();
+    let source_id_for_meta = source_id.clone();
+    let artist_for_meta = artist.clone();
     let snapshot = with_party(&state, |party| {
         party.submit_external_proposal_with_artist(
             &host,
@@ -7746,6 +10522,15 @@ fn host_add_track(
             source_id,
             artist.as_deref(),
         )?;
+        if let Some(artist) = artist_for_meta.as_deref() {
+            party.set_track_artist(&provider_for_meta, &source_id_for_meta, artist);
+        }
+        party.set_track_availability(
+            &provider_for_meta,
+            &source_id_for_meta,
+            cached,
+            origin.as_deref(),
+        );
         Ok(())
     })?;
     sync_transition_override(&state, &snapshot);
@@ -8047,65 +10832,74 @@ async fn get_lyrics(
     .map_err(|error| format!("lyrics task failed: {error}"))?
 }
 
+fn search_music_page_inner(
+    discovery: &DiscoveryService,
+    query: String,
+    cursor: Option<String>,
+    limit: Option<usize>,
+    artist: Option<String>,
+) -> Result<MusicSearchPageDto, DiscoveryError> {
+    let limit = limit.unwrap_or(DISCOVERY_DEFAULT_MASTER_LIMIT).clamp(1, 20);
+    discovery.search_page_dto(&query, cursor.as_deref(), limit, artist.as_deref())
+}
+
 #[tauri::command]
 async fn search_music_page(
     state: State<'_, AppState>,
     query: String,
     cursor: Option<String>,
     limit: Option<usize>,
-) -> Result<MusicSearchPageDto, String> {
-    let state = state.inner().clone();
-    let limit = limit.unwrap_or(8).clamp(1, 20);
+    artist: Option<String>,
+) -> Result<MusicSearchPageDto, SearchCommandError> {
+    let discovery = Arc::clone(&state.discovery);
     let page = tauri::async_runtime::spawn_blocking(move || {
-        let search = CompositeGuestSearch {
-            innertube: Arc::clone(&state.innertube),
-            soundcloud: Arc::clone(&state.soundcloud),
-            provider_health: Arc::clone(&state.provider_health),
-            settings: Arc::clone(&state.settings),
-            cache_dir: audio_cache_dir(&state),
-            collection: Arc::clone(&state.collection),
-        };
-        search.search_page(&query, cursor.as_deref(), limit)
+        search_music_page_inner(&discovery, query, cursor, limit, artist)
     })
     .await
-    .map_err(|error| format!("search task failed: {error}"))??;
-    Ok(MusicSearchPageDto {
-        results: page
-            .results
-            .into_iter()
-            .map(|item| MusicSearchItemDto {
-                provider: item.provider,
-                source_id: item.source_id,
-                title: item.title,
-                author: item.author,
-                duration_secs: item.duration_secs,
-                thumbnail_url: item.thumbnail_url,
-                cached: item.cached,
-            })
-            .collect(),
-        next_cursor: page.next_cursor,
-    })
+    .map_err(|_| SearchCommandError::new("internal_error", "search task failed"))??;
+    Ok(page)
+}
+
+fn search_music_suggestions_inner(
+    discovery: &DiscoveryService,
+    query: String,
+) -> Result<Vec<MusicSuggestionDto>, DiscoveryError> {
+    discovery.suggestions_structured(&query, DISCOVERY_MAX_SUGGESTIONS)
 }
 
 #[tauri::command]
 async fn search_music_suggestions(
     state: State<'_, AppState>,
     query: String,
-) -> Result<Vec<String>, String> {
-    let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let search = CompositeGuestSearch {
-            innertube: Arc::clone(&state.innertube),
-            soundcloud: Arc::clone(&state.soundcloud),
-            provider_health: Arc::clone(&state.provider_health),
-            settings: Arc::clone(&state.settings),
-            cache_dir: audio_cache_dir(&state),
-            collection: Arc::clone(&state.collection),
-        };
-        search.suggestions(&query, 8)
+) -> Result<Vec<MusicSuggestionDto>, SearchCommandError> {
+    let discovery = Arc::clone(&state.discovery);
+    let suggestions = tauri::async_runtime::spawn_blocking(move || {
+        search_music_suggestions_inner(&discovery, query)
     })
     .await
-    .map_err(|error| format!("suggestion task failed: {error}"))?
+    .map_err(|_| SearchCommandError::new("internal_error", "suggestion task failed"))??;
+    Ok(suggestions)
+}
+
+fn resolve_music_quality_inner(
+    discovery: &DiscoveryService,
+    items: Vec<QualityRequestItemDto>,
+) -> Result<QualityResolutionDto, DiscoveryError> {
+    discovery.resolve_quality_batch_checked(&items)
+}
+
+#[tauri::command]
+async fn resolve_music_quality(
+    state: State<'_, AppState>,
+    items: Vec<QualityRequestItemDto>,
+) -> Result<QualityResolutionDto, SearchCommandError> {
+    let discovery = Arc::clone(&state.discovery);
+    let resolution = tauri::async_runtime::spawn_blocking(move || {
+        resolve_music_quality_inner(&discovery, items)
+    })
+    .await
+    .map_err(|_| SearchCommandError::new("internal_error", "quality task failed"))??;
+    Ok(resolution)
 }
 
 #[tauri::command]
@@ -8844,6 +11638,7 @@ pub fn run() {
             }
             let _ = state.settings_path.set(settings_path);
             let _ = state.cache_dir.set(cache_dir);
+            let _ = state.discovery_cache_dir.set(cache_root.join("discovery"));
             let _ = state.thumbnail_dir.set(thumbnail_dir);
 
             let app_data_dir = app
@@ -8987,6 +11782,7 @@ pub fn run() {
             remove_pending_proposal,
             search_music_page,
             search_music_suggestions,
+            resolve_music_quality,
             make_qr_svg,
             get_presence,
             host_vote_skip,
@@ -9979,6 +12775,9 @@ mod tests {
                     bpm: None,
                     style_tags: Vec::new(),
                     analysis_confidence: 0.0,
+                    artist: None,
+                    cached: false,
+                    origin: None,
                 };
             snapshot.current_round = Some(party_core::Round {
                 number: 2,
@@ -10177,6 +12976,10 @@ mod tests {
                 effects: Vec::new(),
                 score: 0,
                 reasons: Vec::new(),
+                effective_mix_mode: party_core::AutoDjMixMode::Balanced,
+                mode_source: party_core::MixModeSource::Default,
+                recipe: None,
+                score_components: Vec::new(),
             },
             options: Vec::new(),
             forced_style: None,
@@ -10449,6 +13252,7 @@ mod tests {
             source_id: format!("{}", 10_000 + index),
             artist: Some(format!("Artist {index}")),
             cached: index % 2 == 0,
+            origin: (index % 2 == 0).then(|| "cache".to_owned()),
             outcome: "completed".to_owned(),
             liked: false,
             like_count: 0,
@@ -10476,6 +13280,7 @@ mod tests {
                 "id",
                 "like_count",
                 "liked",
+                "origin",
                 "outcome",
                 "participant",
                 "playback_id",
@@ -10539,6 +13344,7 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].outcome, "completed");
         assert_eq!(loaded[0].artist, None);
+        assert_eq!(loaded[0].origin, None);
         assert!(!loaded[0].liked);
         assert_eq!(loaded[0].like_count, 0);
         assert_eq!(loaded[0].skip_yes, None);
@@ -11412,14 +14218,7 @@ mod tests {
         assert_eq!(clamp_search_duration_filter_minutes(8), 8);
         assert_eq!(clamp_search_duration_filter_minutes(999), 240);
 
-        let search = CompositeGuestSearch {
-            innertube: Arc::new(Mutex::new(None)),
-            soundcloud: Arc::new(Mutex::new(None)),
-            provider_health: Arc::new(Mutex::new(ProviderHealthState::default())),
-            settings: Arc::clone(&state.settings),
-            cache_dir: audio_cache_dir(&state),
-            collection: Arc::clone(&state.collection),
-        };
+        let search = Arc::clone(&state.discovery);
         assert_eq!(
             search.duration_filter(),
             Some(GuestSearchDurationFilter {
@@ -12035,11 +14834,7 @@ mod tests {
         }
 
         fn test_agent() -> ureq::Agent {
-            ureq::Agent::config_builder()
-                .http_status_as_error(false)
-                .timeout_global(Some(Duration::from_secs(10)))
-                .build()
-                .into()
+            party_media::shared_http_agent(party_media::HttpProfile::Control).clone()
         }
 
         fn create_session(agent: &ureq::Agent, handle: &GuestServerHandle) -> String {
@@ -12144,5 +14939,1250 @@ mod tests {
             sanitize_git_branch(&long).map(|branch| branch.len()),
             Some(64)
         );
+    }
+
+    use std::sync::atomic::AtomicUsize;
+
+    type TestSearchFn =
+        Box<dyn Fn(&str, Option<&str>, usize) -> Result<SearchPage, String> + Send + Sync>;
+    type TestSuggestionFn =
+        Box<dyn Fn(&str) -> Result<Vec<ProviderSuggestionItem>, String> + Send + Sync>;
+    type TestQualityFn = Box<dyn Fn(&str) -> Result<QualityInfo, String> + Send + Sync>;
+
+    #[derive(Default)]
+    struct TestBackend {
+        search_fn: Option<TestSearchFn>,
+        suggestion_fn: Option<TestSuggestionFn>,
+        quality_fn: Option<TestQualityFn>,
+    }
+
+    impl TestBackend {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn search(
+            mut self,
+            f: impl Fn(&str, Option<&str>, usize) -> Result<SearchPage, String> + Send + Sync + 'static,
+        ) -> Self {
+            self.search_fn = Some(Box::new(f));
+            self
+        }
+
+        fn suggestions(
+            mut self,
+            f: impl Fn(&str) -> Result<Vec<ProviderSuggestionItem>, String> + Send + Sync + 'static,
+        ) -> Self {
+            self.suggestion_fn = Some(Box::new(f));
+            self
+        }
+
+        fn quality(
+            mut self,
+            f: impl Fn(&str) -> Result<QualityInfo, String> + Send + Sync + 'static,
+        ) -> Self {
+            self.quality_fn = Some(Box::new(f));
+            self
+        }
+
+        fn install(self, state: &AppState, provider: &str) {
+            state.discovery.set_test_backend(provider, Arc::new(self));
+        }
+    }
+
+    impl DiscoveryBackend for TestBackend {
+        fn search_page(
+            &self,
+            query: &str,
+            cursor: Option<&str>,
+            limit: usize,
+        ) -> Result<SearchPage, String> {
+            match &self.search_fn {
+                Some(f) => f(query, cursor, limit),
+                None => Ok(SearchPage {
+                    results: Vec::new(),
+                    next_cursor: None,
+                }),
+            }
+        }
+
+        fn suggestions(&self, query: &str) -> Result<Vec<ProviderSuggestionItem>, String> {
+            match &self.suggestion_fn {
+                Some(f) => f(query),
+                None => Ok(Vec::new()),
+            }
+        }
+
+        fn quality_summary(&self, source_id: &str) -> Result<QualityInfo, String> {
+            match &self.quality_fn {
+                Some(f) => f(source_id),
+                None => Err("unsupported".to_owned()),
+            }
+        }
+    }
+
+    fn discovery_test_state(tag: &str) -> (AppState, PathBuf) {
+        let dir = temp_dir(&format!("discovery-{tag}"));
+        let state = AppState::new();
+        let audio = dir.join("audio");
+        fs::create_dir_all(&audio).expect("create audio cache dir");
+        state.cache_dir.set(audio).expect("cache dir once");
+        state
+            .discovery_cache_dir
+            .set(dir.join("discovery"))
+            .expect("discovery dir once");
+        {
+            let mut health = lock_provider_health(&state);
+            health.soundcloud.available = false;
+        }
+        (state, dir)
+    }
+
+    fn enable_test_provider(state: &AppState, provider: &str) {
+        let mut health = lock_provider_health(state);
+        match provider {
+            "youtube" => health.youtube.recover(),
+            "soundcloud" => health.soundcloud.recover(),
+            _ => {}
+        }
+    }
+
+    fn set_discovery_test_clock(state: &AppState, now: Arc<AtomicU64>) {
+        let now = Arc::clone(&now);
+        state
+            .discovery
+            .set_clock(Arc::new(move || now.load(Ordering::SeqCst)));
+    }
+
+    fn sample_search_result(
+        provider: &str,
+        source_id: &str,
+        title: &str,
+        artist: Option<&str>,
+        duration: Option<u64>,
+    ) -> SearchResult {
+        SearchResult {
+            provider: provider.to_owned(),
+            source_id: source_id.to_owned(),
+            title: title.to_owned(),
+            author: artist.map(str::to_owned),
+            artist: artist.map(str::to_owned),
+            duration_secs: duration,
+            url: None,
+            thumbnail_url: None,
+            album: None,
+            album_artist: None,
+            track_number: None,
+            year: None,
+            quality_hint: None,
+        }
+    }
+
+    fn high_test_quality(bits: u32) -> QualityInfo {
+        QualityInfo {
+            tier: party_media::QualityTier::High,
+            codec: Some("opus".to_owned()),
+            container: Some("webm".to_owned()),
+            bitrate_kbps: Some(bits),
+            protocol: None,
+        }
+    }
+
+    #[test]
+    fn discovery_search_paginates_beyond_120_without_duplicates() {
+        let (state, dir) = discovery_test_state("pagination");
+        let results: Arc<Vec<SearchResult>> = Arc::new(
+            (0..150)
+                .map(|index| {
+                    sample_search_result(
+                        "youtube",
+                        &format!("vid{index:04}"),
+                        &format!("Track {index:04}"),
+                        None,
+                        Some(180),
+                    )
+                })
+                .collect(),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let backend_results = Arc::clone(&results);
+        let backend_calls = Arc::clone(&calls);
+        TestBackend::new()
+            .search(move |_query, cursor, limit| {
+                backend_calls.fetch_add(1, Ordering::SeqCst);
+                let offset = cursor
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let end = offset.saturating_add(limit).min(backend_results.len());
+                let page_results = backend_results[offset.min(end)..end].to_vec();
+                let next_cursor = (end < backend_results.len()).then(|| end.to_string());
+                Ok(SearchPage {
+                    results: page_results,
+                    next_cursor,
+                })
+            })
+            .install(&state, "youtube");
+
+        let mut cursor: Option<String> = None;
+        let mut seen_sources = HashSet::new();
+        let mut total = 0_usize;
+        let mut pages = 0_usize;
+        loop {
+            let page = search_music_page_inner(
+                &state.discovery,
+                "track".to_owned(),
+                cursor.clone(),
+                Some(20),
+                None,
+            )
+            .expect("search page");
+            pages += 1;
+            assert!(pages < 20, "pagination must terminate");
+            for item in &page.results {
+                assert!(
+                    seen_sources.insert(item.source_id.clone()),
+                    "duplicate row across pages: {}",
+                    item.source_id
+                );
+            }
+            total += page.results.len();
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(total, 150);
+        assert!(total > 120);
+        assert_eq!(pages, 8);
+        assert!(calls.load(Ordering::SeqCst) <= 12);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_merge_prefers_cached_primary_and_retains_best_quality() {
+        let (state, dir) = discovery_test_state("merge");
+        enable_test_provider(&state, "soundcloud");
+        let audio = state.cache_dir.get().expect("audio dir").clone();
+        fs::write(audio.join("dQw4w9WgXcQ.webm"), b"cached").expect("write cached audio");
+
+        TestBackend::new()
+            .search(|_query, _cursor, _limit| {
+                Ok(SearchPage {
+                    results: vec![sample_search_result(
+                        "youtube",
+                        "dQw4w9WgXcQ",
+                        "Deja Vu (Official Video)",
+                        Some("Artist - Topic"),
+                        Some(200),
+                    )],
+                    next_cursor: None,
+                })
+            })
+            .install(&state, "youtube");
+        TestBackend::new()
+            .search(|_query, _cursor, _limit| {
+                let mut result =
+                    sample_search_result("soundcloud", "99", "Déjà Vu", Some("Artist"), Some(201));
+                result.quality_hint = Some(high_test_quality(160));
+                Ok(SearchPage {
+                    results: vec![result],
+                    next_cursor: None,
+                })
+            })
+            .install(&state, "soundcloud");
+
+        let page =
+            search_music_page_inner(&state.discovery, "deja vu".to_owned(), None, Some(5), None)
+                .expect("search");
+        assert_eq!(page.results.len(), 1);
+        let item = &page.results[0];
+        assert_eq!(item.provider, "youtube");
+        assert_eq!(item.source_id, "dQw4w9WgXcQ");
+        assert!(item.cached);
+        assert_eq!(item.origin.as_deref(), Some("cache"));
+        assert!(!item.local);
+        assert_eq!(item.sources.len(), 2);
+        assert_eq!(
+            item.sources
+                .iter()
+                .find(|source| source.provider == "soundcloud")
+                .and_then(|source| source.quality.as_ref())
+                .and_then(|quality| quality.bitrate_kbps),
+            Some(160)
+        );
+        assert_eq!(
+            item.quality
+                .as_ref()
+                .and_then(|quality| quality.bitrate_kbps),
+            Some(160)
+        );
+        assert!(!item.merge_key.is_empty());
+        assert!(item.album.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_cursor_errors_repeated_cursor_and_ttl_recover() {
+        let (state, dir) = discovery_test_state("cursor");
+        let now = Arc::new(AtomicU64::new(1_000));
+        set_discovery_test_clock(&state, Arc::clone(&now));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let backend_calls = Arc::clone(&calls);
+        TestBackend::new()
+            .search(move |query, cursor, _limit| {
+                let call = backend_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if query == "loop" {
+                    return Ok(SearchPage {
+                        results: vec![sample_search_result(
+                            "youtube",
+                            &format!("loop{call}"),
+                            &format!("Loop Track {call}"),
+                            None,
+                            Some(120),
+                        )],
+                        next_cursor: Some("same".to_owned()),
+                    });
+                }
+                if cursor.is_some() {
+                    return Ok(SearchPage {
+                        results: vec![sample_search_result(
+                            "youtube",
+                            &format!("page{call}"),
+                            "Page Result",
+                            Some("Artist"),
+                            Some(120),
+                        )],
+                        next_cursor: Some("same".to_owned()),
+                    });
+                }
+                Ok(SearchPage {
+                    results: vec![sample_search_result(
+                        "youtube",
+                        &format!("first{call}"),
+                        "First Result",
+                        Some("Artist"),
+                        Some(120),
+                    )],
+                    next_cursor: Some(format!("next-{call}")),
+                })
+            })
+            .install(&state, "youtube");
+
+        // Repeated provider cursor is detected and does not loop forever.
+        let first_page =
+            search_music_page_inner(&state.discovery, "loop".to_owned(), None, Some(1), None)
+                .expect("loop first page");
+        let loop_cursor = first_page.next_cursor.clone().expect("loop cursor");
+        let calls_before = calls.load(Ordering::SeqCst);
+        let second_page = search_music_page_inner(
+            &state.discovery,
+            "loop".to_owned(),
+            Some(loop_cursor),
+            Some(1),
+            None,
+        )
+        .expect("loop second page");
+        assert_eq!(second_page.results.len(), 1);
+        assert!(second_page.next_cursor.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), calls_before + 1);
+
+        // Malformed, mismatched, evicted and expired cursors are structured errors.
+        let page =
+            search_music_page_inner(&state.discovery, "alpha".to_owned(), None, Some(1), None)
+                .expect("alpha page");
+        let alpha_cursor = page.next_cursor.expect("alpha cursor");
+
+        let malformed = search_music_page_inner(
+            &state.discovery,
+            "alpha".to_owned(),
+            Some("%%%not-base64%%%".to_owned()),
+            Some(1),
+            None,
+        )
+        .expect_err("malformed cursor");
+        assert_eq!(malformed.code, "invalid_cursor");
+
+        let mismatched = search_music_page_inner(
+            &state.discovery,
+            "beta".to_owned(),
+            Some(alpha_cursor.clone()),
+            Some(1),
+            None,
+        )
+        .expect_err("query mismatch cursor");
+        assert_eq!(mismatched.code, "cursor_expired");
+
+        let artist_mismatch = search_music_page_inner(
+            &state.discovery,
+            "alpha".to_owned(),
+            Some(alpha_cursor.clone()),
+            Some(1),
+            Some("Artist".to_owned()),
+        )
+        .expect_err("artist mismatch cursor");
+        assert_eq!(artist_mismatch.code, "cursor_expired");
+
+        state.discovery.clear_search_cache_for_tests();
+        let evicted = search_music_page_inner(
+            &state.discovery,
+            "alpha".to_owned(),
+            Some(alpha_cursor),
+            Some(1),
+            None,
+        )
+        .expect_err("evicted cursor");
+        assert_eq!(evicted.code, "cursor_expired");
+
+        let page =
+            search_music_page_inner(&state.discovery, "alpha".to_owned(), None, Some(1), None)
+                .expect("alpha page before ttl");
+        let ttl_cursor = page.next_cursor.expect("ttl cursor");
+        now.store(
+            1_000 + DISCOVERY_SEARCH_CACHE_TTL_SECS + 1,
+            Ordering::SeqCst,
+        );
+        let expired = search_music_page_inner(
+            &state.discovery,
+            "alpha".to_owned(),
+            Some(ttl_cursor),
+            Some(1),
+            None,
+        )
+        .expect_err("ttl cursor");
+        assert_eq!(expired.code, "cursor_expired");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_search_cache_evicts_lru_state() {
+        let (state, dir) = discovery_test_state("lru");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let backend_calls = Arc::clone(&calls);
+        TestBackend::new()
+            .search(move |query, _cursor, _limit| {
+                let call = backend_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(SearchPage {
+                    results: vec![sample_search_result(
+                        "youtube",
+                        &format!("vid{call}"),
+                        &format!("Result {query}"),
+                        Some("Artist"),
+                        Some(120),
+                    )],
+                    next_cursor: Some("more".to_owned()),
+                })
+            })
+            .install(&state, "youtube");
+        let first_page =
+            search_music_page_inner(&state.discovery, "q0".to_owned(), None, Some(1), None)
+                .expect("first query");
+        let first_cursor = first_page.next_cursor.expect("first cursor");
+        for index in 1..DISCOVERY_SEARCH_CACHE_MAX_STATES {
+            let _ =
+                search_music_page_inner(&state.discovery, format!("q{index}"), None, Some(1), None)
+                    .expect("query state");
+        }
+        // Inserting one more state beyond the 64-state LRU budget evicts the oldest state.
+        let _ = search_music_page_inner(
+            &state.discovery,
+            format!("q{}", DISCOVERY_SEARCH_CACHE_MAX_STATES),
+            None,
+            Some(1),
+            None,
+        )
+        .expect("extra query");
+        let error = search_music_page_inner(
+            &state.discovery,
+            "q0".to_owned(),
+            Some(first_cursor),
+            Some(1),
+            None,
+        )
+        .expect_err("evicted lru cursor");
+        assert_eq!(error.code, "cursor_expired");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            DISCOVERY_SEARCH_CACHE_MAX_STATES + 1
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_inflight_coalesces_identical_concurrent_requests() {
+        let (state, dir) = discovery_test_state("inflight");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let started_tx = Mutex::new(Some(started_tx));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let backend_calls = Arc::clone(&calls);
+        let backend_gate = Arc::clone(&gate);
+        TestBackend::new()
+            .search(move |_query, _cursor, _limit| {
+                backend_calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(sender) = lock_unpoison(&started_tx).take() {
+                    let _ = sender.send(());
+                }
+                let (released, ready) = &*backend_gate;
+                let mut flag = lock_unpoison(released);
+                while !*flag {
+                    flag = ready
+                        .wait(flag)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                drop(flag);
+                Ok(SearchPage {
+                    results: vec![sample_search_result(
+                        "youtube",
+                        "vid100",
+                        "Coalesced Song",
+                        Some("Artist"),
+                        Some(100),
+                    )],
+                    next_cursor: None,
+                })
+            })
+            .install(&state, "youtube");
+
+        let first_state = state.clone();
+        let first = std::thread::spawn(move || {
+            search_music_page_inner(
+                &first_state.discovery,
+                "coalesce".to_owned(),
+                None,
+                Some(5),
+                None,
+            )
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("provider started");
+        let second_state = state.clone();
+        let second = std::thread::spawn(move || {
+            search_music_page_inner(
+                &second_state.discovery,
+                "coalesce".to_owned(),
+                None,
+                Some(5),
+                None,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(250));
+        {
+            let (released, ready) = &*gate;
+            *lock_unpoison(released) = true;
+            ready.notify_all();
+        }
+        let first_page = first.join().expect("first thread").expect("first result");
+        let second_page = second
+            .join()
+            .expect("second thread")
+            .expect("second result");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(first_page.results.len(), 1);
+        assert_eq!(second_page.results.len(), 1);
+        assert_eq!(
+            first_page.results[0].source_id,
+            second_page.results[0].source_id
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_structured_suggestions_use_cache_and_artist_metadata() {
+        let (state, dir) = discovery_test_state("suggestions");
+        let mut history_entry = sample_history_entry(1);
+        history_entry.artist = Some("Daft Punk".to_owned());
+        history_entry.provider = "soundcloud".to_owned();
+        history_entry.cached = true;
+        history_entry.origin = Some("cache".to_owned());
+        *state.history.lock().expect("history") = vec![history_entry];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let backend_calls = Arc::clone(&calls);
+        TestBackend::new()
+            .suggestions(move |_query| {
+                backend_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![
+                    ProviderSuggestionItem {
+                        text: "Daft Punk".to_owned(),
+                        is_artist: true,
+                    },
+                    ProviderSuggestionItem {
+                        text: "daft punk live".to_owned(),
+                        is_artist: false,
+                    },
+                ])
+            })
+            .install(&state, "youtube");
+
+        let suggestions = state
+            .discovery
+            .suggestions_structured("daft", 8)
+            .expect("suggestions");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let artist = suggestions
+            .iter()
+            .find(|item| item.kind == "artist" && item.text == "Daft Punk")
+            .expect("artist suggestion");
+        assert!(artist.cached);
+        assert!(!artist.local);
+        assert_eq!(artist.provider.as_deref(), Some("soundcloud"));
+        assert!(artist.icon_url.is_none());
+        assert!(
+            suggestions
+                .iter()
+                .any(|item| item.kind == "query" && item.text == "daft punk live")
+        );
+        assert!(suggestions.len() <= 8);
+
+        let cached = state
+            .discovery
+            .suggestions_structured("daft", 8)
+            .expect("cached suggestions");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "second call hits cache");
+        assert!(!cached.is_empty());
+
+        let artist_cache_path = dir.join("discovery").join("artist-cache.json");
+        let cache_text = fs::read_to_string(&artist_cache_path).expect("artist cache file");
+        assert!(!cache_text.contains("http"));
+        let cache_json: serde_json::Value =
+            serde_json::from_str(&cache_text).expect("artist cache json");
+        assert_eq!(cache_json["version"].as_u64(), Some(1));
+        assert!(
+            cache_json["entries"]
+                .as_array()
+                .expect("entries")
+                .iter()
+                .any(|entry| entry["key"] == "daft punk")
+        );
+
+        let resolved = state
+            .discovery
+            .resolve_artist_metadata("Daft Punk")
+            .expect("resolve artist");
+        assert!(!resolved.negative);
+        assert!(resolved.providers.contains(&"soundcloud".to_owned()));
+        let negative = state
+            .discovery
+            .resolve_artist_metadata("Unknown Artist")
+            .expect("negative artist");
+        assert!(negative.negative);
+        assert!(negative.providers.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_quality_batch_validates_caches_negatives_and_bounds_concurrency() {
+        let (state, dir) = discovery_test_state("quality");
+        let now = Arc::new(AtomicU64::new(5_000));
+        set_discovery_test_clock(&state, Arc::clone(&now));
+        let quality_calls = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let backend_calls = Arc::clone(&quality_calls);
+        let backend_in_flight = Arc::clone(&in_flight);
+        let backend_max = Arc::clone(&max_in_flight);
+        TestBackend::new()
+            .quality(move |source_id| {
+                backend_calls.fetch_add(1, Ordering::SeqCst);
+                let current = backend_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                backend_max.fetch_max(current, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(40));
+                backend_in_flight.fetch_sub(1, Ordering::SeqCst);
+                if source_id.starts_with("bad") {
+                    return Err("upstream secret https://signed.example/stream".to_owned());
+                }
+                Ok(high_test_quality(160))
+            })
+            .install(&state, "youtube");
+
+        let too_many: Vec<QualityRequestItemDto> = (0..DISCOVERY_QUALITY_BATCH_MAX + 1)
+            .map(|index| QualityRequestItemDto {
+                provider: "youtube".to_owned(),
+                source_id: format!("vid{index}"),
+            })
+            .collect();
+        let error =
+            resolve_music_quality_inner(&state.discovery, too_many).expect_err("too many items");
+        assert_eq!(error.code, "invalid_quality_batch");
+        let bad_provider = resolve_music_quality_inner(
+            &state.discovery,
+            vec![QualityRequestItemDto {
+                provider: "invidious".to_owned(),
+                source_id: "vid1".to_owned(),
+            }],
+        )
+        .expect_err("provider allowlist");
+        assert_eq!(bad_provider.code, "invalid_quality_batch");
+        let bad_source = resolve_music_quality_inner(
+            &state.discovery,
+            vec![QualityRequestItemDto {
+                provider: "youtube".to_owned(),
+                source_id: "../secret".to_owned(),
+            }],
+        )
+        .expect_err("source id validation");
+        assert_eq!(bad_source.code, "invalid_quality_batch");
+
+        let items: Vec<QualityRequestItemDto> = (0..5)
+            .map(|index| QualityRequestItemDto {
+                provider: "youtube".to_owned(),
+                source_id: format!("vid{index}"),
+            })
+            .collect();
+        let resolution =
+            resolve_music_quality_inner(&state.discovery, items.clone()).expect("resolution");
+        assert_eq!(resolution.results.len(), 5);
+        for result in &resolution.results {
+            assert_eq!(result.status, QualityResolutionStatus::Resolved);
+            let quality = result.quality.as_ref().expect("quality");
+            assert_eq!(quality.tier, "high");
+            assert_eq!(quality.bitrate_kbps, Some(160));
+            assert_eq!(quality.codec.as_deref(), Some("opus"));
+        }
+        assert_eq!(quality_calls.load(Ordering::SeqCst), 5);
+        assert!(max_in_flight.load(Ordering::SeqCst) <= DISCOVERY_PROVIDER_CONCURRENCY);
+        assert!(max_in_flight.load(Ordering::SeqCst) >= 1);
+
+        let second = resolve_music_quality_inner(&state.discovery, items.clone())
+            .expect("cached resolution");
+        assert_eq!(second.results.len(), 5);
+        assert_eq!(
+            quality_calls.load(Ordering::SeqCst),
+            5,
+            "second batch hits positive cache"
+        );
+        let serialized = serde_json::to_string(&second).expect("serialize resolution");
+        assert!(!serialized.contains("http"));
+        assert!(!serialized.contains("signed"));
+        let cache_path = dir.join("discovery").join("quality-cache.json");
+        let cache_text = fs::read_to_string(&cache_path).expect("quality cache file");
+        assert!(!cache_text.contains("http"));
+        assert!(!cache_text.contains("signed"));
+        let cache_json: serde_json::Value =
+            serde_json::from_str(&cache_text).expect("quality cache json");
+        assert_eq!(cache_json["version"].as_u64(), Some(1));
+        assert_eq!(cache_json["entries"].as_array().expect("entries").len(), 5);
+
+        // Persistent positive cache is reused by a fresh service instance.
+        let restarted = AppState::new();
+        let audio = dir.join("audio");
+        fs::create_dir_all(&audio).expect("audio dir");
+        restarted.cache_dir.set(audio).expect("cache dir once");
+        restarted
+            .discovery_cache_dir
+            .set(dir.join("discovery"))
+            .expect("discovery dir once");
+        {
+            let mut health = lock_provider_health(&restarted);
+            health.soundcloud.available = false;
+        }
+        let restarted_clock = Arc::new(AtomicU64::new(5_000));
+        set_discovery_test_clock(&restarted, restarted_clock);
+        let restarted_calls = Arc::new(AtomicUsize::new(0));
+        let backend_restarted_calls = Arc::clone(&restarted_calls);
+        TestBackend::new()
+            .quality(move |_| {
+                backend_restarted_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(high_test_quality(160))
+            })
+            .install(&restarted, "youtube");
+        let from_disk = resolve_music_quality_inner(
+            &restarted.discovery,
+            vec![QualityRequestItemDto {
+                provider: "youtube".to_owned(),
+                source_id: "vid0".to_owned(),
+            }],
+        )
+        .expect("disk cache resolution");
+        assert_eq!(
+            from_disk.results[0].status,
+            QualityResolutionStatus::Resolved
+        );
+        assert_eq!(
+            restarted_calls.load(Ordering::SeqCst),
+            0,
+            "disk cache avoids provider call"
+        );
+
+        // Negative results are cached briefly and refreshed after the negative TTL expires.
+        let negative_items = vec![QualityRequestItemDto {
+            provider: "youtube".to_owned(),
+            source_id: "bad1".to_owned(),
+        }];
+        let negative = resolve_music_quality_inner(&state.discovery, negative_items.clone())
+            .expect("negative resolution");
+        assert_eq!(
+            negative.results[0].status,
+            QualityResolutionStatus::Unavailable
+        );
+        assert!(negative.results[0].quality.is_none());
+        let negative_json = serde_json::to_string(&negative).expect("negative json");
+        assert!(!negative_json.contains("signed"));
+        let calls_after_negative = quality_calls.load(Ordering::SeqCst);
+        let cached_negative = resolve_music_quality_inner(&state.discovery, negative_items.clone())
+            .expect("cached negative");
+        assert_eq!(
+            cached_negative.results[0].status,
+            QualityResolutionStatus::Unavailable
+        );
+        assert_eq!(
+            quality_calls.load(Ordering::SeqCst),
+            calls_after_negative,
+            "negative cache avoids provider call"
+        );
+        now.store(
+            5_000 + DISCOVERY_QUALITY_NEGATIVE_TTL_SECS + 1,
+            Ordering::SeqCst,
+        );
+        let refreshed = resolve_music_quality_inner(&state.discovery, negative_items)
+            .expect("negative refresh");
+        assert_eq!(
+            refreshed.results[0].status,
+            QualityResolutionStatus::Unavailable
+        );
+        assert_eq!(
+            quality_calls.load(Ordering::SeqCst),
+            calls_after_negative + 1,
+            "negative TTL expiry retries provider"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_dto_contract_accepts_legacy_author_alias() {
+        let dto = MusicSearchItemDto {
+            provider: "youtube".to_owned(),
+            source_id: "vid123".to_owned(),
+            title: "Song".to_owned(),
+            artist: Some("Artist".to_owned()),
+            duration_secs: Some(200),
+            thumbnail_url: Some("/api/thumbnail/youtube/vid123".to_owned()),
+            cached: true,
+            origin: Some("cache".to_owned()),
+            local: false,
+            album: Some("Album".to_owned()),
+            album_artist: Some("Artist".to_owned()),
+            track_number: Some(2),
+            year: Some(2024),
+            merge_key: "abc123".to_owned(),
+            sources: vec![MusicSearchSourceDto {
+                provider: "youtube".to_owned(),
+                source_id: "vid123".to_owned(),
+                cached: true,
+                origin: Some("cache".to_owned()),
+                quality: Some(QualityInfoDto {
+                    tier: "high".to_owned(),
+                    codec: Some("opus".to_owned()),
+                    container: Some("webm".to_owned()),
+                    bitrate_kbps: Some(160),
+                    protocol: None,
+                }),
+            }],
+            quality: Some(QualityInfoDto {
+                tier: "high".to_owned(),
+                codec: Some("opus".to_owned()),
+                container: Some("webm".to_owned()),
+                bitrate_kbps: Some(160),
+                protocol: None,
+            }),
+        };
+        let value = serde_json::to_value(&dto).expect("serialize dto");
+        let object = value.as_object().expect("dto object");
+        for field in [
+            "provider",
+            "source_id",
+            "title",
+            "artist",
+            "duration_secs",
+            "thumbnail_url",
+            "cached",
+            "origin",
+            "local",
+            "album",
+            "album_artist",
+            "track_number",
+            "year",
+            "merge_key",
+            "sources",
+            "quality",
+        ] {
+            assert!(object.contains_key(field), "missing field {field}");
+        }
+        assert!(!object.contains_key("author"));
+        assert_eq!(object["quality"]["tier"], "high");
+        let source = &object["sources"][0];
+        for field in ["provider", "source_id", "cached", "origin", "quality"] {
+            assert!(source.get(field).is_some(), "missing source field {field}");
+        }
+
+        let legacy = serde_json::json!({
+            "provider": "youtube",
+            "source_id": "vid123",
+            "title": "Legacy",
+            "author": "Legacy Artist",
+            "duration_secs": 123,
+            "thumbnail_url": null,
+            "cached": false
+        });
+        let parsed: MusicSearchItemDto =
+            serde_json::from_value(legacy).expect("deserialize legacy dto");
+        assert_eq!(parsed.artist.as_deref(), Some("Legacy Artist"));
+        assert!(!parsed.local);
+        assert_eq!(parsed.merge_key, "");
+        assert!(parsed.sources.is_empty());
+        assert!(parsed.quality.is_none());
+    }
+
+    #[test]
+    fn discovery_service_shared_between_master_and_guest_surfaces() {
+        let (state, dir) = discovery_test_state("shared");
+        let search_calls = Arc::new(AtomicUsize::new(0));
+        let search_backend_calls = Arc::clone(&search_calls);
+        let quality_calls = Arc::new(AtomicUsize::new(0));
+        let quality_backend_calls = Arc::clone(&quality_calls);
+        TestBackend::new()
+            .search(move |_query, _cursor, _limit| {
+                search_backend_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(SearchPage {
+                    results: vec![sample_search_result(
+                        "youtube",
+                        "vid100",
+                        "Shared Song",
+                        Some("Shared Artist"),
+                        Some(180),
+                    )],
+                    next_cursor: None,
+                })
+            })
+            .quality(move |_source_id| {
+                quality_backend_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(high_test_quality(160))
+            })
+            .install(&state, "youtube");
+
+        let guest_page =
+            GuestSearchProvider::search_page(state.discovery.as_ref(), "shared", None, 8)
+                .expect("guest search");
+        assert_eq!(guest_page.results.len(), 1);
+        let guest_item = &guest_page.results[0];
+        assert_eq!(guest_item.artist.as_deref(), Some("Shared Artist"));
+        assert!(!guest_item.local);
+        assert!(!guest_item.merge_key.is_empty());
+        assert_eq!(guest_item.sources.len(), 1);
+        assert_eq!(search_calls.load(Ordering::SeqCst), 1);
+
+        let master_page =
+            search_music_page_inner(&state.discovery, "shared".to_owned(), None, Some(8), None)
+                .expect("master search");
+        assert_eq!(master_page.results.len(), 1);
+        assert_eq!(
+            search_calls.load(Ordering::SeqCst),
+            1,
+            "master and guest share search cache"
+        );
+        assert!(master_page.artist_filter.is_none());
+        assert!(master_page.duration_filter.is_some());
+
+        let filtered = search_music_page_inner(
+            &state.discovery,
+            "shared".to_owned(),
+            None,
+            Some(8),
+            Some("Other Artist".to_owned()),
+        )
+        .expect("artist filtered search");
+        assert!(filtered.results.is_empty());
+        assert_eq!(filtered.artist_filter.as_deref(), Some("Other Artist"));
+        assert_eq!(search_calls.load(Ordering::SeqCst), 2);
+
+        let guest_quality = GuestSearchProvider::quality_batch(
+            state.discovery.as_ref(),
+            &[GuestQualityItem {
+                provider: "youtube".to_owned(),
+                source_id: "vid100".to_owned(),
+            }],
+        )
+        .expect("guest quality");
+        assert_eq!(guest_quality.len(), 1);
+        assert_eq!(guest_quality[0].status, "resolved");
+        assert_eq!(
+            guest_quality[0]
+                .quality
+                .as_ref()
+                .and_then(|quality| quality.bitrate_kbps),
+            Some(160)
+        );
+        let master_quality = resolve_music_quality_inner(
+            &state.discovery,
+            vec![QualityRequestItemDto {
+                provider: "youtube".to_owned(),
+                source_id: "vid100".to_owned(),
+            }],
+        )
+        .expect("master quality");
+        assert_eq!(
+            master_quality.results[0].status,
+            QualityResolutionStatus::Resolved
+        );
+        assert_eq!(
+            quality_calls.load(Ordering::SeqCst),
+            1,
+            "master and guest share quality cache"
+        );
+
+        let audio = state.cache_dir.get().expect("audio dir").clone();
+        fs::write(audio.join("vid100.webm"), b"cached").expect("write cached audio");
+        let badges =
+            GuestSearchProvider::track_badges(state.discovery.as_ref(), "youtube", "vid100")
+                .expect("track badges");
+        assert!(badges.cached);
+        assert_eq!(badges.origin.as_deref(), Some("cache"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_artist_filter_binds_cursor_and_includes_local_collection_rows() {
+        let (state, dir) = discovery_test_state("artist");
+        #[allow(clippy::type_complexity)]
+        let recorded_queries: Arc<Mutex<Vec<(String, Option<String>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let backend_queries = Arc::clone(&recorded_queries);
+        TestBackend::new()
+            .search(move |query, cursor, _limit| {
+                lock_unpoison(&backend_queries).push((query.to_owned(), cursor.map(str::to_owned)));
+                if query == "daft punk" {
+                    return Ok(SearchPage {
+                        results: Vec::new(),
+                        next_cursor: None,
+                    });
+                }
+                if cursor.is_some() {
+                    return Ok(SearchPage {
+                        results: Vec::new(),
+                        next_cursor: None,
+                    });
+                }
+                Ok(SearchPage {
+                    results: vec![
+                        sample_search_result(
+                            "youtube",
+                            "vid201",
+                            "Matching Song",
+                            Some("Artist A"),
+                            Some(180),
+                        ),
+                        sample_search_result(
+                            "youtube",
+                            "vid202",
+                            "Matching Song",
+                            Some("Artist B"),
+                            Some(180),
+                        ),
+                    ],
+                    next_cursor: Some("next-page".to_owned()),
+                })
+            })
+            .install(&state, "youtube");
+
+        let filtered = search_music_page_inner(
+            &state.discovery,
+            "matching".to_owned(),
+            None,
+            Some(1),
+            Some("Artist A".to_owned()),
+        )
+        .expect("filtered search");
+        assert_eq!(filtered.results.len(), 1);
+        assert_eq!(filtered.results[0].artist.as_deref(), Some("Artist A"));
+        assert_eq!(
+            recorded_queries.lock().expect("queries")[0].0,
+            "Artist A matching"
+        );
+        let cursor = filtered.next_cursor.expect("filtered cursor");
+        let unfiltered = search_music_page_inner(
+            &state.discovery,
+            "matching".to_owned(),
+            Some(cursor),
+            Some(1),
+            None,
+        )
+        .expect_err("cursor bound to artist filter");
+        assert_eq!(unfiltered.code, "cursor_expired");
+
+        let same_as_filter = search_music_page_inner(
+            &state.discovery,
+            "Artist A".to_owned(),
+            None,
+            Some(5),
+            Some("Artist A".to_owned()),
+        )
+        .expect("artist query");
+        assert_eq!(same_as_filter.results.len(), 1);
+        assert_eq!(
+            recorded_queries
+                .lock()
+                .expect("queries")
+                .last()
+                .expect("last")
+                .0,
+            "Artist A"
+        );
+
+        let folder = dir.join("music");
+        fs::create_dir_all(&folder).expect("music folder");
+        fs::write(folder.join("Daft Punk - Around The World.flac"), b"audio")
+            .expect("write local audio");
+        state
+            .collection
+            .configure(dir.join("collection.json"), dir.join("analysis"))
+            .expect("configure collection");
+        state
+            .collection
+            .add_folder(folder.to_str().expect("folder path"))
+            .expect("add folder");
+        let local_page = search_music_page_inner(
+            &state.discovery,
+            "daft punk".to_owned(),
+            None,
+            Some(5),
+            None,
+        )
+        .expect("local search");
+        let local = local_page
+            .results
+            .iter()
+            .find(|item| item.provider == "local")
+            .expect("local row");
+        assert!(local.local);
+        assert_eq!(local.origin.as_deref(), Some("folder"));
+        assert!(!local.cached);
+        assert_eq!(local.title, "Around The World");
+        assert_eq!(local.artist.as_deref(), Some("Daft Punk"));
+        assert_eq!(
+            local.quality.as_ref().map(|quality| quality.tier.as_str()),
+            Some("lossless")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_track_metadata_records_host_verified_artist_and_availability() {
+        let (state, dir) = discovery_test_state("host-metadata");
+        record_host_track_state(
+            &state,
+            "youtube",
+            "vidMeta",
+            Some("Host Artist"),
+            true,
+            Some("cache"),
+        );
+        {
+            let party = state.party.lock().expect("party");
+            let metadata = party
+                .track_metadata("youtube", "vidMeta")
+                .expect("stored metadata");
+            assert_eq!(metadata.artist.as_deref(), Some("Host Artist"));
+            assert!(metadata.cached);
+            assert_eq!(metadata.origin.as_deref(), Some("cache"));
+        }
+        record_host_track_state(
+            &state,
+            "local",
+            "localmeta",
+            Some("Local Artist"),
+            false,
+            Some("folder"),
+        );
+        {
+            let party = state.party.lock().expect("party");
+            let metadata = party
+                .track_metadata("local", "localmeta")
+                .expect("local metadata");
+            assert_eq!(metadata.artist.as_deref(), Some("Local Artist"));
+            assert!(!metadata.cached);
+            assert_eq!(metadata.origin.as_deref(), Some("folder"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_metadata_caches_are_bounded_and_tolerate_corrupt_files() {
+        let mut quality_cache = PersistentQualityCache::new();
+        assert_eq!(quality_cache.entries.len(), 0);
+        for index in 0..DISCOVERY_QUALITY_CACHE_MAX + 1 {
+            quality_cache.insert(
+                "local",
+                &format!("id{index}"),
+                &QualityOutcome::Resolved(high_test_quality(160)),
+                index as u64,
+            );
+        }
+        assert_eq!(quality_cache.entries.len(), DISCOVERY_QUALITY_CACHE_MAX);
+        assert!(!quality_cache.entries.contains_key("local:id0"));
+
+        let mut artist_cache = PersistentArtistCache::new();
+        for index in 0..DISCOVERY_ARTIST_CACHE_MAX + 1 {
+            artist_cache.upsert(
+                ArtistMetadataRecord {
+                    key: format!("artist {index}"),
+                    display_name: format!("Artist {index}"),
+                    providers: vec!["youtube".to_owned()],
+                    aliases: Vec::new(),
+                    avatar_ref: None,
+                    fetched_at_secs: 1_000,
+                    negative: false,
+                    last_access: 0,
+                },
+                1_000,
+            );
+        }
+        assert_eq!(artist_cache.entries.len(), DISCOVERY_ARTIST_CACHE_MAX);
+        assert!(!artist_cache.entries.contains_key("artist 0"));
+
+        let (state, dir) = discovery_test_state("corrupt-cache");
+        let discovery_dir = dir.join("discovery");
+        fs::create_dir_all(&discovery_dir).expect("discovery dir");
+        fs::write(discovery_dir.join("quality-cache.json"), b"not json")
+            .expect("write corrupt quality cache");
+        fs::write(discovery_dir.join("artist-cache.json"), b"{bad json")
+            .expect("write corrupt artist cache");
+        TestBackend::new()
+            .quality(|_source_id| Ok(high_test_quality(160)))
+            .install(&state, "youtube");
+        let resolution = resolve_music_quality_inner(
+            &state.discovery,
+            vec![QualityRequestItemDto {
+                provider: "youtube".to_owned(),
+                source_id: "vid1".to_owned(),
+            }],
+        )
+        .expect("quality after corrupt cache");
+        assert_eq!(
+            resolution.results[0].status,
+            QualityResolutionStatus::Resolved
+        );
+        let artist = state
+            .discovery
+            .resolve_artist_metadata("Nobody At All")
+            .expect("artist after corrupt cache");
+        assert!(artist.negative);
+        let quality_json: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(discovery_dir.join("quality-cache.json"))
+                .expect("quality cache file"),
+        )
+        .expect("quality cache json");
+        assert_eq!(quality_json["version"].as_u64(), Some(1));
+        assert_eq!(
+            quality_json["entries"].as_array().expect("entries").len(),
+            1
+        );
+        let artist_json: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(discovery_dir.join("artist-cache.json"))
+                .expect("artist cache file"),
+        )
+        .expect("artist cache json");
+        assert_eq!(artist_json["version"].as_u64(), Some(1));
+        assert_eq!(artist_json["entries"].as_array().expect("entries").len(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

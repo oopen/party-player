@@ -283,6 +283,39 @@
   }
   .track-meta span { overflow-wrap: anywhere; }
   .track-meta strong { color: rgba(255, 255, 255, 0.92); font-weight: 650; }
+  .artist-link {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: #f0abfc;
+    font: inherit;
+    font-weight: 700;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    overflow-wrap: anywhere;
+  }
+  .artist-link:hover { color: #fff; }
+  .artist-link:focus-visible { outline: 2px solid var(--fuchsia); outline-offset: 2px; border-radius: 4px; }
+  .track-badges { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+  .track-badge {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 8px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--muted);
+    font-size: 10px;
+    font-weight: 750;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+  .track-badge.is-cached { border-color: rgba(52, 211, 153, 0.4); background: rgba(52, 211, 153, 0.14); color: #a7f3d0; }
+  .track-badge.is-local { border-color: rgba(251, 191, 36, 0.38); background: rgba(251, 191, 36, 0.12); color: #fde68a; }
+  .track-badge.is-quality { border-color: rgba(125, 211, 252, 0.3); background: rgba(14, 165, 233, 0.12); color: #bae6fd; text-transform: none; letter-spacing: 0; }
+  .qartist { font-size: inherit; }
 
   .progress-wrap { margin-top: clamp(8px, 1vh, 14px); }
   .wave { width: 100%; height: clamp(30px, 4vw, 58px); display: block; }
@@ -650,6 +683,156 @@
   .error-screen { min-height: 100vh; display: grid; place-items: center; padding: 24px; text-align: center; }
   .error-screen h1 { font-size: clamp(26px, 4vw, 46px); margin: 0 0 12px; letter-spacing: -0.03em; }
   .error-screen p { color: var(--muted); max-width: 540px; margin: 0 auto; line-height: 1.55; font-size: 16px; }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+  .artist-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 70;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: clamp(14px, 2.4vw, 32px);
+  }
+  .artist-overlay-backdrop {
+    position: absolute;
+    inset: 0;
+    background: rgba(3, 2, 8, 0.8);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+  }
+  .artist-overlay-panel {
+    position: relative;
+    width: min(1120px, 96vw);
+    max-height: 88vh;
+    max-height: 88dvh;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    padding: clamp(14px, 1.8vw, 24px);
+    border-radius: 28px;
+    border: 1px solid var(--line);
+    background: rgba(17, 12, 27, 0.98);
+    box-shadow: 0 36px 90px -32px rgba(0, 0, 0, 0.95);
+  }
+  .overlay-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px 18px; flex-wrap: wrap; flex-shrink: 0; }
+  .overlay-title-wrap { min-width: 0; }
+  .overlay-title-wrap h2 { margin-top: 4px; font-size: clamp(20px, 1.9vw, 32px); letter-spacing: -0.03em; overflow-wrap: anywhere; }
+  .overlay-chip-row { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 8px; }
+  .artist-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    max-width: 100%;
+    min-height: 38px;
+    padding: 0 12px;
+    border-radius: 999px;
+    border: 1px solid rgba(232, 121, 249, 0.4);
+    background: rgba(217, 70, 239, 0.16);
+    color: #f5d0fe;
+    font-size: clamp(12px, 0.95vw, 14px);
+    font-weight: 750;
+  }
+  .artist-chip:hover { background: rgba(217, 70, 239, 0.24); }
+  .artist-chip-icon { display: inline-flex; width: 22px; height: 22px; align-items: center; justify-content: center; border-radius: 50%; overflow: hidden; background: rgba(255, 255, 255, 0.1); flex-shrink: 0; }
+  .artist-chip-icon svg { width: 16px; height: 16px; display: block; }
+  .artist-chip-icon-fallback { font-size: 10px; font-weight: 800; }
+  .artist-chip-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .artist-chip-remove { font-weight: 800; opacity: 0.82; }
+  .overlay-close {
+    min-height: 40px;
+    padding: 0 14px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text);
+    font-size: 12.5px;
+    font-weight: 750;
+    white-space: nowrap;
+  }
+  .overlay-close:hover { background: rgba(255, 255, 255, 0.12); }
+  .overlay-status { margin-top: 10px; min-height: 18px; color: var(--muted); font-size: clamp(11px, 0.85vw, 13px); font-weight: 650; flex-shrink: 0; }
+  .overlay-status.is-error { color: #fda4af; }
+  .overlay-results {
+    list-style: none;
+    margin: 10px 0 0;
+    padding: 2px 4px 8px 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow-y: auto;
+    min-height: 0;
+    flex: 1;
+    scrollbar-width: thin;
+  }
+  .overlay-item {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 9px 11px;
+    border-radius: 18px;
+    border: 1px solid rgba(255, 255, 255, 0.055);
+    background: rgba(255, 255, 255, 0.035);
+    min-width: 0;
+  }
+  .overlay-thumb {
+    position: relative;
+    width: 54px;
+    height: 54px;
+    flex-shrink: 0;
+    border-radius: 14px;
+    overflow: hidden;
+    display: grid;
+    place-items: center;
+    background: linear-gradient(135deg, rgba(139, 92, 246, 0.55), rgba(236, 72, 153, 0.45));
+  }
+  .overlay-thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; z-index: 2; opacity: 0; transition: opacity 0.2s ease; }
+  .overlay-thumb img.is-loaded { opacity: 1; }
+  .overlay-rank { position: relative; z-index: 1; font-family: var(--mono); font-size: 12px; font-weight: 800; color: rgba(255, 255, 255, 0.82); }
+  .overlay-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }
+  .overlay-title { font-size: clamp(14px, 1.05vw, 17px); font-weight: 700; line-height: 1.25; overflow-wrap: anywhere; }
+  .overlay-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; color: var(--muted); font-size: clamp(11px, 0.82vw, 13px); overflow-wrap: anywhere; }
+  .overlay-extra { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+  .album-set { list-style: none; display: flex; flex-direction: column; gap: 8px; }
+  .album-card {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+    padding: 10px 12px;
+    border-radius: 16px;
+    border: 1px solid rgba(232, 121, 249, 0.22);
+    background: rgba(217, 70, 239, 0.07);
+  }
+  .album-card-title { font-size: clamp(13px, 1vw, 16px); font-weight: 800; overflow-wrap: anywhere; }
+  .album-card-meta { color: var(--muted); font-size: clamp(11px, 0.82vw, 13px); }
+  .album-card-badges { display: inline-flex; flex-wrap: wrap; gap: 4px; margin-left: auto; }
+  .album-set-items { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  .overlay-load-more {
+    align-self: center;
+    margin-top: 10px;
+    min-height: 40px;
+    padding: 0 18px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text);
+    font-size: 12.5px;
+    font-weight: 750;
+    flex-shrink: 0;
+  }
+  .overlay-load-more:hover { background: rgba(255, 255, 255, 0.12); }
+  .overlay-load-more:disabled { opacity: 0.55; cursor: wait; }
+  .provider-sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
 
   @keyframes spin { to { transform: rotate(360deg); } }
   @keyframes pulse-dot { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.8); } }
@@ -791,7 +974,12 @@
         <div class="track">
           <p class="eyebrow">Playing</p>
           <h2 id="title" class="title"></h2>
-          <div id="meta" class="track-meta"><span id="meta-avatar" class="avatar" aria-hidden="true">?</span><span id="meta-text"></span></div>
+          <div id="meta" class="track-meta">
+            <span id="meta-avatar" class="avatar" aria-hidden="true">?</span>
+            <span id="meta-text"></span>
+            <button id="meta-artist" class="artist-link" type="button" hidden></button>
+            <span id="hero-badges" class="track-badges"></span>
+          </div>
           <div id="progress-wrap" class="progress-wrap" hidden>
             <canvas id="waveform" class="wave" aria-hidden="true" hidden></canvas>
             <div id="progress-bar" class="bar"><i id="progress-fill"></i></div>
@@ -927,11 +1115,95 @@
     <span>Party Player · Fair play. Loud.</span>
     <span id="footer-status">Read-only party screen</span>
   </footer>
+
+  <div id="artist-overlay" class="artist-overlay" hidden>
+    <div id="artist-overlay-backdrop" class="artist-overlay-backdrop"></div>
+    <section id="artist-overlay-panel" class="artist-overlay-panel" role="dialog" aria-modal="true" aria-labelledby="artist-overlay-title" tabindex="-1">
+      <div class="overlay-head">
+        <div class="overlay-title-wrap">
+          <p id="overlay-eyebrow" class="eyebrow"></p>
+          <h2 id="artist-overlay-title"></h2>
+          <div id="overlay-chip-row" class="overlay-chip-row" hidden>
+            <button id="overlay-artist-chip" class="artist-chip" type="button" aria-pressed="true"></button>
+          </div>
+        </div>
+        <button id="artist-overlay-close" class="overlay-close" type="button"></button>
+      </div>
+      <p id="overlay-status" class="overlay-status" role="status" aria-live="polite"></p>
+      <ul id="overlay-results" class="overlay-results" aria-label="Artist tracks"></ul>
+      <button id="overlay-load-more" class="overlay-load-more" type="button" hidden></button>
+      <p id="overlay-live" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></p>
+    </section>
+  </div>
 </div>
+
+<svg class="provider-sprite" aria-hidden="true" focusable="false" width="0" height="0">
+  <defs>
+    <symbol id="provider-logo-youtube" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="4" fill="currentColor"/><path d="M10 9l6 3-6 3z" fill="#120c1e"/></symbol>
+    <symbol id="provider-logo-soundcloud" viewBox="0 0 24 24"><path d="M4 16a4 4 0 0 1 3.4-3.95A5 5 0 0 1 17 11.2a3.4 3.4 0 0 1 3 3.4 2.4 2.4 0 0 1-2.4 2.4H5.5A1.5 1.5 0 0 1 4 16z" fill="currentColor"/></symbol>
+    <symbol id="provider-logo-local" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" fill="currentColor"/></symbol>
+  </defs>
+</svg>
 
 <script>
 (function () {
   'use strict';
+
+  var MESSAGES = {
+    'badges.cached': 'Cached',
+    'badges.local': 'Local',
+    'badges.cachedAria': 'Cached on host',
+    'badges.localAria': 'From local library',
+    'quality.lossless': 'Lossless',
+    'quality.losslessCodec': '{codec} lossless',
+    'quality.codecBitrate': '{codec} {kbps} kbps',
+    'quality.bitrate': '{kbps} kbps',
+    'quality.withContainer': '{label} {container}',
+    'quality.hlsPrefix': 'HLS {label}',
+    'quality.dashPrefix': 'DASH {label}',
+    'quality.tierHigh': 'High quality',
+    'quality.tierMedium': 'Medium quality',
+    'quality.tierLow': 'Low quality',
+    'quality.aria': 'Audio quality: {label}',
+    'discovery.openArtistAria': 'View tracks by {artist}',
+    'discovery.albumTracks': '{count} tracks',
+    'discovery.albumTracksOne': '1 track',
+    'discovery.albumTrackMeta': 'Album: {album}',
+    'discovery.albumHeadingAria': 'Album {album} by {artist}',
+    'screen.artistResultsFor': 'Artist results',
+    'screen.artistOverlayTitle': 'Tracks by {artist}',
+    'screen.artistSearchTitle': 'Results for {query}',
+    'screen.closeArtistOverlay': 'Close',
+    'screen.removeArtistFilter': 'Remove artist filter: {artist}',
+    'screen.artistFilterRemoved': 'Artist filter removed',
+    'screen.loadMore': 'Load more',
+    'screen.loadingMore': 'Loading…',
+    'screen.loadMoreRetry': 'Load more (retry)',
+    'screen.loadMoreAria': 'Load more artist tracks',
+    'screen.loadingTracks': 'Loading tracks…',
+    'screen.resultsCount': '{count} tracks',
+    'screen.resultsCountOne': '1 track',
+    'screen.noResults': 'No tracks found for this artist.',
+    'screen.loadError': 'Could not load artist tracks — tap Load more to retry.',
+    'screen.resultsRefreshed': 'Results refreshed',
+    'screen.busy': 'Search is busy right now — tap Load more to retry.',
+    'screen.cursorRefreshing': 'Results expired — refreshing…',
+    'screen.cursorRetry': 'Results could not be refreshed — tap Load more to retry.'
+  };
+
+  function t(key, params) {
+    var template = MESSAGES[key];
+    if (typeof template !== 'string') return key;
+    if (!params) return template;
+    return template.replace(/\{(\w+)\}/g, function (_match, name) {
+      return params[name] == null ? '' : String(params[name]);
+    });
+  }
+
+  var SVG_NS = ['http', '://www.w3.org/2000/svg'].join('');
+  var OVERLAY_QUALITY_BATCH_MAX = 20;
+  var OVERLAY_QUALITY_DEBOUNCE_MS = 120;
+  var OVERLAY_EMPTY_PAGE_LIMIT = 2;
 
   var el = {
     app: document.getElementById('app'),
@@ -958,6 +1230,8 @@
     title: document.getElementById('title'),
     metaAvatar: document.getElementById('meta-avatar'),
     metaText: document.getElementById('meta-text'),
+    metaArtist: document.getElementById('meta-artist'),
+    heroBadges: document.getElementById('hero-badges'),
     progressWrap: document.getElementById('progress-wrap'),
     waveform: document.getElementById('waveform'),
     progressBar: document.getElementById('progress-bar'),
@@ -994,7 +1268,19 @@
     copyInviteBtn: document.getElementById('copy-invite-btn'),
     shareInviteBtn: document.getElementById('share-invite-btn'),
     inviteFeedback: document.getElementById('invite-feedback'),
-    footerStatus: document.getElementById('footer-status')
+    footerStatus: document.getElementById('footer-status'),
+    artistOverlay: document.getElementById('artist-overlay'),
+    overlayBackdrop: document.getElementById('artist-overlay-backdrop'),
+    overlayPanel: document.getElementById('artist-overlay-panel'),
+    overlayEyebrow: document.getElementById('overlay-eyebrow'),
+    overlayTitle: document.getElementById('artist-overlay-title'),
+    overlayChipRow: document.getElementById('overlay-chip-row'),
+    overlayArtistChip: document.getElementById('overlay-artist-chip'),
+    overlayClose: document.getElementById('artist-overlay-close'),
+    overlayStatus: document.getElementById('overlay-status'),
+    overlayResults: document.getElementById('overlay-results'),
+    overlayLoadMore: document.getElementById('overlay-load-more'),
+    overlayLive: document.getElementById('overlay-live')
   };
 
   var AVATAR_GRADIENTS = [
@@ -1047,7 +1333,35 @@
     chromeReady: false,
     cursorTimer: null,
     queueLimit: 6,
-    disposed: false
+    disposed: false,
+    overlayOpen: false,
+    overlayArtist: '',
+    overlayFilterArtist: null,
+    overlayQuery: '',
+    overlayItems: [],
+    overlaySeenKeys: new Set(),
+    overlaySeenMergeKeys: new Set(),
+    overlaySeenCursors: new Set(),
+    overlayNextCursor: null,
+    overlayLoading: false,
+    overlayMoreLoading: false,
+    overlaySeq: 0,
+    overlayRetryCount: 0,
+    overlayEmptyCount: 0,
+    overlayAutoPaused: false,
+    overlayRestartUsed: false,
+    overlayNeedsRestart: false,
+    overlayRetryTimer: null,
+    overlayTrigger: null,
+    overlayHistoryPushed: false,
+    overlayCheckQueued: false,
+    overlayObserver: null,
+    overlayQualityCache: new Map(),
+    overlayQualityInFlight: new Set(),
+    overlayQualityQueue: [],
+    overlayQualityTimer: null,
+    overlayQualityFlushing: false,
+    overlayQualityObserver: null
   };
 
   function text(node, value) {
@@ -1061,6 +1375,9 @@
   function showError(message) {
     state.disposed = true;
     state.connected = false;
+    state.overlayOpen = false;
+    if (el.artistOverlay) el.artistOverlay.hidden = true;
+    setScreenInert(false);
     stopTimers();
     if (state.ws) {
       try { state.ws.close(); } catch (e) {}
@@ -1168,6 +1485,949 @@
     }
     img.src = url;
     if (img.complete && img.naturalWidth > 0) img.classList.add('is-loaded');
+  }
+
+  function normalizeArtistName(raw) {
+    if (typeof raw !== 'string') return '';
+    var clean = raw.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!clean || Array.from(clean).length > 200) return '';
+    return clean;
+  }
+
+  function artistNameFor(item) {
+    if (!item || typeof item !== 'object') return '';
+    var raw = typeof item.artist === 'string' ? item.artist : (typeof item.author === 'string' ? item.author : '');
+    return normalizeArtistName(raw);
+  }
+
+  function providerLabelFor(provider) {
+    var key = String(provider || '').trim().toLowerCase();
+    if (key === 'soundcloud') return 'SoundCloud';
+    if (key === 'youtube') return 'YouTube';
+    if (key === 'local') return 'Local';
+    return key || 'media';
+  }
+
+  function makeTrackBadge(label, kind, ariaLabel) {
+    var badge = document.createElement('span');
+    badge.className = 'track-badge' + (kind ? ' is-' + kind : '');
+    badge.textContent = label;
+    if (ariaLabel) {
+      badge.title = ariaLabel;
+      badge.setAttribute('aria-label', ariaLabel);
+    }
+    return badge;
+  }
+
+  function appendTrackBadges(container, item) {
+    if (!container || !item) return;
+    var provider = providerFor(item);
+    var origin = typeof item.origin === 'string' ? item.origin.trim().toLowerCase() : '';
+    var isLocal = item.local === true || origin === 'folder' || provider === 'local';
+    if (isLocal) container.appendChild(makeTrackBadge(t('badges.local'), 'local', t('badges.localAria')));
+    if (item.cached === true) container.appendChild(makeTrackBadge(t('badges.cached'), 'cached', t('badges.cachedAria')));
+  }
+
+  function createArtistButton(artist, extraClass) {
+    var name = normalizeArtistName(artist);
+    if (!name) return null;
+    var button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'artist-link' + (extraClass ? ' ' + extraClass : '');
+    button.textContent = name;
+    button.dataset.artist = name;
+    button.setAttribute('aria-label', t('discovery.openArtistAria', { artist: name }));
+    button.addEventListener('click', function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      openArtistOverlay(name, button);
+    });
+    return button;
+  }
+
+  function createLogoSvg(provider) {
+    var id = provider === 'soundcloud'
+      ? 'provider-logo-soundcloud'
+      : provider === 'local' ? 'provider-logo-local' : 'provider-logo-youtube';
+    var svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    var use = document.createElementNS(SVG_NS, 'use');
+    use.setAttribute('href', '#' + id);
+    svg.appendChild(use);
+    return svg;
+  }
+
+  function normalizeQualityInfo(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var tiers = { lossless: true, high: true, medium: true, low: true, unknown: true };
+    var tier = typeof raw.tier === 'string' && tiers[raw.tier.trim().toLowerCase()]
+      ? raw.tier.trim().toLowerCase()
+      : 'unknown';
+    function cleanQualityText(value, max) {
+      if (typeof value !== 'string') return null;
+      var clean = value.trim().toLowerCase();
+      if (!clean || clean.length > max || /[\u0000-\u001f\u007f]/.test(clean)) return null;
+      return clean;
+    }
+    var codec = cleanQualityText(raw.codec, 32);
+    var container = cleanQualityText(raw.container, 16);
+    var protocol = cleanQualityText(raw.protocol, 32);
+    var bitrate = null;
+    if (typeof raw.bitrate_kbps === 'number' && isFinite(raw.bitrate_kbps)) {
+      var rounded = Math.round(raw.bitrate_kbps);
+      if (rounded >= 1 && rounded <= 10000) bitrate = rounded;
+    }
+    if (tier === 'unknown' && !codec && !container && !bitrate && !protocol) return null;
+    return { tier: tier, codec: codec, container: container, bitrate_kbps: bitrate, protocol: protocol };
+  }
+
+  function qualityLabelFor(info) {
+    if (!info || typeof info !== 'object') return '';
+    var tier = typeof info.tier === 'string' ? info.tier : 'unknown';
+    var codec = typeof info.codec === 'string' && info.codec ? info.codec.toUpperCase() : '';
+    var container = typeof info.container === 'string' && info.container ? info.container.toUpperCase() : '';
+    var protocol = typeof info.protocol === 'string' && info.protocol ? info.protocol.toUpperCase() : '';
+    var bitrate = typeof info.bitrate_kbps === 'number' && info.bitrate_kbps > 0 ? info.bitrate_kbps : null;
+    var label = '';
+    if (tier === 'lossless') {
+      label = codec ? t('quality.losslessCodec', { codec: codec }) : t('quality.lossless');
+    } else if (codec && bitrate) {
+      label = t('quality.codecBitrate', { codec: codec, kbps: bitrate });
+    } else if (bitrate) {
+      label = t('quality.bitrate', { kbps: bitrate });
+    } else if (codec) {
+      label = codec;
+    } else if (container) {
+      label = container;
+    } else if (tier === 'high') {
+      label = t('quality.tierHigh');
+    } else if (tier === 'medium') {
+      label = t('quality.tierMedium');
+    } else if (tier === 'low') {
+      label = t('quality.tierLow');
+    }
+    if (!label) return '';
+    if (codec && container && container !== codec && (container === 'M4A' || container === 'MP4')) {
+      label = t('quality.withContainer', { label: label, container: container });
+    }
+    if (protocol === 'HLS' || protocol === 'M3U8') label = t('quality.hlsPrefix', { label: label });
+    else if (protocol === 'DASH') label = t('quality.dashPrefix', { label: label });
+    return label;
+  }
+
+  function overlayQualityKey(provider, sourceId) {
+    return String(provider || '').trim().toLowerCase() + ':' + String(sourceId || '').trim();
+  }
+
+  function parseOverlayQualityKey(key) {
+    var text = String(key || '');
+    var index = text.indexOf(':');
+    if (index <= 0 || index >= text.length - 1) return null;
+    return { provider: text.slice(0, index), sourceId: text.slice(index + 1) };
+  }
+
+  function renderOverlayQualityBadge(badge, key) {
+    if (!badge) return;
+    var entry = state.overlayQualityCache.get(key);
+    var info = entry && entry.status === 'resolved' ? entry.quality : null;
+    var label = info ? qualityLabelFor(info) : '';
+    if (!label) {
+      badge.hidden = true;
+      badge.textContent = '';
+      badge.removeAttribute('title');
+      badge.removeAttribute('aria-label');
+      return;
+    }
+    var aria = t('quality.aria', { label: label });
+    badge.hidden = false;
+    badge.textContent = label;
+    badge.title = aria;
+    badge.setAttribute('aria-label', aria);
+  }
+
+  function updateOverlayQualityBadges(key) {
+    if (!el.overlayResults) return;
+    var badges = el.overlayResults.querySelectorAll('.overlay-quality-badge');
+    for (var i = 0; i < badges.length; i += 1) {
+      if (badges[i].dataset.qualityKey === key) renderOverlayQualityBadge(badges[i], key);
+    }
+  }
+
+  function enqueueOverlayQualityKey(key) {
+    if (!key || state.overlayQualityCache.has(key) || state.overlayQualityInFlight.has(key)) return;
+    if (state.overlayQualityQueue.indexOf(key) >= 0) return;
+    state.overlayQualityQueue.push(key);
+    if (!state.overlayQualityTimer) {
+      state.overlayQualityTimer = setTimeout(function () {
+        state.overlayQualityTimer = null;
+        void flushOverlayQualityQueue();
+      }, OVERLAY_QUALITY_DEBOUNCE_MS);
+    }
+  }
+
+  function initOverlayQualityObserver() {
+    if (state.overlayQualityObserver || typeof IntersectionObserver !== 'function') return;
+    state.overlayQualityObserver = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (!entry.isIntersecting) return;
+        var node = entry.target;
+        if (!node) return;
+        state.overlayQualityObserver.unobserve(node);
+        enqueueOverlayQualityKey(node.dataset.qualityKey || '');
+      });
+    }, { root: null, rootMargin: '140px 0px', threshold: 0 });
+  }
+
+  function observeOverlayQualityRow(node) {
+    if (!node) return;
+    var key = node.dataset.qualityKey || '';
+    if (!key) return;
+    var badge = node.querySelector('.overlay-quality-badge');
+    if (state.overlayQualityCache.has(key)) {
+      renderOverlayQualityBadge(badge, key);
+      return;
+    }
+    if (state.overlayQualityInFlight.has(key) || state.overlayQualityQueue.indexOf(key) >= 0) return;
+    if (state.overlayQualityObserver) state.overlayQualityObserver.observe(node);
+    else enqueueOverlayQualityKey(key);
+  }
+
+  function waitMs(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  async function flushOverlayQualityQueue() {
+    if (state.overlayQualityFlushing || state.disposed) return;
+    state.overlayQualityFlushing = true;
+    try {
+      while (state.overlayQualityQueue.length > 0 && !state.disposed) {
+        var batch = [];
+        while (batch.length < OVERLAY_QUALITY_BATCH_MAX && state.overlayQualityQueue.length > 0) {
+          var key = state.overlayQualityQueue.shift();
+          if (!key || state.overlayQualityCache.has(key) || state.overlayQualityInFlight.has(key)) continue;
+          if (!parseOverlayQualityKey(key)) continue;
+          state.overlayQualityInFlight.add(key);
+          batch.push(key);
+        }
+        if (batch.length === 0) continue;
+        var items = batch.map(function (key) {
+          var parsed = parseOverlayQualityKey(key);
+          return { provider: parsed.provider, source_id: parsed.sourceId };
+        });
+        var response = null;
+        try {
+          response = await fetch('/api/quality', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+            body: JSON.stringify({ items: items })
+          });
+        } catch (err) {
+          response = null;
+        }
+        if (response && response.status === 401) {
+          batch.forEach(function (key) { state.overlayQualityInFlight.delete(key); });
+          showError('This party screen session has expired. Reopen the link from the Master.');
+          break;
+        }
+        if (response && response.status === 429) {
+          batch.forEach(function (key) { state.overlayQualityInFlight.delete(key); });
+          await waitMs(600);
+          batch.forEach(function (key) {
+            if (!state.overlayQualityCache.has(key)) state.overlayQualityQueue.unshift(key);
+          });
+          if (!state.overlayQualityTimer) {
+            state.overlayQualityTimer = setTimeout(function () {
+              state.overlayQualityTimer = null;
+              void flushOverlayQualityQueue();
+            }, 800);
+          }
+          break;
+        }
+        if (!response || !response.ok) {
+          batch.forEach(function (key) { state.overlayQualityInFlight.delete(key); });
+          break;
+        }
+        var data = await response.json().catch(function () { return null; });
+        var results = data && Array.isArray(data.results) ? data.results : [];
+        var byKey = {};
+        results.forEach(function (result) {
+          if (!result || typeof result !== 'object') return;
+          var provider = typeof result.provider === 'string' ? result.provider.trim().toLowerCase() : '';
+          var sourceId = typeof result.source_id === 'string' ? result.source_id.trim() : '';
+          if (!provider || !sourceId) return;
+          byKey[overlayQualityKey(provider, sourceId)] = result;
+        });
+        batch.forEach(function (key) {
+          state.overlayQualityInFlight.delete(key);
+          var rawResult = byKey[key];
+          var status = rawResult && typeof rawResult.status === 'string'
+            ? rawResult.status.trim().toLowerCase()
+            : 'unavailable';
+          var quality = status === 'resolved' && rawResult
+            ? normalizeQualityInfo(rawResult.quality)
+            : null;
+          if (status !== 'resolved' || !quality) {
+            status = status === 'unsupported' ? 'unsupported' : 'unavailable';
+            quality = null;
+          }
+          state.overlayQualityCache.set(key, { status: status, quality: quality });
+          updateOverlayQualityBadges(key);
+        });
+      }
+    } finally {
+      state.overlayQualityFlushing = false;
+    }
+  }
+
+  function normalizeTextKey(value) {
+    var text = String(value || '');
+    if (typeof text.normalize === 'function') {
+      text = text.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    }
+    return text.toLowerCase().replace(/\s+/g, ' ').trim();
+  }
+
+  function albumSetKeyFor(item) {
+    if (!item || !item.album || !item.artist) return '';
+    var albumKey = normalizeTextKey(item.album);
+    var artistKey = normalizeTextKey(item.artist);
+    if (!albumKey || !artistKey) return '';
+    return albumKey + '|' + artistKey;
+  }
+
+  function buildAlbumSetPlan(items) {
+    var counts = {};
+    var meta = {};
+    items.forEach(function (item) {
+      var key = albumSetKeyFor(item);
+      if (!key) return;
+      counts[key] = (counts[key] || 0) + 1;
+      if (!meta[key]) meta[key] = { key: key, album: item.album, artist: item.artist };
+    });
+    var sets = {};
+    Object.keys(counts).forEach(function (key) {
+      if (counts[key] >= 2) sets[key] = meta[key];
+    });
+    return sets;
+  }
+
+  function normalizeOverlayResult(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var title = typeof raw.title === 'string' ? raw.title.trim() : '';
+    var sourceId = typeof raw.source_id === 'string' ? raw.source_id.trim() : '';
+    if (!title || !sourceId) return null;
+    var provider = providerFor(raw);
+    var origin = raw.origin === 'cache' || raw.origin === 'folder' ? raw.origin : null;
+    var local = raw.local === true || origin === 'folder' || provider === 'local';
+    var cached = raw.cached === true;
+    var album = typeof raw.album === 'string' ? raw.album.trim() : '';
+    var quality = normalizeQualityInfo(raw.quality);
+    if (!quality && Array.isArray(raw.sources)) {
+      for (var i = 0; i < raw.sources.length; i += 1) {
+        var candidate = raw.sources[i] && normalizeQualityInfo(raw.sources[i].quality);
+        if (candidate) {
+          quality = candidate;
+          break;
+        }
+      }
+    }
+    var mergeKey = typeof raw.merge_key === 'string' && raw.merge_key.trim()
+      ? raw.merge_key.trim()
+      : provider + ':' + sourceId;
+    var qualityKey = overlayQualityKey(provider, sourceId);
+    if (quality) {
+      state.overlayQualityCache.set(qualityKey, { status: 'resolved', quality: quality });
+    }
+    return {
+      provider: provider,
+      source_id: sourceId,
+      title: title,
+      artist: artistNameFor(raw),
+      duration_secs: typeof raw.duration_secs === 'number' && isFinite(raw.duration_secs)
+        ? raw.duration_secs
+        : null,
+      cached: cached,
+      origin: origin,
+      local: local,
+      album: album || null,
+      merge_key: mergeKey,
+      dedupeKey: provider + ':' + sourceId,
+      quality: quality,
+      qualityKey: qualityKey
+    };
+  }
+
+  function renderOverlayTitle() {
+    var filter = state.overlayFilterArtist;
+    if (el.overlayEyebrow) el.overlayEyebrow.textContent = t('screen.artistResultsFor');
+    if (el.overlayTitle) {
+      el.overlayTitle.textContent = filter
+        ? t('screen.artistOverlayTitle', { artist: filter })
+        : t('screen.artistSearchTitle', { query: state.overlayQuery });
+    }
+    if (!el.overlayChipRow || !el.overlayArtistChip) return;
+    if (!filter) {
+      el.overlayChipRow.hidden = true;
+      clearChildren(el.overlayArtistChip);
+      return;
+    }
+    el.overlayChipRow.hidden = false;
+    clearChildren(el.overlayArtistChip);
+    var icon = document.createElement('span');
+    icon.className = 'artist-chip-icon';
+    icon.setAttribute('aria-hidden', 'true');
+    var fallback = document.createElement('span');
+    fallback.className = 'artist-chip-icon-fallback';
+    fallback.textContent = initials(filter);
+    icon.appendChild(fallback);
+    var name = document.createElement('span');
+    name.className = 'artist-chip-name';
+    name.textContent = filter;
+    var remove = document.createElement('span');
+    remove.className = 'artist-chip-remove';
+    remove.setAttribute('aria-hidden', 'true');
+    remove.textContent = '×';
+    el.overlayArtistChip.appendChild(icon);
+    el.overlayArtistChip.appendChild(name);
+    el.overlayArtistChip.appendChild(remove);
+    el.overlayArtistChip.setAttribute('aria-label', t('screen.removeArtistFilter', { artist: filter }));
+    el.overlayArtistChip.setAttribute('aria-pressed', 'true');
+  }
+
+  function createOverlayResultNode(item, index) {
+    var provider = item.provider;
+    var sourceId = item.source_id;
+    var node = document.createElement('li');
+    node.className = 'overlay-item';
+    node.dataset.qualityKey = item.qualityKey;
+    node.dataset.provider = provider;
+    node.dataset.duration = typeof item.duration_secs === 'number' && isFinite(item.duration_secs)
+      ? String(item.duration_secs)
+      : '';
+
+    var thumb = document.createElement('span');
+    thumb.className = 'overlay-thumb';
+    var rank = document.createElement('span');
+    rank.className = 'overlay-rank';
+    rank.textContent = String(index + 1);
+    var img = document.createElement('img');
+    img.alt = '';
+    img.decoding = 'async';
+    bindThumbImage(img);
+    setThumbImage(img, provider, sourceId);
+    thumb.appendChild(rank);
+    thumb.appendChild(img);
+
+    var main = document.createElement('div');
+    main.className = 'overlay-main';
+    var title = document.createElement('div');
+    title.className = 'overlay-title';
+    title.textContent = item.title;
+    main.appendChild(title);
+
+    var meta = document.createElement('div');
+    meta.className = 'overlay-meta';
+    var metaText = document.createElement('span');
+    metaText.textContent = providerLabelFor(provider) + (item.artist ? ' · ' + item.artist : '');
+    meta.appendChild(metaText);
+    var duration = formatDuration(item.duration_secs);
+    if (duration && duration !== '—') meta.appendChild(document.createTextNode(' · ' + duration));
+    var badges = document.createElement('span');
+    badges.className = 'track-badges';
+    appendTrackBadges(badges, item);
+    meta.appendChild(badges);
+    var qualityBadge = document.createElement('span');
+    qualityBadge.className = 'track-badge is-quality overlay-quality-badge';
+    qualityBadge.dataset.qualityKey = item.qualityKey;
+    qualityBadge.hidden = true;
+    renderOverlayQualityBadge(qualityBadge, item.qualityKey);
+    meta.appendChild(qualityBadge);
+    main.appendChild(meta);
+
+    if (item.album) {
+      var albumMeta = document.createElement('div');
+      albumMeta.className = 'overlay-extra';
+      var albumText = document.createElement('span');
+      albumText.className = 'overlay-meta';
+      albumText.textContent = t('discovery.albumTrackMeta', { album: item.album });
+      albumMeta.appendChild(albumText);
+      main.appendChild(albumMeta);
+    }
+
+    node.appendChild(thumb);
+    node.appendChild(main);
+    return node;
+  }
+
+  function createAlbumSetNode(albumSet, entries) {
+    var setNode = document.createElement('li');
+    setNode.className = 'album-set';
+    var card = document.createElement('div');
+    card.className = 'album-card';
+    card.setAttribute('role', 'heading');
+    card.setAttribute('aria-level', '3');
+    card.setAttribute('aria-label', t('discovery.albumHeadingAria', {
+      album: albumSet.album,
+      artist: albumSet.artist
+    }));
+    var title = document.createElement('span');
+    title.className = 'album-card-title';
+    title.textContent = albumSet.album;
+    var meta = document.createElement('span');
+    meta.className = 'album-card-meta';
+    meta.textContent = albumSet.artist + ' · ' + (entries.length === 1
+      ? t('discovery.albumTracksOne')
+      : t('discovery.albumTracks', { count: entries.length }));
+    card.appendChild(title);
+    card.appendChild(meta);
+    var badges = document.createElement('span');
+    badges.className = 'album-card-badges';
+    var allCached = entries.length > 0 && entries.every(function (entry) { return entry.item.cached === true; });
+    var allLocal = entries.length > 0 && entries.every(function (entry) {
+      return entry.item.local === true || entry.item.origin === 'folder' || entry.item.provider === 'local';
+    });
+    if (allLocal) badges.appendChild(makeTrackBadge(t('badges.local'), 'local', t('badges.localAria')));
+    if (allCached) badges.appendChild(makeTrackBadge(t('badges.cached'), 'cached', t('badges.cachedAria')));
+    card.appendChild(badges);
+    setNode.appendChild(card);
+    var list = document.createElement('ul');
+    list.className = 'album-set-items';
+    entries.forEach(function (entry) {
+      list.appendChild(createOverlayResultNode(entry.item, entry.index));
+    });
+    setNode.appendChild(list);
+    return setNode;
+  }
+
+  function renderOverlayResultsList() {
+    if (!el.overlayResults) return;
+    if (state.overlayQualityObserver) state.overlayQualityObserver.disconnect();
+    clearChildren(el.overlayResults);
+    var sets = buildAlbumSetPlan(state.overlayItems);
+    var emitted = {};
+    state.overlayItems.forEach(function (item, index) {
+      var setKey = albumSetKeyFor(item);
+      if (setKey && sets[setKey]) {
+        if (emitted[setKey]) return;
+        emitted[setKey] = true;
+        var entries = [];
+        state.overlayItems.forEach(function (candidate, candidateIndex) {
+          if (albumSetKeyFor(candidate) === setKey) {
+            entries.push({ item: candidate, index: candidateIndex });
+          }
+        });
+        el.overlayResults.appendChild(createAlbumSetNode(sets[setKey], entries));
+      } else {
+        el.overlayResults.appendChild(createOverlayResultNode(item, index));
+      }
+    });
+    var rows = el.overlayResults.querySelectorAll('.overlay-item');
+    for (var i = 0; i < rows.length; i += 1) {
+      observeOverlayQualityRow(rows[i]);
+    }
+  }
+
+  function announceOverlay(message) {
+    if (!el.overlayLive) return;
+    el.overlayLive.textContent = '';
+    if (message) {
+      setTimeout(function () {
+        if (el.overlayLive) el.overlayLive.textContent = message;
+      }, 20);
+    }
+  }
+
+  function setOverlayStatus(message, isError) {
+    if (!el.overlayStatus) return;
+    el.overlayStatus.textContent = message || '';
+    el.overlayStatus.classList.toggle('is-error', Boolean(isError));
+  }
+
+  function updateOverlayLoadMore() {
+    if (!el.overlayLoadMore) return;
+    var visible = Boolean(state.overlayNextCursor || state.overlayNeedsRestart);
+    el.overlayLoadMore.hidden = !visible;
+    el.overlayLoadMore.disabled = Boolean(state.overlayLoading || state.overlayMoreLoading);
+    el.overlayLoadMore.textContent = state.overlayMoreLoading
+      ? t('screen.loadingMore')
+      : (state.overlayRetryCount > 0 || state.overlayAutoPaused || state.overlayNeedsRestart
+        ? t('screen.loadMoreRetry')
+        : t('screen.loadMore'));
+    el.overlayLoadMore.setAttribute('aria-label', t('screen.loadMoreAria'));
+    el.overlayLoadMore.setAttribute('aria-busy', state.overlayMoreLoading ? 'true' : 'false');
+  }
+
+  async function postOverlayJson(path, payload, isStale) {
+    var delayMs = 90;
+    for (var attempt = 0; attempt < 5; attempt += 1) {
+      if (typeof isStale === 'function' && isStale()) return null;
+      var response = null;
+      try {
+        response = await fetch(path, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+      } catch (err) {
+        return null;
+      }
+      if (response.status === 429 && attempt < 4) {
+        if (typeof isStale === 'function' && isStale()) return response;
+        var retryAfter = retryAfterMs(response);
+        await waitMs(retryAfter > 0 ? Math.min(retryAfter, 1200) : delayMs);
+        delayMs = Math.min(delayMs * 2, 800);
+        continue;
+      }
+      return response;
+    }
+    return null;
+  }
+
+  function clearOverlayResults() {
+    state.overlayItems = [];
+    state.overlayNextCursor = null;
+    state.overlaySeenKeys.clear();
+    state.overlaySeenMergeKeys.clear();
+    state.overlaySeenCursors.clear();
+    state.overlayRetryCount = 0;
+    state.overlayEmptyCount = 0;
+    state.overlayAutoPaused = false;
+    state.overlayNeedsRestart = false;
+    state.overlayQualityQueue = [];
+    if (state.overlayQualityTimer) {
+      clearTimeout(state.overlayQualityTimer);
+      state.overlayQualityTimer = null;
+    }
+    if (state.overlayQualityObserver) state.overlayQualityObserver.disconnect();
+    if (el.overlayResults) clearChildren(el.overlayResults);
+    updateOverlayLoadMore();
+  }
+
+  async function fetchOverlayPage(cursor, append, seq) {
+    if (seq !== state.overlaySeq || state.disposed) {
+      return { shown: 0, ok: false, stale: true, cursorExpired: false };
+    }
+    var payload = { query: state.overlayQuery };
+    if (state.overlayFilterArtist) payload.artist = state.overlayFilterArtist;
+    if (cursor) payload.cursor = cursor;
+    var response = await postOverlayJson('/api/search', payload, function () {
+      return seq !== state.overlaySeq || state.disposed;
+    });
+    if (!response) return { shown: 0, ok: false, stale: true, cursorExpired: false };
+    if (response.status === 401) {
+      showError('This party screen session has expired. Reopen the link from the Master.');
+      return { shown: 0, ok: false, stale: false, cursorExpired: false };
+    }
+    if (seq !== state.overlaySeq || state.disposed) {
+      return { shown: 0, ok: false, stale: true, cursorExpired: false };
+    }
+    var data = null;
+    try {
+      data = await response.json();
+    } catch (err) {
+      data = null;
+    }
+    if (seq !== state.overlaySeq || state.disposed) {
+      return { shown: 0, ok: false, stale: true, cursorExpired: false };
+    }
+    if (!response.ok) {
+      var code = data && typeof data.code === 'string' ? data.code : '';
+      if (response.status === 409 || code === 'cursor_expired') {
+        return { shown: 0, ok: false, stale: false, cursorExpired: true };
+      }
+      if (response.status === 429) {
+        setOverlayStatus(t('screen.busy'), true);
+      } else {
+        setOverlayStatus(t('screen.loadError'), true);
+      }
+      return { shown: 0, ok: false, stale: false, cursorExpired: false };
+    }
+    var results = data && Array.isArray(data.results) ? data.results : [];
+    var nextCursor = data && typeof data.next_cursor === 'string' && data.next_cursor ? data.next_cursor : null;
+    if (append && cursor && nextCursor === cursor) nextCursor = null;
+    if (nextCursor && state.overlaySeenCursors.has(nextCursor)) nextCursor = null;
+    if (append && cursor) state.overlaySeenCursors.add(cursor);
+    state.overlayNextCursor = nextCursor;
+    var shown = 0;
+    results.forEach(function (raw) {
+      var item = normalizeOverlayResult(raw);
+      if (!item) return;
+      if (state.overlaySeenKeys.has(item.dedupeKey)) return;
+      if (item.merge_key && state.overlaySeenMergeKeys.has(item.merge_key)) return;
+      state.overlaySeenKeys.add(item.dedupeKey);
+      if (item.merge_key) state.overlaySeenMergeKeys.add(item.merge_key);
+      state.overlayItems.push(item);
+      shown += 1;
+    });
+    if (shown > 0) renderOverlayResultsList();
+    if (state.overlayItems.length > 0) {
+      setOverlayStatus(
+        state.overlayItems.length === 1
+          ? t('screen.resultsCountOne')
+          : t('screen.resultsCount', { count: state.overlayItems.length }),
+        false
+      );
+    } else if (!append && !nextCursor) {
+      setOverlayStatus(t('screen.noResults'), false);
+    }
+    updateOverlayLoadMore();
+    return { shown: shown, ok: true, stale: false, cursorExpired: false };
+  }
+
+  function overlaySentinelNearViewport() {
+    if (!el.overlayLoadMore || el.overlayLoadMore.hidden) return false;
+    var rects = el.overlayLoadMore.getClientRects();
+    if (!rects.length) return false;
+    var viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
+    var rect = rects[0];
+    return rect.top <= viewportHeight + 260 && rect.bottom >= -260;
+  }
+
+  async function loadOverlayMore(manual) {
+    if (!state.overlayOpen || state.overlayLoading || state.overlayMoreLoading ||
+      !state.overlayNextCursor || !state.overlayQuery || state.disposed) {
+      return false;
+    }
+    if (manual) {
+      state.overlayAutoPaused = false;
+      state.overlayEmptyCount = 0;
+      state.overlayRetryCount = 0;
+    }
+    if (state.overlayRetryTimer) {
+      clearTimeout(state.overlayRetryTimer);
+      state.overlayRetryTimer = null;
+    }
+    var seq = state.overlaySeq;
+    var cursor = state.overlayNextCursor;
+    state.overlayMoreLoading = true;
+    updateOverlayLoadMore();
+    var outcome = null;
+    try {
+      outcome = await fetchOverlayPage(cursor, true, seq);
+      if (seq === state.overlaySeq && outcome && outcome.cursorExpired) {
+        if (!state.overlayRestartUsed) {
+          state.overlayRestartUsed = true;
+          clearOverlayResults();
+          setOverlayStatus(t('screen.cursorRefreshing'), false);
+          outcome = await fetchOverlayPage(null, false, seq);
+          if (seq === state.overlaySeq && outcome && outcome.ok) {
+            setOverlayStatus(t('screen.resultsRefreshed'), false);
+            announceOverlay(t('screen.resultsRefreshed'));
+          } else if (seq === state.overlaySeq) {
+            state.overlayNeedsRestart = true;
+            setOverlayStatus(t('screen.cursorRetry'), true);
+            outcome = { shown: 0, ok: false, stale: false, cursorExpired: true };
+          }
+        } else {
+          state.overlayNeedsRestart = true;
+          setOverlayStatus(t('screen.cursorRetry'), true);
+          outcome = { shown: 0, ok: false, stale: false, cursorExpired: true };
+        }
+      }
+    } catch (err) {
+      if (seq === state.overlaySeq) setOverlayStatus(t('screen.loadError'), true);
+    } finally {
+      if (seq === state.overlaySeq) {
+        state.overlayMoreLoading = false;
+        var progressed = Boolean(outcome && outcome.ok && outcome.shown > 0);
+        var okEmpty = Boolean(outcome && outcome.ok && outcome.shown === 0 && state.overlayNextCursor);
+        if (progressed) {
+          state.overlayRetryCount = 0;
+          state.overlayEmptyCount = 0;
+          state.overlayAutoPaused = false;
+        } else if (okEmpty) {
+          state.overlayEmptyCount += 1;
+          state.overlayRetryCount += 1;
+          if (state.overlayEmptyCount > OVERLAY_EMPTY_PAGE_LIMIT || manual) {
+            state.overlayAutoPaused = true;
+          } else {
+            var overlayEmptyDelay = 400 * Math.pow(2, Math.min(state.overlayEmptyCount - 1, 3));
+            state.overlayRetryTimer = setTimeout(function () {
+              state.overlayRetryTimer = null;
+              if (seq === state.overlaySeq) scheduleOverlayCheck();
+            }, overlayEmptyDelay);
+          }
+        } else if (state.overlayNextCursor && !(outcome && outcome.stale)) {
+          state.overlayRetryCount += 1;
+          if (!manual) {
+            if (state.overlayRetryCount <= 2) {
+              var overlayRetryDelay = 700 * Math.pow(2, Math.min(state.overlayRetryCount - 1, 2));
+              state.overlayRetryTimer = setTimeout(function () {
+                state.overlayRetryTimer = null;
+                if (seq === state.overlaySeq) scheduleOverlayCheck();
+              }, overlayRetryDelay);
+            } else {
+              state.overlayAutoPaused = true;
+            }
+          }
+        }
+        updateOverlayLoadMore();
+        if (progressed) scheduleOverlayCheck();
+      }
+    }
+    return Boolean(outcome && outcome.ok && outcome.shown > 0);
+  }
+
+  function maybeLoadOverlayMore() {
+    if (!state.overlayOpen || state.overlayLoading || state.overlayMoreLoading ||
+      !state.overlayNextCursor || state.overlayAutoPaused || state.overlayRetryTimer) {
+      return;
+    }
+    if (!overlaySentinelNearViewport()) return;
+    void loadOverlayMore(false);
+  }
+
+  function scheduleOverlayCheck() {
+    if (state.overlayCheckQueued) return;
+    state.overlayCheckQueued = true;
+    var run = function () {
+      state.overlayCheckQueued = false;
+      maybeLoadOverlayMore();
+    };
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(run);
+    } else {
+      setTimeout(run, 16);
+    }
+  }
+
+  function initOverlayObserver() {
+    if (!state.overlayQualityObserver) initOverlayQualityObserver();
+    if (state.overlayObserver || typeof IntersectionObserver !== 'function' || !el.overlayLoadMore) return;
+    state.overlayObserver = new IntersectionObserver(function (entries) {
+      if (entries.some(function (entry) { return entry.isIntersecting; })) {
+        maybeLoadOverlayMore();
+      }
+    }, { root: null, rootMargin: '260px 0px', threshold: 0 });
+    state.overlayObserver.observe(el.overlayLoadMore);
+  }
+
+  async function startOverlaySearch() {
+    var seq = ++state.overlaySeq;
+    state.overlayLoading = true;
+    state.overlayMoreLoading = false;
+    state.overlayRestartUsed = false;
+    clearOverlayResults();
+    setOverlayStatus(t('screen.loadingTracks'), false);
+    state.overlayLoading = true;
+    updateOverlayLoadMore();
+    var outcome = null;
+    try {
+      outcome = await fetchOverlayPage(null, false, seq);
+      if (seq === state.overlaySeq && outcome && outcome.cursorExpired) {
+        setOverlayStatus(t('screen.cursorRetry'), true);
+      }
+    } finally {
+      if (seq === state.overlaySeq) {
+        state.overlayLoading = false;
+        updateOverlayLoadMore();
+        scheduleOverlayCheck();
+      }
+    }
+  }
+
+  function setScreenInert(inert) {
+    var nodes = document.querySelectorAll('#app > header, #app > main, #app > footer');
+    for (var i = 0; i < nodes.length; i += 1) {
+      nodes[i].inert = Boolean(inert);
+    }
+  }
+
+  function pushOverlayHistory() {
+    if (state.overlayHistoryPushed) return;
+    try {
+      history.pushState({ ppOverlay: 'artist-results' }, '', location.href);
+      state.overlayHistoryPushed = true;
+    } catch (err) {
+      state.overlayHistoryPushed = false;
+    }
+  }
+
+  function openArtistOverlay(artist, trigger) {
+    var clean = normalizeArtistName(artist);
+    if (!clean || state.disposed) return;
+    state.overlayTrigger = trigger || document.activeElement;
+    if (!state.overlayOpen) pushOverlayHistory();
+    state.overlayOpen = true;
+    state.overlayArtist = clean;
+    state.overlayFilterArtist = clean;
+    state.overlayQuery = clean;
+    el.artistOverlay.hidden = false;
+    setScreenInert(true);
+    renderOverlayTitle();
+    if (el.overlayClose) el.overlayClose.textContent = t('screen.closeArtistOverlay');
+    initOverlayObserver();
+    try {
+      if (el.overlayClose) el.overlayClose.focus();
+    } catch (err) {
+      /* Focus is best effort. */
+    }
+    announceOverlay(t('screen.artistOverlayTitle', { artist: clean }));
+    void startOverlaySearch();
+  }
+
+  function closeArtistOverlay(restoreFocus, fromHistory) {
+    if (!state.overlayOpen) return;
+    state.overlayOpen = false;
+    state.overlaySeq += 1;
+    state.overlayLoading = false;
+    state.overlayMoreLoading = false;
+    if (state.overlayRetryTimer) {
+      clearTimeout(state.overlayRetryTimer);
+      state.overlayRetryTimer = null;
+    }
+    if (state.overlayQualityTimer) {
+      clearTimeout(state.overlayQualityTimer);
+      state.overlayQualityTimer = null;
+    }
+    if (state.overlayQualityObserver) state.overlayQualityObserver.disconnect();
+    if (el.artistOverlay) el.artistOverlay.hidden = true;
+    setScreenInert(false);
+    if (fromHistory) {
+      state.overlayHistoryPushed = false;
+    } else if (state.overlayHistoryPushed) {
+      state.overlayHistoryPushed = false;
+      try {
+        if (history.state && history.state.ppOverlay === 'artist-results') history.back();
+      } catch (err) {
+        /* History can be restricted; closing still works. */
+      }
+    }
+    if (restoreFocus !== false && state.overlayTrigger && typeof state.overlayTrigger.focus === 'function') {
+      try { state.overlayTrigger.focus(); } catch (err) { /* Best effort. */ }
+    }
+    state.overlayTrigger = null;
+  }
+
+  function trapOverlayFocus(event) {
+    if (!state.overlayOpen || !el.overlayPanel) return;
+    var nodes = el.overlayPanel.querySelectorAll(
+      'button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'
+    );
+    var list = [];
+    for (var i = 0; i < nodes.length; i += 1) {
+      if (nodes[i].getClientRects().length > 0 && !nodes[i].closest('[hidden]')) list.push(nodes[i]);
+    }
+    if (list.length === 0) {
+      event.preventDefault();
+      return;
+    }
+    var first = list[0];
+    var last = list[list.length - 1];
+    var active = document.activeElement;
+    if (event.shiftKey) {
+      if (active === first || !el.overlayPanel.contains(active)) {
+        event.preventDefault();
+        last.focus();
+      }
+    } else if (active === last || !el.overlayPanel.contains(active)) {
+      event.preventDefault();
+      first.focus();
+    }
   }
 
   function drawWaveform(canvas, peaks, progress) {
@@ -1380,6 +2640,23 @@
     var strong = document.createElement('strong');
     strong.textContent = owner;
     el.metaText.appendChild(strong);
+    var artist = artistNameFor(current);
+    if (el.metaArtist) {
+      if (artist) {
+        el.metaArtist.hidden = false;
+        el.metaArtist.textContent = artist;
+        el.metaArtist.dataset.artist = artist;
+        el.metaArtist.setAttribute('aria-label', t('discovery.openArtistAria', { artist: artist }));
+      } else {
+        el.metaArtist.hidden = true;
+        el.metaArtist.textContent = '';
+        el.metaArtist.dataset.artist = '';
+      }
+    }
+    if (el.heroBadges) {
+      clearChildren(el.heroBadges);
+      appendTrackBadges(el.heroBadges, current);
+    }
   }
 
   function renderHero(snapshot) {
@@ -1535,10 +2812,21 @@
     meta.className = 'qmeta';
     var name = document.createElement('span');
     name.className = 'qmeta-name';
+    var artist = document.createElement('button');
+    artist.type = 'button';
+    artist.className = 'artist-link qartist';
+    artist.hidden = true;
+    artist.addEventListener('click', function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      var artistName = artist.dataset.artist || '';
+      if (artistName) openArtistOverlay(artistName, artist);
+    });
     var next = document.createElement('span');
     next.className = 'q-next';
     next.textContent = 'up next';
     meta.appendChild(name);
+    meta.appendChild(artist);
     meta.appendChild(next);
     var badges = document.createElement('div');
     badges.className = 'qbadges';
@@ -1548,7 +2836,7 @@
     li.appendChild(rank);
     li.appendChild(thumb);
     li.appendChild(main);
-    li._parts = { rank: rank, fallback: fallback, img: img, title: title, name: name, next: next, badges: badges };
+    li._parts = { rank: rank, fallback: fallback, img: img, title: title, name: name, artist: artist, next: next, badges: badges };
     return li;
   }
 
@@ -1559,10 +2847,22 @@
     parts.rank.textContent = String(row.itemIndex + 1).padStart(2, '0');
     parts.title.textContent = proposal.title ? String(proposal.title) : 'Untitled';
     parts.name.textContent = proposal.display_name ? String(proposal.display_name) : 'Guest';
+    var proposalArtist = artistNameFor(proposal);
+    if (proposalArtist) {
+      parts.artist.hidden = false;
+      parts.artist.textContent = proposalArtist;
+      parts.artist.dataset.artist = proposalArtist;
+      parts.artist.setAttribute('aria-label', t('discovery.openArtistAria', { artist: proposalArtist }));
+    } else {
+      parts.artist.hidden = true;
+      parts.artist.textContent = '';
+      parts.artist.dataset.artist = '';
+    }
     parts.next.hidden = !isUpNext;
     parts.fallback.textContent = initials(proposal.title || '♪');
     setThumbImage(parts.img, providerFor(proposal), typeof proposal.source_id === 'string' ? proposal.source_id : '');
     clearChildren(parts.badges);
+    appendTrackBadges(parts.badges, proposal);
     if (typeof proposal.bpm === 'number' && isFinite(proposal.bpm) && proposal.bpm > 0) {
       var bpm = document.createElement('span');
       bpm.className = 'qbadge qbadge-bpm';
@@ -2539,10 +3839,62 @@
   });
   el.copyInviteBtn.addEventListener('click', function () { void copyInviteUrl(); });
   el.shareInviteBtn.addEventListener('click', function () { void shareInviteUrl(); });
+  if (el.metaArtist) {
+    el.metaArtist.addEventListener('click', function (event) {
+      event.preventDefault();
+      var artist = el.metaArtist.dataset.artist || '';
+      if (artist) openArtistOverlay(artist, el.metaArtist);
+    });
+  }
+  if (el.overlayClose) {
+    el.overlayClose.addEventListener('click', function () { closeArtistOverlay(true); });
+  }
+  if (el.overlayBackdrop) {
+    el.overlayBackdrop.addEventListener('click', function () { closeArtistOverlay(true); });
+  }
+  if (el.overlayArtistChip) {
+    el.overlayArtistChip.addEventListener('click', function () {
+      if (!state.overlayFilterArtist) return;
+      state.overlayFilterArtist = null;
+      renderOverlayTitle();
+      announceOverlay(t('screen.artistFilterRemoved'));
+      void startOverlaySearch();
+    });
+  }
+  if (el.overlayLoadMore) {
+    el.overlayLoadMore.addEventListener('click', function () {
+      if (state.overlayNeedsRestart) {
+        state.overlayNeedsRestart = false;
+        void startOverlaySearch();
+        return;
+      }
+      void loadOverlayMore(true);
+    });
+  }
+  if (el.overlayResults) {
+    el.overlayResults.addEventListener('scroll', scheduleOverlayCheck, { passive: true });
+  }
+  document.addEventListener('keydown', function (event) {
+    if (!state.overlayOpen) return;
+    if (event.key === 'Escape' || event.key === 'BrowserBack' || event.key === 'GoBack') {
+      event.preventDefault();
+      closeArtistOverlay(true);
+      return;
+    }
+    if (event.key === 'Tab') trapOverlayFocus(event);
+  });
+  window.addEventListener('popstate', function () {
+    if (state.overlayOpen) {
+      closeArtistOverlay(true, true);
+    } else {
+      state.overlayHistoryPushed = false;
+    }
+  });
 
   window.addEventListener('resize', function () {
     updateQueueLimit();
     updatePlayback();
+    scheduleOverlayCheck();
   });
   document.addEventListener('visibilitychange', function () {
     if (!document.hidden && !state.disposed) {
