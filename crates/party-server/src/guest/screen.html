@@ -315,6 +315,7 @@
   .track-badge.is-cached { border-color: rgba(52, 211, 153, 0.4); background: rgba(52, 211, 153, 0.14); color: #a7f3d0; }
   .track-badge.is-local { border-color: rgba(251, 191, 36, 0.38); background: rgba(251, 191, 36, 0.12); color: #fde68a; }
   .track-badge.is-quality { border-color: rgba(125, 211, 252, 0.3); background: rgba(14, 165, 233, 0.12); color: #bae6fd; text-transform: none; letter-spacing: 0; }
+  .track-badge.is-host { border-color: rgba(251, 191, 36, 0.38); background: rgba(251, 191, 36, 0.12); color: #fde68a; }
   .qartist { font-size: inherit; }
 
   .progress-wrap { margin-top: clamp(8px, 1vh, 14px); }
@@ -2631,15 +2632,45 @@
     el.skipPill.appendChild(voted);
   }
 
+  function resolveHostLabel(snapshot) {
+    var data = snapshot || state.snapshot || {};
+    var label = typeof data.host_label === 'string' ? data.host_label.trim() : '';
+    return label || 'Host';
+  }
+
+  function isHostParticipant(snapshot, participant) {
+    if (!participant) return false;
+    if (participant === 'host') return true;
+    var members = snapshot && Array.isArray(snapshot.members) ? snapshot.members : [];
+    return members.some(function (member) {
+      return member && member.participant === participant && Boolean(member.is_host);
+    });
+  }
+
+  function appendHostRoleBadge(container, item) {
+    if (!container || !item) return;
+    var snapshot = state.snapshot || {};
+    if (!isHostParticipant(snapshot, item.participant)) return;
+    var label = resolveHostLabel(snapshot);
+    var badge = document.createElement('span');
+    badge.className = 'track-badge is-host host-role-badge';
+    badge.textContent = label;
+    badge.setAttribute('aria-label', label + ' badge');
+    badge.title = label + ' badge';
+    container.appendChild(badge);
+  }
+
   function renderMeta(current) {
+    var snapshot = state.snapshot || {};
     var owner = current.display_name || 'a guest';
     el.metaAvatar.textContent = initials(owner);
     el.metaAvatar.style.backgroundImage = avatarGradient(owner);
     clearChildren(el.metaText);
-    el.metaText.appendChild(document.createTextNode('Proposed by '));
+    el.metaText.appendChild(document.createTextNode(current.auto_filled ? 'Auto-filled by ' : 'Proposed by '));
     var strong = document.createElement('strong');
     strong.textContent = owner;
     el.metaText.appendChild(strong);
+    appendHostRoleBadge(el.metaText, current);
     var artist = artistNameFor(current);
     if (el.metaArtist) {
       if (artist) {
@@ -2863,6 +2894,7 @@
     setThumbImage(parts.img, providerFor(proposal), typeof proposal.source_id === 'string' ? proposal.source_id : '');
     clearChildren(parts.badges);
     appendTrackBadges(parts.badges, proposal);
+    appendHostRoleBadge(parts.badges, proposal);
     if (typeof proposal.bpm === 'number' && isFinite(proposal.bpm) && proposal.bpm > 0) {
       var bpm = document.createElement('span');
       bpm.className = 'qbadge qbadge-bpm';

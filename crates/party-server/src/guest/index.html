@@ -3013,10 +3013,12 @@
     if (el.barBadges) {
       clearChildren(el.barBadges);
       appendHostBadges(el.barBadges, playback);
+      appendHostRoleBadge(el.barBadges, playback);
     }
     if (el.sheetBadges) {
       clearChildren(el.sheetBadges);
       appendHostBadges(el.sheetBadges, playback);
+      appendHostRoleBadge(el.sheetBadges, playback);
     }
     paintArt(el.barArt, el.barArtImg, el.barInitial, playback, owner);
     paintArt(el.sheetArt, el.sheetArtImg, el.sheetInitial, playback, owner);
@@ -3840,6 +3842,7 @@
 
     clearChildren(parts.badges);
     appendHostBadges(parts.badges, proposal);
+    appendHostRoleBadge(parts.badges, proposal);
     if (typeof proposal.bpm === 'number' && isFinite(proposal.bpm) && proposal.bpm > 0) {
       var bpm = document.createElement('span');
       bpm.className = 'qbadge qbadge-bpm';
@@ -4005,6 +4008,7 @@
     }
 
     var desired = {};
+    var hostLabel = resolveHostLabel(data);
     entries.forEach(function (entry) {
       var key = entry.participant;
       desired[key] = true;
@@ -4014,6 +4018,9 @@
         state.memberNodes.set(key, node);
       }
       var parts = node._parts;
+      parts.host.textContent = hostLabel;
+      parts.host.setAttribute('aria-label', hostLabel + ' badge');
+      parts.host.title = hostLabel + ' badge';
       var member = memberById[key];
       var name = entry.display_name || (member && member.display_name) || 'Guest';
       var isMe = Boolean(state.myParticipantId && key === state.myParticipantId);
@@ -4193,6 +4200,34 @@
       icon.appendChild(fallback);
     }
     return icon;
+  }
+
+  function resolveHostLabel(snapshot) {
+    var data = snapshot || state.snapshot || {};
+    var label = typeof data.host_label === 'string' ? data.host_label.trim() : '';
+    return label || 'Host';
+  }
+
+  function isHostParticipant(snapshot, participant) {
+    if (!participant) return false;
+    if (participant === 'host') return true;
+    var members = snapshot && Array.isArray(snapshot.members) ? snapshot.members : [];
+    return members.some(function (member) {
+      return member && member.participant === participant && Boolean(member.is_host);
+    });
+  }
+
+  function appendHostRoleBadge(container, item) {
+    if (!container || !item) return;
+    var snapshot = state.snapshot || {};
+    if (!isHostParticipant(snapshot, item.participant)) return;
+    var label = resolveHostLabel(snapshot);
+    var badge = document.createElement('span');
+    badge.className = 'host-badge qbadge host-role-badge';
+    badge.textContent = label;
+    badge.setAttribute('aria-label', label + ' badge');
+    badge.title = label + ' badge';
+    container.appendChild(badge);
   }
 
   function appendHostBadges(container, item) {

@@ -3635,6 +3635,7 @@ dependencies = [
  "party-server",
  "party-tunnel",
  "rquickjs",
+ "rusqlite",
  "semver",
  "serde",
  "serde_json",

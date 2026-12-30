@@ -28,6 +28,8 @@ url.workspace = true
 tauri-plugin-opener.workspace = true
 tauri-plugin-dialog.workspace = true
 lofty.workspace = true
+# Pinned stable rusqlite with bundled SQLite compiled with FTS5 enabled (spec 022).
+rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }
 party-core = { path = "../../../crates/party-core" }
 party-node = { path = "../../../crates/party-node" }
 party-media = { path = "../../../crates/party-media" }

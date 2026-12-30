@@ -33,6 +33,37 @@ pub const MAX_TRACK_ARTIST_CHARS: usize = 200;
 /// Reserved stable participant identifier of the party host.
 pub const HOST_PARTICIPANT_ID: &str = "host";
 
+/// Maximum length (Unicode scalar values) of the customizable Host badge label.
+pub const MAX_HOST_LABEL_CHARS: usize = 24;
+
+/// Default display name and Host badge label.
+pub const DEFAULT_HOST_LABEL: &str = "Host";
+
+fn default_host_label() -> String {
+    DEFAULT_HOST_LABEL.to_owned()
+}
+
+/// Pending auto-filled proposal kept outside the fair scheduler.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoFillProposal {
+    /// Proposal identifier visible in snapshots/removal commands.
+    pub proposal_id: ProposalId,
+    /// Human-readable track title.
+    pub title: String,
+    /// Media provider key.
+    pub provider: String,
+    /// Provider-specific source identifier.
+    pub source_id: String,
+    /// Optional artist metadata used in notifications.
+    #[serde(default)]
+    pub artist: Option<String>,
+    /// Display round for the queue view.
+    pub round: u32,
+    /// Creation timestamp (Unix seconds).
+    #[serde(default)]
+    pub created_at_secs: u64,
+}
+
 /// Host-verified metadata for one media track key (`provider`, `source_id`).
 ///
 /// All fields are optional/defaulted so old persisted snapshots and callers that only know an
@@ -156,6 +187,18 @@ pub enum ServiceError {
         "skip vote is already closed for this track ({0:?}); use Remove / Moderate to force-skip"
     )]
     SkipVoteClosed(VoteOutcome),
+
+    /// Host identity operations require the host member to exist.
+    #[error("the host member has not been created")]
+    HostNotCreated,
+
+    /// Host badge label is invalid (control characters or too long).
+    #[error("invalid host label: {0}")]
+    InvalidHostLabel(String),
+
+    /// An auto-fill proposal cannot be added in the current queue state.
+    #[error("auto-fill is not allowed: {0}")]
+    AutoFillNotAllowed(String),
 }
 
 /// Result of a guest join request.
@@ -234,6 +277,9 @@ pub struct PendingProposalView {
     /// Host-verified origin: `"cache"`, `"folder"` or `None` when unknown.
     #[serde(default)]
     pub origin: Option<String>,
+    /// Whether this pending proposal was automatically added by auto-fill.
+    #[serde(default)]
+    pub auto_filled: bool,
 }
 
 /// Currently playing track view.
@@ -270,6 +316,9 @@ pub struct PlaybackView {
     /// Host-verified origin: `"cache"`, `"folder"` or `None` when unknown.
     #[serde(default)]
     pub origin: Option<String>,
+    /// Whether this playback originated from an auto-filled proposal.
+    #[serde(default)]
+    pub auto_filled: bool,
 }
 
 /// One in-memory playback history entry, newest first in the snapshot.
@@ -310,6 +359,9 @@ pub struct PlaybackHistoryEntry {
     /// Host-verified origin: `"cache"`, `"folder"` or `None` when unknown.
     #[serde(default)]
     pub origin: Option<String>,
+    /// Whether this playback was promoted from an auto-filled proposal.
+    #[serde(default)]
+    pub auto_filled: bool,
 }
 
 /// Skip motion view.
@@ -370,6 +422,9 @@ pub struct PartySnapshot {
     pub skip: Option<SkipView>,
     /// Append-only audit log (chronological).
     pub audit: Vec<AuditEntry>,
+    /// Short host badge label displayed by guest/TV surfaces (default `"Host"`).
+    #[serde(default = "default_host_label")]
+    pub host_label: String,
 }
 
 #[derive(Clone, Debug)]
@@ -377,6 +432,7 @@ struct PlaybackState {
     playback_id: PlaybackId,
     round: u32,
     proposal: Proposal,
+    auto_filled: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -407,6 +463,10 @@ pub struct PartyService {
     skip_requester: Option<SkipRequester>,
     reachable_participants: Option<BTreeSet<ParticipantId>>,
     events: Arc<EventBus>,
+    host_label: String,
+    auto_fill: Option<AutoFillProposal>,
+    next_auto_fill_seq: u64,
+    auto_fill_suppressed: bool,
 }
 
 impl PartyService {
@@ -464,6 +524,10 @@ impl PartyService {
             skip_requester: None,
             reachable_participants: None,
             events,
+            host_label: default_host_label(),
+            auto_fill: None,
+            next_auto_fill_seq: 0,
+            auto_fill_suppressed: false,
         }
     }
 
@@ -858,6 +922,90 @@ impl PartyService {
         self.host_participant.as_ref()
     }
 
+    /// Returns the host display name after any customization.
+    #[must_use]
+    pub fn host_display_name(&self) -> Option<String> {
+        let host = self.host_participant.as_ref()?;
+        self.display_names.get(host).cloned()
+    }
+
+    /// Returns the short Host badge label.
+    #[must_use]
+    pub fn host_label(&self) -> &str {
+        &self.host_label
+    }
+
+    fn effective_display_name<'a>(&'a self, request: &'a JoinRequest) -> &'a str {
+        if self.host_participant.as_ref() == Some(&request.participant) {
+            self.display_names
+                .get(&request.participant)
+                .map_or(request.display_name.as_str(), String::as_str)
+        } else {
+            request.display_name.as_str()
+        }
+    }
+
+    /// Renames the reserved host member while keeping the `host` participant id stable.
+    ///
+    /// The display name is trimmed, must not contain control characters, defaults to `"Host"`
+    /// when empty and rejects case-insensitive collisions with pending or approved guests.
+    pub fn set_host_display_name(
+        &mut self,
+        display_name: impl Into<String>,
+    ) -> Result<(), ServiceError> {
+        let host = self
+            .host_participant
+            .clone()
+            .ok_or(ServiceError::HostNotCreated)?;
+        let raw = display_name.into();
+        if raw.chars().any(char::is_control) {
+            return Err(LobbyError::EmptyDisplayName.into());
+        }
+        let trimmed = raw.trim();
+        let chosen = if trimmed.is_empty() { "Host" } else { trimmed };
+        if chosen.chars().count() > MAX_DISPLAY_NAME_CHARS {
+            return Err(LobbyError::DisplayNameTooLong {
+                max: MAX_DISPLAY_NAME_CHARS,
+            }
+            .into());
+        }
+        if self.display_name_taken_except(chosen, Some(&host)) {
+            return Err(ServiceError::DisplayNameTaken(chosen.to_owned()));
+        }
+        let chosen = chosen.to_owned();
+        self.display_names.insert(host.clone(), chosen.clone());
+        for entry in &mut self.history {
+            if entry.participant == host {
+                entry.display_name = Some(chosen.clone());
+            }
+        }
+        if let Some(requester) = self.skip_requester.as_mut()
+            && requester.participant == host
+        {
+            requester.display_name = Some(chosen);
+        }
+        Ok(())
+    }
+
+    /// Updates the short host badge label (trimmed, max 24 chars; empty resets to `"Host"`).
+    pub fn set_host_label(&mut self, label: impl Into<String>) -> Result<(), ServiceError> {
+        let raw = label.into();
+        if raw.chars().any(char::is_control) {
+            return Err(ServiceError::InvalidHostLabel(
+                "control characters are not allowed".to_owned(),
+            ));
+        }
+        let trimmed = raw.trim();
+        let chosen = if trimmed.is_empty() { "Host" } else { trimmed };
+        if chosen.chars().count() > MAX_HOST_LABEL_CHARS {
+            return Err(ServiceError::InvalidHostLabel(format!(
+                "label must be at most {MAX_HOST_LABEL_CHARS} characters"
+            )));
+        }
+        self.host_label = chosen.to_owned();
+        Ok(())
+    }
+
     fn display_name_taken_except(&self, candidate: &str, exclude: Option<&ParticipantId>) -> bool {
         let lowered = candidate.to_lowercase();
         self.lobby
@@ -865,7 +1013,7 @@ impl PartyService {
             .iter()
             .chain(self.lobby.approved_members())
             .filter(|request| exclude.is_none_or(|id| &request.participant != id))
-            .any(|request| request.display_name.to_lowercase() == lowered)
+            .any(|request| self.effective_display_name(request).to_lowercase() == lowered)
     }
 
     fn display_name_taken(&self, candidate: &str) -> bool {
@@ -1087,6 +1235,12 @@ impl PartyService {
             participant: participant.clone(),
             proposal: proposal.id.clone(),
         });
+        // User intent always wins: drop any pending auto-fill and suppress re-adding it until
+        // the next playback/empty transition after user activity.
+        if let Some(auto) = self.auto_fill.take() {
+            self.record_auto_fill_removed(&auto.proposal_id, "user_proposal");
+        }
+        self.auto_fill_suppressed = true;
         Ok(proposal)
     }
 
@@ -1418,6 +1572,134 @@ impl PartyService {
             .unwrap_or_default()
     }
 
+    fn auto_fill_host_participant(&self) -> ParticipantId {
+        self.host_participant
+            .clone()
+            .unwrap_or_else(|| ParticipantId::new(HOST_PARTICIPANT_ID))
+    }
+
+    /// Auto-fill add/remove actions are attributed to the host identity in the audit log.
+    fn record_auto_fill_added(&mut self, proposal_id: &ProposalId) {
+        let participant = self.auto_fill_host_participant();
+        self.audit.record(AuditEvent::ProposalSubmitted {
+            participant,
+            proposal: proposal_id.clone(),
+        });
+    }
+
+    fn record_auto_fill_removed(&mut self, proposal_id: &ProposalId, _reason: &str) {
+        let participant = self.auto_fill_host_participant();
+        self.audit.record(AuditEvent::ProposalRemoved {
+            participant,
+            proposal: proposal_id.clone(),
+        });
+    }
+
+    /// Returns whether a pending auto-fill proposal exists.
+    #[must_use]
+    pub fn auto_fill_pending(&self) -> Option<&AutoFillProposal> {
+        self.auto_fill.as_ref()
+    }
+
+    /// Returns whether auto-fill is suppressed until the next user activity/empty transition.
+    #[must_use]
+    pub fn auto_fill_suppressed(&self) -> bool {
+        self.auto_fill_suppressed
+    }
+
+    /// Clears the post-user-activity auto-fill suppression guard.
+    pub fn clear_auto_fill_suppression(&mut self) {
+        self.auto_fill_suppressed = false;
+    }
+
+    /// Returns whether any user (non-auto-fill) proposal is pending.
+    #[must_use]
+    pub fn has_pending_user_proposal(&self) -> bool {
+        self.scheduler.total_pending() > 0
+    }
+
+    /// Adds or replaces the single pending auto-fill proposal outside the fair scheduler.
+    ///
+    /// Fails when a track is already playing, when user proposals are pending, or while the
+    /// post-user-activity suppression guard is active. Exactly one auto-fill can exist at a time.
+    pub fn set_auto_fill(
+        &mut self,
+        title: impl AsRef<str>,
+        provider: impl AsRef<str>,
+        source_id: impl AsRef<str>,
+        artist: Option<&str>,
+    ) -> Result<AutoFillProposal, ServiceError> {
+        if self.current_playback.is_some() {
+            return Err(ServiceError::AutoFillNotAllowed(
+                "a track is already playing".to_owned(),
+            ));
+        }
+        if self.has_pending_user_proposal() {
+            return Err(ServiceError::AutoFillNotAllowed(
+                "user proposals are pending".to_owned(),
+            ));
+        }
+        if self.auto_fill_suppressed {
+            return Err(ServiceError::AutoFillNotAllowed(
+                "waiting for the next empty transition after user activity".to_owned(),
+            ));
+        }
+        let trimmed_title = title.as_ref().trim();
+        let title_len = trimmed_title.chars().count();
+        if title_len == 0 || title_len > MAX_PROPOSAL_TITLE_CHARS {
+            return Err(ServiceError::InvalidTitle);
+        }
+        let provider = provider.as_ref().trim();
+        let source_id = source_id.as_ref().trim();
+        if provider.is_empty()
+            || provider.chars().count() > 32
+            || source_id.is_empty()
+            || source_id.chars().count() > 256
+            || source_id.chars().any(char::is_control)
+        {
+            return Err(ServiceError::InvalidSource(
+                "provider/source id must be non-empty, bounded and free of control characters"
+                    .to_owned(),
+            ));
+        }
+        let artist = artist
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .and_then(Self::sanitize_track_artist);
+        if let Some(previous) = self.auto_fill.take() {
+            self.record_auto_fill_removed(&previous.proposal_id, "replaced");
+        }
+        let proposal_id = ProposalId::new(format!("auto-fill-{}", self.next_auto_fill_seq));
+        self.next_auto_fill_seq += 1;
+        let round = self.scheduler.current_round_number().max(1);
+        if let Some(artist) = artist.as_deref()
+            && self.track_artist(provider, source_id).is_none()
+        {
+            self.set_track_artist(provider, source_id, artist);
+        }
+        let proposal = AutoFillProposal {
+            proposal_id,
+            title: trimmed_title.to_owned(),
+            provider: provider.to_owned(),
+            source_id: source_id.to_owned(),
+            artist,
+            round,
+            created_at_secs: Self::now_unix_secs(),
+        };
+        let proposal_id = proposal.proposal_id.clone();
+        self.auto_fill = Some(proposal.clone());
+        self.auto_fill_suppressed = false;
+        self.record_auto_fill_added(&proposal_id);
+        Ok(proposal)
+    }
+
+    /// Removes the pending auto-fill proposal, if any.
+    pub fn remove_auto_fill(&mut self, reason: &str) -> Option<AutoFillProposal> {
+        let removed = self.auto_fill.take()?;
+        self.record_auto_fill_removed(&removed.proposal_id, reason);
+        Some(removed)
+    }
+
     /// Host moderation: removes a pending proposal from the queue.
     ///
     /// The proposer's played count and fairness priority are unchanged, and the remaining queue is
@@ -1427,6 +1709,22 @@ impl PartyService {
         &mut self,
         proposal_id: &ProposalId,
     ) -> Result<Proposal, ServiceError> {
+        if self
+            .auto_fill
+            .as_ref()
+            .is_some_and(|auto| &auto.proposal_id == proposal_id)
+        {
+            let auto = self.auto_fill.take().expect("auto-fill checked above");
+            self.auto_fill_suppressed = true;
+            self.record_auto_fill_removed(&auto.proposal_id, "host_removed");
+            let participant = self.auto_fill_host_participant();
+            return Ok(Proposal {
+                id: auto.proposal_id,
+                participant,
+                track: TrackRef::new(auto.provider, auto.source_id),
+                submitted_seq: 0,
+            });
+        }
         let proposal = self
             .scheduler
             .remove_proposal(proposal_id)
@@ -1481,6 +1779,7 @@ impl PartyService {
     /// Starting a new playback expires any still-open skip motion from the previous track.
     fn begin_playback(&mut self, turn: &Turn) {
         self.expire_skip_motion();
+        self.auto_fill_suppressed = false;
         self.next_playback_seq += 1;
         let playback_id = PlaybackId::new(format!("playback-{}", self.next_playback_seq));
         let title = self
@@ -1508,13 +1807,65 @@ impl PartyService {
             artist: metadata.artist,
             cached: metadata.cached,
             origin: metadata.origin,
+            auto_filled: false,
         });
         self.history.truncate(MAX_PLAYBACK_HISTORY_ENTRIES);
         self.current_playback = Some(PlaybackState {
             playback_id,
             round: turn.round,
             proposal: turn.proposal.clone(),
+            auto_filled: false,
         });
+    }
+
+    fn begin_auto_fill_playback(&mut self, auto: &AutoFillProposal) -> Turn {
+        self.expire_skip_motion();
+        self.auto_fill_suppressed = false;
+        self.next_playback_seq += 1;
+        let playback_id = PlaybackId::new(format!("playback-{}", self.next_playback_seq));
+        let participant = self
+            .host_participant
+            .clone()
+            .unwrap_or_else(|| ParticipantId::new(HOST_PARTICIPANT_ID));
+        let display_name = self.display_names.get(&participant).cloned();
+        let metadata = self.metadata_for_snapshot(&auto.provider, &auto.source_id);
+        self.history.push_front(PlaybackHistoryEntry {
+            playback_id: playback_id.clone(),
+            round: auto.round,
+            participant: participant.clone(),
+            display_name,
+            title: auto.title.clone(),
+            provider: auto.provider.clone(),
+            source_id: auto.source_id.clone(),
+            outcome: PlaybackOutcome::Playing,
+            skip_yes: None,
+            skip_no: None,
+            skip_eligible: None,
+            artist: auto.artist.clone().or(metadata.artist),
+            cached: metadata.cached,
+            origin: metadata.origin,
+            auto_filled: true,
+        });
+        self.history.truncate(MAX_PLAYBACK_HISTORY_ENTRIES);
+        let proposal = Proposal {
+            id: auto.proposal_id.clone(),
+            participant: participant.clone(),
+            track: TrackRef::new(auto.provider.clone(), auto.source_id.clone()),
+            submitted_seq: 0,
+        };
+        self.proposal_titles
+            .insert(auto.proposal_id.clone(), auto.title.clone());
+        self.current_playback = Some(PlaybackState {
+            playback_id,
+            round: auto.round,
+            proposal: proposal.clone(),
+            auto_filled: true,
+        });
+        Turn {
+            round: auto.round,
+            participant,
+            proposal,
+        }
     }
 
     /// Grants the next turn using the dynamic priority ranking and makes it the current
@@ -1550,9 +1901,13 @@ impl PartyService {
             return Ok(false);
         }
         let participant = playback.proposal.participant.clone();
+        let auto_filled = playback.auto_filled;
         // A guest who left while their track kept playing is no longer in the scheduler, but
-        // the playback itself still completes normally for history/audit coherence.
-        let _ = self.scheduler.record_play_completed(&participant);
+        // the playback itself still completes normally for history/audit coherence. Auto-filled
+        // playbacks never consume or alter any participant's fairness played count.
+        if !auto_filled {
+            let _ = self.scheduler.record_play_completed(&participant);
+        }
         self.set_history_outcome(playback_id, PlaybackOutcome::Completed);
         self.audit.record(AuditEvent::TrackCompleted {
             playback: playback_id.clone(),
@@ -1595,10 +1950,17 @@ impl PartyService {
     pub fn auto_advance(&mut self) -> Result<Option<Turn>, ServiceError> {
         match self.scheduler.next_turn()? {
             Some(turn) => {
+                if let Some(auto) = self.auto_fill.take() {
+                    self.record_auto_fill_removed(&auto.proposal_id, "user_proposal_promoted");
+                }
                 self.begin_playback(&turn);
                 Ok(Some(turn))
             }
             None => {
+                if let Some(auto) = self.auto_fill.take() {
+                    let turn = self.begin_auto_fill_playback(&auto);
+                    return Ok(Some(turn));
+                }
                 self.expire_skip_motion();
                 self.current_playback = None;
                 Ok(None)
@@ -1945,22 +2307,33 @@ impl PartyService {
         let approved = self.lobby.approved_members();
         let members = approved
             .iter()
-            .map(|request| MemberView {
-                participant: request.participant.clone(),
-                display_name: request.display_name.clone(),
-                pending_count: self
-                    .scheduler
-                    .pending_count(&request.participant)
-                    .unwrap_or(0),
-                played_count: self
-                    .scheduler
-                    .played_count(&request.participant)
-                    .unwrap_or(0),
-                is_host: self.host_participant.as_ref() == Some(&request.participant),
+            .map(|request| {
+                let is_host = self.host_participant.as_ref() == Some(&request.participant);
+                let display_name = if is_host {
+                    self.display_names
+                        .get(&request.participant)
+                        .cloned()
+                        .unwrap_or_else(|| request.display_name.clone())
+                } else {
+                    request.display_name.clone()
+                };
+                MemberView {
+                    participant: request.participant.clone(),
+                    display_name,
+                    pending_count: self
+                        .scheduler
+                        .pending_count(&request.participant)
+                        .unwrap_or(0),
+                    played_count: self
+                        .scheduler
+                        .played_count(&request.participant)
+                        .unwrap_or(0),
+                    is_host,
+                }
             })
             .collect();
 
-        let pending_proposals = self
+        let mut pending_proposals: Vec<PendingProposalView> = self
             .scheduler
             .ranked_pending_with_round()
             .into_iter()
@@ -2004,9 +2377,45 @@ impl PartyService {
                     artist: metadata.artist,
                     cached: metadata.cached,
                     origin: metadata.origin,
+                    auto_filled: false,
                 }
             })
             .collect();
+        if let Some(auto) = self.auto_fill.as_ref() {
+            let participant = self
+                .host_participant
+                .clone()
+                .unwrap_or_else(|| ParticipantId::new(HOST_PARTICIPANT_ID));
+            let display_name = self
+                .display_names
+                .get(&participant)
+                .cloned()
+                .unwrap_or_else(default_host_label);
+            let features = self
+                .track_features
+                .get(&(auto.provider.clone(), auto.source_id.clone()));
+            let metadata = self.metadata_for_snapshot(&auto.provider, &auto.source_id);
+            pending_proposals.push(PendingProposalView {
+                played_count: self.scheduler.played_count(&participant).unwrap_or(0),
+                participant,
+                display_name,
+                proposal_id: auto.proposal_id.clone(),
+                title: auto.title.clone(),
+                submitted_seq: u64::MAX,
+                provider: auto.provider.clone(),
+                source_id: auto.source_id.clone(),
+                round: auto.round,
+                bpm: features.and_then(|features| features.bpm),
+                style_tags: features
+                    .map(|features| features.style_tags.clone())
+                    .unwrap_or_default(),
+                analysis_confidence: features.map_or(0.0, |features| features.confidence),
+                artist: auto.artist.clone().or(metadata.artist),
+                cached: metadata.cached,
+                origin: metadata.origin,
+                auto_filled: true,
+            });
+        }
 
         let current_round = self.scheduler.current_round().cloned();
         let current_playback = self.current_playback.as_ref().map(|playback| {
@@ -2049,6 +2458,7 @@ impl PartyService {
                 artist: metadata.artist,
                 cached: metadata.cached,
                 origin: metadata.origin,
+                auto_filled: playback.auto_filled,
             }
         });
         let skip = self.skip.as_ref().map(|motion| SkipView {
@@ -2101,6 +2511,7 @@ impl PartyService {
                 .collect(),
             skip,
             audit: self.audit.entries().to_vec(),
+            host_label: self.host_label.clone(),
         }
     }
 }
@@ -5338,5 +5749,162 @@ mod tests {
         let next = service.request_join("Bob").expect("next join");
         assert_ne!(next.participant, first);
         assert_ne!(next.participant, host);
+    }
+
+    #[test]
+    fn host_identity_rename_label_collision_and_snapshot_propagation() {
+        let mut service = PartyService::new_with_policy("Host Identity", JoinPolicy::Open);
+        let host = service.ensure_host_member("Host").expect("host");
+        let _alice = service.request_join("Alice").expect("join").participant;
+
+        service.set_host_display_name("DJ Alex").expect("rename");
+        service.set_host_label("Master").expect("label");
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.host_label, "Master");
+        let host_member = snapshot
+            .members
+            .iter()
+            .find(|member| member.participant == host)
+            .expect("host member");
+        assert_eq!(host_member.display_name, "DJ Alex");
+
+        // Case-insensitive collision with guest names is rejected; renaming to own name is ok.
+        assert!(matches!(
+            service.set_host_display_name("alice").unwrap_err(),
+            ServiceError::DisplayNameTaken(_)
+        ));
+        assert!(service.set_host_display_name("  DJ Alex  ").is_ok());
+        assert!(matches!(
+            service.request_join("dj alex").unwrap_err(),
+            ServiceError::DisplayNameTaken(_)
+        ));
+
+        service.set_host_label("   ").expect("empty resets");
+        assert_eq!(service.snapshot().host_label, "Host");
+        assert!(
+            service
+                .set_host_label("x".repeat(MAX_HOST_LABEL_CHARS + 1))
+                .is_err()
+        );
+        assert!(service.set_host_label("bad\nlabel").is_err());
+
+        // Playback attribution uses the customized host display name.
+        let turn = {
+            service
+                .submit_external_proposal(&host, "Host Song", "local", "host-track")
+                .expect("proposal");
+            service.auto_advance().expect("advance").expect("turn")
+        };
+        assert_eq!(turn.participant, host);
+        assert_eq!(
+            service
+                .snapshot()
+                .current_playback
+                .expect("current")
+                .display_name
+                .as_deref(),
+            Some("DJ Alex")
+        );
+    }
+
+    #[test]
+    fn auto_fill_lifecycle_is_exactly_one_and_preserves_host_fairness() {
+        let mut service = PartyService::new_with_policy("Auto Fill", JoinPolicy::Open);
+        let host = service.ensure_host_member("Host").expect("host");
+
+        let first = service
+            .set_auto_fill("Auto Track", "local", "auto-1", Some("Artist"))
+            .expect("auto fill");
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.pending_proposals.len(), 1);
+        assert!(snapshot.pending_proposals[0].auto_filled);
+        assert_eq!(snapshot.pending_proposals[0].proposal_id, first.proposal_id);
+        // Replacing keeps exactly one pending auto-fill.
+        let second = service
+            .set_auto_fill("Replacement", "local", "auto-2", None)
+            .expect("replace");
+        assert_eq!(service.snapshot().pending_proposals.len(), 1);
+        assert_eq!(
+            service
+                .auto_fill_pending()
+                .map(|auto| auto.proposal_id.clone()),
+            Some(second.proposal_id.clone())
+        );
+
+        let played_before = service
+            .snapshot()
+            .members
+            .iter()
+            .find(|member| member.participant == host)
+            .expect("host")
+            .played_count;
+        let turn = service.auto_advance().expect("advance").expect("turn");
+        assert_eq!(turn.participant, host);
+        let current = service.snapshot().current_playback.expect("current");
+        assert!(current.auto_filled);
+        assert_eq!(current.title, "Replacement");
+        let playback_id = current.playback_id.clone();
+        assert!(
+            service
+                .mark_playback_completed(&playback_id)
+                .expect("complete")
+        );
+        let played_after = service
+            .snapshot()
+            .members
+            .iter()
+            .find(|member| member.participant == host)
+            .expect("host")
+            .played_count;
+        assert_eq!(played_before, played_after);
+        assert!(service.auto_fill_pending().is_none());
+        assert!(service.auto_advance().expect("idle").is_none());
+        assert!(service.snapshot().current_playback.is_none());
+
+        // User submission removes pending auto-fill and suppresses immediate re-add.
+        let pending = service
+            .set_auto_fill("Pending Auto", "local", "auto-3", None)
+            .expect("pending auto");
+        service
+            .submit_external_proposal(&host, "User Pick", "youtube", "vid")
+            .expect("user proposal");
+        assert!(service.auto_fill_pending().is_none());
+        assert!(service.auto_fill_suppressed());
+        assert!(
+            service
+                .snapshot()
+                .pending_proposals
+                .iter()
+                .all(|p| !p.auto_filled)
+        );
+        assert!(matches!(
+            service
+                .set_auto_fill("Blocked", "local", "auto-4", None)
+                .unwrap_err(),
+            ServiceError::AutoFillNotAllowed(_)
+        ));
+        let audit = service.snapshot().audit;
+        assert!(audit.iter().any(|entry| matches!(
+            &entry.event,
+            AuditEvent::ProposalRemoved { proposal, .. } if proposal == &pending.proposal_id
+        )));
+
+        // Host removal of a pending auto-fill leaves the queue empty and records audit.
+        let mut other = PartyService::new_with_policy("Removal", JoinPolicy::Open);
+        let other_host = other.ensure_host_member("Host").expect("host");
+        let auto = other
+            .set_auto_fill("Remove Me", "local", "auto-r", None)
+            .expect("auto");
+        other
+            .remove_pending_proposal(&auto.proposal_id)
+            .expect("remove auto");
+        assert!(other.auto_fill_pending().is_none());
+        assert!(other.auto_fill_suppressed());
+        assert!(other.snapshot().pending_proposals.is_empty());
+        assert!(other.snapshot().audit.iter().any(|entry| matches!(
+            &entry.event,
+            AuditEvent::ProposalRemoved { participant, proposal }
+                if participant == &other_host && proposal == &auto.proposal_id
+        )));
     }
 }
