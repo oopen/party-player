@@ -1,5 +1,6 @@
 import { invoke, Channel } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { formatDuration as formatSharedDuration } from '@party-player/shared';
 import { normalizeSuggestions } from './discovery';
 import {
 	extractHostIdentityResult,
@@ -86,6 +87,7 @@ export interface PendingProposalView {
 }
 
 export type AutoDjProfile = 'off' | 'smooth' | 'smart';
+export type AutoDjMixMode = 'balanced' | 'bold';
 
 export type NotificationCategory = 'guest_presence' | 'skip_votes' | 'likes' | 'queue';
 export type NotificationTone = 'info' | 'success' | 'warning';
@@ -127,8 +129,37 @@ export interface NotificationPreferences {
 	queue?: boolean;
 }
 
+export type SupportBlockedReason =
+	| 'opted_out'
+	| 'no_configured_channel'
+	| 'snoozed'
+	| 'playback_active'
+	| 'party_running'
+	| 'first_use_grace'
+	| 'scheduled'
+	| 'rolling_cap';
+
+export interface SupportPromptState {
+	eligible: boolean;
+	opt_out: boolean;
+	snoozed_until_unix: number | null;
+	next_eligible_unix: number | null;
+	blocked_reason: SupportBlockedReason | null;
+	configured_channel_present: boolean;
+}
+
+export interface SupportPromptSettings {
+	opt_out: boolean;
+	snoozed_until_unix: number | null;
+	next_eligible_unix: number | null;
+	recent_impressions_unix: number[];
+	first_seen_unix: number | null;
+}
+
 export interface AppSettings {
 	auto_dj_profile: AutoDjProfile;
+	/** Smart Auto-DJ mix flavour (spec 023); defaults to balanced. */
+	mix_mode?: AutoDjMixMode;
 	reccobeats_enabled: boolean;
 	allow_audio_upload: boolean;
 	search_duration_filter_enabled?: boolean;
@@ -147,6 +178,8 @@ export interface AppSettings {
 	power_state?: PowerState | Record<string, unknown> | null;
 	analysis_paused_by_power?: boolean | null;
 	analysis_pause_reason?: string | null;
+	/** Local-only support reminder preferences (spec 025). */
+	support_prompts?: SupportPromptSettings;
 }
 
 /** Host-only platform power state exposed for the Analysis settings panel. */
@@ -824,6 +857,7 @@ export const getProviderHealth = () => invoke<ProviderHealth>('get_provider_heal
 export const checkProviderHealth = () => invoke<ProviderHealth>('check_provider_health');
 export const setAutoDjProfile = (profile: AutoDjProfile) =>
 	invoke<AppSettings>('set_auto_dj_profile', { profile });
+export const setMixMode = (mode: AutoDjMixMode) => invoke<AppSettings>('set_mix_mode', { mode });
 export const setReccobeatsEnabled = (enabled: boolean) =>
 	invoke<AppSettings>('set_reccobeats_enabled', { enabled });
 export const setSearchDurationFilter = (enabled: boolean, minutes: number) =>
@@ -1007,6 +1041,101 @@ export async function importLibrary(mode: 'merge' | 'replace'): Promise<Normaliz
 }
 
 // ---------------------------------------------------------------------------
+// Spec 025 support reminder commands (defensive against older backend builds)
+// ---------------------------------------------------------------------------
+
+const SUPPORT_BLOCKED_REASONS: readonly SupportBlockedReason[] = [
+	'opted_out',
+	'no_configured_channel',
+	'snoozed',
+	'playback_active',
+	'party_running',
+	'first_use_grace',
+	'scheduled',
+	'rolling_cap'
+];
+
+function normalizeSupportPromptDto(raw: unknown): SupportPromptState | null {
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+	const record = raw as Record<string, unknown>;
+	const eligible = record.eligible;
+	const optOut = record.opt_out;
+	const configuredChannelPresent = record.configured_channel_present;
+	if (
+		typeof eligible !== 'boolean' ||
+		typeof optOut !== 'boolean' ||
+		typeof configuredChannelPresent !== 'boolean'
+	) {
+		return null;
+	}
+	const nullableUnix = (value: unknown): number | null | undefined => {
+		if (value === null || value === undefined) return null;
+		if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
+		return Math.floor(value);
+	};
+	const snoozed = nullableUnix(record.snoozed_until_unix);
+	const nextEligible = nullableUnix(record.next_eligible_unix);
+	if (snoozed === undefined || nextEligible === undefined) return null;
+	const blocked = record.blocked_reason ?? null;
+	if (
+		blocked !== null &&
+		(typeof blocked !== 'string' ||
+			!SUPPORT_BLOCKED_REASONS.includes(blocked as SupportBlockedReason))
+	) {
+		return null;
+	}
+	return {
+		eligible,
+		opt_out: optOut,
+		snoozed_until_unix: snoozed,
+		next_eligible_unix: nextEligible,
+		blocked_reason: blocked as SupportBlockedReason | null,
+		configured_channel_present: configuredChannelPresent
+	};
+}
+
+/** Host-only support reminder state. Returns null on older backend builds or IPC errors. */
+export async function getSupportPromptState(): Promise<SupportPromptState | null> {
+	try {
+		const raw = await invoke<unknown>('get_support_prompt_state', {});
+		return normalizeSupportPromptDto(raw);
+	} catch {
+		return null;
+	}
+}
+
+async function invokeSupportPromptMutation(
+	attempts: Array<{ command: string; args: Record<string, unknown> }>
+): Promise<SupportPromptState | null> {
+	try {
+		const raw = await invokeAttempts<unknown>(attempts);
+		return normalizeSupportPromptDto(raw);
+	} catch {
+		return null;
+	}
+}
+
+/** Records that an eligible reminder was actually shown; returns the updated state. */
+export function recordSupportPromptShown(): Promise<SupportPromptState | null> {
+	return invokeSupportPromptMutation([{ command: 'record_support_prompt_shown', args: {} }]);
+}
+
+/** Snoozes reminders for the given number of days (backend default 14 when null). */
+export function snoozeSupportPrompt(
+	days: number | null = null
+): Promise<SupportPromptState | null> {
+	return invokeSupportPromptMutation([{ command: 'snooze_support_prompt', args: { days } }]);
+}
+
+/** Persists the permanent reminder opt-out preference and returns the updated state. */
+export function setSupportPromptOptOut(optOut: boolean): Promise<SupportPromptState | null> {
+	return invokeSupportPromptMutation([
+		{ command: 'set_support_prompt_opt_out', args: { optOut } },
+		{ command: 'set_support_prompt_opt_out', args: { opt_out: optOut } }
+	]);
+}
+
+// ---------------------------------------------------------------------------
 // Events
 // ---------------------------------------------------------------------------
 
@@ -1145,14 +1274,8 @@ export async function subscribePartyEvents(handlers: PartyEventHandlers): Promis
 
 /** Formats seconds as `m:ss` or `h:mm:ss`; returns an em dash when unknown. */
 export function formatDuration(seconds: number | null | undefined): string {
-	if (seconds == null || !Number.isFinite(seconds)) return '—';
-	const total = Math.max(0, Math.floor(seconds));
-	const hours = Math.floor(total / 3600);
-	const minutes = Math.floor((total % 3600) / 60);
-	const secs = total % 60;
-	return hours > 0
-		? `${hours}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
-		: `${minutes}:${String(secs).padStart(2, '0')}`;
+	if (typeof seconds !== 'number' || !Number.isFinite(seconds)) return '—';
+	return formatSharedDuration(Math.max(0, seconds));
 }
 
 /** Maps snapshot history entries (without persisted timestamps) to history rows. */

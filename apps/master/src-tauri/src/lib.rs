@@ -15,6 +15,7 @@ mod db;
 #[cfg(desktop)]
 mod media_controls;
 mod power;
+mod support;
 mod update;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -292,6 +293,8 @@ fn clamp_search_duration_filter_minutes(minutes: u32) -> u32 {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct AppSettings {
     auto_dj_profile: AutoDjProfile,
+    #[serde(default)]
+    mix_mode: party_core::AutoDjMixMode,
     reccobeats_enabled: bool,
     allow_audio_upload: bool,
     #[serde(default = "default_true")]
@@ -308,12 +311,15 @@ struct AppSettings {
     pause_analysis_on_battery: bool,
     #[serde(default)]
     notifications: NotificationPreferences,
+    #[serde(default)]
+    support_prompts: support::SupportPromptSettings,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             auto_dj_profile: AutoDjProfile::Smart,
+            mix_mode: party_core::AutoDjMixMode::Balanced,
             reccobeats_enabled: true,
             allow_audio_upload: false,
             search_duration_filter_enabled: true,
@@ -323,6 +329,7 @@ impl Default for AppSettings {
             auto_fill_enabled: true,
             pause_analysis_on_battery: true,
             notifications: NotificationPreferences::default(),
+            support_prompts: support::SupportPromptSettings::default(),
         }
     }
 }
@@ -10061,15 +10068,16 @@ fn transition_plan_uses_override(state: &AppState, plan: &PlannedMix) -> bool {
 }
 
 fn auto_dj_settings_for(state: &AppState) -> (AutoDjProfile, AutoDjSettings) {
-    let profile = state
+    let (profile, mix_mode) = state
         .settings
         .lock()
-        .map(|settings| settings.auto_dj_profile)
+        .map(|settings| (settings.auto_dj_profile, settings.mix_mode))
         .unwrap_or_default();
     // Smart-only cut limits, outro-aware selection and the minimum-play guard are resolved by
     // the pure Director from the profile; Smooth and Off keep the legacy defaults unchanged.
     let settings = AutoDjSettings {
         profile,
+        mix_mode,
         intro_cut_enabled: profile == AutoDjProfile::Smart,
         ..AutoDjSettings::default()
     };
@@ -13078,6 +13086,245 @@ fn persist_settings(state: &AppState) {
     }
 }
 
+fn support_channel_configured() -> bool {
+    static CONFIGURED: OnceLock<bool> = OnceLock::new();
+    *CONFIGURED.get_or_init(support::configured_channel_present)
+}
+
+/// True while a track is loaded, playing, paused, preparing, seeking or transitioning.
+fn support_playback_active(state: &AppState) -> bool {
+    let audio_paused = state.audio.status().paused;
+    let loaded_track = current_party_snapshot(state)
+        .ok()
+        .is_some_and(|snapshot| snapshot.current_playback.is_some());
+    playback_is_active(state) || audio_paused || loaded_track
+}
+
+fn support_party_running(state: &AppState) -> bool {
+    if runtime_active(state) {
+        return true;
+    }
+    state
+        .guest_server
+        .lock()
+        .map(|guard| guard.is_some())
+        .unwrap_or(false)
+}
+
+fn support_prompt_dto(
+    settings: &support::SupportPromptSettings,
+    now_unix: u64,
+    rng_unit: f64,
+    has_configured_channel: bool,
+    playback_active: bool,
+    party_running: bool,
+) -> support::SupportPromptStateDto {
+    support::evaluate_support_prompt(&support::SupportPromptInputs {
+        now_unix,
+        rng_unit,
+        settings,
+        has_configured_channel,
+        playback_active,
+        party_running,
+    })
+}
+
+fn support_prompt_state_at(
+    state: &AppState,
+    now_unix: u64,
+    rng_unit: f64,
+    has_configured_channel: bool,
+) -> support::SupportPromptStateDto {
+    let playback_active = support_playback_active(state);
+    let party_running = support_party_running(state);
+    let (settings, first_seen_changed) = {
+        let mut guard = state
+            .settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let changed = guard.support_prompts.first_seen_unix.is_none();
+        if changed {
+            guard.support_prompts.first_seen_unix = Some(now_unix);
+        }
+        (guard.support_prompts.clone(), changed)
+    };
+    if first_seen_changed {
+        persist_settings(state);
+    }
+    support_prompt_dto(
+        &settings,
+        now_unix,
+        rng_unit,
+        has_configured_channel,
+        playback_active,
+        party_running,
+    )
+}
+
+fn record_support_prompt_shown_at(
+    state: &AppState,
+    now_unix: u64,
+    rng_unit: f64,
+    has_configured_channel: bool,
+) -> Result<support::SupportPromptStateDto, String> {
+    let playback_active = support_playback_active(state);
+    let party_running = support_party_running(state);
+    let settings = {
+        let mut guard = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock is poisoned".to_owned())?;
+        if guard.support_prompts.first_seen_unix.is_none() {
+            guard.support_prompts.first_seen_unix = Some(now_unix);
+        }
+        support::record_impression(&mut guard.support_prompts, now_unix, rng_unit);
+        guard.support_prompts.clone()
+    };
+    persist_settings(state);
+    Ok(support_prompt_dto(
+        &settings,
+        now_unix,
+        rng_unit,
+        has_configured_channel,
+        playback_active,
+        party_running,
+    ))
+}
+
+fn snooze_support_prompt_at(
+    state: &AppState,
+    now_unix: u64,
+    rng_unit: f64,
+    days: Option<u32>,
+    has_configured_channel: bool,
+) -> Result<support::SupportPromptStateDto, String> {
+    let days = days.unwrap_or(support::DEFAULT_SNOOZE_DAYS);
+    let playback_active = support_playback_active(state);
+    let party_running = support_party_running(state);
+    let settings = {
+        let mut guard = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock is poisoned".to_owned())?;
+        if guard.support_prompts.first_seen_unix.is_none() {
+            guard.support_prompts.first_seen_unix = Some(now_unix);
+        }
+        support::snooze_prompt(&mut guard.support_prompts, now_unix, days)?;
+        guard.support_prompts.clone()
+    };
+    persist_settings(state);
+    Ok(support_prompt_dto(
+        &settings,
+        now_unix,
+        rng_unit,
+        has_configured_channel,
+        playback_active,
+        party_running,
+    ))
+}
+
+fn set_support_prompt_opt_out_at(
+    state: &AppState,
+    now_unix: u64,
+    rng_unit: f64,
+    opt_out: bool,
+    has_configured_channel: bool,
+) -> Result<support::SupportPromptStateDto, String> {
+    let playback_active = support_playback_active(state);
+    let party_running = support_party_running(state);
+    let settings = {
+        let mut guard = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock is poisoned".to_owned())?;
+        support::set_opt_out(&mut guard.support_prompts, opt_out, now_unix);
+        guard.support_prompts.clone()
+    };
+    persist_settings(state);
+    Ok(support_prompt_dto(
+        &settings,
+        now_unix,
+        rng_unit,
+        has_configured_channel,
+        playback_active,
+        party_running,
+    ))
+}
+
+#[tauri::command]
+fn get_support_prompt_state(state: State<'_, AppState>) -> support::SupportPromptStateDto {
+    let state = state.inner();
+    support_prompt_state_at(
+        state,
+        unix_secs_now(),
+        support::random_unit(),
+        support_channel_configured(),
+    )
+}
+
+#[tauri::command]
+fn record_support_prompt_shown(
+    state: State<'_, AppState>,
+) -> Result<support::SupportPromptStateDto, String> {
+    let state = state.inner();
+    record_support_prompt_shown_at(
+        state,
+        unix_secs_now(),
+        support::random_unit(),
+        support_channel_configured(),
+    )
+}
+
+#[tauri::command]
+fn snooze_support_prompt(
+    state: State<'_, AppState>,
+    days: Option<u32>,
+) -> Result<support::SupportPromptStateDto, String> {
+    let state = state.inner();
+    snooze_support_prompt_at(
+        state,
+        unix_secs_now(),
+        support::random_unit(),
+        days,
+        support_channel_configured(),
+    )
+}
+
+#[tauri::command]
+fn set_support_prompt_opt_out(
+    state: State<'_, AppState>,
+    opt_out: bool,
+) -> Result<support::SupportPromptStateDto, String> {
+    let state = state.inner();
+    set_support_prompt_opt_out_at(
+        state,
+        unix_secs_now(),
+        support::random_unit(),
+        opt_out,
+        support_channel_configured(),
+    )
+}
+
+#[tauri::command]
+fn set_mix_mode(state: State<'_, AppState>, mode: String) -> Result<AppSettings, String> {
+    let parsed = match mode.trim().to_ascii_lowercase().as_str() {
+        "balanced" => party_core::AutoDjMixMode::Balanced,
+        "bold" => party_core::AutoDjMixMode::Bold,
+        _ => return Err("invalid mix mode".to_owned()),
+    };
+    let updated = {
+        let mut settings = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock is poisoned".to_owned())?;
+        settings.mix_mode = parsed;
+        settings.clone()
+    };
+    clear_auto_dj_plans(&state);
+    persist_settings(&state);
+    Ok(updated)
+}
+
 #[tauri::command]
 fn set_auto_dj_profile(state: State<'_, AppState>, profile: String) -> Result<AppSettings, String> {
     let parsed = match profile.trim().to_ascii_lowercase().as_str() {
@@ -13597,6 +13844,21 @@ pub fn run() {
                 configure_analysis_reccobeats(&state, loaded.reccobeats_enabled);
             }
             let _ = state.settings_path.set(settings_path);
+            let support_first_seen_initialized = state
+                .settings
+                .lock()
+                .map(|mut settings| {
+                    if settings.support_prompts.first_seen_unix.is_none() {
+                        settings.support_prompts.first_seen_unix = Some(unix_secs_now());
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if support_first_seen_initialized {
+                persist_settings(&state);
+            }
             let _ = state.cache_dir.set(cache_dir.clone());
             let _ = state.discovery_cache_dir.set(cache_root.join("discovery"));
             let _ = state.thumbnail_dir.set(thumbnail_dir);
@@ -13833,11 +14095,16 @@ pub fn run() {
             open_kiosk_window,
             get_app_info,
             get_settings,
+            get_support_prompt_state,
+            record_support_prompt_shown,
+            snooze_support_prompt,
+            set_support_prompt_opt_out,
             set_host_identity,
             set_auto_fill_enabled,
             set_pause_analysis_on_battery,
             get_power_status,
             set_auto_dj_profile,
+            set_mix_mode,
             set_reccobeats_enabled,
             set_search_duration_filter,
             get_notifications,
@@ -18257,6 +18524,124 @@ mod tests {
         assert_eq!(validate_host_label("   ").expect("empty label"), "Host");
         assert_eq!(validate_host_label(" DJ ").expect("label"), "DJ");
         assert!(validate_host_label(&"x".repeat(party_node::MAX_HOST_LABEL_CHARS + 1)).is_err());
+    }
+
+    #[test]
+    fn spec025_support_prompt_settings_legacy_defaults_and_roundtrip() {
+        let legacy: AppSettings = serde_json::from_str(
+            r#"{"auto_dj_profile":"smart","reccobeats_enabled":true,"allow_audio_upload":false}"#,
+        )
+        .expect("legacy settings");
+        assert_eq!(
+            legacy.support_prompts,
+            support::SupportPromptSettings::default()
+        );
+        assert!(!legacy.support_prompts.opt_out);
+        assert!(legacy.support_prompts.first_seen_unix.is_none());
+
+        let partial: AppSettings = serde_json::from_str(
+            r#"{"auto_dj_profile":"smooth","reccobeats_enabled":false,"allow_audio_upload":true,"support_prompts":{"opt_out":true,"snoozed_until_unix":123,"recent_impressions_unix":[10]}}"#,
+        )
+        .expect("partial support settings");
+        assert!(partial.support_prompts.opt_out);
+        assert_eq!(partial.support_prompts.snoozed_until_unix, Some(123));
+        assert_eq!(partial.support_prompts.recent_impressions_unix, vec![10]);
+        assert_eq!(partial.support_prompts.next_eligible_unix, None);
+        assert_eq!(partial.support_prompts.first_seen_unix, None);
+
+        let custom = AppSettings {
+            support_prompts: support::SupportPromptSettings {
+                opt_out: false,
+                snoozed_until_unix: None,
+                next_eligible_unix: Some(200),
+                recent_impressions_unix: vec![10, 20],
+                first_seen_unix: Some(1),
+            },
+            ..AppSettings::default()
+        };
+        let roundtrip: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&custom).expect("serialize settings"))
+                .expect("roundtrip settings");
+        assert_eq!(roundtrip, custom);
+        assert_eq!(roundtrip.support_prompts.first_seen_unix, Some(1));
+    }
+
+    #[test]
+    fn spec025_support_prompt_initialization_and_mutations_persist() {
+        let state = AppState::new();
+        let dir = temp_dir("support-prompts");
+        let settings_path = dir.join("settings.json");
+        state
+            .settings_path
+            .set(settings_path.clone())
+            .expect("settings path");
+        let base = 1_000_000_u64;
+
+        let first = support_prompt_state_at(&state, base, 0.5, false);
+        assert!(!first.eligible);
+        assert_eq!(
+            first.blocked_reason.as_deref(),
+            Some("no_configured_channel")
+        );
+        assert!(!first.configured_channel_present);
+        let persisted: AppSettings =
+            serde_json::from_str(&fs::read_to_string(&settings_path).expect("settings written"))
+                .expect("settings json");
+        assert_eq!(persisted.support_prompts.first_seen_unix, Some(base));
+
+        let due = base + support::FIRST_USE_DELAY_SECS;
+        let ready = support_prompt_state_at(&state, due, 0.5, true);
+        assert!(ready.eligible, "blocked: {:?}", ready.blocked_reason);
+        assert!(ready.configured_channel_present);
+
+        {
+            let mut runtime = state.runtime.lock().expect("runtime");
+            runtime.active = true;
+        }
+        let party_blocked = support_prompt_state_at(&state, due, 0.5, true);
+        assert!(!party_blocked.eligible);
+        assert_eq!(
+            party_blocked.blocked_reason.as_deref(),
+            Some("party_running")
+        );
+        state.runtime.lock().expect("runtime").active = false;
+
+        let recorded =
+            record_support_prompt_shown_at(&state, due, 0.0, true).expect("record shown");
+        assert!(!recorded.eligible);
+        assert_eq!(recorded.blocked_reason.as_deref(), Some("scheduled"));
+        assert_eq!(
+            recorded.next_eligible_unix,
+            Some(due + support::MIN_INTERVAL_SECS)
+        );
+
+        let next = due + support::MIN_INTERVAL_SECS;
+        let snoozed = snooze_support_prompt_at(&state, next, 0.5, None, true).expect("snooze");
+        assert_eq!(
+            snoozed.snoozed_until_unix,
+            Some(next + u64::from(support::DEFAULT_SNOOZE_DAYS) * support::DAY_SECS)
+        );
+        assert_eq!(snoozed.blocked_reason.as_deref(), Some("snoozed"));
+        assert!(snooze_support_prompt_at(&state, next, 0.5, Some(0), true).is_err());
+        assert!(
+            snooze_support_prompt_at(&state, next, 0.5, Some(support::MAX_SNOOZE_DAYS + 1), true)
+                .is_err()
+        );
+
+        let opted_out =
+            set_support_prompt_opt_out_at(&state, next, 0.5, true, true).expect("opt out");
+        assert!(opted_out.opt_out);
+        assert_eq!(opted_out.blocked_reason.as_deref(), Some("opted_out"));
+        assert_eq!(opted_out.snoozed_until_unix, None);
+        assert_eq!(opted_out.next_eligible_unix, None);
+
+        let persisted: AppSettings =
+            serde_json::from_str(&fs::read_to_string(&settings_path).expect("settings written"))
+                .expect("settings json");
+        assert!(persisted.support_prompts.opt_out);
+        assert_eq!(persisted.support_prompts.recent_impressions_unix, vec![due]);
+        assert_eq!(persisted.support_prompts.first_seen_unix, Some(base));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

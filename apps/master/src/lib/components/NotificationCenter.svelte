@@ -13,6 +13,7 @@
 		Users,
 		X
 	} from '@lucide/svelte';
+	import { filterNotifications, sortNotifications } from '@party-player/shared';
 	import type {
 		NotificationCategory,
 		NotificationEntry,
@@ -67,14 +68,9 @@
 			? notificationState.unread_count
 			: items.filter((item) => !item.read).length
 	);
-	const sortedItems = $derived.by(() =>
-		[...items].sort(
-			(a, b) =>
-				(b.timestamp_secs || 0) - (a.timestamp_secs || 0) || (b.event_id || 0) - (a.event_id || 0)
-		)
-	);
+	const sortedItems = $derived(sortNotifications(items));
 	const visibleItems = $derived(
-		filter === 'all' ? sortedItems : sortedItems.filter((item) => item.category === filter)
+		filterNotifications(sortedItems, { category: filter, includeMuted: true })
 	);
 	const filterLabel = $derived(
 		filter === 'all' ? 'all' : (CATEGORY_LABELS[filter] ?? 'selected').toLowerCase()
@@ -177,7 +173,7 @@
 >
 	<button
 		type="button"
-		class="absolute inset-0 cursor-default bg-black/70 backdrop-blur-[2px]"
+		class="absolute inset-0 cursor-default bg-black/70"
 		onclick={onclose}
 		aria-label="Close notifications"
 	></button>
@@ -290,7 +286,7 @@
 						<li>
 							<button
 								type="button"
-								class="flex w-full items-start gap-3 px-4 py-3 text-left transition focus-visible:bg-white/[0.05] focus-visible:outline-none {item.read
+								class="flex w-full items-start gap-3 px-4 py-3 text-left transition focus-visible:bg-white/[0.05] focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none focus-visible:ring-inset {item.read
 									? 'bg-transparent hover:bg-white/[0.025]'
 									: 'bg-fuchsia-500/[0.04] hover:bg-fuchsia-500/[0.08]'} {actionBusy !== null ||
 								item.read

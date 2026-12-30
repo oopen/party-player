@@ -384,7 +384,131 @@ export const messages = {
 	// Queue notification category (spec 022)
 	'notifications.queue.label': 'Queue & auto-fill',
 	'notifications.queue.description':
-		'Queue-empty notices and auto-fill updates. One concise toast per empty transition.'
+		'Queue-empty notices and auto-fill updates. One concise toast per empty transition.',
+
+	// Funding, support and contributors (spec 025)
+	'nav.support': 'Support',
+	'nav.contributors': 'Contributors',
+	'funding.provider.github_sponsors.label': 'GitHub Sponsors',
+	'funding.provider.github_sponsors.description': 'Recurring sponsorship through GitHub Sponsors.',
+	'funding.provider.ko_fi.label': 'Ko-fi',
+	'funding.provider.ko_fi.description': 'One-time or recurring tip on Ko-fi.',
+	'funding.provider.liberapay.label': 'Liberapay',
+	'funding.provider.liberapay.description': 'Recurring donation through Liberapay.',
+	'funding.provider.open_collective.label': 'Open Collective',
+	'funding.provider.open_collective.description': 'Support the project through Open Collective.',
+	'funding.provider.buy_me_a_coffee.label': 'Buy Me a Coffee',
+	'funding.provider.buy_me_a_coffee.description': 'Buy the maintainers a coffee.',
+	'funding.support.eyebrow': 'Support',
+	'funding.support.title': 'Support Party Player',
+	'funding.support.subtitle':
+		'Party Player is free and local-first. If it makes your parties better, you can support development through an official channel below.',
+	'funding.support.back': 'Back to workspace',
+	'funding.support.channelsHeading': 'Official funding channels',
+	'funding.support.channelsPendingTitle': 'Funding accounts are not configured yet',
+	'funding.support.channelsPendingBody':
+		'No official funding links are active right now. Check back later, or help in non-financial ways below.',
+	'funding.support.channelsPendingNote':
+		'No placeholder or unverified links are shown while accounts are pending.',
+	'funding.support.channelsOpen': 'Open {provider} funding page',
+	'funding.support.channelsNote':
+		'Links open in your browser. Party Player never tracks clicks or loads funding pages inside the app.',
+	'funding.support.contributorsLink': 'Contributors & Sponsors',
+	'funding.support.contributorsHint':
+		'See the people who contribute time, code, docs, design and public support.',
+	'funding.support.otherWaysHeading': 'Other ways to help',
+	'funding.support.otherWaysSubtitle':
+		'Not everything is financial. Sharing, reporting issues and improving docs help just as much.',
+	'funding.support.action.share.title': 'Share Party Player',
+	'funding.support.action.share.detail': 'Tell friends, hosts or venues about Party Player.',
+	'funding.support.action.share.action': 'Share project link',
+	'funding.support.action.star.title': 'Star on GitHub',
+	'funding.support.action.star.detail': 'Stars help other hosts discover the project.',
+	'funding.support.action.star.action': 'Open repository',
+	'funding.support.action.issues.title': 'Report bugs or request features',
+	'funding.support.action.issues.detail':
+		'Clear reports make Party Player more reliable for everyone.',
+	'funding.support.action.issues.action': 'Open issue tracker',
+	'funding.support.action.discussions.title': 'Join discussions',
+	'funding.support.action.discussions.detail': 'Ask questions and share ideas with other hosts.',
+	'funding.support.action.discussions.action': 'Open discussions',
+	'funding.support.action.docs.title': 'Improve code, docs or translations',
+	'funding.support.action.docs.detail': 'Read the contributor guide to get started.',
+	'funding.support.action.docs.action': 'Read contributing guide',
+	'funding.support.action.feedback.title': 'Send feedback',
+	'funding.support.action.feedback.detail':
+		'Open an issue to share how you use Party Player or what could be better.',
+	'funding.support.action.feedback.action': 'Share feedback',
+	'funding.support.externalAria': 'Opens {label} in your browser',
+	'funding.support.shareDone': 'Project link shared.',
+	'funding.support.shareCopied': 'Project link copied to the clipboard.',
+	'funding.support.shareUnavailable': 'Sharing is unavailable in this browser.',
+	'funding.support.shareFailed': 'Could not share the project link.',
+	'funding.contributors.eyebrow': 'Community',
+	'funding.contributors.title': 'Contributors & Sponsors',
+	'funding.contributors.subtitle':
+		'Public recognition for people who contribute time, code, documentation, design and support to Party Player.',
+	'funding.contributors.back': 'Back to workspace',
+	'funding.contributors.backSupport': 'Support Party Player',
+	'funding.contributors.privacyNote':
+		'Only public, opt-in names and public profile links are shown. Amounts, emails and private sponsorships are never stored or displayed.',
+	'funding.contributors.contributorsHeading': 'Contributors',
+	'funding.contributors.contributorsEmpty': 'The curated contributor list is empty for now.',
+	'funding.contributors.contributorsEmptyHint':
+		'Maintainers add public names in the repository; no names are invented.',
+	'funding.contributors.supportersHeading': 'Sponsors',
+	'funding.contributors.supportersEmpty': 'No public sponsors to show yet.',
+	'funding.contributors.supportersEmptyHint':
+		'Only supporters who chose public recognition appear here.',
+	'funding.contributors.supportersUpdated': 'Public sponsor snapshot updated {date}.',
+	'funding.contributors.snapshotFallback':
+		'Showing built-in recognition data. The latest public sponsor snapshot could not be read.',
+	'funding.contributors.profileLabel': 'Open public profile for {name}',
+	'funding.contributors.profileLink': 'Open public profile',
+	'funding.prompt.regionLabel': 'Support reminder',
+	'funding.prompt.title': 'Enjoying Party Player?',
+	'funding.prompt.body':
+		'If Party Player makes your parties better, you can support its development. No pressure — this reminder appears occasionally and never during playback or a party.',
+	'funding.prompt.support': 'Support',
+	'funding.prompt.notNow': 'Not now',
+	'funding.prompt.notNowTitle': 'Snooze reminders for 14 days',
+	'funding.prompt.optOut': "Don't remind me again",
+	'funding.prompt.optOutTitle':
+		'Permanently hide support reminders (you can change this later in Settings)',
+	'funding.prompt.dismiss': 'Dismiss reminder',
+	'settings.support.title': 'Support & reminders',
+	'settings.support.subtitle':
+		'Support links, contributor recognition and optional reminder controls. Master only; never shown to guests or on the party screen.',
+	'settings.support.openSupport': 'Open Support',
+	'settings.support.openSupportHint': 'Official funding channels and other ways to help.',
+	'settings.support.openContributors': 'Contributors & Sponsors',
+	'settings.support.openContributorsHint': 'Public contributor and opt-in sponsor recognition.',
+	'settings.support.remindersTitle': 'Support reminders',
+	'settings.support.remindersHint':
+		'Occasional, discreet reminders can appear on the Master after at least 7 days of use, never during playback or an active party, and at most 3 times in any 30 days.',
+	'settings.support.optOutToggle': "Don't remind me again",
+	'settings.support.optOutHint':
+		'Permanently turns off support reminders on this device. Turn the switch back off to allow them again.',
+	'settings.support.remindersEnabled': 'Reminders are enabled.',
+	'settings.support.remindersUnavailable':
+		'Support reminder controls are unavailable in this build.',
+	'settings.support.remindersPending':
+		'No funding channel is configured yet, so reminders stay hidden.',
+	'settings.support.remindersSnoozed': 'Reminders snoozed until {date}.',
+	'settings.support.remindersScheduled': 'Next reminder window opens around {date}.',
+	'settings.support.remindersScheduledNoDate': 'No reminder is scheduled right now.',
+	'settings.support.remindersGrace': 'Reminders become eligible after 7 days of use.',
+	'settings.support.remindersGraceDate':
+		'Reminders become eligible after 7 days of use (around {date}).',
+	'settings.support.remindersActiveParty': 'Hidden while playback or a party is active.',
+	'settings.support.remindersRollingCap':
+		'Paused for now because the rolling reminder limit was reached.',
+	'settings.support.remindersOptedOut': 'Reminders are permanently turned off.',
+	'settings.support.loading': 'Checking support reminder state…',
+	'settings.support.privacyNote':
+		'Reminder choices are stored only in local settings. Party Player sends no analytics or tracking.',
+	'settings.support.updateFailed':
+		"Couldn't update support reminder preferences. Try again in a moment."
 } as const;
 
 export type MessageKey = keyof typeof messages;

@@ -1,7 +1,9 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
+	import type { Component } from 'svelte';
 	import {
 		Activity,
+		Award,
 		BatteryCharging,
 		Bell,
 		BellOff,
@@ -22,6 +24,7 @@
 		FolderSearch,
 		GitBranch,
 		Globe,
+		HandHeart,
 		HardDrive,
 		Heart,
 		History as HistoryIcon,
@@ -93,6 +96,7 @@
 		getSettings,
 		getSnapshot,
 		getStorageStats,
+		getSupportPromptState,
 		getTrackInsights,
 		getTransitionOptions,
 		getUpdateState,
@@ -116,6 +120,7 @@
 		queryCollection,
 		reanalyzeCollection,
 		rejectJoin,
+		recordSupportPromptShown,
 		removeCollectionFolder,
 		removePendingProposal,
 		requestSkipVote,
@@ -129,6 +134,7 @@
 		searchMusicSuggestions,
 		seekPlayback,
 		setAutoDjProfile,
+		setMixMode,
 		setAutoFillEnabled,
 		setHostIdentity,
 		setJoinPolicy,
@@ -137,8 +143,10 @@
 		setPlaybackVolume,
 		setReccobeatsEnabled,
 		setSearchDurationFilter,
+		setSupportPromptOptOut,
 		setTransitionOverride,
 		setUpdateBannerDismissed,
+		snoozeSupportPrompt,
 		startParty,
 		stopParty,
 		subscribePartyEvents,
@@ -148,6 +156,7 @@
 		type AppInfo,
 		type AppSettings,
 		type AutoDjProfile,
+		type AutoDjMixMode,
 		type CacheClearScope,
 		type CollectionFilterOptions,
 		type CollectionFolder,
@@ -174,6 +183,7 @@
 		type RuntimeStatus,
 		type SearchSuggestion,
 		type SkipView,
+		type SupportPromptState,
 		type TrackHistoryEntry,
 		type TrackInsight,
 		type TrackLyrics,
@@ -184,9 +194,11 @@
 		type Waveform as WaveformData
 	} from '../lib/api';
 	import appLogoUrl from '../lib/assets/app-logo.svg';
+	import { formatLastSeen, groupQueueByRound } from '@party-player/shared';
 	import { EYEBROW, ICON_TILE, buttonClass, clamp01 } from '../lib/ui';
 	import { toasts } from '../lib/toast.svelte';
 	import { t, type MessageKey } from '../lib/i18n';
+	import { canDisplaySupportPrompt, formatSupportDate } from '../lib/funding';
 	import {
 		CACHE_CLEAR_SCOPES,
 		COLLECTION_PAGE_SIZE,
@@ -242,22 +254,32 @@
 	import Avatar from '../lib/components/Avatar.svelte';
 	import ConfirmDialog from '../lib/components/ConfirmDialog.svelte';
 	import InviteCard from '../lib/components/InviteCard.svelte';
-	import NotificationCenter from '../lib/components/NotificationCenter.svelte';
 	import NowPlayingBackdrop from '../lib/components/NowPlayingBackdrop.svelte';
 	import SearchAlbumHeading from '../lib/components/SearchAlbumHeading.svelte';
 	import SearchArtistChip from '../lib/components/SearchArtistChip.svelte';
 	import SearchQualityBadge from '../lib/components/SearchQualityBadge.svelte';
 	import SearchSourceBadges from '../lib/components/SearchSourceBadges.svelte';
+	import SupportPrompt from '../lib/components/SupportPrompt.svelte';
 	import Toasts from '../lib/components/Toasts.svelte';
 	import TrackStatusBadges from '../lib/components/TrackStatusBadges.svelte';
 	import TrackThumb from '../lib/components/TrackThumb.svelte';
-	import TransitionSheet from '../lib/components/TransitionSheet.svelte';
 	import UpdateBanner from '../lib/components/UpdateBanner.svelte';
 	import VolumeControl from '../lib/components/VolumeControl.svelte';
 	import Waveform from '../lib/components/Waveform.svelte';
 
+	type LazyComponent = Component<any>;
+	let TransitionSheetLazy = $state<LazyComponent | null>(null);
+	let transitionSheetLoadFailed = $state(false);
+	let NotificationCenterLazy = $state<LazyComponent | null>(null);
+	let notificationCenterLoadFailed = $state(false);
+	let SupportPageLazy = $state<LazyComponent | null>(null);
+	let supportPageLoadFailed = $state(false);
+	let ContributorsPageLazy = $state<LazyComponent | null>(null);
+	let contributorsPageLoadFailed = $state(false);
+
 	type AudioState = 'playing' | 'paused' | 'loading' | 'idle';
-	type Workspace = 'search' | 'sounds' | 'history' | 'share' | 'salon' | 'settings';
+	type Workspace =
+		'search' | 'sounds' | 'history' | 'share' | 'salon' | 'support' | 'contributors' | 'settings';
 	type ProviderFilter = 'all' | 'youtube' | 'soundcloud';
 	type CollectionOriginFilter = 'all' | 'cache' | 'folder';
 	type CollectionSort = CollectionQuerySort;
@@ -305,14 +327,17 @@
 		title: string;
 	}
 
-	const NAV_ITEMS: { id: Workspace; label: string; icon: LucideIcon }[] = [
+	const NAV_ITEMS: { id: Workspace; label: string; icon: LucideIcon; mobile?: boolean }[] = [
 		{ id: 'search', label: 'Search', icon: Search },
 		{ id: 'sounds', label: 'Sounds', icon: Library },
 		{ id: 'history', label: 'History', icon: HistoryIcon },
 		{ id: 'share', label: 'Share', icon: Share2 },
 		{ id: 'salon', label: 'Room', icon: Users },
+		{ id: 'support', label: t('nav.support'), icon: HandHeart },
+		{ id: 'contributors', label: t('nav.contributors'), icon: Award, mobile: false },
 		{ id: 'settings', label: 'Settings', icon: Settings }
 	];
+	const MOBILE_NAV_ITEMS = NAV_ITEMS.filter((item) => item.mobile !== false);
 
 	const COLLECTION_ORIGINS: { value: CollectionOriginFilter; label: string }[] = [
 		{ value: 'all', label: 'All sources' },
@@ -524,6 +549,23 @@
 	let lastPlaybackError = $state<string | null>(null);
 	let playbackErrorDismissed = $state(false);
 	let browserOnline = $state(typeof navigator !== 'undefined' ? navigator.onLine : true);
+
+	// Support pages and optional reminders (spec 025, Master only)
+	let supportPromptState = $state<SupportPromptState | null>(null);
+	let supportPromptLoaded = $state(false);
+	let supportPromptDismissedSession = $state(false);
+	let supportPromptBusy = $state(false);
+	let supportPromptRecordedKey: string | null = null;
+	let supportPromptRecordInFlight = false;
+	let supportRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+	let supportRefreshInFlight = false;
+	let supportRefreshLastAt = 0;
+	let supportIdleInitialized = false;
+	let supportWasIdle = false;
+	let supportOptOutBusy = $state(false);
+	let supportOptOutError = $state<string | null>(null);
+	let supportReturnWorkspace = $state<Workspace>('search');
+	let documentVisible = $state(typeof document !== 'undefined' ? !document.hidden : true);
 
 	// Persisted playback history (across sessions) + search
 	let history = $state<TrackHistoryEntry[]>([]);
@@ -1060,16 +1102,7 @@
 	});
 	const fairnessTooltip =
 		'Sliding rounds: one title per participant per round; every round is ordered by BPM/style compatibility, anchored on the previous round last title.';
-	const queueGroups = $derived.by(() => {
-		const groups: Array<{ round: number; items: PendingProposalView[] }> = [];
-		for (const proposal of pendingProposals) {
-			const round = proposal.round ?? 1;
-			const last = groups[groups.length - 1];
-			if (!last || last.round !== round) groups.push({ round, items: [proposal] });
-			else last.items.push(proposal);
-		}
-		return groups;
-	});
+	const queueGroups = $derived(groupQueueByRound(pendingProposals));
 
 	const liveState = $derived.by<'live' | 'starting' | 'offline' | 'unknown'>(() => {
 		if (!runtime) return 'unknown';
@@ -1201,6 +1234,81 @@
 		return autoFillEnabled
 			? t('settings.autofill.statusEnabled')
 			: t('settings.autofill.statusDisabled');
+	});
+	const supportPlaybackActive = $derived(
+		Boolean(current) ||
+			Boolean(playback && (playback.playing || playback.paused || playback.preparing)) ||
+			audioBusy ||
+			skipBusy ||
+			moderateBusy ||
+			awaitingAudio
+	);
+	const supportPartyActive = $derived(Boolean(runtime?.active) || Boolean(runtime?.guest_running));
+	const supportContextIdle = $derived(!supportPlaybackActive && !supportPartyActive);
+	const supportOverlayBlocked = $derived(
+		searchFocused ||
+			suggestionsOpen ||
+			notificationCenterOpen ||
+			expandedOpen ||
+			mobileQueueOpen ||
+			collectionFoldersOpen ||
+			transitionSheetOpen ||
+			confirmRuntimeAction !== null ||
+			confirmHostAccessAction !== null ||
+			confirmModerateSkip ||
+			confirmKick !== null ||
+			confirmRemoveFolder !== null ||
+			confirmClearScope !== null ||
+			confirmImportMode !== null
+	);
+	const supportPromptSuppressed = $derived(
+		!booted ||
+			Boolean(bootError) ||
+			supportPromptDismissedSession ||
+			!supportContextIdle ||
+			supportOverlayBlocked ||
+			!documentVisible ||
+			workspace === 'support' ||
+			workspace === 'contributors'
+	);
+	const supportPromptShouldShow = $derived(
+		canDisplaySupportPrompt(supportPromptState, { suppressed: supportPromptSuppressed })
+	);
+	const supportOptOut = $derived(
+		supportPromptState?.opt_out ?? appSettings?.support_prompts?.opt_out ?? false
+	);
+	const supportRemindersAvailable = $derived(
+		supportPromptState !== null || Boolean(appSettings?.support_prompts)
+	);
+	const supportReminderStatusText = $derived.by(() => {
+		if (!supportPromptLoaded && !supportPromptState) return t('settings.support.loading');
+		if (!supportPromptState) return t('settings.support.remindersUnavailable');
+		const state = supportPromptState;
+		if (state.opt_out) return t('settings.support.remindersOptedOut');
+		if (!state.configured_channel_present) return t('settings.support.remindersPending');
+		if (state.blocked_reason === 'snoozed') {
+			const date = formatSupportDate(state.snoozed_until_unix ?? state.next_eligible_unix);
+			return date
+				? t('settings.support.remindersSnoozed', { date })
+				: t('settings.support.remindersScheduledNoDate');
+		}
+		if (state.blocked_reason === 'first_use_grace') {
+			const date = formatSupportDate(state.next_eligible_unix);
+			return date
+				? t('settings.support.remindersGraceDate', { date })
+				: t('settings.support.remindersGrace');
+		}
+		if (state.blocked_reason === 'rolling_cap') return t('settings.support.remindersRollingCap');
+		if (state.blocked_reason === 'scheduled') {
+			const date = formatSupportDate(state.next_eligible_unix);
+			return date
+				? t('settings.support.remindersScheduled', { date })
+				: t('settings.support.remindersScheduledNoDate');
+		}
+		if (state.blocked_reason === 'playback_active' || state.blocked_reason === 'party_running') {
+			return t('settings.support.remindersActiveParty');
+		}
+		return t('settings.support.remindersEnabled');
 	});
 	const notificationUnreadCount = $derived(
 		Math.max(0, Math.floor(Number(notifications.unread_count) || 0))
@@ -1659,14 +1767,7 @@
 
 	function presenceLabel(online: boolean, lastSeen: number | null): string {
 		if (online) return 'Online';
-		if (lastSeen == null) return 'Offline';
-		const secs = Math.max(0, Math.round(lastSeen));
-		if (secs < 5) return 'Seen just now';
-		if (secs < 60) return `Seen ${secs}s ago`;
-		const mins = Math.floor(secs / 60);
-		if (mins < 60) return `Seen ${mins}m ago`;
-		const hours = Math.floor(mins / 60);
-		return `Seen ${hours}h ago`;
+		return formatLastSeen(lastSeen);
 	}
 
 	function providerLabel(provider: string): string {
@@ -1688,14 +1789,15 @@
 
 	function formatCollectionSize(bytes: number | null): string {
 		if (bytes == null || !Number.isFinite(bytes) || bytes <= 0) return '';
-		if (bytes >= 1_073_741_824) return `${(bytes / 1_073_741_824).toFixed(1)} GB`;
-		if (bytes >= 1_048_576) return `${(bytes / 1_048_576).toFixed(1)} MB`;
-		if (bytes >= 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-		return `${Math.round(bytes)} B`;
+		return formatByteSize(bytes);
 	}
 
 	function styleLabel(style: string): string {
 		switch (style) {
+			case 'reverb_blend':
+				return 'Reverb blend';
+			case 'riser_build':
+				return 'Riser build';
 			case 'fade_out_in':
 				return 'Fade out/in';
 			case 'beat_aligned_fade':
@@ -2031,8 +2133,21 @@
 		}
 	}
 
+	function loadTransitionSheet() {
+		if (TransitionSheetLazy) return;
+		transitionSheetLoadFailed = false;
+		void import('../lib/components/TransitionSheet.svelte')
+			.then((module) => {
+				TransitionSheetLazy = module.default;
+			})
+			.catch(() => {
+				transitionSheetLoadFailed = true;
+			});
+	}
+
 	function openTransitionSheet() {
 		if (!nextProposal) return;
+		loadTransitionSheet();
 		transitionReturnFocus =
 			document.activeElement instanceof HTMLElement ? document.activeElement : null;
 		transitionSheetOpen = true;
@@ -2182,6 +2297,53 @@
 		previousPublicUrl = url;
 	});
 
+	$effect(() => {
+		if (!supportPromptLoaded) return;
+		const idle = booted && !bootError && supportContextIdle;
+		if (!supportIdleInitialized) {
+			supportIdleInitialized = true;
+			supportWasIdle = idle;
+			return;
+		}
+		if (idle && !supportWasIdle) {
+			supportWasIdle = true;
+			scheduleSupportPromptRefresh(600);
+		} else if (!idle) {
+			supportWasIdle = false;
+			if (supportRefreshTimer) {
+				clearTimeout(supportRefreshTimer);
+				supportRefreshTimer = undefined;
+			}
+		}
+	});
+
+	$effect(() => {
+		if (!supportPromptShouldShow) return;
+		const state = supportPromptState;
+		if (!state) return;
+		const key = [
+			state.eligible,
+			state.opt_out,
+			state.configured_channel_present,
+			state.blocked_reason ?? '',
+			state.snoozed_until_unix ?? '',
+			state.next_eligible_unix ?? ''
+		].join(':');
+		if (supportPromptRecordedKey === key || supportPromptRecordInFlight) return;
+		supportPromptRecordedKey = key;
+		supportPromptRecordInFlight = true;
+		void recordSupportPromptShown()
+			.then((next) => {
+				if (!disposed && next) supportPromptState = next;
+			})
+			.catch(() => {
+				// Reminder IPC is best-effort; keep the UI quiet on older backends.
+			})
+			.finally(() => {
+				supportPromptRecordInFlight = false;
+			});
+	});
+
 	onMount(() => {
 		disposed = false;
 		const desktopQuery = window.matchMedia('(min-width: 1024px)');
@@ -2194,10 +2356,15 @@
 		const syncOnline = () => {
 			browserOnline = navigator.onLine;
 		};
+		const syncVisibility = () => {
+			documentVisible = !document.hidden;
+		};
 		window.addEventListener('online', syncOnline);
 		window.addEventListener('offline', syncOnline);
 		window.addEventListener('popstate', handlePopState);
+		document.addEventListener('visibilitychange', syncVisibility);
 		syncOnline();
+		syncVisibility();
 		const handleOutsidePointerDown = (event: PointerEvent) => {
 			const target = event.target as Node | null;
 			if (!target) return;
@@ -2230,7 +2397,9 @@
 			window.removeEventListener('online', syncOnline);
 			window.removeEventListener('offline', syncOnline);
 			window.removeEventListener('popstate', handlePopState);
+			document.removeEventListener('visibilitychange', syncVisibility);
 			document.removeEventListener('pointerdown', handleOutsidePointerDown, true);
+			if (supportRefreshTimer) clearTimeout(supportRefreshTimer);
 			clearInterval(pollTimer);
 			clearInterval(presenceTimer);
 			clearInterval(powerTimer);
@@ -3018,7 +3187,8 @@
 				collectionSnapshot,
 				notificationSnapshot,
 				info,
-				updateStateSnapshot
+				updateStateSnapshot,
+				supportPromptSnapshot
 			] = await Promise.all([
 				getSnapshot(),
 				getPlaybackStatus(),
@@ -3030,13 +3200,17 @@
 				getCollection().catch(() => null),
 				getNotifications().catch(() => null),
 				getAppInfo().catch(() => null),
-				getUpdateState().catch(() => null)
+				getUpdateState().catch(() => null),
+				getSupportPromptState().catch(() => null)
 			]);
 			if (disposed) return;
 			snapshot = snap;
 			applyPlayback(audio);
 			runtime = rt;
 			if (settings) appSettings = settings;
+			if (supportPromptSnapshot) supportPromptState = supportPromptSnapshot;
+			supportPromptLoaded = true;
+			supportRefreshLastAt = Date.now();
 			if (notificationSnapshot) notifications = normalizeNotificationState(notificationSnapshot);
 			if (insights) mergeInsights(insights);
 			if (collectionSnapshot) applyCollectionSnapshot(collectionSnapshot);
@@ -3057,6 +3231,7 @@
 			if (!disposed) {
 				booted = true;
 				booting = false;
+				supportPromptLoaded = true;
 				void syncInstalledUpdateNotice();
 				scheduleAutomaticUpdateCheck();
 			}
@@ -3468,6 +3643,25 @@
 			if (transitionSheetOpen) void loadTransitionOptions();
 		} catch (err) {
 			toasts.error("Couldn't update Auto-DJ", err);
+		} finally {
+			settingsBusy = false;
+		}
+	}
+
+	async function changeMixMode(mode: AutoDjMixMode) {
+		if (settingsBusy || (appSettings?.mix_mode ?? 'balanced') === mode) return;
+		settingsBusy = true;
+		try {
+			appSettings = await setMixMode(mode);
+			if (transitionSheetOpen) void loadTransitionOptions();
+			toasts.success(
+				'Mix mode updated',
+				mode === 'bold'
+					? 'Bold prefers bigger effects when the safety gates pass.'
+					: 'Balanced keeps effects conservative.'
+			);
+		} catch (err) {
+			toasts.error("Couldn't update mix mode", err);
 		} finally {
 			settingsBusy = false;
 		}
@@ -4007,8 +4201,21 @@
 		};
 	}
 
+	function loadNotificationCenter() {
+		if (NotificationCenterLazy) return;
+		notificationCenterLoadFailed = false;
+		void import('../lib/components/NotificationCenter.svelte')
+			.then((module) => {
+				NotificationCenterLazy = module.default;
+			})
+			.catch(() => {
+				notificationCenterLoadFailed = true;
+			});
+	}
+
 	function openNotificationCenter() {
 		if (notificationCenterOpen) return;
+		loadNotificationCenter();
 		notificationReturnFocus =
 			document.activeElement instanceof HTMLElement ? document.activeElement : notificationBellEl;
 		notificationCenterOpen = true;
@@ -4289,9 +4496,39 @@
 		searchInputEl?.blur();
 	}
 
+	function loadSupportPage() {
+		if (SupportPageLazy) return;
+		supportPageLoadFailed = false;
+		void import('../lib/components/SupportPage.svelte')
+			.then((module) => {
+				SupportPageLazy = module.default;
+			})
+			.catch(() => {
+				supportPageLoadFailed = true;
+			});
+	}
+
+	function loadContributorsPage() {
+		if (ContributorsPageLazy) return;
+		contributorsPageLoadFailed = false;
+		void import('../lib/components/ContributorsPage.svelte')
+			.then((module) => {
+				ContributorsPageLazy = module.default;
+			})
+			.catch(() => {
+				contributorsPageLoadFailed = true;
+			});
+	}
+
+	function prefetchWorkspace(next: Workspace) {
+		if (next === 'support') loadSupportPage();
+		else if (next === 'contributors') loadContributorsPage();
+	}
+
 	function selectWorkspace(next: Workspace) {
 		dismissKeyboard();
 		searchFocused = false;
+		prefetchWorkspace(next);
 		if (collectionFoldersOpen) {
 			collectionFoldersOpen = false;
 			collectionPathOpen = false;
@@ -4305,6 +4542,13 @@
 		if (confirmModerateSkip && !moderateBusy) confirmModerateSkip = false;
 		mobileQueueOpen = false;
 		volumeMenuOpen = false;
+		if (
+			(next === 'support' || next === 'contributors') &&
+			workspace !== 'support' &&
+			workspace !== 'contributors'
+		) {
+			supportReturnWorkspace = workspace;
+		}
 		workspace = next;
 		if (next === 'sounds') {
 			if (!collection && !collectionLoading) void loadCollection();
@@ -4328,6 +4572,125 @@
 		void tick().then(() => {
 			runtimePanelEl?.scrollIntoView({ block: 'start', behavior: 'smooth' });
 		});
+	}
+
+	function openSupportWorkspace() {
+		supportPromptDismissedSession = true;
+		selectWorkspace('support');
+	}
+
+	function openContributorsWorkspace() {
+		selectWorkspace('contributors');
+	}
+
+	function returnFromFundingWorkspace() {
+		selectWorkspace(supportReturnWorkspace);
+	}
+
+	async function refreshSupportPromptState(options: { force?: boolean } = {}) {
+		if (disposed || !booted || bootError) return;
+		if (supportRefreshInFlight) return;
+		const now = Date.now();
+		if (!options.force && now - supportRefreshLastAt < 15_000) return;
+		supportRefreshInFlight = true;
+		supportRefreshLastAt = now;
+		try {
+			const next = await getSupportPromptState();
+			if (!disposed && next) {
+				supportPromptState = next;
+				supportPromptLoaded = true;
+			}
+		} catch {
+			// Support reminders are optional; older backend builds may omit these commands.
+		} finally {
+			supportRefreshInFlight = false;
+		}
+	}
+
+	function scheduleSupportPromptRefresh(delay = 600) {
+		if (disposed) return;
+		if (supportRefreshTimer) clearTimeout(supportRefreshTimer);
+		supportRefreshTimer = setTimeout(() => {
+			supportRefreshTimer = undefined;
+			if (!disposed) void refreshSupportPromptState({ force: true });
+		}, delay);
+	}
+
+	function dismissSupportPromptForSession() {
+		supportPromptDismissedSession = true;
+	}
+
+	function syncSupportSettingsState(next: SupportPromptState) {
+		if (!appSettings) return;
+		const existing = appSettings.support_prompts;
+		appSettings = {
+			...appSettings,
+			support_prompts: {
+				opt_out: next.opt_out,
+				snoozed_until_unix: next.snoozed_until_unix,
+				next_eligible_unix: next.next_eligible_unix,
+				recent_impressions_unix: existing?.recent_impressions_unix ?? [],
+				first_seen_unix: existing?.first_seen_unix ?? null
+			}
+		};
+	}
+
+	async function snoozeSupportPromptAction() {
+		if (supportPromptBusy) return;
+		supportPromptBusy = true;
+		supportPromptDismissedSession = true;
+		try {
+			const next = await snoozeSupportPrompt();
+			if (!disposed && next) {
+				supportPromptState = next;
+				supportPromptLoaded = true;
+				syncSupportSettingsState(next);
+			}
+		} catch {
+			// Failures stay silent; the reminder is dismissed for this session.
+		} finally {
+			if (!disposed) supportPromptBusy = false;
+		}
+	}
+
+	async function optOutSupportPromptAction() {
+		if (supportPromptBusy) return;
+		supportPromptBusy = true;
+		supportPromptDismissedSession = true;
+		try {
+			const next = await setSupportPromptOptOut(true);
+			if (!disposed && next) {
+				supportPromptState = next;
+				supportPromptLoaded = true;
+				syncSupportSettingsState(next);
+			}
+		} catch {
+			// Failures stay silent; the reminder is dismissed for this session.
+		} finally {
+			if (!disposed) supportPromptBusy = false;
+		}
+	}
+
+	async function updateSupportOptOut(nextOptOut: boolean) {
+		if (supportOptOutBusy) return;
+		supportOptOutBusy = true;
+		supportOptOutError = null;
+		supportPromptDismissedSession = true;
+		try {
+			const next = await setSupportPromptOptOut(nextOptOut);
+			if (disposed) return;
+			if (next) {
+				supportPromptState = next;
+				supportPromptLoaded = true;
+				syncSupportSettingsState(next);
+			} else {
+				supportOptOutError = t('settings.support.updateFailed');
+			}
+		} catch {
+			if (!disposed) supportOptOutError = t('settings.support.updateFailed');
+		} finally {
+			if (!disposed) supportOptOutBusy = false;
+		}
 	}
 
 	function focusSearch() {
@@ -4570,7 +4933,13 @@
 
 	function handleGlobalKeydown(event: KeyboardEvent) {
 		// The notification center owns its own Escape/Tab handling while mounted.
-		if (notificationCenterOpen) return;
+		if (notificationCenterOpen) {
+			if (!NotificationCenterLazy && event.key === 'Escape') {
+				event.preventDefault();
+				closeNotificationCenter();
+			}
+			return;
+		}
 		if (transitionSheetOpen) {
 			if (event.key === 'Escape') {
 				event.preventDefault();
@@ -6582,6 +6951,8 @@
 			class="group inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-full border border-white/[0.1] bg-white/[0.045] px-2 py-1 text-left font-semibold transition hover:border-fuchsia-300/30 hover:bg-fuchsia-500/10 hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none {transitionChipView.pending
 				? 'text-white/55'
 				: 'text-white/75'} {compact ? 'text-[10px]' : 'text-[11px]'}"
+			onpointerenter={loadTransitionSheet}
+			onfocus={loadTransitionSheet}
 			onclick={openTransitionSheet}
 			title={transitionChipView.title}
 			aria-label="Change transition mix for the next track"
@@ -7176,6 +7547,8 @@
 					bind:this={notificationBellEl}
 					type="button"
 					class="relative inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-white/80 transition hover:border-white/20 hover:bg-white/[0.09] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none lg:h-10 lg:w-10"
+					onpointerenter={loadNotificationCenter}
+					onfocus={loadNotificationCenter}
 					onclick={openNotificationCenter}
 					aria-label={notificationBellLabel}
 					aria-haspopup="dialog"
@@ -7229,6 +7602,17 @@
 			/>
 		{/if}
 
+		<SupportPrompt
+			state={supportPromptState}
+			eligible={Boolean(supportPromptState?.eligible)}
+			suppressed={supportPromptSuppressed}
+			busy={supportPromptBusy}
+			openSupport={openSupportWorkspace}
+			onSnooze={() => void snoozeSupportPromptAction()}
+			onOptOut={() => void optOutSupportPromptAction()}
+			onDismiss={dismissSupportPromptForSession}
+		/>
+
 		<div class="flex min-h-0 flex-1">
 			<!-- Left sidebar: desktop navigation + sticky-bottom Invite card -->
 			<aside
@@ -7248,6 +7632,8 @@
 										? 'bg-white/[0.08] text-white ring-1 ring-white/10'
 										: 'text-white/60 hover:bg-white/[0.05] hover:text-white'}"
 									aria-current={workspace === item.id ? 'page' : undefined}
+									onpointerenter={() => prefetchWorkspace(item.id)}
+									onfocus={() => prefetchWorkspace(item.id)}
 									onclick={() => selectWorkspace(item.id)}
 								>
 									<span
@@ -7368,7 +7754,7 @@
 								<div class="mx-auto w-full max-w-[940px] lg:p-7">
 									{#if !isDesktop}
 										<div
-											class="sticky top-0 z-30 border-b border-white/[0.07] bg-[#0b0912]/95 px-3 py-2 backdrop-blur-xl"
+											class="sticky top-0 z-30 border-b border-white/[0.07] bg-[#0b0912]/95 px-3 py-2"
 										>
 											{@render searchField(true)}
 										</div>
@@ -9582,6 +9968,104 @@
 										</p>
 									</section>
 								</div>
+							{:else if workspace === 'support'}
+								{#if SupportPageLazy}
+									<SupportPageLazy
+										onBack={returnFromFundingWorkspace}
+										onOpenContributors={openContributorsWorkspace}
+									/>
+								{:else}
+									<div
+										class="mx-auto w-full max-w-[900px] p-3 sm:p-5 lg:p-7"
+										role="status"
+										aria-live="polite"
+									>
+										<div
+											class="panel flex flex-col items-center justify-center gap-3 rounded-3xl px-4 py-10 text-center"
+										>
+											{#if supportPageLoadFailed}
+												<TriangleExclamationPoint
+													class="h-5 w-5 text-rose-200"
+													aria-hidden="true"
+												/>
+												<p class="text-sm font-semibold text-white/85">
+													Couldn't load the Support page
+												</p>
+												<div class="flex flex-wrap justify-center gap-2">
+													<button
+														type="button"
+														class={buttonClass('primary', 'sm')}
+														onclick={loadSupportPage}
+													>
+														Try again
+													</button>
+													<button
+														type="button"
+														class={buttonClass('secondary', 'sm')}
+														onclick={returnFromFundingWorkspace}
+													>
+														Back to workspace
+													</button>
+												</div>
+											{:else}
+												<LoaderCircle
+													class="h-5 w-5 animate-spin text-fuchsia-200"
+													aria-hidden="true"
+												/>
+												<p class="text-sm text-white/65">Loading Support…</p>
+											{/if}
+										</div>
+									</div>
+								{/if}
+							{:else if workspace === 'contributors'}
+								{#if ContributorsPageLazy}
+									<ContributorsPageLazy
+										onBack={returnFromFundingWorkspace}
+										onOpenSupport={openSupportWorkspace}
+									/>
+								{:else}
+									<div
+										class="mx-auto w-full max-w-[900px] p-3 sm:p-5 lg:p-7"
+										role="status"
+										aria-live="polite"
+									>
+										<div
+											class="panel flex flex-col items-center justify-center gap-3 rounded-3xl px-4 py-10 text-center"
+										>
+											{#if contributorsPageLoadFailed}
+												<TriangleExclamationPoint
+													class="h-5 w-5 text-rose-200"
+													aria-hidden="true"
+												/>
+												<p class="text-sm font-semibold text-white/85">
+													Couldn't load the Contributors page
+												</p>
+												<div class="flex flex-wrap justify-center gap-2">
+													<button
+														type="button"
+														class={buttonClass('primary', 'sm')}
+														onclick={loadContributorsPage}
+													>
+														Try again
+													</button>
+													<button
+														type="button"
+														class={buttonClass('secondary', 'sm')}
+														onclick={returnFromFundingWorkspace}
+													>
+														Back to workspace
+													</button>
+												</div>
+											{:else}
+												<LoaderCircle
+													class="h-5 w-5 animate-spin text-fuchsia-200"
+													aria-hidden="true"
+												/>
+												<p class="text-sm text-white/65">Loading Contributors…</p>
+											{/if}
+										</div>
+									</div>
+								{/if}
 							{:else}
 								<!-- =========================== SETTINGS =========================== -->
 								<div class="mx-auto w-full max-w-[900px] space-y-3 p-3 sm:space-y-5 sm:p-5 lg:p-7">
@@ -10182,6 +10666,145 @@
 													{/if}
 												</div>
 											</div>
+										</div>
+									</section>
+
+									<!-- Support & reminders (spec 025) -->
+									<section
+										aria-labelledby="settings-support-title"
+										class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6"
+									>
+										<div class="flex items-start gap-2.5 sm:gap-3">
+											<span class="{ICON_TILE} text-fuchsia-200">
+												<HandHeart class="h-5 w-5" />
+											</span>
+											<div class="min-w-0">
+												<h3
+													id="settings-support-title"
+													class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
+												>
+													{t('settings.support.title')}
+												</h3>
+												<p class="mt-0.5 text-[11px] leading-relaxed text-white/45 sm:text-xs">
+													{t('settings.support.subtitle')}
+												</p>
+											</div>
+										</div>
+
+										<div class="mt-3 grid gap-2 sm:mt-4 sm:grid-cols-2">
+											<button
+												type="button"
+												class="flex w-full items-start justify-between gap-3 rounded-2xl border border-white/[0.07] bg-white/[0.03] p-3 text-left transition hover:border-white/15 hover:bg-white/[0.06] focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none sm:p-4"
+												onclick={openSupportWorkspace}
+											>
+												<span class="min-w-0">
+													<span class="block text-sm font-semibold text-white/90">
+														{t('settings.support.openSupport')}
+													</span>
+													<span class="mt-0.5 block text-[11px] leading-relaxed text-white/45">
+														{t('settings.support.openSupportHint')}
+													</span>
+												</span>
+												<ExternalLink
+													class="mt-0.5 h-4 w-4 shrink-0 text-white/35"
+													aria-hidden="true"
+												/>
+											</button>
+											<button
+												type="button"
+												class="flex w-full items-start justify-between gap-3 rounded-2xl border border-white/[0.07] bg-white/[0.03] p-3 text-left transition hover:border-white/15 hover:bg-white/[0.06] focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none sm:p-4"
+												onclick={openContributorsWorkspace}
+											>
+												<span class="min-w-0">
+													<span class="block text-sm font-semibold text-white/90">
+														{t('settings.support.openContributors')}
+													</span>
+													<span class="mt-0.5 block text-[11px] leading-relaxed text-white/45">
+														{t('settings.support.openContributorsHint')}
+													</span>
+												</span>
+												<ExternalLink
+													class="mt-0.5 h-4 w-4 shrink-0 text-white/35"
+													aria-hidden="true"
+												/>
+											</button>
+										</div>
+
+										<div
+											class="mt-2.5 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:mt-3 sm:p-4"
+										>
+											<div class="flex items-start gap-2.5">
+												<span
+													class="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-fuchsia-300/20 bg-fuchsia-500/10 text-fuchsia-100"
+												>
+													<Heart class="h-4 w-4" aria-hidden="true" />
+												</span>
+												<div class="min-w-0">
+													<p class="text-sm font-semibold text-white/90">
+														{t('settings.support.remindersTitle')}
+													</p>
+													<p class="mt-0.5 text-[11px] leading-relaxed text-white/45 sm:text-xs">
+														{t('settings.support.remindersHint')}
+													</p>
+												</div>
+											</div>
+
+											<div
+												class="mt-3 flex items-center justify-between gap-3 border-t border-white/[0.06] pt-2.5"
+											>
+												<div class="min-w-0">
+													<p class="text-xs font-semibold text-white/85">
+														{t('settings.support.optOutToggle')}
+													</p>
+													<p class="mt-0.5 text-[10.5px] leading-relaxed text-white/40">
+														{t('settings.support.optOutHint')}
+													</p>
+												</div>
+												<button
+													type="button"
+													role="switch"
+													aria-checked={supportOptOut}
+													aria-label={t('settings.support.optOutToggle')}
+													class="relative h-7 w-12 shrink-0 rounded-full border transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 {supportOptOut
+														? 'border-emerald-300/30 bg-emerald-400/30'
+														: 'border-white/10 bg-white/[0.06]'}"
+													disabled={supportOptOutBusy || !supportRemindersAvailable}
+													onclick={() => void updateSupportOptOut(!supportOptOut)}
+													title={t('settings.support.optOutToggle')}
+												>
+													<span
+														class="absolute top-1/2 h-5 w-5 -translate-y-1/2 rounded-full bg-white shadow transition-all {supportOptOut
+															? 'left-6'
+															: 'left-1'}"
+													></span>
+												</button>
+											</div>
+
+											<div
+												class="mt-2.5 flex items-start gap-2 border-t border-white/[0.06] pt-2.5"
+											>
+												<ShieldCheck
+													class="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-200/70"
+													aria-hidden="true"
+												/>
+												<div class="min-w-0">
+													<p
+														class="text-xs font-medium text-white/75"
+														role="status"
+														aria-live="polite"
+													>
+														{supportReminderStatusText}
+													</p>
+													<p class="mt-0.5 text-[10.5px] leading-relaxed text-white/40">
+														{t('settings.support.privacyNote')}
+													</p>
+												</div>
+											</div>
+											{#if supportOptOutError}
+												<p role="alert" class="mt-2 text-[11px] leading-relaxed text-rose-100/80">
+													{supportOptOutError}
+												</p>
+											{/if}
 										</div>
 									</section>
 
@@ -11311,7 +11934,7 @@
 						{:else if current}
 							<!-- Compact mobile Now Playing dock; advanced controls live in the expanded sheet -->
 							<div
-								class="sticky bottom-0 z-20 border-t border-white/[0.07] bg-[#090711]/95 px-3 pt-2 pb-2 backdrop-blur-xl"
+								class="sticky bottom-0 z-20 border-t border-white/[0.07] bg-[#090711]/95 px-3 pt-2 pb-2"
 							>
 								{@render playbackErrorBanner('mb-2')}
 								<section aria-label="Now playing" class="relative flex flex-col gap-2">
@@ -11718,6 +12341,8 @@
 												<button
 													type="button"
 													class="mt-1.5 flex max-w-full min-w-0 items-center gap-1 rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] font-semibold text-white/65 transition hover:border-fuchsia-300/25 hover:bg-fuchsia-500/10 hover:text-fuchsia-100 focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
+													onpointerenter={loadTransitionSheet}
+													onfocus={loadTransitionSheet}
 													onclick={openTransitionSheet}
 													aria-label="Change transition mix for the next track"
 													title="Change transition mix"
@@ -11761,8 +12386,8 @@
 			style="padding-bottom: max(0.25rem, env(safe-area-inset-bottom));"
 			aria-label="Workspaces"
 		>
-			<ul class="grid grid-cols-6 gap-0.5 sm:gap-1">
-				{#each NAV_ITEMS as item (item.id)}
+			<ul class="grid grid-cols-7 gap-0.5 sm:gap-1">
+				{#each MOBILE_NAV_ITEMS as item (item.id)}
 					{const Icon = $derived(item.icon)}
 					<li>
 						<button
@@ -11772,6 +12397,8 @@
 								? 'bg-white/[0.08] text-white ring-1 ring-white/10'
 								: 'text-white/55 hover:bg-white/[0.05] hover:text-white'}"
 							aria-current={workspace === item.id ? 'page' : undefined}
+							onpointerenter={() => prefetchWorkspace(item.id)}
+							onfocus={() => prefetchWorkspace(item.id)}
 							onclick={() => selectWorkspace(item.id)}
 						>
 							<span
@@ -12113,7 +12740,7 @@
 			/>
 			<div class="relative z-10 flex min-h-0 flex-1 flex-col">
 				<div
-					class="z-20 flex shrink-0 items-start justify-between gap-2 border-b border-white/[0.07] bg-[#0c0916]/90 px-3.5 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 backdrop-blur-xl sm:gap-3 sm:border-b-0 sm:bg-transparent sm:px-7 sm:pt-5 sm:pb-0 sm:backdrop-blur-none"
+					class="z-20 flex shrink-0 items-start justify-between gap-2 border-b border-white/[0.07] bg-[#0c0916]/90 px-3.5 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 sm:gap-3 sm:border-b-0 sm:bg-transparent sm:px-7 sm:pt-5 sm:pb-0"
 				>
 					<div class="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
 						<span
@@ -12661,29 +13288,114 @@
 {/if}
 
 {#if transitionSheetOpen}
-	<TransitionSheet
-		options={transitionOptions}
-		loading={transitionOptionsLoading}
-		error={transitionOptionsError}
-		saving={transitionSaving}
-		onclose={closeTransitionSheet}
-		onretry={() => void loadTransitionOptions()}
-		onselect={(style) => void selectTransitionOverride(style)}
-		{autoDjEnabled}
-		autoDjBusy={settingsBusy}
-		ontoggleautodj={toggleAutoDj}
-	/>
+	{#if TransitionSheetLazy}
+		<TransitionSheetLazy
+			options={transitionOptions}
+			loading={transitionOptionsLoading}
+			error={transitionOptionsError}
+			saving={transitionSaving}
+			onclose={closeTransitionSheet}
+			onretry={() => void loadTransitionOptions()}
+			onselect={(style: string | null) => void selectTransitionOverride(style)}
+			{autoDjEnabled}
+			autoDjBusy={settingsBusy}
+			ontoggleautodj={toggleAutoDj}
+			mixMode={appSettings?.mix_mode ?? 'balanced'}
+			mixModeBusy={settingsBusy}
+			onselectmixmode={(mode: AutoDjMixMode) => void changeMixMode(mode)}
+		/>
+	{:else}
+		<div class="fixed inset-0 z-[75] flex items-end justify-center sm:items-center sm:p-4">
+			<button
+				type="button"
+				class="absolute inset-0 cursor-default bg-black/75"
+				onclick={closeTransitionSheet}
+				aria-label="Close transition options"
+			></button>
+			<div
+				class="relative flex w-full max-w-lg flex-col items-center gap-3 rounded-t-[28px] border border-white/12 bg-[#0c0916] px-6 py-8 text-center shadow-[0_45px_100px_-35px_rgba(0,0,0,0.98)] sm:rounded-[28px]"
+				role="status"
+				aria-live="polite"
+			>
+				{#if transitionSheetLoadFailed}
+					<TriangleExclamationPoint class="h-5 w-5 text-rose-200" aria-hidden="true" />
+					<p class="text-sm font-semibold text-white/85">Couldn't load transition options</p>
+					<div class="flex flex-wrap justify-center gap-2">
+						<button
+							type="button"
+							class={buttonClass('primary', 'sm')}
+							onclick={loadTransitionSheet}
+						>
+							Try again
+						</button>
+						<button
+							type="button"
+							class={buttonClass('secondary', 'sm')}
+							onclick={closeTransitionSheet}
+						>
+							Close
+						</button>
+					</div>
+				{:else}
+					<LoaderCircle class="h-5 w-5 animate-spin text-fuchsia-200" aria-hidden="true" />
+					<p class="text-sm text-white/65">Loading transition options…</p>
+				{/if}
+			</div>
+		</div>
+	{/if}
 {/if}
 
 {#if notificationCenterOpen}
-	<NotificationCenter
-		notificationState={notifications}
-		actionBusy={notificationActionBusy}
-		onclose={closeNotificationCenter}
-		onmarkread={(id) => void markNotificationReadAction(id)}
-		onmarkallread={() => void markAllNotificationsReadAction()}
-		onclear={() => void clearNotificationsAction()}
-	/>
+	{#if NotificationCenterLazy}
+		<NotificationCenterLazy
+			notificationState={notifications}
+			actionBusy={notificationActionBusy}
+			onclose={closeNotificationCenter}
+			onmarkread={(id: string) => void markNotificationReadAction(id)}
+			onmarkallread={() => void markAllNotificationsReadAction()}
+			onclear={() => void clearNotificationsAction()}
+		/>
+	{:else}
+		<div
+			class="fixed inset-0 z-[75] flex items-start justify-center p-2 pt-[calc(env(safe-area-inset-top)+0.5rem)] sm:justify-end sm:p-4 sm:pt-20 sm:pr-4"
+		>
+			<button
+				type="button"
+				class="absolute inset-0 cursor-default bg-black/70"
+				onclick={closeNotificationCenter}
+				aria-label="Close notifications"
+			></button>
+			<div
+				class="relative flex w-full max-w-[430px] flex-col items-center gap-3 rounded-[26px] border border-white/10 bg-[#14101f] px-6 py-8 text-center shadow-[0_40px_90px_-30px_rgba(0,0,0,0.95)]"
+				role="status"
+				aria-live="polite"
+			>
+				{#if notificationCenterLoadFailed}
+					<TriangleExclamationPoint class="h-5 w-5 text-rose-200" aria-hidden="true" />
+					<p class="text-sm font-semibold text-white/85">Couldn't load notifications</p>
+					<div class="flex flex-wrap justify-center gap-2">
+						<button
+							type="button"
+							class={buttonClass('primary', 'sm')}
+							onclick={loadNotificationCenter}
+						>
+							Try again
+						</button>
+						<button
+							type="button"
+							class={buttonClass('secondary', 'sm')}
+							onclick={closeNotificationCenter}
+						>
+							Close
+						</button>
+					</div>
+				{:else}
+					<LoaderCircle class="h-5 w-5 animate-spin text-fuchsia-200" aria-hidden="true" />
+					<p class="text-sm text-white/65">Loading notifications…</p>
+				{/if}
+			</div>
+		</div>
+	{/if}
 {/if}
 
 <Toasts />

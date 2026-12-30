@@ -1,3 +1,4 @@
+import { likeCount as sharedLikeCount } from '@party-player/shared';
 import type {
 	AppSettings,
 	CacheClearScope,
@@ -8,6 +9,8 @@ import type {
 	PartySnapshot,
 	PendingProposalView
 } from './api';
+
+export { formatBytes as formatByteSize } from '@party-player/shared';
 
 /**
  * Pure helpers for the spec 022 library, host identity, auto-fill and storage
@@ -290,9 +293,7 @@ export function trackLiked(track: Pick<CollectionTrack, 'liked' | 'like_count'>)
 }
 
 export function trackLikeCount(track: Pick<CollectionTrack, 'like_count'>): number {
-	return typeof track.like_count === 'number' && Number.isFinite(track.like_count)
-		? Math.max(0, Math.floor(track.like_count))
-		: 0;
+	return sharedLikeCount(track);
 }
 
 export function trackYear(track: Pick<CollectionTrack, 'year'>): number | null {
@@ -1024,16 +1025,6 @@ export function normalizeStorageStats(
 		freeBytes: freeBytes != null ? Math.round(freeBytes) : null,
 		categories: categories.sort((left, right) => right.bytes - left.bytes)
 	};
-}
-
-export function formatByteSize(bytes: number | null | undefined, fallback = '—'): string {
-	if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return fallback;
-	if (bytes === 0) return '0 B';
-	if (bytes >= 1_099_511_627_776) return `${(bytes / 1_099_511_627_776).toFixed(1)} TB`;
-	if (bytes >= 1_073_741_824) return `${(bytes / 1_073_741_824).toFixed(1)} GB`;
-	if (bytes >= 1_048_576) return `${(bytes / 1_048_576).toFixed(1)} MB`;
-	if (bytes >= 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-	return `${Math.round(bytes)} B`;
 }
 
 export const CACHE_CLEAR_SCOPES: readonly CacheClearScope[] = [

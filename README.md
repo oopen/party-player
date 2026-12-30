@@ -68,6 +68,19 @@ New here? Read the [Host Guide](docs/users/host-guide.md) and
 [Guest Guide](docs/users/guest-guide.md), or browse the
 [GitHub Wiki](https://github.com/oOpen/party-player/wiki).
 
+## Support Party Player
+
+Party Player is free and local-first. Official funding channels are currently pending;
+when maintainers configure them, the Master app shows them on its **Support** page
+alongside non-financial ways to help. You can support the project today by sharing it,
+starring the repository, reporting bugs, joining discussions and improving code,
+documentation or translations. The Master also has a **Contributors & Sponsors** page
+for public contributors and opt-in sponsors.
+
+See [Support and contributors](docs/users/support.md) for the in-app pages, privacy
+details and optional reminder controls, and [SUPPORT.md](SUPPORT.md) for community
+support channels.
+
 ## Documentation
 
 - **For everyone:** [documentation index](docs/README.md) and
@@ -76,7 +89,8 @@ New here? Read the [Host Guide](docs/users/host-guide.md) and
   [developer guides](docs/developer/)
 - **Community standards:** [Code of Conduct](CODE_OF_CONDUCT.md)
 - **Security:** [SECURITY.md](SECURITY.md)
-- **Support:** [SUPPORT.md](SUPPORT.md)
+- **Support:** [SUPPORT.md](SUPPORT.md) and
+  [Support and contributors](docs/users/support.md)
 
 ## Development
 

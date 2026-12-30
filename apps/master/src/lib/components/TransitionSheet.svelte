@@ -7,7 +7,8 @@
 		TriangleExclamationPoint,
 		X
 	} from '@lucide/svelte';
-	import type { TransitionOption, TransitionOptions } from '../api';
+	import { activateFocusTrap } from '@party-player/ui';
+	import type { AutoDjMixMode, TransitionOption, TransitionOptions } from '../api';
 	import { buttonClass } from '../ui';
 
 	interface Props {
@@ -21,6 +22,9 @@
 		autoDjEnabled?: boolean;
 		autoDjBusy?: boolean;
 		ontoggleautodj?: () => void;
+		mixMode?: AutoDjMixMode;
+		mixModeBusy?: boolean;
+		onselectmixmode?: (mode: AutoDjMixMode) => void;
 	}
 
 	let {
@@ -33,15 +37,26 @@
 		onselect,
 		autoDjEnabled = true,
 		autoDjBusy = false,
-		ontoggleautodj
+		ontoggleautodj,
+		mixMode = 'balanced',
+		mixModeBusy = false,
+		onselectmixmode
 	}: Props = $props();
 
 	let closeBtnEl = $state<HTMLButtonElement | null>(null);
+	let panelEl = $state<HTMLDivElement | null>(null);
 
 	$effect(() => {
-		closeBtnEl?.focus();
+		if (!panelEl) return;
+		return activateFocusTrap(panelEl, {
+			onEscape: onclose,
+			initialFocus: closeBtnEl,
+			restoreFocus: false,
+			lockScroll: true
+		});
 	});
 
+	const MIX_MODES: readonly AutoDjMixMode[] = ['balanced', 'bold'];
 	const autoSelected = $derived(Boolean(options && options.override_style == null));
 	const busy = $derived(saving !== null);
 
@@ -63,6 +78,10 @@
 				return 'Long blend';
 			case 'echo_out':
 				return 'Echo out';
+			case 'reverb_blend':
+				return 'Reverb blend';
+			case 'riser_build':
+				return 'Riser build';
 			default:
 				return 'Fade out/in';
 		}
@@ -81,9 +100,11 @@
 		aria-label="Close transition options"
 	></button>
 	<div
+		bind:this={panelEl}
 		role="dialog"
 		aria-modal="true"
 		aria-labelledby="transition-sheet-title"
+		tabindex="-1"
 		class="relative flex max-h-[88dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-[28px] border border-white/12 bg-[#0c0916] shadow-[0_45px_100px_-35px_rgba(0,0,0,0.98)] sm:max-h-[min(85dvh,720px)] sm:rounded-[28px]"
 	>
 		<div
@@ -194,6 +215,39 @@
 						>
 							Retry
 						</button>
+					</div>
+				{/if}
+
+				{#if onselectmixmode && autoDjEnabled}
+					<div
+						class="mb-3 flex items-center justify-between gap-3 rounded-2xl border border-white/[0.08] bg-white/[0.03] px-3 py-2.5"
+					>
+						<div class="min-w-0">
+							<span class="block text-[12px] font-semibold text-white/90">Smart mix mode</span>
+							<span class="mt-0.5 block text-[10.5px] leading-relaxed text-white/45">
+								Balanced keeps effects conservative; Bold prefers bigger effects when safe.
+							</span>
+						</div>
+						<div
+							class="inline-flex shrink-0 rounded-full border border-white/10 bg-black/30 p-0.5"
+							role="group"
+							aria-label="Smart mix mode"
+						>
+							{#each MIX_MODES as mode (mode)}
+								<button
+									type="button"
+									class="rounded-full px-2.5 py-1 text-[11px] font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 {mixMode ===
+									mode
+										? 'bg-fuchsia-500/25 text-white'
+										: 'text-white/55 hover:text-white'}"
+									aria-pressed={mixMode === mode}
+									disabled={busy || mixModeBusy}
+									onclick={() => onselectmixmode(mode)}
+								>
+									{mode === 'balanced' ? 'Balanced' : 'Bold'}
+								</button>
+							{/each}
+						</div>
 					</div>
 				{/if}
 
