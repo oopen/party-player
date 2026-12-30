@@ -59,7 +59,7 @@ dev-linux:
 [group('dev')]
 dev-fmt:
     cargo fmt --all
-    pnpm --dir apps/master format
+    pnpm -r --if-present format
 
 # --- Quality ---------------------------------------------------------------------
 
@@ -77,11 +77,21 @@ check-clippy:
 [group('check')]
 check-rust: check-fmt check-clippy
 
-# Check frontend formatting, Svelte types and SvelteKit sync.
+# Check frontend formatting, TypeScript/Svelte types across all JS workspaces.
 [group('check')]
 check-js: env-js
-    pnpm --dir apps/master lint
-    pnpm --dir apps/master check
+    pnpm -r --if-present lint
+    pnpm -r --if-present check
+
+# Validate built Master/Guest/TV outputs for strict CSP, assets and budgets.
+[group('check')]
+check-web-build:
+    node scripts/check-web-build.mjs
+
+# Validate funding config, public supporter snapshots and placeholder privacy.
+[group('check')]
+check-funding:
+    node scripts/check-funding.mjs
 
 # Syntax-check project shell and Node scripts.
 [group('check')]
@@ -163,7 +173,7 @@ profile-rust-timings:
 
 # Run all non-build quality gates sequentially.
 [group('check')]
-check-all: check-rust check-js check-scripts check-docs check-versions check-workflows test-rust test-js
+check-all: check-rust check-js check-scripts check-funding check-docs check-versions check-workflows check-web-build test-rust test-js
 
 # --- Tests -----------------------------------------------------------------------
 
@@ -205,8 +215,22 @@ test-all: test-rust test-js
 
 # Build the Master SvelteKit frontend for the current host.
 [group('build')]
-build-web: env-js
+build-master: env-js
     pnpm --dir apps/master build
+
+# Build the embedded Guest/TV Vite/Svelte apps into build/guest.
+[group('build')]
+build-guest: env-js
+    pnpm --dir apps/guest build
+
+# Build Master plus the embedded Guest/Screen web apps.
+[group('build')]
+build-web: build-master build-guest
+
+# Refresh the public supporter snapshot from configured funding providers.
+[group('release')]
+funding-update:
+    node scripts/update-supporters.mjs
 
 # Build the Master Tauri debug binary without bundles.
 # Set PARTY_PREBUILT_WEB=1 to reuse an existing apps/master/build directory.

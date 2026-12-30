@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build one Android release APK inside the prepared SDK/NDK environment.
 # Usage: scripts/release-build-android.sh <tauri-target> <rust-target> <clang-target> <android-include>
-# Set PARTY_PREBUILT_WEB=1 to reuse an already-built apps/master/build directory.
+# Set PARTY_PREBUILT_WEB=1 to reuse already-built apps/master/build and build/guest directories.
 set -euo pipefail
 
 if [[ $# -ne 4 ]]; then
@@ -23,6 +23,10 @@ fi
 if [[ "${PARTY_PREBUILT_WEB:-0}" == "1" ]]; then
   if [[ ! -f apps/master/build/index.html ]]; then
     echo "PARTY_PREBUILT_WEB=1 requires apps/master/build/index.html; run 'just build-web' or download the master-frontend artifact first." >&2
+    exit 1
+  fi
+  if [[ ! -f build/guest/asset-manifest.json || ! -f build/guest/index.html || ! -f build/guest/screen.html ]]; then
+    echo "PARTY_PREBUILT_WEB=1 requires build/guest/asset-manifest.json, index.html and screen.html; run 'just build-web' or download the guest-web artifact first." >&2
     exit 1
   fi
   # Tauri merges TAURI_CONFIG into tauri.conf.json; an empty beforeBuildCommand

@@ -3,7 +3,9 @@
 //! The server is started by the Master (Tauri) for the duration of a party and exposes a small,
 //! guest-safe surface on the LAN (or any bind address chosen by the host):
 //!
-//! - `GET /` and `GET /join` serve a self-contained mobile-first guest page (no external assets).
+//! - `GET /` and `GET /join` serve the built mobile-first Guest app; `GET /screen` serves the
+//!   built read-only TV/Screen app. Both are embedded from `build/guest/asset-manifest.json` at
+//!   compile time by `build.rs` (run `just build-web` first).
 //! - `POST /api/session` exchanges the invite token for an `HttpOnly` session cookie. The token
 //!   travels in the URL fragment (`/join#<token>`) so it never reaches server access logs or a
 //!   `Referer` header, is compared in constant time and is never logged by this crate.
@@ -53,8 +55,7 @@
 //! The guest server shares [`PartyService`] through an `Arc<std::sync::Mutex<PartyService>>`.
 //! Locks are only held for short synchronous service calls and never across `.await` points. The
 //! Master should call [`GuestServerHandle::notify_state_changed`] after host-side mutations so
-//! connected guests receive a fresh snapshot immediately (guests also poll `/api/state` every
-//! 1.5 s as a fallback).
+//! connected guests receive a fresh snapshot immediately.
 //!
 //! # Security notes
 //!
@@ -63,7 +64,8 @@
 //!   TLS-terminating tunnel sits in front of it for remote access. Server-side revocation stays
 //!   authoritative at deliberate party stop, invite rotation and explicit revoke-all.
 //! - HTTP request bodies are limited to 16 KiB and WebSocket messages to 8 KiB.
-//! - Every response carries a self-only Content Security Policy and no CORS headers are sent.
+//! - Every response carries a strict self-only Content Security Policy (no inline scripts/styles)
+//!   and no CORS headers are sent; built static assets use strong ETags and versioned caching.
 //! - No request path logs tokens, session ids or invite URLs. [`GuestServerInfo::invite_url`] and
 //!   [`GuestServerInfo::qr_svg`] contain the token by design and should be shown, not logged.
 

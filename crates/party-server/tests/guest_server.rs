@@ -716,263 +716,474 @@ fn invite_info_contains_urls_qr_and_token_fragment() {
     assert_eq!(info.mdns_error, None);
 }
 
-#[test]
-fn guest_page_is_embedded_self_contained_and_hardened() {
-    let server = TestServer::start();
+const EXPECTED_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ws: wss:; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
-    for path in ["/", "/join"] {
-        let mut response = server
-            .agent
-            .get(&server.url(path))
-            .call()
-            .expect("GET page");
-        assert_eq!(response.status(), 200);
-        let headers = response.headers().clone();
-        let content_type = headers
-            .get("content-type")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
-        assert!(
-            content_type.starts_with("text/html"),
-            "content type: {content_type}"
-        );
-        let csp = headers
-            .get("content-security-policy")
-            .and_then(|value| value.to_str().ok())
-            .expect("CSP header");
-        assert!(csp.contains("default-src 'none'"));
-        assert!(csp.contains("connect-src 'self'"));
-        assert!(!csp.contains("http:") && !csp.contains("https:"));
-        assert_eq!(
-            headers
-                .get("x-content-type-options")
-                .and_then(|value| value.to_str().ok()),
-            Some("nosniff")
-        );
-        assert_eq!(
-            headers
-                .get("referrer-policy")
-                .and_then(|value| value.to_str().ok()),
-            Some("no-referrer")
-        );
-        assert_eq!(
-            headers
-                .get("cache-control")
-                .and_then(|value| value.to_str().ok()),
-            Some("no-store")
-        );
-        assert!(headers.get("access-control-allow-origin").is_none());
+fn header_value(response: &ureq::http::Response<ureq::Body>, name: &str) -> String {
+    response
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned()
+}
 
-        let body = response.body_mut().read_to_string().expect("page body");
-        assert!(body.contains("<!doctype html>"));
-        assert!(
-            body.contains("location.hash"),
-            "reads the invite token from the fragment"
-        );
-        assert!(body.contains("t="));
-        assert!(body.contains("/api/session"));
-        assert!(body.contains("/api/state"));
-        assert!(body.contains("/api/me"));
-        assert!(body.contains("fetchMe"));
-        assert!(body.contains("restoreSessionIdentity"));
-        assert!(body.contains("/api/playback"));
-        assert!(body.contains("/api/presence"));
-        assert!(body.contains("/api/search"));
-        assert!(body.contains("/ws"));
-        assert!(body.contains("id=\"join-form\""));
-        assert!(body.contains("id=\"search-form\""));
-        assert!(body.contains("id=\"search-results\""));
-        assert!(!body.contains("id=\"propose-form\""));
-        assert!(!body.contains("Or add manually"));
-        assert!(body.contains("id=\"skip-card\""));
-        assert!(body.contains("id=\"player-bar\""));
-        assert!(body.contains("id=\"player-sheet\""));
-        assert!(body.contains("id=\"bottom-dock\""));
-        assert!(body.contains("id=\"bar-likes\""));
-        assert!(body.contains("id=\"bar-like-count\""));
-        assert!(body.contains("id=\"bar-elapsed\""));
-        assert!(body.contains("id=\"bar-duration\""));
-        assert!(body.contains("aria-haspopup=\"dialog\""));
-        assert!(body.contains("aria-controls=\"player-sheet\""));
-        assert!(body.contains("aria-expanded=\"false\""));
-        assert!(body.contains("role=\"progressbar\""));
-        assert!(body.contains("class=\"sheet-top\""));
-        assert!(body.contains("parts.title.title = title"));
-        assert!(body.contains("initialsFor"));
-        assert!(body.contains("id=\"sheet-like\""));
-        assert!(body.contains("id=\"sheet-like-count\""));
-        assert!(body.contains("aria-pressed"));
-        assert!(body.contains("toggle_like"));
-        assert!(body.contains("like_count"));
-        assert!(body.contains("liked_by"));
-        assert!(body.contains("Like this track"));
-        assert!(body.contains("Unlike this track"));
-        assert!(body.contains("id=\"sheet-lyrics\""));
-        assert!(body.contains("id=\"sheet-lyrics-source\""));
-        assert!(body.contains("id=\"sheet-lyrics-body\""));
-        assert!(body.contains("id=\"sheet-lyrics-message\""));
-        assert!(body.contains("id=\"sheet-lyrics-lines\""));
-        assert!(body.contains("/api/lyrics/current"));
-        assert!(body.contains("lyricsCache"));
-        assert!(body.contains("lyricsKey"));
-        assert!(body.contains("updateLyricsSync"));
-        assert!(body.contains("No lyrics found for this track."));
-        assert!(body.contains("This track is instrumental — no lyrics to display."));
-        assert!(body.contains("Lyrics are unavailable right now — retrying automatically."));
-        assert!(body.contains("via "));
-        assert!(body.contains("aria-live=\"polite\""));
-        assert!(!body.contains("grace period"));
-        assert!(body.contains("Search"));
-        assert!(body.contains("Room"));
-        assert!(body.contains("Who's here"));
-        assert!(body.contains("Host"));
-        assert!(body.contains("Show TV screen"));
-        assert!(body.contains("join-screen-link"));
-        assert!(body.contains("room-screen-link"));
-        assert!(body.contains("/screen#"));
-        assert!(body.contains("request_skip"));
-        assert!(body.contains("Voted skip"));
-        assert!(body.contains("Voted keep"));
-        assert!(body.contains("Keep"));
-        // Guest search pagination, serialization and result badges.
-        assert!(body.contains("id=\"search-sentinel\""));
-        assert!(body.contains("<button id=\"search-sentinel\""));
-        assert!(body.contains("id=\"search-sentinel\" class=\"search-sentinel\" type=\"button\""));
-        assert!(body.contains("var MESSAGES = {"));
-        assert!(body.contains("function t(key, params)"));
-        assert!(body.contains("IntersectionObserver"));
-        assert!(body.contains("function maybeLoadMoreResults"));
-        assert!(body.contains("function sentinelIsNearViewport"));
-        assert!(body.contains("function scheduleSentinelCheck"));
-        assert!(body.contains("window.addEventListener('scroll', maybeLoadMoreResults"));
-        assert!(body.contains("function postSearchJson"));
-        assert!(body.contains("function enqueueSearchNetwork"));
-        assert!(body.contains("state.searchSeq"));
-        assert!(body.contains("state.searchMoreBusy"));
-        assert!(body.contains("seenSearchKeys"));
-        assert!(body.contains("seenMergeKeys"));
-        assert!(body.contains("response.status === 429"));
-        assert!(body.contains("state.searchRetryTimer"));
-        assert!(body.contains("searchSentinel.addEventListener('keydown'"));
-        assert!(!body.contains("a search is already in progress"));
-        assert!(body.contains("raw.cached === true"));
-        assert!(body.contains("createSearchBadge(t('badges.cached')"));
-        assert!(body.contains("createSearchBadge(t('badges.local')"));
-        assert!(body.contains("normalizeSuggestion"));
-        assert!(body.contains("createSuggestionIcon"));
-        assert!(body.contains("provider-logo-youtube"));
-        assert!(body.contains("Only YouTube and SoundCloud tracks can be queued from a guest."));
-        assert!(body.contains("Local only"));
-        // Search discovery: artist chip/results, quality batches, albums, cursor recovery.
-        assert!(body.contains("id=\"artist-chip-row\""));
-        assert!(body.contains("id=\"artist-chip\""));
-        assert!(body.contains("id=\"search-live\""));
-        assert!(body.contains("function openArtist"));
-        assert!(body.contains("function clearArtistFilter"));
-        assert!(body.contains("function renderArtistFilter"));
-        assert!(body.contains("payload.artist = state.artistFilter"));
-        assert!(body.contains("/api/quality"));
-        assert!(body.contains("QUALITY_BATCH_MAX = 20"));
-        assert!(body.contains("function flushQualityQueue"));
-        assert!(body.contains("quality-badge"));
-        assert!(body.contains("normalizeQualityInfo"));
-        assert!(body.contains("qualityLabelFor"));
-        assert!(body.contains("album-group"));
-        assert!(body.contains("albumGroupPlan"));
-        assert!(body.contains("discovery.albumHeadingAria"));
-        assert!(body.contains("cursor_expired"));
-        assert!(body.contains("EMPTY_PAGE_AUTO_LIMIT"));
-        assert!(body.contains("emptyPageCount"));
-        assert!(body.contains("id=\"bar-artist\""));
-        assert!(body.contains("id=\"sheet-badges\""));
-        assert!(body.contains("appendHostBadges"));
-        assert!(body.contains("submittingKeys"));
-        assert!(body.contains("QUEUE_SUBMIT_TIMEOUT_MS"));
-        assert!(body.contains("queueSubmitTimers"));
-        // Skip-vote broadcast toast and requester metadata.
-        assert!(body.contains("id=\"skip-notice\""));
-        assert!(body.contains("id=\"skip-notice-yes\""));
-        assert!(body.contains("id=\"skip-notice-no\""));
-        assert!(body.contains("id=\"skip-notice-dismiss\""));
-        assert!(body.contains("role=\"status\" aria-live=\"polite\" aria-atomic=\"true\""));
-        assert!(body.contains("maybeNotifySkipOpened"));
-        assert!(body.contains("skipRequesterName"));
-        assert!(body.contains("skipRequesterName(openSkip) + ' wants to skip'"));
-        assert!(body.contains("isEligibleForSkip"));
-        assert!(body.contains("eligible_participants"));
-        assert!(body.contains("skip.requested_by_name"));
-        assert!(body.contains("SKIP_NOTICE_STORAGE_KEY"));
-        assert!(body.contains("skipNoticeYes.addEventListener"));
-        assert!(body.contains("skipNoticeNo.addEventListener"));
-        // Guest Queue anti-double-add is driven by authoritative snapshot state, not a timed
-        // unlock, and the Now Playing sheet has a history sentinel for Android Back.
-        assert!(body.contains("queuedTracks"));
-        assert!(body.contains("queueTrackKey"));
-        assert!(body.contains("authoritativeQueuedStatuses"));
-        assert!(body.contains("reconcileQueuedTracks"));
-        assert!(body.contains("syncQueueButton"));
-        assert!(body.contains("queueButtonLabelFor"));
-        assert!(!body.contains("}, 2600);"));
-        assert!(!body.contains("button.textContent = 'Added'"));
-        assert!(body.contains("sheetHistoryPushed"));
-        assert!(body.contains("ppOverlay: 'now-playing'"));
-        assert!(
-            body.contains("history.pushState({ ppOverlay: 'now-playing' }, '', location.href)")
-        );
-        assert!(body.contains("window.addEventListener('popstate'"));
-        assert!(body.contains("isNameConflictMessage"));
-        assert!(!body.contains("Back online"));
-        assert!(!body.contains("Connection lost — reconnecting…"));
-        assert!(body.contains("up next"));
-        assert!(body.contains("peaks"));
-        assert!(!body.contains("The host pinged you"));
-        assert!(!body.contains("message.type === 'ping'"));
-        assert!(!body.contains("STATE_POLL_MS"));
-        assert!(!body.contains("PLAYBACK_POLL_MS"));
-        assert!(body.contains("FALLBACK_POLL_MS"));
-        assert!(body.contains("/api/sync"));
-        assert!(body.contains("message.type === 'sync'"));
-        assert!(body.contains("message.type === 'playback'"));
-        assert!(body.contains("message.type === 'waveform'"));
-        assert!(body.contains("message.type === 'presence'"));
-        assert!(body.contains("message.type === 'invite'"));
-        assert!(body.contains("startFallbackPolling"));
-        assert!(body.contains("stopFallbackPolling"));
-        assert!(body.contains("bindThumbImage"));
-        assert!(body.contains("is-loaded"));
-        assert!(
-            !body.contains("img.hidden = true"),
-            "thumbnails must fade in via is-loaded instead of toggling hidden"
-        );
-        assert!(body.contains("queue-round"));
-        assert!(body.contains("qbadge-bpm"));
-        assert!(body.contains("qbadge-style"));
-        assert!(body.contains("Strict majority"));
-        assert!(
-            !body.contains("innerHTML"),
-            "upstream data must be rendered with textContent only"
-        );
-        assert!(
-            body.contains("class=\"brand-mark\" aria-hidden=\"true\""),
-            "guest header must keep the accessible brand-mark wrapper"
-        );
-        assert!(body.contains("id=\"ppLogoBg\""));
-        assert!(body.contains("id=\"ppLogoGlow\""));
-        assert!(body.contains("id=\"ppLogoVinyl\""));
-        assert!(body.contains("id=\"ppLogoLabel\""));
-        assert_eq!(
-            body.matches("id=\"ppLogoBg\"").count(),
-            1,
-            "inline logo gradient IDs must be unique"
-        );
-        assert!(
-            !body.contains("M12 2.5a9.5 9.5 0 0 1 9.5 9.5"),
-            "old simple circle-arc brand mark must be replaced"
-        );
-        assert!(!body.contains("http://"), "no external assets or links");
-        assert!(!body.contains("https://"), "no external assets or links");
-        assert!(!body.contains("cdn."), "no CDN references");
+fn read_response_bytes(response: &mut ureq::http::Response<ureq::Body>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut response.body_mut().as_reader(), &mut bytes)
+        .expect("read response body");
+    bytes
+}
+
+fn read_response_text(response: &mut ureq::http::Response<ureq::Body>) -> String {
+    String::from_utf8(read_response_bytes(response)).expect("response body is UTF-8")
+}
+
+fn guest_asset_manifest() -> Value {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../build/guest/asset-manifest.json");
+    let text = fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    serde_json::from_str(&text).expect("asset-manifest.json is valid JSON")
+}
+
+fn manifest_files(manifest: &Value) -> &[Value] {
+    manifest["files"]
+        .as_array()
+        .expect("manifest files array")
+        .as_slice()
+}
+
+fn extract_html_attr(html: &str, attr: &str) -> Vec<String> {
+    let needle = format!("{attr}=\"");
+    let mut values = Vec::new();
+    let mut rest = html;
+    while let Some(start) = rest.find(&needle) {
+        rest = &rest[start + needle.len()..];
+        if let Some(end) = rest.find('"') {
+            values.push(rest[..end].to_owned());
+            rest = &rest[end + 1..];
+        } else {
+            break;
+        }
     }
+    values
+}
+
+fn assert_strict_html_headers(response: &ureq::http::Response<ureq::Body>) {
+    assert_eq!(
+        header_value(response, "content-type"),
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(
+        header_value(response, "content-security-policy"),
+        EXPECTED_CONTENT_SECURITY_POLICY
+    );
+    assert_eq!(header_value(response, "cache-control"), "no-cache");
+    let etag = header_value(response, "etag");
+    assert!(
+        etag.starts_with('"') && etag.ends_with('"'),
+        "strong ETag: {etag}"
+    );
+    assert_eq!(etag.len(), 66, "SHA-256 ETag with quotes: {etag}");
+    assert_eq!(header_value(response, "x-content-type-options"), "nosniff");
+    assert_eq!(header_value(response, "x-frame-options"), "DENY");
+    assert_eq!(header_value(response, "referrer-policy"), "no-referrer");
+    assert_eq!(
+        header_value(response, "cross-origin-resource-policy"),
+        "same-origin"
+    );
+    assert!(
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+}
+
+fn assert_html_shell(html: &str, manifest_link: &str) {
+    assert!(html.contains("<!doctype html>"));
+    assert!(html.contains("<div id=\"app\"></div>"));
+    assert!(html.contains("rel=\"manifest\""));
+    assert!(
+        html.contains(manifest_link),
+        "HTML must reference {manifest_link}"
+    );
+    assert!(html.contains("icons/icon.svg"));
+    assert!(html.contains("assets/"));
+    assert!(!html.contains("<style"));
+    assert!(!html.contains(" style="));
+    assert!(!html.contains("<script>"));
+    assert!(!html.contains("http://") && !html.contains("https://"));
+    assert!(!html.contains("unsafe-inline") && !html.contains("unsafe-eval"));
+    let mut script_srcs = 0;
+    for tag in html.split("<script").skip(1) {
+        let open_end = tag.find('>').expect("script tag close");
+        let open = &tag[..open_end];
+        let src = extract_html_attr(open, "src");
+        assert!(
+            src.iter().any(|value| value
+                .trim_start_matches("./")
+                .trim_start_matches('/')
+                .starts_with("assets/")),
+            "script must load an external hashed asset: {open}"
+        );
+        let body = &tag[open_end + 1..];
+        let close = body.find("</script>").expect("script close tag");
+        assert!(
+            body[..close].trim().is_empty(),
+            "inline script body is forbidden"
+        );
+        script_srcs += 1;
+    }
+    assert!(script_srcs >= 1, "page must load a hashed entry script");
+}
+
+fn raw_http_request(port: u16, method: &str, path: &str) -> String {
+    use std::io::{Read, Write};
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect raw HTTP");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    )
+    .expect("write raw request");
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .expect("read raw response");
+    response
+}
+
+fn resolve_asset_ref(current: &str, reference: &str) -> String {
+    if reference.starts_with('/') {
+        return reference.to_owned();
+    }
+    let mut parts: Vec<&str> = current.split('/').filter(|part| !part.is_empty()).collect();
+    let _ = parts.pop();
+    for segment in reference.split('/') {
+        match segment {
+            "." | "" => {}
+            ".." => {
+                let _ = parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+fn extract_js_references(js: &str) -> Vec<String> {
+    let bytes = js.as_bytes();
+    let mut refs = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'"' || byte == b'\'' {
+            let quote = byte;
+            let start = index + 1;
+            let mut end = start;
+            while end < bytes.len() {
+                if bytes[end] == b'\\' {
+                    end += 2;
+                    continue;
+                }
+                if bytes[end] == quote {
+                    break;
+                }
+                end += 1;
+            }
+            if end < bytes.len() {
+                let value = &js[start..end];
+                if value.ends_with(".js")
+                    && (value.starts_with("./")
+                        || value.starts_with("../")
+                        || value.starts_with('/'))
+                {
+                    refs.push(value.to_owned());
+                }
+            }
+            index = end + 1;
+        } else {
+            index += 1;
+        }
+    }
+    refs
+}
+
+fn collect_entry_js(server: &TestServer, html: &str) -> String {
+    let mut queue: Vec<String> = extract_html_attr(html, "src")
+        .into_iter()
+        .filter(|value| value.ends_with(".js"))
+        .map(|value| {
+            if let Some(relative) = value.strip_prefix("./") {
+                format!("/{relative}")
+            } else if value.starts_with('/') {
+                value
+            } else {
+                format!("/{value}")
+            }
+        })
+        .collect();
+    let mut visited = std::collections::BTreeSet::new();
+    let mut combined = String::new();
+    while let Some(route) = queue.pop() {
+        if !visited.insert(route.clone()) {
+            continue;
+        }
+        let mut response = server.get_with_cookie(&route, None);
+        assert_eq!(response.status(), 200, "fetch bundled script {route}");
+        let js = read_response_text(&mut response);
+        for reference in extract_js_references(&js) {
+            let resolved = resolve_asset_ref(&route, &reference);
+            if !visited.contains(&resolved) {
+                queue.push(resolved);
+            }
+        }
+        combined.push_str(&js);
+        combined.push('\n');
+    }
+    assert!(!combined.is_empty(), "entry bundle graph must not be empty");
+    combined
+}
+
+#[test]
+fn embedded_guest_and_screen_pages_serve_built_html_with_strict_headers() {
+    let server = TestServer::start();
+    let manifest = guest_asset_manifest();
+    assert_eq!(manifest["entries"]["guest"], "index.html");
+    assert_eq!(manifest["entries"]["screen"], "screen.html");
+
+    let mut guest_response = server.get_with_cookie("/", None);
+    assert_eq!(guest_response.status(), 200);
+    assert_strict_html_headers(&guest_response);
+    let guest_etag = header_value(&guest_response, "etag");
+    let guest_html = read_response_text(&mut guest_response);
+    assert_html_shell(&guest_html, "manifest.webmanifest");
+
+    let mut join_response = server.get_with_cookie("/join", None);
+    assert_eq!(join_response.status(), 200);
+    assert_strict_html_headers(&join_response);
+    assert_eq!(header_value(&join_response, "etag"), guest_etag);
+    assert_eq!(read_response_text(&mut join_response), guest_html);
+
+    let mut not_modified = server
+        .agent
+        .get(&server.url("/"))
+        .header("If-None-Match", &guest_etag)
+        .call()
+        .expect("conditional GET /");
+    assert_eq!(not_modified.status(), 304);
+    assert_eq!(header_value(&not_modified, "etag"), guest_etag);
+    assert_eq!(header_value(&not_modified, "cache-control"), "no-cache");
+    assert_eq!(
+        header_value(&not_modified, "content-security-policy"),
+        EXPECTED_CONTENT_SECURITY_POLICY
+    );
+    assert!(read_response_bytes(&mut not_modified).is_empty());
+
+    let weak_tag = format!("W/{guest_etag}");
+    let weak_match = server
+        .agent
+        .get(&server.url("/join"))
+        .header("If-None-Match", &weak_tag)
+        .call()
+        .expect("weak conditional GET /join");
+    assert_eq!(weak_match.status(), 304);
+
+    let mismatch = server
+        .agent
+        .get(&server.url("/"))
+        .header("If-None-Match", "\"stale-etag\"")
+        .call()
+        .expect("mismatched conditional GET /");
+    assert_eq!(mismatch.status(), 200);
+
+    let mut screen_response = server.get_with_cookie("/screen", None);
+    assert_eq!(screen_response.status(), 200);
+    assert_strict_html_headers(&screen_response);
+    let screen_html = read_response_text(&mut screen_response);
+    assert_html_shell(&screen_html, "screen.webmanifest");
+    assert_ne!(screen_html, guest_html);
+
+    let unauthorized = server.state(None);
+    assert_eq!(unauthorized.status(), 401);
+    assert_eq!(
+        header_value(&unauthorized, "content-security-policy"),
+        EXPECTED_CONTENT_SECURITY_POLICY
+    );
+    assert_eq!(header_value(&unauthorized, "cache-control"), "no-store");
+    assert_eq!(
+        header_value(&unauthorized, "cross-origin-resource-policy"),
+        "same-origin"
+    );
+}
+
+#[test]
+fn embedded_asset_routes_serve_manifest_files_with_etags_and_cache_classes() {
+    let server = TestServer::start();
+    let manifest = guest_asset_manifest();
+    let entries = &manifest["entries"];
+    let guest_entry = entries["guest"].as_str().expect("guest entry path");
+    let screen_entry = entries["screen"].as_str().expect("screen entry path");
+    let files = manifest_files(&manifest);
+    assert!(
+        files.len() >= 8,
+        "manifest should list shell, assets and PWA files"
+    );
+    for file in files {
+        let path = file["path"].as_str().expect("manifest file path");
+        assert!(!path.ends_with(".map"), "source map in release manifest");
+        if path == guest_entry || path == screen_entry {
+            continue;
+        }
+        let route = format!("/{path}");
+        let content_type = file["contentType"].as_str().expect("contentType");
+        let hash = file["hash"].as_str().expect("hash");
+        let expected_etag = format!("\"{hash}\"");
+        let expected_cache = if path.starts_with("assets/") {
+            "public, max-age=31536000, immutable"
+        } else if path.starts_with("icons/") {
+            "public, max-age=86400"
+        } else {
+            "no-cache"
+        };
+        let mut response = server.get_with_cookie(&route, None);
+        assert_eq!(response.status(), 200, "GET {route}");
+        assert_eq!(
+            header_value(&response, "content-type"),
+            content_type,
+            "{route}"
+        );
+        assert_eq!(header_value(&response, "etag"), expected_etag, "{route}");
+        assert_eq!(
+            header_value(&response, "cache-control"),
+            expected_cache,
+            "{route}"
+        );
+        assert_eq!(
+            header_value(&response, "content-security-policy"),
+            EXPECTED_CONTENT_SECURITY_POLICY,
+            "{route}"
+        );
+        assert_eq!(
+            header_value(&response, "cross-origin-resource-policy"),
+            "same-origin",
+            "{route}"
+        );
+        let bytes = read_response_bytes(&mut response);
+        assert_eq!(
+            bytes.len() as u64,
+            file["bytes"].as_u64().expect("bytes"),
+            "{route}"
+        );
+        if path == "sw.js" {
+            let script = std::str::from_utf8(&bytes).expect("sw.js is UTF-8");
+            let build_id = manifest["buildId"].as_str().expect("buildId");
+            assert!(script.contains(&format!("const BUILD_ID = '{build_id}'")));
+            assert!(script.contains(&format!("party-player-guest-{build_id}")));
+            assert!(script.contains("const PRECACHE = ["));
+            assert!(script.contains("self.skipWaiting()"));
+            assert!(!script.contains("importScripts"));
+        }
+        if path.ends_with(".webmanifest") {
+            let json: Value = serde_json::from_slice(&bytes).expect("webmanifest JSON");
+            assert!(
+                json["icons"]
+                    .as_array()
+                    .is_some_and(|icons| !icons.is_empty()),
+                "{path} must declare icons"
+            );
+            let start_url = json["start_url"].as_str().expect("start_url");
+            assert!(
+                !start_url.starts_with("http://") && !start_url.starts_with("https://"),
+                "{path} start_url must be local"
+            );
+        }
+
+        let mut conditional = server
+            .agent
+            .get(&server.url(&route))
+            .header("If-None-Match", &expected_etag)
+            .call()
+            .expect("conditional asset request");
+        assert_eq!(conditional.status(), 304, "304 {route}");
+        assert_eq!(header_value(&conditional, "etag"), expected_etag);
+        assert_eq!(header_value(&conditional, "cache-control"), expected_cache);
+        assert!(read_response_bytes(&mut conditional).is_empty());
+    }
+    let manifest_self = server.get_with_cookie("/asset-manifest.json", None);
+    assert_eq!(manifest_self.status(), 404);
+}
+
+#[test]
+fn embedded_static_serving_rejects_unknown_and_traversal_paths() {
+    let server = TestServer::start();
+    for path in [
+        "/index.html",
+        "/screen.html",
+        "/asset-manifest.json",
+        "/assets/",
+        "/assets",
+        "/assets/missing-abc123.js",
+        "/icons/",
+        "/icons/missing.png",
+        "/manifest.webmanifest/",
+        "/unknown",
+        "/guest",
+        "/manifest.json",
+    ] {
+        let response = server.get_with_cookie(path, None);
+        assert_eq!(response.status(), 404, "{path}");
+        assert_eq!(
+            header_value(&response, "content-security-policy"),
+            EXPECTED_CONTENT_SECURITY_POLICY,
+            "{path}"
+        );
+        assert_eq!(
+            header_value(&response, "cache-control"),
+            "no-store",
+            "{path}"
+        );
+        assert_eq!(
+            header_value(&response, "cross-origin-resource-policy"),
+            "same-origin",
+            "{path}"
+        );
+    }
+
+    for path in [
+        "/assets/%2e%2e/index.html",
+        "/assets/..%2fsw.js",
+        "/assets/%2e%2e%2fsw.js",
+        "/assets/%2e%2e%2fmanifest.webmanifest",
+        "/assets/%2e/index.html",
+        "/icons/..%2f..%2fsw.js",
+        "/..%2fbuild%2fguest%2findex.html",
+        "/..%2f..%2fetc%2fpasswd",
+    ] {
+        let response = raw_http_request(server.port(), "GET", path);
+        assert!(
+            response.starts_with("HTTP/1.1 404"),
+            "traversal path {path} must return 404, got: {:?}",
+            response.lines().next().unwrap_or_default()
+        );
+    }
+
+    let head = raw_http_request(server.port(), "HEAD", "/");
+    assert!(
+        head.starts_with("HTTP/1.1 200"),
+        "HEAD / must return 200: {:?}",
+        head.lines().next().unwrap_or_default()
+    );
+    let lower = head.to_ascii_lowercase();
+    assert!(lower.contains("content-type: text/html; charset=utf-8"));
+    assert!(lower.contains("cache-control: no-cache"));
+    let (_, body) = head
+        .split_once("\r\n\r\n")
+        .expect("HEAD response header end");
+    assert!(body.is_empty(), "HEAD response must have an empty body");
 }
 
 #[test]
@@ -2235,363 +2446,6 @@ async fn websocket_pending_guest_external_proposal_is_rejected() {
     );
 }
 
-#[test]
-fn screen_page_is_public_read_only_and_uses_session_and_playback_apis() {
-    let server = TestServer::start();
-    let mut response = server
-        .agent
-        .get(&server.url("/screen"))
-        .call()
-        .expect("GET /screen");
-    assert_eq!(response.status(), 200);
-    let headers = response.headers().clone();
-    let content_type = headers
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    assert!(content_type.starts_with("text/html"));
-    let csp = headers
-        .get("content-security-policy")
-        .and_then(|value| value.to_str().ok())
-        .expect("CSP header");
-    assert!(csp.contains("default-src 'none'"));
-    assert!(csp.contains("connect-src 'self'"));
-    assert!(!csp.contains("http:") && !csp.contains("https:"));
-    assert_eq!(
-        headers
-            .get("x-content-type-options")
-            .and_then(|value| value.to_str().ok()),
-        Some("nosniff")
-    );
-    assert_eq!(
-        headers
-            .get("referrer-policy")
-            .and_then(|value| value.to_str().ok()),
-        Some("no-referrer")
-    );
-    assert_eq!(
-        headers
-            .get("cache-control")
-            .and_then(|value| value.to_str().ok()),
-        Some("no-store")
-    );
-    assert_eq!(
-        headers
-            .get("cross-origin-resource-policy")
-            .and_then(|value| value.to_str().ok()),
-        Some("same-origin")
-    );
-    assert!(headers.get("access-control-allow-origin").is_none());
-
-    let body = response.body_mut().read_to_string().expect("screen body");
-    assert!(body.contains("<!doctype html>"));
-    assert!(body.contains("/api/session"), "session bootstrap");
-    assert!(body.contains("/api/state"));
-    assert!(body.contains("/api/sync"));
-    assert!(body.contains("/api/thumbnail/"));
-    assert!(body.contains("/api/lyrics/current"));
-    assert!(body.contains("message.type === 'sync'"));
-    assert!(body.contains("message.type === 'playback'"));
-    assert!(body.contains("message.type === 'waveform'"));
-    assert!(body.contains("location.hash"));
-    assert!(body.contains("new WebSocket"));
-    assert!(body.contains("/ws"));
-    assert!(body.contains("id=\"route-lan\"") || body.contains("route-lan"));
-    assert!(body.contains("id=\"route-tunnel\"") || body.contains("route-tunnel"));
-    assert!(
-        !body.contains("selectedRoute: 'lan'"),
-        "screen must not hardcode LAN as the default invite route"
-    );
-    assert!(
-        body.contains("routePreference: 'auto'"),
-        "route preference starts in automatic tunnel-first mode"
-    );
-    assert!(
-        body.contains("function tunnelAvailable(invite)")
-            && body.contains(
-                "return Boolean(invite && invite.public_invite_url && invite.public_qr_svg);"
-            ),
-        "tunnel availability requires both the public URL and its QR SVG"
-    );
-    assert!(
-        body.contains("function activeRoute()")
-            && body.contains("if (!tunnelAvailable(state.invite)) return 'lan';")
-            && body.contains("if (state.routePreference === 'lan') return 'lan';")
-            && body.contains("return 'tunnel';"),
-        "activeRoute must default to tunnel whenever available and fall back to LAN"
-    );
-    assert!(
-        body.contains("var selected = activeRoute();"),
-        "renderInvite must render the effective selected route"
-    );
-    assert!(
-        body.contains(
-            "if (activeRoute() === 'tunnel' && invite.public_invite_url) return invite.public_invite_url;"
-        ),
-        "copy/share must use the selected tunnel URL when tunnel is active"
-    );
-    assert!(
-        body.contains("state.routePreference = 'lan';")
-            && body.contains("state.routePreference = 'tunnel';"),
-        "route toggle clicks must record explicit user choices"
-    );
-    let lan_btn_start = body.find("id=\"route-lan\"").expect("route-lan button");
-    let lan_btn_end = body[lan_btn_start..].find('>').expect("route-lan tag end") + lan_btn_start;
-    let lan_btn_tag = &body[lan_btn_start..=lan_btn_end];
-    assert!(
-        !lan_btn_tag.contains("is-active") && lan_btn_tag.contains("aria-pressed=\"false\""),
-        "LAN button must not be hardcoded as active before invite state arrives: {lan_btn_tag}"
-    );
-    assert!(
-        body.contains("el.routeTunnel.disabled = !hasTunnel;"),
-        "Tunnel button is enabled only when both tunnel URL and QR are available"
-    );
-    assert!(
-        body.contains("el.routeLan.disabled = false;"),
-        "LAN remains available as fallback"
-    );
-    assert!(body.contains("copyInviteUrl"));
-    assert!(body.contains("shareInviteUrl"));
-    assert!(body.contains("navigator.clipboard"));
-    assert!(body.contains("navigator.share"));
-    assert!(body.contains("data:image/svg+xml"));
-    assert!(body.contains("qr-frame"));
-    assert!(body.contains("qr-img"));
-    assert!(body.contains("stopFallbackPolling"));
-    assert!(!body.contains("pollTimer"));
-    assert!(body.contains("Up next"));
-    assert!(body.contains("Scan to join"));
-    assert!(body.contains("Join the party"));
-    // Party screen layout: compact Now playing strip on top of the left column, lyrics take all
-    // remaining left-column height, and Up next fills the right column.
-    let main_rule_start = body
-        .find("main {\n    display: grid;")
-        .expect("main grid rule");
-    let main_rule_end = body[main_rule_start..]
-        .find('}')
-        .expect("main grid rule end")
-        + main_rule_start;
-    let main_css = &body[main_rule_start..=main_rule_end];
-    assert!(main_css.contains("grid-template-areas"));
-    assert!(main_css.contains("\"hero queue\""));
-    assert!(main_css.contains("\"lyrics queue\""));
-    assert!(main_css.contains("\"invite queue\""));
-    assert!(
-        main_css.contains("grid-template-rows: auto minmax(0, 1fr) auto;"),
-        "lyrics row must take all remaining height after compact hero and invite rows: {main_css}"
-    );
-    assert!(
-        !main_css.contains("grid-template-rows: minmax(0, 1fr) auto auto;"),
-        "hero must not own the flexible grid row ahead of lyrics"
-    );
-    let hero_rule_start = body.find("\n  .hero {\n").expect("hero rule");
-    let hero_rule_end = body[hero_rule_start..].find('}').expect("hero rule end") + hero_rule_start;
-    let hero_css = &body[hero_rule_start..=hero_rule_end];
-    assert!(
-        hero_css.contains("gap: clamp(6px, 0.7vh, 12px);")
-            && hero_css.contains("padding: clamp(10px, 1.1vh, 16px) clamp(14px, 1.6vw, 24px);"),
-        "hero must stay a compact auto-height strip: {hero_css}"
-    );
-    let art_rule_start = body.find("\n  .art {\n").expect("art rule");
-    let art_rule_end = body[art_rule_start..].find('}').expect("art rule end") + art_rule_start;
-    let art_css = &body[art_rule_start..=art_rule_end];
-    assert!(
-        art_css.contains("width: clamp(92px, min(12vw, 15vh), 190px);"),
-        "hero artwork must be compact to leave vertical room for lyrics: {art_css}"
-    );
-    let title_rule_start = body.find("\n  .title {\n").expect("title rule");
-    let title_rule_end =
-        body[title_rule_start..].find('}').expect("title rule end") + title_rule_start;
-    let title_css = &body[title_rule_start..=title_rule_end];
-    assert!(
-        title_css.contains("font-size: clamp(22px, min(3vw, 4.2vh), 54px);")
-            && title_css.contains("-webkit-line-clamp: 2;"),
-        "hero title must be compact: {title_css}"
-    );
-    assert!(
-        body.contains(".wave { width: 100%; height: clamp(30px, 4vw, 58px); display: block; }"),
-        "waveform height must be compact"
-    );
-    let lyrics_panel_start = body
-        .find("\n  .lyrics-panel {\n")
-        .expect("lyrics panel rule");
-    let lyrics_panel_end = body[lyrics_panel_start..]
-        .find('}')
-        .expect("lyrics panel rule end")
-        + lyrics_panel_start;
-    let lyrics_panel_css = &body[lyrics_panel_start..=lyrics_panel_end];
-    assert!(
-        lyrics_panel_css.contains("height: 100%;") && lyrics_panel_css.contains("min-height: 0;"),
-        "lyrics panel must stretch across the flexible grid row: {lyrics_panel_css}"
-    );
-    assert!(
-        !lyrics_panel_css.contains("height: clamp(132px, 20vh, 204px);"),
-        "lyrics panel must not use a short fixed desktop height cap"
-    );
-    assert!(
-        !body.contains(".lyrics-panel.is-idle {\n    height: auto;"),
-        "idle lyrics panel must stay expanded to fill the available height"
-    );
-    let lyrics_body_start = body.find("\n  .lyrics-body {\n").expect("lyrics body rule");
-    let lyrics_body_end = body[lyrics_body_start..]
-        .find('}')
-        .expect("lyrics body rule end")
-        + lyrics_body_start;
-    let lyrics_body_css = &body[lyrics_body_start..=lyrics_body_end];
-    assert!(
-        lyrics_body_css.contains("flex: 1;")
-            && lyrics_body_css.contains("min-height: 0;")
-            && lyrics_body_css.contains("overflow-y: auto;"),
-        "lyrics body must fill and scroll inside the panel: {lyrics_body_css}"
-    );
-    assert!(body.contains("class=\"invite-controls\""));
-    assert!(body.contains(".invite-feedback:empty"));
-    assert!(body.contains("id=\"lyrics-panel\""));
-    assert!(body.contains("id=\"lyrics-lines\""));
-    assert!(body.contains("id=\"lyrics-source\""));
-    assert!(body.contains("id=\"like-badge\""));
-    assert!(body.contains("like_count"));
-    // Clear HUD labels for remote/LAN availability and accessible local time/date.
-    assert!(body.contains("Remote ready"));
-    assert!(body.contains("LAN only"));
-    assert!(body.contains("Remote access is ready"));
-    assert!(body.contains("guests must be on the same Wi-Fi network"));
-    assert!(!body.contains("Internet ready"));
-    assert!(body.contains("role=\"timer\" aria-label=\"Local time\""));
-    assert!(body.contains("id=\"date-label\" class=\"footer-item\" aria-label=\"Local date\""));
-    assert!(body.contains("Local date: "));
-    assert!(body.contains("skip.requested_by_name"));
-    assert!(body.contains("wants to skip"));
-    assert!(
-        body.contains("class=\"brand-mark\" aria-hidden=\"true\""),
-        "screen header must keep the accessible brand-mark wrapper"
-    );
-    assert!(body.contains("id=\"ppLogoBg\""));
-    assert!(body.contains("id=\"ppLogoGlow\""));
-    assert!(body.contains("id=\"ppLogoVinyl\""));
-    assert!(body.contains("id=\"ppLogoLabel\""));
-    assert_eq!(
-        body.matches("id=\"ppLogoBg\"").count(),
-        1,
-        "inline logo gradient IDs must be unique"
-    );
-    assert!(
-        !body.contains("M12 2.5a9.5 9.5 0 0 1 9.5 9.5"),
-        "old simple circle-arc brand mark must be replaced"
-    );
-    assert!(body.contains("via '"));
-    assert!(body.contains("LRCLIB"));
-    assert!(body.contains("lyricsCache"));
-    assert!(body.contains("lyricsKey"));
-    assert!(body.contains("updateLyricsSync"));
-    assert!(body.contains("renderLyrics"));
-    assert!(body.contains("textContent"));
-    let now_index = body.find("id=\"now-card\"").expect("now card");
-    let lyrics_index = body.find("id=\"lyrics-panel\"").expect("lyrics panel");
-    let invite_index = body
-        .find("class=\"panel invite-panel\"")
-        .expect("invite panel");
-    let queue_index = body
-        .find("class=\"panel queue-panel\"")
-        .expect("queue panel");
-    assert!(
-        now_index < lyrics_index && lyrics_index < invite_index && invite_index < queue_index,
-        "DOM order must stack Now playing -> Lyrics -> Scan to join -> Up next on narrow screens"
-    );
-    let side_block = &body[body.find("<aside class=\"side\">").expect("side column")..];
-    let side_end = side_block.find("</aside>").expect("side end");
-    let side_html = &side_block[..side_end];
-    assert!(
-        side_html.contains("queue-panel"),
-        "side column holds Up next"
-    );
-    assert!(
-        !side_html.contains("invite-panel"),
-        "invite panel moved out of the right column"
-    );
-    let mobile_block = &body[body
-        .find("@media (max-width: 920px)")
-        .expect("narrow media")..];
-    let mobile_css = &mobile_block[..mobile_block.find("\n  }\n").expect("narrow media end")];
-    assert!(mobile_css.contains("\"hero\""));
-    assert!(mobile_css.contains("\"lyrics\""));
-    assert!(mobile_css.contains("\"invite\""));
-    assert!(mobile_css.contains("\"queue\""));
-    assert!(
-        !mobile_css.contains("min-height: min(72vh, 680px)"),
-        "mobile hero must not reserve most of the viewport height"
-    );
-    assert!(
-        mobile_css.contains(".hero { min-height: 0; }"),
-        "mobile hero stays auto-height and compact"
-    );
-    assert!(
-        mobile_css.contains(".lyrics-panel { height: clamp(240px, 55vh, 600px); }"),
-        "mobile lyrics panel must keep a generous share of the viewport"
-    );
-    assert!(
-        !mobile_css.contains(".lyrics-panel.is-idle { height: auto; }"),
-        "mobile idle lyrics panel must not collapse"
-    );
-    assert!(body.contains("peaks"));
-    assert!(body.contains("drawWaveform"));
-    assert!(
-        body.contains("if (existing.ok)"),
-        "TV screen reuses an existing session cookie before exchanging the token"
-    );
-    let reconnect_index = body.find("if (existing.ok)").expect("session reuse check");
-    let session_index = body.find("/api/session").expect("session exchange");
-    assert!(
-        reconnect_index < session_index,
-        "existing session check must run before token exchange"
-    );
-    assert!(
-        !body.contains("/join#"),
-        "TV screen must not display a raw invite URL"
-    );
-    assert!(
-        body.contains("/api/search"),
-        "TV screen read-only artist overlay uses session-authenticated search"
-    );
-    assert!(
-        body.contains("/api/quality"),
-        "TV screen overlay resolves quality through the protected endpoint"
-    );
-    assert!(body.contains("id=\"artist-overlay\""));
-    assert!(body.contains("id=\"artist-overlay-panel\""));
-    assert!(body.contains("id=\"overlay-artist-chip\""));
-    assert!(body.contains("id=\"overlay-load-more\""));
-    assert!(body.contains("id=\"overlay-results\""));
-    assert!(body.contains("role=\"dialog\""));
-    assert!(body.contains("openArtistOverlay"));
-    assert!(body.contains("closeArtistOverlay"));
-    assert!(body.contains("Escape"));
-    assert!(body.contains("BrowserBack"));
-    assert!(body.contains("popstate"));
-    assert!(body.contains("var MESSAGES = {"));
-    assert!(body.contains("function t(key, params)"));
-    assert!(body.contains("album-set"));
-    assert!(body.contains("overlay-quality-badge"));
-    assert!(
-        !body.contains("submit_proposal"),
-        "TV overlay must not expose queue/write actions"
-    );
-    assert!(
-        !body.contains("queue-btn"),
-        "TV overlay rows must not expose queue buttons"
-    );
-    assert!(!body.contains("toggle_like"));
-    assert!(!body.contains("request_skip"));
-    assert!(!body.contains("img.hidden = true"));
-    assert!(!body.contains("loading = 'lazy'"));
-    assert!(!body.contains("loading=\"lazy\""));
-    assert!(!body.contains("ping") && !body.contains("Ping"));
-    assert!(!body.contains("http://"), "no external assets");
-    assert!(!body.contains("https://"), "no external assets");
-    assert!(!body.contains("cdn."), "no CDN references");
-    assert!(!body.contains("innerHTML"));
-}
-
 struct PaginatedSearchProvider {
     page_calls: Mutex<Vec<(String, Option<String>, usize)>>,
     suggestion_calls: Mutex<Vec<(String, usize)>>,
@@ -3329,60 +3183,6 @@ async fn guest_proposal_snapshot_uses_host_badges_and_ignores_guest_spoofing() {
     assert_eq!(spoof.origin, None);
 }
 
-#[test]
-fn embedded_pages_catalog_keys_exist_for_every_literal_t_call() {
-    let server = TestServer::start();
-    for (name, path) in [("guest", "/"), ("screen", "/screen")] {
-        let mut response = server.get_with_cookie(path, None);
-        let html = response.body_mut().read_to_string().expect("page body");
-        let start = html.find("var MESSAGES = {").expect("messages catalog");
-        let end = html[start..]
-            .find("\n  };")
-            .map(|offset| start + offset)
-            .expect("messages catalog end");
-        let block = &html[start..end];
-        let mut catalog = std::collections::HashSet::new();
-        for line in block.lines() {
-            let line = line.trim();
-            let Some(rest) = line.strip_prefix('\'') else {
-                continue;
-            };
-            let Some(key_end) = rest.find('\'') else {
-                continue;
-            };
-            if line.contains("':") {
-                catalog.insert(rest[..key_end].to_owned());
-            }
-        }
-        assert!(!catalog.is_empty(), "{name} catalog should not be empty");
-        let mut cursor = 0usize;
-        let bytes = html.as_bytes();
-        while let Some(found) = html[cursor..].find("t('") {
-            let idx = cursor + found;
-            let previous = idx.checked_sub(1).and_then(|pos| bytes.get(pos)).copied();
-            let boundary = previous
-                .is_none_or(|byte| !byte.is_ascii_alphanumeric() && byte != b'_' && byte != b'.');
-            if boundary {
-                let after = &html[idx + 3..];
-                if let Some(key_end) = after.find('\'') {
-                    let key = &after[..key_end];
-                    if !key.is_empty()
-                        && key
-                            .chars()
-                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '.' || ch == '_')
-                    {
-                        assert!(
-                            catalog.contains(key),
-                            "{name} page uses t('{key}') missing from MESSAGES"
-                        );
-                    }
-                }
-            }
-            cursor = idx + 3;
-        }
-    }
-}
-
 struct FakeThumbnails;
 
 impl GuestThumbnailProvider for FakeThumbnails {
@@ -3453,9 +3253,37 @@ fn thumbnail_proxy_validates_provider_and_source_id_and_serves_images() {
             .and_then(|value| value.to_str().ok()),
         Some("same-origin")
     );
+    let jpeg_etag = jpeg
+        .headers()
+        .get("etag")
+        .and_then(|value| value.to_str().ok())
+        .expect("thumbnail ETag")
+        .to_owned();
+    assert!(
+        jpeg_etag.starts_with('"') && jpeg_etag.ends_with('"'),
+        "thumbnail ETag must be strong: {jpeg_etag}"
+    );
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut jpeg.body_mut().as_reader(), &mut bytes).expect("read bytes");
     assert_eq!(bytes, vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3]);
+
+    let mut cached = server
+        .agent
+        .get(&server.url("/api/thumbnail/youtube/A2VpR8HahKc"))
+        .header("If-None-Match", &jpeg_etag)
+        .call()
+        .expect("conditional GET thumbnail");
+    assert_eq!(cached.status(), 304);
+    assert_eq!(header_value(&cached, "etag"), jpeg_etag);
+    assert_eq!(
+        header_value(&cached, "cache-control"),
+        "public, max-age=86400"
+    );
+    assert_eq!(
+        header_value(&cached, "cross-origin-resource-policy"),
+        "cross-origin"
+    );
+    assert!(read_response_bytes(&mut cached).is_empty());
 
     // Encoded colon in SoundCloud ids is accepted by the route validator.
     let png = server
@@ -3668,65 +3496,6 @@ async fn websocket_rejected_guest_can_rejoin_with_same_session_identity_and_ack(
         .expect("GET /api/me");
     assert_eq!(me.status(), 200);
     assert_eq!(json_body(&mut me)["participant"], second_id);
-}
-
-#[test]
-fn guest_pages_keep_autocomplete_and_join_queue_until_open() {
-    let server = TestServer::start();
-    let mut guest = server.agent.get(&server.url("/")).call().expect("guest");
-    let body = guest.body_mut().read_to_string().expect("guest body");
-    // Autocomplete regression guards (Master has its own svelte-check/build coverage).
-    assert!(body.contains("/api/suggest"));
-    assert!(body.contains("scheduleSuggestions"));
-    // Join must queue actions until the WebSocket is OPEN and recover identity from /api/me
-    // instead of matching display names in snapshots.
-    assert!(body.contains("state.outbound"));
-    assert!(body.contains("flushOutbound"));
-    assert!(body.contains("truncateProposalTitle"));
-    assert!(body.contains("MAX_PROPOSAL_TITLE_CHARS = 120"));
-    assert!(body.contains("message.type === 'joined'"));
-    assert!(!body.contains("members[i].display_name === wanted"));
-    assert!(body.contains("safe-area-inset-bottom"));
-    assert!(body.contains("prefers-reduced-motion") || body.contains("reduced-motion"));
-
-    let mut screen = server
-        .agent
-        .get(&server.url("/screen"))
-        .call()
-        .expect("screen");
-    let screen_body = screen.body_mut().read_to_string().expect("screen body");
-    assert!(screen_body.contains("[hidden] { display: none !important; }"));
-    assert!(screen_body.contains("fullscreen"));
-
-    // Regression: unescaped apostrophes in single-quoted strings broke the entire guest and TV
-    // scripts in browsers. If Node is available, let its parser validate both embedded scripts.
-    if std::process::Command::new("node")
-        .arg("--version")
-        .output()
-        .is_ok()
-    {
-        for (name, html) in [("guest", body.as_str()), ("screen", screen_body.as_str())] {
-            let script = html
-                .split_once("<script>")
-                .and_then(|(_, rest)| rest.rsplit_once("</script>"))
-                .map(|(script, _)| script)
-                .expect("embedded script block");
-            let path =
-                std::env::temp_dir().join(format!("party-player-{}-{name}.js", std::process::id()));
-            std::fs::write(&path, script).expect("write script");
-            let output = std::process::Command::new("node")
-                .arg("--check")
-                .arg(&path)
-                .output()
-                .expect("run node --check");
-            let _ = std::fs::remove_file(&path);
-            assert!(
-                output.status.success(),
-                "{name} embedded script has a syntax error:\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-    }
 }
 
 #[test]
@@ -6624,66 +6393,70 @@ fn sync_exposes_non_secret_server_instance_id_only() {
 }
 
 #[test]
-fn reconnect_and_close_code_client_logic_is_embedded() {
+fn built_js_bundles_keep_guest_protocol_and_screen_read_only_contracts() {
     let server = TestServer::start();
-    let mut guest_response = server.agent.get(&server.url("/")).call().expect("guest");
-    let guest = guest_response
-        .body_mut()
-        .read_to_string()
-        .expect("guest body");
+    let mut guest_response = server.get_with_cookie("/", None);
+    let guest_html = read_response_text(&mut guest_response);
+    let mut screen_response = server.get_with_cookie("/screen", None);
+    let screen_html = read_response_text(&mut screen_response);
+    let guest_bundle = collect_entry_js(&server, &guest_html);
+    let screen_bundle = collect_entry_js(&server, &screen_html);
+
     for needle in [
-        "RECONNECT_BASE_MS",
-        "RECONNECT_MAX_MS",
-        "Math.random()",
-        "Retry-After",
-        "WS_CLOSE_PARTY_STOPPED = 4001",
-        "WS_CLOSE_SESSION_ENDED = 4003",
-        "WS_CLOSE_STALE_HEARTBEAT = 4004",
-        "Reconnecting…",
-        "window.addEventListener('online'",
-        "markConnectionLive",
-        "handleTerminalClose",
+        "/api/session",
+        "/api/state",
+        "/api/me",
+        "/api/sync",
+        "/api/search",
+        "/api/suggest",
+        "/api/quality",
+        "/ws",
         "leave_party",
-        "id=\"leave-party-btn\"",
-        "id=\"leave-dialog\"",
-        "Leave party",
-        "Leave this party?",
-        "sheetHistoryPushed",
-        "ppOverlay",
-        "popstate",
+        "request_skip",
+        "toggle_like",
+        "submit_proposal",
+        "location.hash",
     ] {
-        assert!(guest.contains(needle), "guest page missing {needle:?}");
+        assert!(
+            guest_bundle.contains(needle),
+            "guest bundle missing {needle:?}"
+        );
     }
     assert!(
-        !guest.contains("showBanner('Back online'")
-            && !guest.contains("showBanner('Connection lost"),
-        "reconnect churn must not show noisy guest banners"
+        !guest_bundle.contains("/api/lyrics/current"),
+        "guest bundle must not fetch lyrics"
     );
     assert!(
-        guest.contains("message.type === 'sync' && message.data) {\n        applySync(message.data);\n        if (state.ws === socket) markConnectionLive();")
-            || guest.contains("markConnectionLive();"),
-        "guest must clear reconnecting only after successful sync"
+        !guest_bundle.contains("screen=1"),
+        "guest bundle must not open the read-only screen WebSocket"
     );
 
-    let mut screen_response = server
-        .agent
-        .get(&server.url("/screen"))
-        .call()
-        .expect("screen");
-    let screen = screen_response
-        .body_mut()
-        .read_to_string()
-        .expect("screen body");
     for needle in [
+        "/api/session",
+        "/api/state",
+        "/api/sync",
         "/ws?screen=1",
-        "Retry-After",
-        "Math.random()",
-        "WS_CLOSE_PARTY_STOPPED = 4001",
-        "WS_CLOSE_SESSION_ENDED = 4003",
-        "handleTerminalClose",
-        "window.addEventListener('online'",
-        "markConnectionLive",
+        "/api/lyrics/current",
+        "location.hash",
     ] {
-        assert!(screen.contains(needle), "screen page missing {needle:?}");
+        assert!(
+            screen_bundle.contains(needle),
+            "screen bundle missing {needle:?}"
+        );
+    }
+    for forbidden in [
+        "submit_proposal",
+        "toggle_like",
+        "request_skip",
+        "leave_party",
+    ] {
+        assert!(
+            !screen_bundle.contains(forbidden),
+            "screen bundle must stay read-only without {forbidden:?}"
+        );
+    }
+    for bundle in [&guest_bundle, &screen_bundle] {
+        assert!(!bundle.contains("unsafe-inline"));
+        assert!(!bundle.contains("unsafe-eval"));
     }
 }

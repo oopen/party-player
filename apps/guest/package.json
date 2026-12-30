@@ -1,0 +1,36 @@
+{
+	"name": "@party-player/guest-web",
+	"version": "0.1.2",
+	"license": "AGPL-3.0-or-later",
+	"private": true,
+	"type": "module",
+	"description": "Party Player Guest and TV Screen web app (Vite + Svelte 5)",
+	"scripts": {
+		"dev": "vite",
+		"build": "vite build",
+		"preview": "vite preview",
+		"lint": "prettier --check .",
+		"format": "prettier --write .",
+		"check": "svelte-check --tsconfig ./tsconfig.json",
+		"test": "vitest run --config vitest.config.ts"
+	},
+	"dependencies": {
+		"@lucide/svelte": "1.96.0",
+		"@party-player/shared": "workspace:*",
+		"@party-player/ui": "workspace:*"
+	},
+	"devDependencies": {
+		"@sveltejs/ts-content-mapper": "0.2.2",
+		"@sveltejs/vite-plugin-svelte": "7.4.0",
+		"@tailwindcss/vite": "4.3.5",
+		"prettier": "3.10.3",
+		"prettier-plugin-svelte": "4.2.0",
+		"prettier-plugin-tailwindcss": "0.8.1",
+		"svelte": "5.63.0",
+		"svelte-check": "4.8.2",
+		"tailwindcss": "4.3.5",
+		"typescript": "7.1.2",
+		"vite": "8.4.6",
+		"vitest": "5.1.2"
+	}
+}

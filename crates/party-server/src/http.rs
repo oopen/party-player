@@ -1,11 +1,12 @@
 //! Axum router, HTTP handlers and the WebSocket session loop.
 
+use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Extension, Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::SplitSink;
@@ -13,6 +14,7 @@ use futures_util::{SinkExt, StreamExt};
 use party_core::ParticipantId;
 use party_core::events::{DomainEvent, DomainEventKind, EventBus};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -30,13 +32,12 @@ use crate::search::{
     validate_artist_filter, validate_cursor, validate_quality_batch, validate_query,
     validate_source_id,
 };
-use crate::session::{SessionId, session_id_from_headers};
+use crate::session::{SessionId, hex_encode, session_id_from_headers};
 use crate::state::{AppState, CLOSE_STALE_HEARTBEAT, collect_presence};
 
-/// Embedded self-contained guest page (HTML + CSS + JavaScript, no external assets).
-const GUEST_PAGE: &str = include_str!("guest/index.html");
-/// Embedded self-contained read-only TV/party screen page.
-const SCREEN_PAGE: &str = include_str!("guest/screen.html");
+mod embedded_assets {
+    include!(concat!(env!("OUT_DIR"), "/guest_assets.rs"));
+}
 
 /// Maximum accepted HTTP request body size (16 KiB).
 pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -45,13 +46,10 @@ pub(crate) const MAX_WS_MESSAGE_BYTES: usize = 8 * 1024;
 /// How long a rapid repeated search/suggest request waits for the session's in-flight slot.
 const SEARCH_GATE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Self-only Content Security Policy for the embedded guest page.
+/// Strict self-only Content Security Policy for the built Guest/Screen, API and error responses.
 ///
-/// Inline script and style are required because the page is a single self-contained document;
-/// network access is restricted to the same origin (`'self'` covers `fetch` and WebSocket).
-const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'unsafe-inline'; \
-style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; \
-form-action 'none'; frame-ancestors 'none'";
+/// No inline script/style execution is allowed; all assets are same-origin generated files.
+const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ws: wss:; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 #[derive(Debug, Serialize)]
 struct OkResponse {
@@ -174,9 +172,14 @@ pub(crate) fn build_router(state: AppState) -> Router {
         ));
 
     Router::new()
-        .route("/", get(guest_page))
-        .route("/join", get(guest_page))
-        .route("/screen", get(screen_page))
+        .route("/", get(serve_embedded))
+        .route("/join", get(serve_embedded))
+        .route("/screen", get(serve_embedded))
+        .route("/assets/{*path}", get(serve_embedded))
+        .route("/manifest.webmanifest", get(serve_embedded))
+        .route("/screen.webmanifest", get(serve_embedded))
+        .route("/sw.js", get(serve_embedded))
+        .route("/icons/{*path}", get(serve_embedded))
         .route("/api/thumbnail/{provider}/{source_id}", get(api_thumbnail))
         .route("/api/session", post(create_session))
         .merge(protected)
@@ -187,19 +190,15 @@ pub(crate) fn build_router(state: AppState) -> Router {
 
 /// Adds defence-in-depth headers to every response (page, API and errors alike).
 ///
-/// Thumbnail responses are intentionally embeddable cross-origin so the Tauri Master WebView
-/// (`tauri://localhost`) can display artwork served by the loopback guest server; other
-/// responses keep the restrictive same-origin policy.
+/// Static handlers set their own content type, ETag and cache policy; the middleware keeps
+/// those values and defaults API/error responses to `no-store`. Thumbnail responses are
+/// intentionally embeddable cross-origin so the Tauri Master WebView (`tauri://localhost`) can
+/// display artwork served by the loopback guest server; other responses keep the restrictive
+/// same-origin policy.
 async fn security_headers(request: Request, next: Next) -> Response {
     let thumbnail_route = request.uri().path().starts_with("/api/thumbnail/");
     let mut response = next.run(request).await;
-    let cache_control = if thumbnail_route && response.status() == StatusCode::OK {
-        // Thumbnail URLs are immutable for a given provider/source id; caching them avoids
-        // re-downloading artwork on every WebSocket-driven list update.
-        HeaderValue::from_static("public, max-age=86400")
-    } else {
-        HeaderValue::from_static("no-store")
-    };
+    let status = response.status();
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
@@ -214,7 +213,19 @@ async fn security_headers(request: Request, next: Next) -> Response {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    headers.insert(header::CACHE_CONTROL, cache_control);
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        let cache_control = if thumbnail_route
+            && (status == StatusCode::OK || status == StatusCode::NOT_MODIFIED)
+        {
+            "public, max-age=86400"
+        } else {
+            "no-store"
+        };
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(cache_control),
+        );
+    }
     headers.insert(
         header::HeaderName::from_static("cross-origin-resource-policy"),
         HeaderValue::from_static(if thumbnail_route {
@@ -243,14 +254,56 @@ async fn require_session(
     next.run(request).await
 }
 
-/// Serves the embedded guest page at `/` and `/join`.
-async fn guest_page() -> Html<&'static str> {
-    Html(GUEST_PAGE)
+fn etag_matches(if_none_match: &HeaderValue, current_etag: &str) -> bool {
+    let Ok(value) = if_none_match.to_str() else {
+        return false;
+    };
+    let current_trimmed = current_etag.trim().trim_matches('"');
+    value.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        if candidate == "*" {
+            return true;
+        }
+        let candidate = candidate.strip_prefix("W/").unwrap_or(candidate).trim();
+        candidate == current_etag || candidate.trim_matches('"') == current_trimmed
+    })
 }
 
-/// Serves the embedded read-only TV/party screen page at `/screen`.
-async fn screen_page() -> Html<&'static str> {
-    Html(SCREEN_PAGE)
+fn if_none_match_matches(headers: &HeaderMap, current_etag: &str) -> bool {
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .any(|value| etag_matches(value, current_etag))
+}
+
+/// Serves one exact embedded Guest/Screen build asset, supporting strong ETags and `304`.
+async fn serve_embedded(request: Request) -> Response {
+    let path = request.uri().path();
+    let Some(asset) = embedded_assets::lookup(path) else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    if if_none_match_matches(request.headers(), asset.etag) {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        let headers = response.headers_mut();
+        headers.insert(header::ETAG, HeaderValue::from_static(asset.etag));
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(asset.cache_control),
+        );
+        return response;
+    }
+    let mut response = Response::new(Body::from(asset.bytes));
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(asset.content_type),
+    );
+    headers.insert(header::ETAG, HeaderValue::from_static(asset.etag));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(asset.cache_control),
+    );
+    response
 }
 
 /// Exchanges a valid invite token for an `HttpOnly` session cookie.
@@ -638,6 +691,7 @@ async fn api_quality(
 /// Proxies and caches a provider thumbnail against an allowlisted media host.
 async fn api_thumbnail(
     AxumPath((provider, source_id)): AxumPath<(String, String)>,
+    request_headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Response {
     let provider = provider.trim().to_ascii_lowercase();
@@ -660,10 +714,29 @@ async fn api_thumbnail(
             let Ok(content_type) = HeaderValue::from_str(&thumbnail.content_type) else {
                 return error_response(StatusCode::BAD_GATEWAY, "invalid thumbnail type");
             };
+            let digest = Sha256::digest(thumbnail.bytes.as_slice());
+            let etag = format!("\"{}\"", hex_encode(&digest));
+            let Ok(etag_header) = HeaderValue::from_str(&etag) else {
+                return error_response(StatusCode::BAD_GATEWAY, "invalid thumbnail etag");
+            };
+            if if_none_match_matches(&request_headers, &etag) {
+                let mut response = StatusCode::NOT_MODIFIED.into_response();
+                let headers = response.headers_mut();
+                headers.insert(header::ETAG, etag_header);
+                headers.insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=86400"),
+                );
+                return response;
+            }
             let mut response = thumbnail.bytes.into_response();
-            response
-                .headers_mut()
-                .insert(header::CONTENT_TYPE, content_type);
+            let headers = response.headers_mut();
+            headers.insert(header::CONTENT_TYPE, content_type);
+            headers.insert(header::ETAG, etag_header);
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=86400"),
+            );
             response
         }
         Ok(Ok(None)) => error_response(StatusCode::NOT_FOUND, "thumbnail not found"),
@@ -1230,5 +1303,72 @@ pub(crate) async fn housekeeping_loop(
                 housekeeping_tick(&state);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_security_policy_is_strict_and_self_only() {
+        let expected = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ws: wss:; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+        assert_eq!(CONTENT_SECURITY_POLICY, expected);
+        assert!(!CONTENT_SECURITY_POLICY.contains("unsafe-inline"));
+        assert!(!CONTENT_SECURITY_POLICY.contains("unsafe-eval"));
+        assert!(!CONTENT_SECURITY_POLICY.contains("http:"));
+        assert!(!CONTENT_SECURITY_POLICY.contains("https:"));
+        for directive in [
+            "default-src 'none'",
+            "script-src 'self'",
+            "style-src 'self'",
+            "img-src 'self' data: blob:",
+            "font-src 'self'",
+            "connect-src 'self' ws: wss:",
+            "manifest-src 'self'",
+            "worker-src 'self'",
+            "object-src 'none'",
+            "base-uri 'self'",
+            "form-action 'self'",
+            "frame-ancestors 'none'",
+        ] {
+            assert!(
+                CONTENT_SECURITY_POLICY.contains(directive),
+                "missing directive: {directive}"
+            );
+        }
+    }
+
+    #[test]
+    fn etag_matching_handles_strong_weak_lists_and_star() {
+        let etag = "\"abc123\"";
+        assert!(etag_matches(&HeaderValue::from_static("\"abc123\""), etag));
+        assert!(etag_matches(
+            &HeaderValue::from_static("W/\"abc123\""),
+            etag
+        ));
+        assert!(etag_matches(
+            &HeaderValue::from_static("\"other\", \"abc123\""),
+            etag
+        ));
+        assert!(etag_matches(&HeaderValue::from_static("*"), etag));
+        assert!(!etag_matches(&HeaderValue::from_static("\"other\""), etag));
+    }
+
+    #[test]
+    fn embedded_lookup_serves_exact_routes_and_rejects_traversal() {
+        assert!(embedded_assets::lookup("/").is_some());
+        assert!(embedded_assets::lookup("/join").is_some());
+        assert!(embedded_assets::lookup("/screen").is_some());
+        assert!(embedded_assets::lookup("/manifest.webmanifest").is_some());
+        assert!(embedded_assets::lookup("/screen.webmanifest").is_some());
+        assert!(embedded_assets::lookup("/sw.js").is_some());
+        assert!(embedded_assets::lookup("/index.html").is_none());
+        assert!(embedded_assets::lookup("/assets/../index.html").is_none());
+        assert!(embedded_assets::lookup("/assets/%2e%2e/index.html").is_none());
+        assert!(embedded_assets::lookup("/icons/../sw.js").is_none());
+        assert!(embedded_assets::lookup("/unknown").is_none());
+        assert!(!embedded_assets::BUILD_ID.is_empty());
+        assert!(!embedded_assets::VERSION.is_empty());
     }
 }
