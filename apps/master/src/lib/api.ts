@@ -31,6 +31,9 @@ export interface QualityInfo {
 	codec?: string | null;
 	container?: string | null;
 	bitrate_kbps?: number | null;
+	sample_rate_hz?: number | null;
+	bit_depth?: number | null;
+	channels?: number | null;
 	protocol?: string | null;
 }
 
@@ -522,6 +525,11 @@ export interface CollectionTrack {
 	format?: string | null;
 	container_format?: string | null;
 	codec?: string | null;
+	bitrate_kbps?: number | null;
+	sample_rate_hz?: number | null;
+	bit_depth?: number | null;
+	channels?: number | null;
+	quality?: QualityInfo | null;
 	waveform_available?: boolean;
 }
 
@@ -958,13 +966,11 @@ export async function toggleTrackLike(
 	return extractToggleLikeOutcome(raw);
 }
 
-export async function setHostIdentity(
-	hostName: string,
-	hostLabel: string
-): Promise<HostIdentityResult> {
+export async function setHostIdentity(hostName: string): Promise<HostIdentityResult> {
+	// The badge label is fixed to "Host"; only the Master display name is editable.
 	const raw = await invokeAttempts<unknown>([
-		{ command: 'set_host_identity', args: { hostName, hostLabel } },
-		{ command: 'set_host_identity', args: { host_name: hostName, host_label: hostLabel } }
+		{ command: 'set_host_identity', args: { hostName, hostLabel: 'Host' } },
+		{ command: 'set_host_identity', args: { host_name: hostName, host_label: 'Host' } }
 	]);
 	return extractHostIdentityResult(raw);
 }
@@ -976,6 +982,14 @@ export async function setAutoFillEnabled(enabled: boolean): Promise<AppSettings>
 		{ command: 'set_auto_fill', args: { enabled } }
 	]);
 }
+
+export const requestAutoFill = () => invoke<PartySnapshot>('request_auto_fill');
+
+// Spec 026: URL resolution, share intake and safe external opening.
+export const resolveMusicUrl = (url: string) =>
+	invoke<MusicSearchResult>('resolve_music_url', { url });
+export const takeSharedUrl = () => invoke<string | null>('take_shared_url');
+export const openExternalUrl = (url: string) => invoke<void>('open_external_url', { url });
 
 export async function setPauseAnalysisOnBattery(enabled: boolean): Promise<AppSettings> {
 	return invokeAttempts<AppSettings>([

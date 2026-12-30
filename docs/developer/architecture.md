@@ -165,13 +165,30 @@ the session exchange.
   legacy JSON import, batched writes, storage stats, scoped cache clearing, validated
   merge/replace JSON export/import). Local tracks use `provider = "local"` with an opaque
   stable `source_id` and never expose paths to guests. The audio cache is also listed as
-  cached YouTube/SoundCloud rows. When the queue becomes empty and auto-fill is enabled,
-  exactly one track is proposed from the host's most-liked artists (history fallback,
-  excluding recent/current/pending tracks); user submissions remove/suppress auto-fill
-  before playback and guests see an `auto_filled` flag. Host name/badge label are
-  configurable and propagated as `host_label` without trusting guest input. On Android,
-  SAF folder metadata/playback work while streaming audio analysis/waveform remains a
-  known limitation.
+  cached YouTube/SoundCloud rows. Automatic queue fill never triggers on a cold start:
+  it arms when the user first starts playback of a user-provided queue and then proposes
+  exactly one track from the host's most-liked artists (history fallback, excluding
+  recent/current/pending tracks) whenever that queue drains while enabled; the host can
+  also trigger one addition explicitly (`request_auto_fill` / "Add a track
+  automatically"). User submissions remove/suppress auto-fill before playback and guests
+  see an `auto_filled` flag. Only the host display name is configurable; the `host_label`
+  wire field is permanently `Host` and legacy custom labels normalize to it without
+  trusting guest input. On Android, SAF folder metadata/playback work while streaming
+  audio analysis/waveform remains a known limitation; folder permission persistence uses
+  granted result flags and authority/tree-id matching, and per-file metadata probing is
+  non-fatal so unreadable files do not abort the whole folder.
+- **URL support and OS sharing:** `party-media::parse_music_url` validates YouTube and
+  SoundCloud track URLs strictly (no arbitrary hosts/credentials/ports). The Master
+  resolves URLs via `resolve_music_url` (Innertube/SoundCloud metadata), accepts pasted
+  URLs in search, Android `ACTION_SEND` text shares through `SharePlugin`/`take_shared_url`
+  and desktop CLI URL arguments, and opens allowlisted provider links externally with
+  `open_external_url` (xdg-open/browser or Android default app). Guest search uses the
+  same allowlisted resolution endpoint.
+- **Quality metadata:** search providers and local files expose codec, container, bitrate
+  and (where known) sample rate, bit depth and channels. SQLite schema v2 stores local
+  audio properties. Shared TypeScript helpers classify a red→orange→yellow→green quality
+  level (neutral unknown) and render accessible `QualityBadge` labels across Master,
+  Guest, TV and Sounds.
 
 ### Playback and Auto-DJ
 

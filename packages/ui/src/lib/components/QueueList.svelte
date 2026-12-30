@@ -11,6 +11,7 @@
 	import { cn } from '../utils';
 	import Badge from './Badge.svelte';
 	import EmptyState from './EmptyState.svelte';
+	import QualityBadge from './QualityBadge.svelte';
 	import TrackArtwork from './TrackArtwork.svelte';
 	import TrackStatusBadges from './TrackStatusBadges.svelte';
 
@@ -148,6 +149,9 @@
 							</div>
 							<div class="mt-1 flex flex-wrap items-center gap-1">
 								<TrackStatusBadges cached={Boolean(proposal.cached)} origin={proposal.origin} />
+								{#if proposal.quality}
+									<QualityBadge quality={proposal.quality} compact />
+								{/if}
 								{#if typeof proposal.bpm === 'number' && Number.isFinite(proposal.bpm) && proposal.bpm > 0}
 									<Badge tone="neutral">{Math.round(proposal.bpm)} BPM</Badge>
 								{/if}

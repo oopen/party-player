@@ -30,6 +30,9 @@ when `alsa.pc` is not installed system-wide.
   DSP automation, decoding and seek behavior with the rodio backend.
 - Audio/DSP changes must keep offline golden-render tests deterministic.
 - Protocol/serialization changes must keep contract tests green.
+- URL parser allowlists, quality metadata bounds/ranking, auto-fill arming/removal and
+  SAF URI normalization/matching are covered by offline Rust tests; Android folder
+  permission persistence still needs a device check on internal storage and SD card.
 
 ### Live/network probes
 
@@ -57,8 +60,9 @@ just test-rust-live innertube_live
 `just env-js` installs the pnpm workspace from the frozen lockfile. `just check-js` runs
 Prettier and type checking across `packages/shared`, `packages/ui`, `apps/master` and
 `apps/guest`; `just test-js` runs Node `node:test` funding tests plus Vitest suites
-(shared search/i18n/protocol/helpers, UI primitives/overlays/axe accessibility/toasts/
-virtual list, Guest/TV PWA helpers, Master funding/shared helpers). `just build-web`
+(shared search/filter/quality-colour/URL-parser/i18n/protocol/helpers, UI primitives/
+overlays/axe accessibility/toasts/virtual list/SearchWorkspace/QualityBadge, Guest/TV PWA
+helpers, Master funding/library/quality/shared helpers). `just build-web`
 builds Master + Guest/TV and `just check-web-build` enforces strict CSP/no-inline rules
 for Guest/TV, PWA/service-worker integrity and gzip budgets; `just check-all` requires
 built outputs, so run `just build-web` before it on a fresh checkout. There is no committed

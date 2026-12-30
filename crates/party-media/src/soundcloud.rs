@@ -102,6 +102,8 @@ use crate::provider::{
     MediaError, SearchRequest, SearchResult, bounded_excerpt, clamp_limit, non_empty_str,
     normalize_query, value_to_u64,
 };
+use crate::soundcloud_anon::{resolve_soundcloud_permalink_url, soundcloud_thumbnail_url};
+use crate::urls::ResolvedUrlTrack;
 
 /// SoundCloud API base URL.
 pub const API_BASE_URL: &str = "https://api.soundcloud.com";
@@ -659,6 +661,94 @@ impl<H: SoundCloudHttp> SoundCloudProvider<H> {
             stream.quality.as_deref().unwrap_or_default(),
         ))
     }
+
+    /// Resolves a SoundCloud track permalink (or allowlisted `on.soundcloud.com` short link)
+    /// through the official `GET /resolve` endpoint and returns metadata plus the numeric track
+    /// id. Stream quality is derived best-effort from the documented `/streams` endpoint.
+    pub fn url_track_metadata(
+        &self,
+        token: &str,
+        raw_url: &str,
+    ) -> Result<ResolvedUrlTrack, MediaError> {
+        let token = validate_opaque_value(token, "access token")?;
+        let permalink = resolve_soundcloud_permalink_url(raw_url)?;
+        let url = format!(
+            "{API_BASE_URL}/resolve?url={}",
+            percent_encode_component(&permalink)
+        );
+        let request = SoundCloudHttpRequest::get(url, api_headers(token));
+        let response = self.http.send(request)?;
+        ensure_status("resolve", 200, &response)?;
+        let mut track = parse_resolved_track(&response.body)?;
+        if let Ok(stream) = self.resolve_stream(token, &track.source_id) {
+            track.quality = Some(official_stream_quality(
+                stream.quality.as_deref().unwrap_or_default(),
+            ));
+        }
+        Ok(track)
+    }
+}
+
+/// Extracts a numeric SoundCloud track id, preferring the legacy numeric `id` over the URN.
+fn track_numeric_id(object: &Map<String, Value>) -> Option<String> {
+    let direct = match object.get("id") {
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .filter(|id| *id > 0)
+            .map(|id| id.to_string()),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            (is_digits(trimmed) && trimmed != "0").then(|| trimmed.to_owned())
+        }
+        _ => None,
+    };
+    direct.or_else(|| {
+        non_empty_str(object.get("urn"))
+            .and_then(|urn| urn.strip_prefix("soundcloud:tracks:"))
+            .filter(|digits| is_digits(digits) && *digits != "0")
+            .map(str::to_owned)
+    })
+}
+
+fn parse_resolved_track(body: &str) -> Result<ResolvedUrlTrack, MediaError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|error| MediaError::Parse(format!("invalid SoundCloud resolve JSON: {error}")))?;
+    let object = value.as_object().ok_or_else(|| {
+        MediaError::Parse("SoundCloud resolve response must be a JSON object".to_owned())
+    })?;
+    if object.get("streamable").and_then(Value::as_bool) == Some(false) {
+        return Err(MediaError::Upstream(
+            "this SoundCloud track is not streamable".to_owned(),
+        ));
+    }
+    let title = non_empty_str(object.get("title"))
+        .ok_or_else(|| MediaError::Parse("SoundCloud track has no title".to_owned()))?
+        .to_owned();
+    let source_id = track_numeric_id(object)
+        .ok_or_else(|| MediaError::Parse("SoundCloud track has no id".to_owned()))?;
+    let user = object.get("user").and_then(Value::as_object);
+    let artist = user
+        .and_then(|user| non_empty_str(user.get("username")))
+        .map(str::to_owned);
+    let duration_secs = object
+        .get("duration")
+        .and_then(value_to_u64)
+        .map(|millis| millis / 1000);
+    let thumbnail_url = non_empty_str(object.get("artwork_url"))
+        .and_then(|url| soundcloud_thumbnail_url(Some(url)))
+        .or_else(|| {
+            user.and_then(|user| non_empty_str(user.get("avatar_url")))
+                .and_then(|url| soundcloud_thumbnail_url(Some(url)))
+        });
+    Ok(ResolvedUrlTrack {
+        provider: PROVIDER_NAME.to_owned(),
+        source_id,
+        title,
+        artist,
+        duration_secs,
+        thumbnail_url,
+        quality: None,
+    })
 }
 
 /// Maps a documented official SoundCloud stream label (`hls_aac_160`, `hls_mp3_128`) to quality.
@@ -1763,6 +1853,81 @@ mod tests {
         let serialized = serde_json::to_string(&aac).expect("quality json");
         assert!(!serialized.contains("http"));
         assert!(!serialized.contains("url"));
+    }
+
+    #[test]
+    fn resolves_soundcloud_url_via_official_resolve_endpoint() {
+        let track_body = r#"{
+            "urn": "soundcloud:tracks:1001",
+            "id": 1001,
+            "title": "Resolved Track",
+            "user": {"username": "Artist One", "avatar_url": "https://i1.sndcdn.com/avatars-a-large.jpg"},
+            "duration": 40000,
+            "artwork_url": "https://i1.sndcdn.com/artworks-abc-large.jpg",
+            "streamable": true
+        }"#;
+        let streams_body = r#"{
+            "hls_aac_160_url": "https://api.soundcloud.com/media/soundcloud:tracks:1001/abc/hls.m3u8",
+            "hls_mp3_128_url": null
+        }"#;
+        let http = FakeHttp::new()
+            .with_ok(200, track_body)
+            .with_ok(200, streams_body);
+        let provider = test_provider(http.clone());
+        let resolved = provider
+            .url_track_metadata(
+                "test-access-token",
+                "https://soundcloud.com/artist-one/resolved-track?utm_source=x",
+            )
+            .expect("resolve should succeed");
+        assert_eq!(resolved.provider, "soundcloud");
+        assert_eq!(resolved.source_id, "1001");
+        assert_eq!(resolved.title, "Resolved Track");
+        assert_eq!(resolved.artist.as_deref(), Some("Artist One"));
+        assert_eq!(resolved.duration_secs, Some(40));
+        assert_eq!(
+            resolved.thumbnail_url.as_deref(),
+            Some("https://i1.sndcdn.com/artworks-abc-t500x500.jpg")
+        );
+        let quality = resolved.quality.expect("quality");
+        assert_eq!(quality.tier, crate::discovery::QualityTier::High);
+        assert_eq!(quality.bitrate_kbps, Some(160));
+        assert_eq!(quality.sample_rate_hz, None);
+
+        let calls = http.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0].url,
+            "https://api.soundcloud.com/resolve?url=https%3A%2F%2Fsoundcloud.com%2Fartist-one%2Fresolved-track"
+        );
+        assert_eq!(calls[1].method, "GET");
+        assert!(
+            calls[1]
+                .url
+                .contains("/tracks/soundcloud:tracks:1001/streams")
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|call| header_value(call, "Authorization") == Some("OAuth test-access-token"))
+        );
+
+        assert!(matches!(
+            parse_resolved_track(r#"{"id":1,"title":"x","streamable":false}"#),
+            Err(MediaError::Upstream(_))
+        ));
+        assert!(matches!(
+            parse_resolved_track(r#"{"title":"x"}"#),
+            Err(MediaError::Parse(_))
+        ));
+        assert!(matches!(
+            parse_resolved_track("not json"),
+            Err(MediaError::Parse(_))
+        ));
+        let urn_only = parse_resolved_track(r#"{"urn":"soundcloud:tracks:55","title":"URN"}"#)
+            .expect("urn fallback");
+        assert_eq!(urn_only.source_id, "55");
+        assert_eq!(urn_only.title, "URN");
     }
 
     #[test]

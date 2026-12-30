@@ -14,6 +14,7 @@
 	import Badge from './Badge.svelte';
 	import NowPlayingBackdrop from './NowPlayingBackdrop.svelte';
 	import Progress from './Progress.svelte';
+	import QualityBadge from './QualityBadge.svelte';
 	import SkipVotePanel from './SkipVotePanel.svelte';
 	import TrackArtwork from './TrackArtwork.svelte';
 	import TrackStatusBadges from './TrackStatusBadges.svelte';
@@ -346,6 +347,9 @@
 							<Badge tone="neutral">{i18n.t('guest.player.roundLabel', { round })}</Badge>
 						{/if}
 						<TrackStatusBadges cached={Boolean(current.cached)} origin={current.origin} />
+						{#if current.quality}
+							<QualityBadge quality={current.quality} compact />
+						{/if}
 						{#if current.auto_filled}
 							<Badge tone="accent">{i18n.t('queue.autoFilledBadge')}</Badge>
 						{/if}
@@ -473,6 +477,9 @@
 							<Badge tone="neutral">{i18n.t('guest.player.roundLabel', { round })}</Badge>
 						{/if}
 						<TrackStatusBadges cached={Boolean(current.cached)} origin={current.origin} />
+						{#if current.quality}
+							<QualityBadge quality={current.quality} compact />
+						{/if}
 						{#if current.auto_filled}
 							<Badge tone="accent">{i18n.t('queue.autoFilledBadge')}</Badge>
 						{/if}

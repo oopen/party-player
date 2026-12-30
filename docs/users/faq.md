@@ -34,7 +34,17 @@ enrichment services only to resolve requested tracks and metadata.
 
 Party Player plays the best available stream from the selected provider without lossy
 re-encoding. It supports Opus/WebM and AAC/M4A playback with fades and static loudness
-gain. Auto-DJ never time-stretches tracks.
+gain, plus local MP3, M4A/M4B/MP4 (AAC/ALAC), AAC, FLAC, WAV (PCM/ADPCM), CAF, OGG/OGA
+(Vorbis/Opus), Opus, WebM and MKV with supported codecs. Local files expose codec,
+bitrate, bit depth and sample rate. Quality badges use a red → orange → yellow → green
+scale (grey when unknown) based on format, bitrate and bit depth/sample rate; the text
+label is always shown. Auto-DJ never time-stretches tracks.
+
+## Why does the queue stay empty at launch?
+
+Automatic queue fill never adds a track at startup. It arms when you start playback of
+your queue and adds one suggested track when the queue finishes (if enabled). You can
+also press **Add a track automatically** in the empty queue panel or Settings.
 
 ## Why can't a SoundCloud track be played?
 

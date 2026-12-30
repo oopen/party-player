@@ -28,12 +28,19 @@ Use the **Search** tab:
 
 - Type a song, artist or mood, pick a provider filter if you want, and choose a result
   to add it to the queue.
-- Suggestions and recent searches help you find tracks quickly.
+- Search uses the same shared workspace, logic and controls as the Master: suggestions,
+  provider filter chips with counts, duration filter, clickable artists and a removable
+  artist filter chip, album grouping, Cached/Local badges, infinite scroll/Load more,
+  and the same colour-coded quality badges.
+- Paste a YouTube or SoundCloud track link to resolve and add it. The resolved row can
+  open the provider link externally.
 - The host can enable a **search duration filter**; results above the limit and live
   results with unknown duration are hidden and apply to everyone.
 - Long titles are shortened to fit the queue.
 - Scrolling to the bottom of search results loads more results automatically. Results
-  already cached on the host show a **Cached** badge; local-folder tracks show **Local**.
+  already cached on the host show a **Cached** badge; local-folder tracks show **Local**,
+  and quality/format badges use a red→orange→yellow→green scale based on codec, bitrate
+  and bit depth/sample rate (grey when unknown) with readable text labels.
 - When someone opens a skip vote, other guests receive a small notification naming them
   with quick **Skip** / **Keep** actions.
 
@@ -85,6 +92,7 @@ installation is skipped by browsers.
 
 - Tap the heart to like a track; likes are shared across Now Playing, queue, history
   and the party screen.
+- The host is shown with their chosen display name and the permanent **Host** badge.
 - Open the **Room** tab to see who is online, the join policy and the TV screen link.
 - If a join is pending, the host sees it in the Room panel and can approve or reject it.
 - Use **Leave party** in Room to leave deliberately and release your queue slot. If you

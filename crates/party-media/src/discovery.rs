@@ -100,6 +100,15 @@ pub struct QualityInfo {
     /// Transport protocol when relevant (`hls` or `progressive`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
+    /// Audio sample rate in hertz when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_rate_hz: Option<u32>,
+    /// Sample bit depth in bits when reported (typically lossless formats).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_depth: Option<u8>,
+    /// Audio channel count when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<u8>,
 }
 
 impl QualityInfo {
@@ -226,6 +235,7 @@ pub fn quality_from_mime(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(|value| value.to_ascii_lowercase()),
+        ..QualityInfo::default()
     }
 }
 
@@ -281,7 +291,29 @@ pub fn quality_from_extension(extension: &str, bitrate_kbps: Option<u32>) -> Opt
             bitrate_kbps
         },
         protocol: None,
+        ..QualityInfo::default()
     })
+}
+
+/// Builds a structured quality record for a local file from its extension and probed audio
+/// properties. Zero values are treated as unknown; probed properties (including bitrate for
+/// lossless files) are preserved whenever present.
+#[must_use]
+pub fn quality_from_local_properties(
+    extension: &str,
+    bitrate_kbps: Option<u32>,
+    sample_rate_hz: Option<u32>,
+    bit_depth: Option<u8>,
+    channels: Option<u8>,
+) -> Option<QualityInfo> {
+    let mut info = quality_from_extension(extension, bitrate_kbps)?;
+    if let Some(bitrate) = bitrate_kbps.filter(|value| *value > 0) {
+        info.bitrate_kbps = Some(bitrate);
+    }
+    info.sample_rate_hz = sample_rate_hz.filter(|value| *value > 0);
+    info.bit_depth = bit_depth.filter(|value| *value > 0);
+    info.channels = channels.filter(|value| *value > 0);
+    Some(info)
 }
 
 /// Parses a SoundCloud transcoding preset/label and builds structured quality metadata.
@@ -338,8 +370,11 @@ fn parse_bitrate_from_label(label: &str) -> Option<u32> {
 }
 
 /// Score used for deterministic winner and best-quality comparisons.
+///
+/// Ordering is quality tier first, then lossless detail (bit depth, then sample rate in Hz) for
+/// lossless entries, then bitrate in kbps. Missing values compare as zero.
 #[must_use]
-pub fn quality_score(quality: &QualityInfo) -> (u8, u32) {
+pub fn quality_score(quality: &QualityInfo) -> (u8, u8, u32, u32) {
     let tier = match quality.tier {
         QualityTier::Unknown => 0,
         QualityTier::Low => 1,
@@ -347,7 +382,20 @@ pub fn quality_score(quality: &QualityInfo) -> (u8, u32) {
         QualityTier::High => 3,
         QualityTier::Lossless => 4,
     };
-    (tier, quality.bitrate_kbps.unwrap_or(0))
+    let (bit_depth, sample_rate_hz) = if quality.tier == QualityTier::Lossless {
+        (
+            quality.bit_depth.unwrap_or(0),
+            quality.sample_rate_hz.unwrap_or(0),
+        )
+    } else {
+        (0, 0)
+    };
+    (
+        tier,
+        bit_depth,
+        sample_rate_hz,
+        quality.bitrate_kbps.unwrap_or(0),
+    )
 }
 
 /// Returns the best quality from an iterator, keeping the first entry on ties.
@@ -1488,8 +1536,16 @@ fn prefer_candidate(left: &MergeCandidate, right: &MergeCandidate) -> std::cmp::
         .cached
         .cmp(&left.cached)
         .then_with(|| {
-            let left_score = left.quality.as_ref().map(quality_score).unwrap_or((0, 0));
-            let right_score = right.quality.as_ref().map(quality_score).unwrap_or((0, 0));
+            let left_score = left
+                .quality
+                .as_ref()
+                .map(quality_score)
+                .unwrap_or((0, 0, 0, 0));
+            let right_score = right
+                .quality
+                .as_ref()
+                .map(quality_score)
+                .unwrap_or((0, 0, 0, 0));
             right_score.cmp(&left_score)
         })
         .then_with(|| left.order.cmp(&right.order))
@@ -1924,6 +1980,7 @@ mod tests {
             container: Some("m4a".to_owned()),
             bitrate_kbps: Some(160),
             protocol: Some("hls".to_owned()),
+            ..QualityInfo::default()
         });
         let merged = build_merged_result(&[yt.clone(), sc.clone()]);
         assert_eq!(merged.len(), 1);
@@ -2060,6 +2117,145 @@ mod tests {
         let serialized = serde_json::to_string(&flac).expect("serialize quality");
         assert!(serialized.contains("\"tier\":\"lossless\""));
         assert!(!serialized.contains("http"));
+        assert!(!serialized.contains("sample_rate_hz"));
+        assert!(!serialized.contains("bit_depth"));
+        assert!(!serialized.contains("channels"));
+    }
+
+    #[test]
+    fn quality_ranking_prefers_tier_then_lossless_detail_then_bitrate() {
+        let cd = QualityInfo {
+            tier: QualityTier::Lossless,
+            container: Some("flac".to_owned()),
+            bit_depth: Some(16),
+            sample_rate_hz: Some(44_100),
+            bitrate_kbps: Some(900),
+            ..QualityInfo::default()
+        };
+        let hi_res = QualityInfo {
+            tier: QualityTier::Lossless,
+            container: Some("flac".to_owned()),
+            bit_depth: Some(24),
+            sample_rate_hz: Some(96_000),
+            bitrate_kbps: Some(600),
+            ..QualityInfo::default()
+        };
+        let high_rate_16 = QualityInfo {
+            tier: QualityTier::Lossless,
+            container: Some("flac".to_owned()),
+            bit_depth: Some(16),
+            sample_rate_hz: Some(96_000),
+            bitrate_kbps: Some(500),
+            ..QualityInfo::default()
+        };
+        let high_bitrate_lossy = QualityInfo {
+            tier: QualityTier::High,
+            bitrate_kbps: Some(320),
+            ..QualityInfo::default()
+        };
+        let low_bitrate_lossy = QualityInfo {
+            tier: QualityTier::High,
+            bitrate_kbps: Some(160),
+            ..QualityInfo::default()
+        };
+
+        assert!(quality_score(&hi_res) > quality_score(&cd));
+        assert!(quality_score(&high_rate_16) > quality_score(&cd));
+        assert!(quality_score(&high_rate_16) > quality_score(&high_bitrate_lossy));
+        assert!(quality_score(&high_bitrate_lossy) > quality_score(&low_bitrate_lossy));
+
+        // Lossless detail never makes a lossy entry outrank a higher bitrate lossy entry.
+        let lossy_with_rate = QualityInfo {
+            tier: QualityTier::High,
+            bitrate_kbps: Some(160),
+            sample_rate_hz: Some(48_000),
+            bit_depth: Some(24),
+            ..QualityInfo::default()
+        };
+        assert!(quality_score(&high_bitrate_lossy) > quality_score(&lossy_with_rate));
+
+        // Best quality selects the highest ranked entry and keeps the first on exact ties.
+        let best = best_quality([cd.clone(), hi_res.clone(), high_bitrate_lossy]).expect("best");
+        assert_eq!(best, hi_res);
+        let tied_a = QualityInfo {
+            tier: QualityTier::Medium,
+            codec: Some("aac".to_owned()),
+            bitrate_kbps: Some(128),
+            ..QualityInfo::default()
+        };
+        let tied_b = QualityInfo {
+            tier: QualityTier::Medium,
+            codec: Some("mp3".to_owned()),
+            bitrate_kbps: Some(128),
+            ..QualityInfo::default()
+        };
+        assert_eq!(best_quality([tied_a.clone(), tied_b]).expect("tie"), tied_a);
+
+        // Merge winner selection uses the same deterministic ranking.
+        let mut cd_candidate = candidate(
+            "youtube",
+            "yt-lossless",
+            "Lossless Song",
+            Some("Artist"),
+            Some(200),
+            0,
+        );
+        cd_candidate.quality = Some(cd);
+        let mut hires_candidate = candidate(
+            "soundcloud",
+            "sc-lossless",
+            "Lossless Song",
+            Some("Artist"),
+            Some(200),
+            1,
+        );
+        hires_candidate.quality = Some(hi_res.clone());
+        let merged = build_merged_result(&[cd_candidate, hires_candidate]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].provider, "soundcloud");
+        assert_eq!(merged[0].quality.as_ref(), Some(&hi_res));
+    }
+
+    #[test]
+    fn quality_details_serialize_additively_and_local_properties_populate_them() {
+        let details = QualityInfo {
+            tier: QualityTier::Lossless,
+            codec: Some("flac".to_owned()),
+            container: Some("flac".to_owned()),
+            sample_rate_hz: Some(96_000),
+            bit_depth: Some(24),
+            channels: Some(2),
+            ..QualityInfo::default()
+        };
+        let json = serde_json::to_string(&details).expect("serialize");
+        assert!(json.contains("\"sample_rate_hz\":96000"));
+        assert!(json.contains("\"bit_depth\":24"));
+        assert!(json.contains("\"channels\":2"));
+        let legacy: QualityInfo =
+            serde_json::from_str("{\"tier\":\"lossless\",\"codec\":\"flac\"}").expect("legacy");
+        assert_eq!(legacy.sample_rate_hz, None);
+        assert_eq!(legacy.bit_depth, None);
+        assert_eq!(legacy.channels, None);
+
+        let local =
+            quality_from_local_properties("flac", Some(1234), Some(96_000), Some(24), Some(2))
+                .expect("local quality");
+        assert_eq!(local.tier, QualityTier::Lossless);
+        assert_eq!(local.codec.as_deref(), Some("flac"));
+        assert_eq!(local.container.as_deref(), Some("flac"));
+        assert_eq!(local.bitrate_kbps, Some(1234));
+        assert_eq!(local.sample_rate_hz, Some(96_000));
+        assert_eq!(local.bit_depth, Some(24));
+        assert_eq!(local.channels, Some(2));
+
+        let zeroes =
+            quality_from_local_properties("wav", Some(0), Some(0), Some(0), Some(0)).expect("wav");
+        assert_eq!(zeroes.tier, QualityTier::Lossless);
+        assert_eq!(zeroes.bitrate_kbps, None);
+        assert_eq!(zeroes.sample_rate_hz, None);
+        assert_eq!(zeroes.bit_depth, None);
+        assert_eq!(zeroes.channels, None);
+        assert!(quality_from_local_properties("unknown", None, None, None, None).is_none());
     }
 
     #[test]

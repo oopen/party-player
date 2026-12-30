@@ -2675,6 +2675,9 @@ impl GuestSearchProvider for ArtistSearchProvider {
             codec: Some("opus".to_owned()),
             container: Some("webm".to_owned()),
             bitrate_kbps: Some(160),
+            sample_rate_hz: None,
+            bit_depth: None,
+            channels: None,
             protocol: None,
         };
         Ok(GuestSearchPage {
@@ -2835,6 +2838,9 @@ impl GuestSearchProvider for QualityProvider {
                         codec: Some("opus".to_owned()),
                         container: Some("webm".to_owned()),
                         bitrate_kbps: Some(160),
+                        sample_rate_hz: None,
+                        bit_depth: None,
+                        channels: None,
                         protocol: Some("hls".to_owned()),
                     }),
                 },
