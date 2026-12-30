@@ -1,4 +1,5 @@
 import type { MessageKey } from '../i18n';
+import type { QualityInfoLike } from '../search/normalize';
 import { cleanText, normalizeProvider, providerLabel } from '../format';
 
 export type QueueButtonState = 'idle' | 'submitting' | 'queued' | 'playing';
@@ -19,6 +20,7 @@ export interface ProposalLike {
 	style_tags?: string[];
 	auto_filled?: boolean;
 	participant_name?: string | null;
+	quality?: QualityInfoLike | null;
 }
 
 export interface PlaybackLike {
@@ -35,6 +37,7 @@ export interface PlaybackLike {
 	like_count?: number | null;
 	liked_by?: string[];
 	auto_filled?: boolean;
+	quality?: QualityInfoLike | null;
 }
 
 export interface SnapshotLike {

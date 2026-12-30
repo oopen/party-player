@@ -90,6 +90,15 @@ pub struct GuestQualityInfo {
     /// Optional bitrate in kbps.
     #[serde(default)]
     pub bitrate_kbps: Option<u32>,
+    /// Optional sample rate in hertz.
+    #[serde(default)]
+    pub sample_rate_hz: Option<u32>,
+    /// Optional bit depth in bits per sample.
+    #[serde(default)]
+    pub bit_depth: Option<u8>,
+    /// Optional channel count.
+    #[serde(default)]
+    pub channels: Option<u8>,
     /// Optional streaming protocol label (for example `hls`).
     #[serde(default)]
     pub protocol: Option<String>,
@@ -435,6 +444,13 @@ pub trait GuestSearchProvider: Send + Sync {
         None
     }
 
+    /// Resolves an allowlisted YouTube/SoundCloud track URL into a sanitized search item.
+    ///
+    /// The default reports URL resolution as unsupported so legacy providers keep working.
+    fn resolve_url(&self, _url: &str) -> Result<Option<GuestSearchItem>, String> {
+        Err("url_resolution_unsupported: URL resolution is unavailable".to_owned())
+    }
+
     /// Returns the host-configured duration filter to apply client-side to search results.
     fn duration_filter(&self) -> Option<GuestSearchDurationFilter> {
         None
@@ -469,6 +485,22 @@ pub(crate) fn validate_query(raw: &str) -> Result<String, &'static str> {
         return Err("query must be at most 200 characters");
     }
     Ok(trimmed.to_owned())
+}
+
+/// Validates and canonicalizes an allowlisted YouTube/SoundCloud track URL.
+pub(crate) fn validate_music_url(raw: &str) -> Result<String, &'static str> {
+    if raw.trim().is_empty() {
+        return Err("url must not be empty");
+    }
+    if raw.chars().any(char::is_control) {
+        return Err("url must not contain control characters");
+    }
+    if raw.chars().count() > party_media::MAX_MUSIC_URL_CHARS {
+        return Err("url is too long");
+    }
+    party_media::parse_music_url(raw)
+        .map(|parsed| parsed.canonical_url())
+        .map_err(|_| "unsupported or malformed music URL")
 }
 
 /// Validates an optional artist filter: at most 200 Unicode scalars, no control characters.
@@ -716,6 +748,11 @@ pub(crate) fn sanitize_quality_info(info: GuestQualityInfo) -> GuestQualityInfo 
         bitrate_kbps: info
             .bitrate_kbps
             .filter(|value| (1..=10_000).contains(value)),
+        sample_rate_hz: info
+            .sample_rate_hz
+            .filter(|value| (1..=1_000_000).contains(value)),
+        bit_depth: info.bit_depth.filter(|value| (1..=64).contains(value)),
+        channels: info.channels.filter(|value| (1..=32).contains(value)),
         protocol: info
             .protocol
             .as_deref()
@@ -728,6 +765,9 @@ fn quality_is_meaningful(info: &GuestQualityInfo) -> bool {
         || info.codec.is_some()
         || info.container.is_some()
         || info.bitrate_kbps.is_some()
+        || info.sample_rate_hz.is_some()
+        || info.bit_depth.is_some()
+        || info.channels.is_some()
         || info.protocol.is_some()
 }
 

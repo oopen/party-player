@@ -10,7 +10,7 @@ export const messages = {
 	'search.eyebrow': 'Search',
 	'search.title': 'Search music',
 	'search.resultsFor': 'Results for',
-	'search.placeholder': 'Search a song, artist or collection…',
+	'search.placeholder': 'Search a song, artist, or paste a YouTube/SoundCloud link…',
 	'search.ariaLabel': 'Search music',
 	'search.clear': 'Clear search',
 	'search.clearTitle': 'Clear search',
@@ -57,6 +57,9 @@ export const messages = {
 	'search.noProviderResults': 'No {provider} results loaded',
 	'search.tryFilterOrLoadMore': 'Try another filter or load more results.',
 	'search.tryAnotherFilter': 'Try another filter.',
+	'search.resolvedFromUrl': 'Resolved from link',
+	'search.openExternally': 'Open link',
+	'search.externalOpenError': "Couldn't open link",
 	'search.findTitle': 'Find a song for the queue',
 	'search.findDetail':
 		'Type a song or artist in the search bar above. Suggestions include tracks from your collection, and online results load here from YouTube and SoundCloud.',
@@ -162,8 +165,14 @@ export const messages = {
 	'queue.emptyDetail':
 		"Guests can propose from their phone, or search a track yourself. It starts automatically once it's first in line.",
 	'queue.emptyAutoFillOn':
-		'Auto-fill is on — one track will be proposed when the queue becomes empty.',
-	'queue.emptyAutoFillOff': 'Auto-fill is off — an empty queue only sends a notification.',
+		'Automatic fill is on — one track is suggested after you start playback and your queue finishes.',
+	'queue.emptyAutoFillOff': 'Automatic fill is off — add a track yourself or use the button below.',
+	'queue.addAutomatically': 'Add a track automatically',
+	'queue.addAutomaticallyBusy': 'Finding a track…',
+	'queue.addAutomaticallyAdded': 'Track added automatically',
+	'queue.addAutomaticallyError': "Couldn't add a track automatically",
+	'queue.sharedUrlError': "Couldn't add shared link",
+	'queue.addAutomaticallyUnavailable': 'Available when no track is playing and the queue is empty.',
 	'queue.autoFilledBadge': 'Auto-filled',
 	'queue.autoFilledTitle': 'Added automatically when the queue was empty',
 	'queue.autoFilledRemoveAria': 'Remove auto-filled track {title} from the queue',
@@ -233,20 +242,20 @@ export const messages = {
 	// Host identity settings (spec 022)
 	'settings.host.title': 'Host identity',
 	'settings.host.subtitle':
-		'Name and badge shown on Master, guest and TV surfaces, notifications and audit.',
+		'Master display name shown on Master, guest and TV surfaces, notifications and audit. The Host badge stays permanently Host.',
 	'settings.host.nameLabel': 'Host display name',
 	'settings.host.nameHint':
 		'Shown wherever the host is mentioned. Must be unique among party members (max 32 characters).',
 	'settings.host.namePlaceholder': 'Host',
 	'settings.host.labelLabel': 'Host badge label',
-	'settings.host.labelHint':
-		'Short badge shown next to host entries; leave empty to use Host (max 24 characters).',
+	'settings.host.labelHint': 'The Host badge is fixed to Host.',
 	'settings.host.labelPlaceholder': 'Host',
+	'settings.host.labelFixedHint': 'Fixed label for Master, guests and TV',
 	'settings.host.preview': 'Preview',
-	'settings.host.save': 'Save host identity',
+	'settings.host.save': 'Save host name',
 	'settings.host.saving': 'Saving…',
-	'settings.host.saved': 'Host identity updated',
-	'settings.host.savedDetail': '{name} · {label}',
+	'settings.host.saved': 'Host name updated',
+	'settings.host.savedDetail': '{name} · Host',
 	'settings.host.errorEmpty': 'Enter a host display name.',
 	'settings.host.errorTooLong': 'Host display name must be 32 characters or fewer.',
 	'settings.host.labelTooLong': 'Host badge label must be 24 characters or fewer.',
@@ -286,24 +295,26 @@ export const messages = {
 	'settings.analysis.error': "Couldn't update the analysis power policy",
 
 	// Queue auto-fill settings and status (spec 022)
-	'settings.autofill.title': 'Queue auto-fill',
+	'settings.autofill.title': 'Automatic queue fill',
 	'settings.autofill.subtitle':
-		'When the queue becomes empty, Party Player notifies you and can propose one track.',
-	'settings.autofill.toggle': 'Auto-fill an empty queue',
+		'After you start playback, add one suggested track when your playlist/queue finishes. Separate from Auto-DJ transitions.',
+	'settings.autofill.toggle': 'Add music automatically after my queue finishes',
 	'settings.autofill.toggleHint':
-		'Adds at most one track from your most-liked artists, then playback history. Never repeats the last 20 played tracks. A user proposal always wins and removes a pending auto-filled track.',
+		'Nothing is added on launch. Once you start playback, fills one track when the queue drains: most-liked artists first, then playback history. Never repeats the last 20 played tracks. A user proposal always wins and removes a pending auto-filled track.',
 	'settings.autofill.limits':
-		'Limits: 1 track per empty queue · excludes the last 20 played tracks',
+		'Limits: 1 track per drain · arms after playback starts · excludes the last 20 played tracks',
+	'settings.autofill.addNow': 'Add a track automatically now',
 	'settings.autofill.statusTitle': 'Status',
 	'settings.autofill.statusPending': 'Auto-filled proposal waiting: {title}',
 	'settings.autofill.statusPlaying': 'Auto-filled playback: {title}',
-	'settings.autofill.statusEnabled': 'Enabled — waiting for the queue to empty.',
-	'settings.autofill.statusDisabled': 'Disabled — an empty queue only sends a notification.',
+	'settings.autofill.statusEnabled':
+		'Enabled — arms after playback starts and fills when the queue finishes.',
+	'settings.autofill.statusDisabled': 'Disabled — the queue stays empty when it finishes.',
 	'settings.autofill.enabledToast': 'Auto-fill enabled',
 	'settings.autofill.disabledToast': 'Auto-fill disabled',
 	'settings.autofill.enabledDetail':
-		'One track will be proposed the next time the queue becomes empty.',
-	'settings.autofill.disabledDetail': 'An empty queue will notify you without adding a track.',
+		'After you start playback, one track will be proposed when the queue finishes.',
+	'settings.autofill.disabledDetail': 'The queue will stay empty when it finishes.',
 	'settings.autofill.error': "Couldn't update queue auto-fill",
 
 	// Storage, cache and export/import (spec 022)

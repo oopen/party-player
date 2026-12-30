@@ -9,6 +9,234 @@
 #[cfg(not(target_os = "android"))]
 use crate::collection::TreeDocumentEntry;
 
+const REVOKED_FOLDER_MESSAGE: &str =
+    "Folder access was revoked. Pick the folder again to re-authorize it.";
+const UNSUPPORTED_SCAN_MESSAGE: &str =
+    "This storage provider does not support folder scanning. Pick a local folder instead.";
+const PROVIDER_SCAN_MESSAGE: &str =
+    "The storage provider could not read this folder. Try again or choose another folder.";
+const PROVIDER_OPEN_MESSAGE: &str = "The storage provider could not open this document.";
+const UNSUPPORTED_OPEN_MESSAGE: &str =
+    "This storage provider does not support opening this document. Pick a local folder instead.";
+const MISSING_DOCUMENT_MESSAGE: &str =
+    "This document is no longer available in the selected folder.";
+const PERSISTABLE_UNSUPPORTED_MESSAGE: &str =
+    "This storage provider does not support keeping folder access. Pick another folder.";
+const PICKER_PERMISSION_DENIED_MESSAGE: &str =
+    "Folder access was denied. Choose a local storage folder and allow access.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SafErrorKind {
+    Revoked,
+    PermissionDenied,
+    Unsupported,
+    Provider,
+    Missing,
+    Other,
+}
+
+/// Classifies SAF bridge errors/codes without relying on a single ambiguous "permission" phrase.
+fn classify_saf_error(code: Option<&str>, message: &str) -> SafErrorKind {
+    let upper_code = code.unwrap_or("").trim().to_ascii_uppercase();
+    let lower_message = message.to_ascii_lowercase();
+    if upper_code.contains("REVOKED")
+        || lower_message.contains("[permission_revoked]")
+        || lower_message.contains("folder access was revoked")
+        || lower_message.contains("revoked")
+        || lower_message.contains("lost permission")
+        || lower_message.contains("securityexception")
+    {
+        SafErrorKind::Revoked
+    } else if upper_code.contains("UNSUPPORTED")
+        || lower_message.contains("[persistable_unsupported]")
+        || lower_message.contains("[scan_unsupported]")
+        || lower_message.contains("does not support")
+        || lower_message.contains("not supported")
+        || lower_message.contains("unsupported")
+    {
+        SafErrorKind::Unsupported
+    } else if upper_code == "PERMISSION_DENIED"
+        || lower_message.contains("[permission_denied]")
+        || lower_message.contains("permission was denied")
+        || lower_message.contains("permission denied")
+        || lower_message.contains("folder access was denied")
+    {
+        SafErrorKind::PermissionDenied
+    } else if upper_code == "PROVIDER_ERROR"
+        || lower_message.contains("[provider_error]")
+        || lower_message.contains("provider_error")
+        || lower_message.contains("storage provider")
+    {
+        SafErrorKind::Provider
+    } else if upper_code == "DOCUMENT_MISSING"
+        || lower_message.contains("[document_missing]")
+        || lower_message.contains("document_missing")
+        || lower_message.contains("no longer available")
+        || lower_message.contains("not found")
+        || lower_message.contains("does not exist")
+    {
+        SafErrorKind::Missing
+    } else {
+        SafErrorKind::Other
+    }
+}
+
+fn map_scan_error(code: Option<&str>, message: &str) -> String {
+    match classify_saf_error(code, message) {
+        SafErrorKind::Revoked => REVOKED_FOLDER_MESSAGE.to_owned(),
+        SafErrorKind::Unsupported => UNSUPPORTED_SCAN_MESSAGE.to_owned(),
+        SafErrorKind::Provider => PROVIDER_SCAN_MESSAGE.to_owned(),
+        SafErrorKind::PermissionDenied => PICKER_PERMISSION_DENIED_MESSAGE.to_owned(),
+        SafErrorKind::Missing => MISSING_DOCUMENT_MESSAGE.to_owned(),
+        SafErrorKind::Other => {
+            let trimmed = message.trim();
+            if trimmed.is_empty() {
+                "Could not scan the selected folder.".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        }
+    }
+}
+
+fn map_open_error(message: &str) -> String {
+    match classify_saf_error(None, message) {
+        SafErrorKind::Revoked => REVOKED_FOLDER_MESSAGE.to_owned(),
+        SafErrorKind::Unsupported => UNSUPPORTED_OPEN_MESSAGE.to_owned(),
+        SafErrorKind::PermissionDenied => PICKER_PERMISSION_DENIED_MESSAGE.to_owned(),
+        SafErrorKind::Missing => MISSING_DOCUMENT_MESSAGE.to_owned(),
+        SafErrorKind::Provider | SafErrorKind::Other => PROVIDER_OPEN_MESSAGE.to_owned(),
+    }
+}
+
+fn map_pick_error(message: &str) -> String {
+    match classify_saf_error(None, message) {
+        SafErrorKind::Unsupported => PERSISTABLE_UNSUPPORTED_MESSAGE.to_owned(),
+        SafErrorKind::PermissionDenied => PICKER_PERMISSION_DENIED_MESSAGE.to_owned(),
+        SafErrorKind::Revoked => REVOKED_FOLDER_MESSAGE.to_owned(),
+        SafErrorKind::Provider | SafErrorKind::Missing | SafErrorKind::Other => {
+            let lower = message.to_ascii_lowercase();
+            if lower.contains("[picker_unavailable]")
+                || lower.contains("folder picker is unavailable")
+            {
+                "System folder picker is unavailable. Open a folder from the Files app.".to_owned()
+            } else if lower.contains("[picker_no_uri]") || lower.contains("did not return a folder")
+            {
+                "The folder picker did not return a folder.".to_owned()
+            } else if lower.contains("[picker_failed]") {
+                "Could not open the system folder picker. Try again from the device Files app."
+                    .to_owned()
+            } else {
+                format!(
+                    "Could not open the system folder picker: {}",
+                    message.trim()
+                )
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn collapse_slashes(value: &str) -> String {
+    let mut normalized = String::with_capacity(value.len());
+    let mut previous_was_slash = false;
+    for character in value.chars() {
+        if character == '/' {
+            if previous_was_slash {
+                continue;
+            }
+            previous_was_slash = true;
+        } else {
+            previous_was_slash = false;
+        }
+        normalized.push(character);
+    }
+    normalized
+}
+
+#[allow(dead_code)]
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[allow(dead_code)]
+fn percent_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let high = hex_value(bytes[index + 1])?;
+            let low = hex_value(bytes[index + 2])?;
+            decoded.push((high << 4) | low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+#[allow(dead_code)]
+fn normalize_tree_document_id(document_id: &str) -> String {
+    let mut value = collapse_slashes(document_id.trim().trim_end_matches('/'));
+    if value.contains('%')
+        && let Some(decoded) = percent_decode(&value)
+    {
+        let decoded = collapse_slashes(decoded.trim().trim_end_matches('/'));
+        if !decoded.is_empty() {
+            value = decoded;
+        }
+    }
+    value
+}
+
+#[allow(dead_code)]
+fn normalize_tree_uri_identity(uri: &str) -> Option<String> {
+    let trimmed = uri.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("content") {
+        return None;
+    }
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let (authority, path) = rest.split_once('/')?;
+    let authority = authority.trim().to_ascii_lowercase();
+    if authority.is_empty() {
+        return None;
+    }
+    let mut segments = path.split('/').filter(|segment| !segment.is_empty());
+    let first_segment = segments.next()?;
+    let raw_document_id = segments.next()?;
+    if !first_segment.eq_ignore_ascii_case("tree") {
+        return None;
+    }
+    let document_id = normalize_tree_document_id(raw_document_id);
+    if document_id.is_empty() {
+        return None;
+    }
+    Some(format!("{authority}|{document_id}"))
+}
+
+#[allow(dead_code)]
+fn tree_uris_match(first: &str, second: &str) -> bool {
+    let Some(first_identity) = normalize_tree_uri_identity(first) else {
+        return false;
+    };
+    let Some(second_identity) = normalize_tree_uri_identity(second) else {
+        return false;
+    };
+    first_identity == second_identity
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PickedTree {
     pub(crate) tree_uri: String,
@@ -72,7 +300,9 @@ mod imp {
     use tauri::Wry;
     use tauri::plugin::{Builder, PluginHandle, TauriPlugin};
 
-    use super::PickedTree;
+    use super::{
+        PROVIDER_OPEN_MESSAGE, PickedTree, map_open_error, map_pick_error, map_scan_error,
+    };
     use crate::collection::TreeDocumentEntry;
 
     static HANDLE: OnceLock<Mutex<Option<PluginHandle<Wry>>>> = OnceLock::new();
@@ -138,6 +368,8 @@ mod imp {
         entries: Vec<KotlinSafEntry>,
         #[serde(default)]
         error: Option<String>,
+        #[serde(default, rename = "errorCode")]
+        error_code: Option<String>,
     }
 
     #[derive(Debug, Deserialize)]
@@ -153,9 +385,14 @@ mod imp {
 
     pub(crate) fn pick_tree() -> Result<Option<PickedTree>, String> {
         let handle = handle()?;
-        let response: PickTreeResponse = handle
-            .run_mobile_plugin("pickTree", json!({}))
-            .map_err(|error| format!("Could not open the system folder picker: {error}"))?;
+        let response: PickTreeResponse =
+            handle
+                .run_mobile_plugin("pickTree", json!({}))
+                .map_err(|error| {
+                    let message = error.to_string();
+                    eprintln!("SAF pickTree failed: {message}");
+                    map_pick_error(&message)
+                })?;
         if response.cancelled {
             return Ok(None);
         }
@@ -186,9 +423,17 @@ mod imp {
             };
             let response: ScanTreeResponse = handle
                 .run_mobile_plugin("scanTree", payload)
-                .map_err(|error| format!("Could not scan the selected folder: {error}"))?;
+                .map_err(|error| {
+                    let message = error.to_string();
+                    eprintln!("SAF scanTree transport failed: {message}");
+                    map_scan_error(None, &message)
+                })?;
             if let Some(error) = response.error {
-                return Err(error);
+                eprintln!(
+                    "SAF scanTree failed (code={}): {error}",
+                    response.error_code.as_deref().unwrap_or("none")
+                );
+                return Err(map_scan_error(response.error_code.as_deref(), &error));
             }
             for entry in response.entries {
                 if entries.len() >= MAX_SCAN_ENTRIES {
@@ -201,8 +446,10 @@ mod imp {
                 let (title, artist, duration_secs) =
                     match read_document_metadata(tree_uri, &entry.document_id) {
                         Ok(metadata) => metadata,
-                        Err(error) if is_permission_error(&error) => return Err(error),
-                        Err(_) => (None, None, None),
+                        Err(error) => {
+                            eprintln!("SAF metadata probe failed for {display_name}: {error}");
+                            (None, None, None)
+                        }
                     };
                 entries.push(TreeDocumentEntry {
                     document_id: entry.document_id,
@@ -256,16 +503,8 @@ mod imp {
             )
             .map_err(|error| {
                 let message = error.to_string();
-                if is_permission_error(&message) {
-                    "Folder access was revoked. Pick the folder again to re-authorize it."
-                        .to_owned()
-                } else if message.to_ascii_lowercase().contains("not found")
-                    || message.to_ascii_lowercase().contains("does not exist")
-                {
-                    "This document is no longer available in the selected folder.".to_owned()
-                } else {
-                    format!("Could not open the document for direct reading: {message}")
-                }
+                eprintln!("SAF openDocumentFd failed: {message}");
+                map_open_error(&message)
             })?;
         // The workspace forbids `unsafe`, so the Kotlin plugin keeps the detached
         // ParcelFileDescriptor alive and returns its `/proc/self/fd/<n>` path. Opening that
@@ -275,23 +514,16 @@ mod imp {
         let _ = handle
             .run_mobile_plugin::<Value>("releaseDocumentFd", json!({ "token": response.token }));
         let mut file = open_result.map_err(|error| {
-            format!(
-                "This storage provider is not seekable or could not be opened for direct reading: {error}"
-            )
+            eprintln!("SAF procfs descriptor open failed: {error}");
+            PROVIDER_OPEN_MESSAGE.to_owned()
         })?;
         if let Err(error) = file.seek(SeekFrom::Current(0)) {
+            eprintln!("SAF document seek check failed: {error}");
             return Err(format!(
                 "This storage provider is not seekable and is not supported for direct playback: {error}"
             ));
         }
         Ok(file)
-    }
-
-    fn is_permission_error(message: &str) -> bool {
-        let lower = message.to_ascii_lowercase();
-        lower.contains("revoked")
-            || lower.contains("securityexception")
-            || lower.contains("permission")
     }
 
     fn read_document_metadata(
@@ -356,5 +588,74 @@ mod imp {
             file_size,
             open,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_uri_identity_normalizes_encoding_and_trailing_slashes() {
+        let encoded = "content://com.android.externalstorage.documents/tree/primary%3AMusic";
+        let decoded = "content://com.android.externalstorage.documents/tree/primary:Music/";
+        assert_eq!(
+            normalize_tree_uri_identity(encoded),
+            Some("com.android.externalstorage.documents|primary:Music".to_owned())
+        );
+        assert_eq!(
+            normalize_tree_uri_identity(decoded),
+            Some("com.android.externalstorage.documents|primary:Music".to_owned())
+        );
+        assert!(tree_uris_match(encoded, decoded));
+    }
+
+    #[test]
+    fn tree_uri_matching_requires_same_authority_and_tree_id() {
+        let music = "content://com.android.externalstorage.documents/tree/primary%3AMusic";
+        assert!(!tree_uris_match(
+            music,
+            "content://com.android.externalstorage.documents/tree/primary%3AMovies"
+        ));
+        assert!(!tree_uris_match(
+            music,
+            "content://com.example.provider/tree/primary%3AMusic"
+        ));
+        let document_uri =
+            "content://com.android.externalstorage.documents/document/primary%3AMusic%2Fsong.mp3";
+        assert!(!tree_uris_match(document_uri, document_uri));
+        assert!(normalize_tree_uri_identity(document_uri).is_none());
+    }
+
+    #[test]
+    fn saf_error_classification_distinguishes_revoked_unsupported_and_provider_errors() {
+        assert_eq!(
+            classify_saf_error(Some("PERMISSION_REVOKED"), "ignored"),
+            SafErrorKind::Revoked
+        );
+        assert_eq!(
+            classify_saf_error(None, "[PERSISTABLE_UNSUPPORTED] - ignored"),
+            SafErrorKind::Unsupported
+        );
+        assert_eq!(
+            classify_saf_error(Some("PROVIDER_ERROR"), "ignored"),
+            SafErrorKind::Provider
+        );
+        assert_eq!(
+            classify_saf_error(None, "[PERMISSION_DENIED] - Folder access was denied."),
+            SafErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            map_scan_error(Some("PERMISSION_REVOKED"), "ignored"),
+            REVOKED_FOLDER_MESSAGE
+        );
+        assert_eq!(
+            map_scan_error(Some("SCAN_UNSUPPORTED"), "ignored"),
+            UNSUPPORTED_SCAN_MESSAGE
+        );
+        assert_eq!(
+            map_scan_error(Some("PROVIDER_ERROR"), "ignored"),
+            PROVIDER_SCAN_MESSAGE
+        );
     }
 }

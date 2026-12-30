@@ -41,7 +41,13 @@ invite in a read-only layout.
 The **Search** workspace is the home screen.
 
 - Type a song, artist or mood, choose a provider filter if needed and select a result
-  to add it to the queue.
+  to add it to the queue. Click an artist name or an artist suggestion to filter the
+  results to that artist; remove the artist chip to return to the full result set.
+- Paste a YouTube or SoundCloud track link into the search field (or share it to Party
+  Player on Android / pass it to the desktop binary) to resolve the track and add it to
+  the queue. Only allowlisted YouTube/SoundCloud hosts are accepted; the resolved row has
+  an **Open link** action that opens the provider externally (xdg-open/browser on desktop,
+  default app on Android).
 - Search suggestions and history are available from the search bar. Typing also surfaces
   matching titles from **Sounds & collection**; selecting one queues it directly.
 - **Search duration filter** in Settings hides results at or above the configured
@@ -54,6 +60,13 @@ Long titles are shortened to the 120-character proposal limit. Duplicate or fail
 additions show clear feedback. Scrolling near the bottom of search results automatically
 loads more pages. Search rows and collection suggestions show a **Cached** badge for
 already cached music and a **Local** badge for local-folder tracks.
+
+Format/quality badges use a visual scale from **red → orange → yellow → green**
+(neutral grey when unknown), computed from codec/container, bitrate and, when available,
+bit depth and sample rate (for example `FLAC · 24-bit · 96 kHz` or `Opus · 160 kbps`).
+The text is always present alongside the colour for accessibility. The same shared
+search workspace, artist selection, album grouping, badges and quality scale are used on
+Master and Guest; host-only actions such as removing queued tracks remain Master-only.
 
 Some SoundCloud tracks only expose a short preview snippet instead of a full stream.
 Party Player rejects those previews with a clear message instead of caching or playing a
@@ -68,14 +81,21 @@ folders on the host device in one library.
 - **Music folders** in the Sounds header opens the folder manager dialog: add folders
   with the multi-folder picker, enter a path manually, rescan/reanalyze or remove folders
   without cluttering the library. Folders are scanned recursively for common audio formats
-  (MP3, M4A/AAC, FLAC, WAV, OGG, Opus, WebM, MKV). Embedded title/artist tags are read,
-  with filename `Artist - Title` fallback.
+  (MP3, M4A/M4B/MP4 AAC/ALAC, AAC, FLAC, WAV PCM/ADPCM, CAF, OGG/OGA Vorbis/Opus, Opus,
+  WebM, MKV with supported codecs). Embedded tags (title, artist, album, album artist,
+  genre, year, track/disc, format) are read, with filename `Artist - Title` fallback.
+- On Android, the folder picker uses the system Storage Access Framework (SAF) on
+  internal storage and SD cards, keeping persistent read access without copying files.
+  Library rows show the detected container/codec, bitrate, bit depth and sample rate in
+  the coloured quality badge.
 - New files are analyzed in the background for BPM, key, style tags, energy, vocal
   score and loudness. Progress appears in the library and rows. Results persist in app
   data across restarts. Analysis runs below playback/UI priority with bounded CPU threads;
   interrupted tracks are retried instead of being saved as partial results.
-- The native multi-folder picker is available on desktop. On mobile, enter a folder path
-  manually in the **Music folders** dialog.
+- The native multi-folder picker is available on desktop (path entry remains available)
+  and on Android via the system folder picker (internal storage or SD card). If a
+  provider cannot grant persistent folder access, Party Player asks you to choose a
+  folder from device storage instead of claiming access was revoked.
 - Use **Reanalyze all** or a folder's reanalyze button in the folder manager, or a row's
   reanalyze button, to force fresh analysis. **Rescan** refreshes a folder after files
   were added or removed.
@@ -137,6 +157,9 @@ Open **Settings → Auto-DJ** and choose a profile:
 
 - **Smart** (default) chooses the best available transition from analysis data,
   including early intro/outro cuts and handoffs aligned to the detected outro cue.
+- In **Smart**, the Transition sheet also selects the mix mode: **Balanced** (default,
+  conservative effect gates) or **Bold** (prefers bigger effects when the safety gates
+  pass). The sheet lists all ten styles including Reverb blend and Riser build.
 - **Smooth** uses fades and crossfades only and keeps the conservative behavior.
 - **Off** plays full tracks with standard fades.
 
@@ -161,6 +184,24 @@ time-stretch is used. **Smooth** and **Off** do not use these aggressive Smart c
 
 The upcoming transition is shown with the next track in Now Playing/Up next and can be
 overridden for the next handoff. Auto-DJ also displays mix markers on the waveform.
+
+### Automatic queue fill
+
+Automatic queue fill is separate from Auto-DJ transitions:
+
+- Nothing is added automatically when the app launches on an empty queue.
+- Once you start playback of a queue/playlist, the feature arms; when that queue finishes
+  it adds exactly one track from your most-liked artists (or playback history), avoiding
+  the last 20 played tracks. While enabled, it keeps filling each time the queue drains.
+- Use **Add a track automatically** in the empty queue panel or
+  **Settings → Automatic queue fill** to add one track on demand. A manual track or
+  removal always wins over a pending auto-filled track.
+
+### Host identity
+
+In **Settings → Host identity**, only the **Host display name** is editable. The badge
+label is permanently **Host** on Master, Guest, TV, notifications and audit; older
+custom labels are ignored.
 
 ## Lyrics
 

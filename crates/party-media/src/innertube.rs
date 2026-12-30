@@ -22,12 +22,14 @@ use innertube_rs::endpoints::player::resolve_stream_url_full;
 use innertube_rs::models::search::SearchVideoItem;
 use innertube_rs::{
     FormatFilter, FormatType, GetVideoInfoOptions, Innertube, QualityPreference, SearchResultItem,
-    SessionOptions, StreamingFormat, constants::clients,
+    SessionOptions, StreamingData, StreamingFormat, VideoInfo, constants::clients,
 };
 use sha2::{Digest, Sha256};
 use tokio::runtime::{Builder, Runtime};
 
-use crate::discovery::{QualityInfo, QualityTier, bitrate_tier, mime_to_codec_container};
+use crate::discovery::{
+    QualityInfo, QualityTier, best_quality, bitrate_tier, mime_to_codec_container,
+};
 use crate::download::DownloadSummary;
 use crate::provider::{
     MediaError, MediaProvider, SearchPage, SearchRequest, SearchResult, clamp_limit,
@@ -35,6 +37,7 @@ use crate::provider::{
 };
 use crate::soundcloud_anon::DownloadProgress;
 use crate::streaming::{GrowingFile, GrowingFileWriter};
+use crate::urls::{ResolvedUrlTrack, YOUTUBE_PROVIDER};
 
 const PROVIDER_NAME: &str = "innertube";
 const STREAM_ACCEPT: &str = "*/*";
@@ -500,12 +503,59 @@ impl InnertubeProvider {
     pub fn audio_quality_summary(&self, video_id: &str) -> Result<QualityInfo, MediaError> {
         let video_id = normalize_video_id(video_id)?;
         let format = self.resolve_format(&video_id, None)?;
-        let raw_bps = format
-            .audio_bitrate
-            .map(u64::from)
-            .filter(|value| *value > 0)
-            .unwrap_or(format.bitrate);
-        Ok(quality_from_format_metadata(&format.mime_type, raw_bps))
+        Ok(quality_from_streaming_format(&format))
+    }
+
+    /// Resolves title, author, duration, thumbnail and quality metadata for a YouTube video id.
+    ///
+    /// Uses the existing `innertube-rs` player/basic-info path and falls back to the public oEmbed
+    /// metadata and canonical thumbnail URL when upstream metadata is unavailable, so pasted URLs
+    /// still resolve to a playable provider reference.
+    pub fn url_track_metadata(&self, video_id: &str) -> Result<ResolvedUrlTrack, MediaError> {
+        let video_id = normalize_video_id(video_id)?;
+        let fallback_thumbnail = self.thumbnail_url(&video_id).ok();
+        let info = self
+            .runtime
+            .block_on(self.client.get_basic_info(&video_id, None))
+            .ok();
+        let mut resolved = info
+            .as_ref()
+            .map(|info| resolved_youtube_track_from_info(&video_id, info));
+        let needs_oembed = resolved
+            .as_ref()
+            .is_none_or(|track| track.title == video_id || track.artist.is_none());
+        if needs_oembed
+            && let Some(metadata) = crate::lyrics::fetch_youtube_track_metadata(&video_id)
+        {
+            let track = resolved.get_or_insert_with(|| ResolvedUrlTrack {
+                provider: YOUTUBE_PROVIDER.to_owned(),
+                source_id: video_id.clone(),
+                title: video_id.clone(),
+                artist: None,
+                duration_secs: None,
+                thumbnail_url: None,
+                quality: None,
+            });
+            if let Some(title) = metadata.title {
+                track.title = title;
+            }
+            if track.artist.is_none() {
+                track.artist = metadata.artist;
+            }
+        }
+        let mut track = resolved.unwrap_or_else(|| ResolvedUrlTrack {
+            provider: YOUTUBE_PROVIDER.to_owned(),
+            source_id: video_id.clone(),
+            title: video_id.clone(),
+            artist: None,
+            duration_secs: None,
+            thumbnail_url: None,
+            quality: None,
+        });
+        if track.thumbnail_url.is_none() {
+            track.thumbnail_url = fallback_thumbnail;
+        }
+        Ok(track)
     }
 
     /// Returns the upstream MP4/WebM thumbnail URL for a video id.
@@ -1454,6 +1504,91 @@ fn quality_from_format_metadata(mime_type: &str, bitrate_bps: u64) -> QualityInf
         container,
         bitrate_kbps,
         protocol: None,
+        ..QualityInfo::default()
+    }
+}
+
+fn parse_sample_rate_hz(raw: Option<&str>) -> Option<u32> {
+    let value = raw?.trim().parse::<u32>().ok()?;
+    (1..=768_000).contains(&value).then_some(value)
+}
+
+fn channel_count(raw: Option<u32>) -> Option<u8> {
+    let value = raw?;
+    let channels = u8::try_from(value).ok()?;
+    (1..=32).contains(&channels).then_some(channels)
+}
+
+fn quality_from_format_metadata_with_details(
+    mime_type: &str,
+    bitrate_bps: u64,
+    sample_rate_hz: Option<u32>,
+    channels: Option<u8>,
+) -> QualityInfo {
+    let mut quality = quality_from_format_metadata(mime_type, bitrate_bps);
+    quality.sample_rate_hz = sample_rate_hz.filter(|value| *value > 0);
+    quality.channels = channels.filter(|value| *value > 0);
+    quality
+}
+
+fn quality_from_streaming_format(format: &StreamingFormat) -> QualityInfo {
+    let raw_bps = format
+        .audio_bitrate
+        .map(u64::from)
+        .filter(|value| *value > 0)
+        .unwrap_or(format.bitrate);
+    quality_from_format_metadata_with_details(
+        &format.mime_type,
+        raw_bps,
+        parse_sample_rate_hz(format.audio_sample_rate.as_deref()),
+        channel_count(format.audio_channels),
+    )
+}
+
+fn quality_from_streaming_data(streaming: &StreamingData) -> Option<QualityInfo> {
+    let candidates = streaming
+        .adaptive_formats
+        .iter()
+        .chain(streaming.formats.iter())
+        .filter(|format| format.has_audio() && !format.has_video())
+        .map(quality_from_streaming_format);
+    best_quality(candidates)
+}
+
+fn resolved_youtube_track_from_info(video_id: &str, info: &VideoInfo) -> ResolvedUrlTrack {
+    let details = info.player_response.video_details.as_ref();
+    let title = details
+        .map(|details| details.title.trim())
+        .filter(|title| !title.is_empty())
+        .unwrap_or(video_id)
+        .to_owned();
+    let artist = details
+        .map(|details| details.author.trim())
+        .filter(|artist| !artist.is_empty())
+        .map(str::to_owned);
+    let thumbnail_url = details
+        .and_then(|details| details.thumbnail.as_ref())
+        .and_then(|container| {
+            container
+                .thumbnails
+                .iter()
+                .filter(|thumbnail| !thumbnail.url.trim().is_empty())
+                .max_by_key(|thumbnail| (thumbnail.width, thumbnail.height))
+        })
+        .map(|thumbnail| thumbnail.url.trim().to_owned());
+    let quality = info
+        .player_response
+        .streaming_data
+        .as_ref()
+        .and_then(quality_from_streaming_data);
+    ResolvedUrlTrack {
+        provider: YOUTUBE_PROVIDER.to_owned(),
+        source_id: video_id.to_owned(),
+        title,
+        artist,
+        duration_secs: info.duration_seconds(),
+        thumbnail_url,
+        quality,
     }
 }
 
@@ -1604,6 +1739,118 @@ mod tests {
         let serialized = serde_json::to_string(&aac).expect("quality json");
         assert!(!serialized.contains("http"));
         assert!(!serialized.contains("url"));
+    }
+
+    #[test]
+    fn maps_format_details_to_quality_with_sample_rate_and_channels() {
+        let format = StreamingFormat {
+            itag: 251,
+            mime_type: "audio/webm; codecs=\"opus\"".to_owned(),
+            bitrate: 160_000,
+            audio_bitrate: Some(160_000),
+            audio_sample_rate: Some("48000".to_owned()),
+            audio_channels: Some(2),
+            ..StreamingFormat::default()
+        };
+        let quality = quality_from_streaming_format(&format);
+        assert_eq!(quality.tier, crate::discovery::QualityTier::High);
+        assert_eq!(quality.codec.as_deref(), Some("opus"));
+        assert_eq!(quality.container.as_deref(), Some("webm"));
+        assert_eq!(quality.bitrate_kbps, Some(160));
+        assert_eq!(quality.sample_rate_hz, Some(48_000));
+        assert_eq!(quality.channels, Some(2));
+        assert_eq!(quality.bit_depth, None);
+
+        assert_eq!(parse_sample_rate_hz(Some(" 44100 ")), Some(44_100));
+        assert_eq!(parse_sample_rate_hz(Some("0")), None);
+        assert_eq!(parse_sample_rate_hz(Some("not-a-rate")), None);
+        assert_eq!(parse_sample_rate_hz(None), None);
+        assert_eq!(channel_count(Some(1)), Some(1));
+        assert_eq!(channel_count(Some(0)), None);
+        assert_eq!(channel_count(Some(1000)), None);
+        assert_eq!(channel_count(None), None);
+
+        let detailed = quality_from_format_metadata_with_details(
+            "audio/mp4; codecs=\"mp4a.40.2\"",
+            128_000,
+            Some(44_100),
+            Some(2),
+        );
+        assert_eq!(detailed.bitrate_kbps, Some(128));
+        assert_eq!(detailed.sample_rate_hz, Some(44_100));
+        assert_eq!(detailed.channels, Some(2));
+    }
+
+    #[test]
+    fn builds_resolved_url_track_from_video_info() {
+        let video_info = VideoInfo {
+            player_response: innertube_rs::PlayerResponse {
+                playability_status: innertube_rs::PlayabilityStatus {
+                    status: "OK".to_owned(),
+                    reason: None,
+                    playable_in_embed: None,
+                    live_streamability: None,
+                },
+                video_details: Some(innertube_rs::models::video::VideoDetails {
+                    video_id: "dQw4w9WgXcQ".to_owned(),
+                    title: "  Track Title  ".to_owned(),
+                    length_seconds: "213".to_owned(),
+                    channel_id: "UC-test".to_owned(),
+                    is_owner_viewing: None,
+                    short_description: None,
+                    is_crawlable: None,
+                    thumbnail: Some(innertube_rs::models::video::ThumbnailContainer {
+                        thumbnails: vec![innertube_rs::Thumbnail {
+                            url: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg".to_owned(),
+                            width: 480,
+                            height: 360,
+                        }],
+                    }),
+                    allow_ratings: None,
+                    view_count: None,
+                    author: " Artist ".to_owned(),
+                    is_private: None,
+                    is_unplugged_corpus: None,
+                    is_live_content: None,
+                    is_live: None,
+                }),
+                streaming_data: Some(StreamingData {
+                    expires_in_seconds: None,
+                    formats: Vec::new(),
+                    adaptive_formats: vec![StreamingFormat {
+                        itag: 251,
+                        mime_type: "audio/webm; codecs=\"opus\"".to_owned(),
+                        bitrate: 160_000,
+                        audio_bitrate: Some(160_000),
+                        audio_sample_rate: Some("48000".to_owned()),
+                        audio_channels: Some(2),
+                        ..StreamingFormat::default()
+                    }],
+                    dash_manifest_url: None,
+                    hls_manifest_url: None,
+                }),
+                captions: None,
+                playback_tracking: None,
+                microformat: None,
+            },
+            watch_next: None,
+            cpn: "cpn".to_owned(),
+            po_token: None,
+        };
+        let track = resolved_youtube_track_from_info("dQw4w9WgXcQ", &video_info);
+        assert_eq!(track.provider, "youtube");
+        assert_eq!(track.source_id, "dQw4w9WgXcQ");
+        assert_eq!(track.title, "Track Title");
+        assert_eq!(track.artist.as_deref(), Some("Artist"));
+        assert_eq!(track.duration_secs, Some(213));
+        assert_eq!(
+            track.thumbnail_url.as_deref(),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")
+        );
+        let quality = track.quality.expect("quality");
+        assert_eq!(quality.bitrate_kbps, Some(160));
+        assert_eq!(quality.sample_rate_hz, Some(48_000));
+        assert_eq!(quality.channels, Some(2));
     }
 
     #[test]

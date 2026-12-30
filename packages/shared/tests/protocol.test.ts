@@ -218,13 +218,25 @@ describe('protocol guards', () => {
 					provider: 'youtube',
 					source_id: 'abc',
 					status: 'resolved',
-					quality: { tier: 'lossless', codec: 'flac', bitrate_kbps: 1411 }
+					quality: {
+						tier: 'lossless',
+						codec: 'flac',
+						bitrate_kbps: 1411,
+						bit_depth: 24,
+						sample_rate_hz: 96000,
+						channels: 2
+					}
 				},
 				{ provider: 'youtube', source_id: 'bad', status: 'resolved', quality: null }
 			]
 		});
 		expect(parsed.results[0]?.status).toBe('resolved');
-		expect(formatQualityLabel(parsed.results[0]?.quality)).toBe('FLAC lossless');
+		expect(parsed.results[0]?.quality).toMatchObject({
+			bit_depth: 24,
+			sample_rate_hz: 96000,
+			channels: 2
+		});
+		expect(formatQualityLabel(parsed.results[0]?.quality)).toBe('FLAC · 24-bit · 96 kHz');
 		expect(parsed.results[1]?.status).toBe('unavailable');
 		expect(parseThumbnailUrl('youtube', 'abc')).toBe('/api/thumbnail/youtube/abc');
 		expect(parseThumbnailUrl('local', 'abc')).toBe('');

@@ -34,8 +34,9 @@ tabindex + arrow keys), `Tooltip`, `DropdownMenu`, `Switch`, `Slider`, `Progress
 `Skeleton`, `Spinner`, `EmptyState`, `Avatar`, `ToastRegion` + `createToastStore`.
 Overlays: `Dialog`/`Modal`, `Sheet`, `ConfirmDialog`. Media/domain: `TrackArtwork`,
 `NowPlayingBackdrop`, `WaveformProgress`, `NowPlayingDeck` (`compact`/`expanded`/`screen`),
-`QueueList`, `MemberList`, `SkipVotePanel`, `SearchResultRow`, `TrackStatusBadges`,
-`SearchSourceBadges`, `NotificationList`, `VirtualList`, `AppHeader`, `BottomNav`.
+`QueueList`, `MemberList`, `SkipVotePanel`, `QualityBadge`, `SearchResultRow`,
+`SearchWorkspace`, `TrackStatusBadges`, `SearchSourceBadges`, `NotificationList`,
+`VirtualList`, `AppHeader`, `BottomNav`.
 
 Components are consumed from source (`"svelte": "./src/lib/index.ts"`); app Vite builds
 compile Svelte/Tailwind directly. No component imports Tauri APIs. Host-only Master actions

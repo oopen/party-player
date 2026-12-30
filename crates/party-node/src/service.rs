@@ -33,14 +33,31 @@ pub const MAX_TRACK_ARTIST_CHARS: usize = 200;
 /// Reserved stable participant identifier of the party host.
 pub const HOST_PARTICIPANT_ID: &str = "host";
 
-/// Maximum length (Unicode scalar values) of the customizable Host badge label.
+/// Legacy maximum length (Unicode scalar values) of the Host badge label.
+///
+/// Retained for API compatibility; the badge label is permanently [`DEFAULT_HOST_LABEL`].
 pub const MAX_HOST_LABEL_CHARS: usize = 24;
 
-/// Default display name and Host badge label.
+/// Fixed Host badge label.
 pub const DEFAULT_HOST_LABEL: &str = "Host";
 
 fn default_host_label() -> String {
     DEFAULT_HOST_LABEL.to_owned()
+}
+
+fn deserialize_fixed_host_label<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Ok(default_host_label())
+}
+
+fn serialize_fixed_host_label<S>(_value: &String, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(DEFAULT_HOST_LABEL)
 }
 
 /// Pending auto-filled proposal kept outside the fair scheduler.
@@ -422,8 +439,12 @@ pub struct PartySnapshot {
     pub skip: Option<SkipView>,
     /// Append-only audit log (chronological).
     pub audit: Vec<AuditEntry>,
-    /// Short host badge label displayed by guest/TV surfaces (default `"Host"`).
-    #[serde(default = "default_host_label")]
+    /// Short host badge label displayed by guest/TV surfaces (fixed `"Host"`).
+    #[serde(
+        default = "default_host_label",
+        deserialize_with = "deserialize_fixed_host_label",
+        serialize_with = "serialize_fixed_host_label"
+    )]
     pub host_label: String,
 }
 
@@ -463,7 +484,6 @@ pub struct PartyService {
     skip_requester: Option<SkipRequester>,
     reachable_participants: Option<BTreeSet<ParticipantId>>,
     events: Arc<EventBus>,
-    host_label: String,
     auto_fill: Option<AutoFillProposal>,
     next_auto_fill_seq: u64,
     auto_fill_suppressed: bool,
@@ -524,7 +544,6 @@ impl PartyService {
             skip_requester: None,
             reachable_participants: None,
             events,
-            host_label: default_host_label(),
             auto_fill: None,
             next_auto_fill_seq: 0,
             auto_fill_suppressed: false,
@@ -929,10 +948,10 @@ impl PartyService {
         self.display_names.get(host).cloned()
     }
 
-    /// Returns the short Host badge label.
+    /// Returns the fixed short Host badge label (`"Host"`).
     #[must_use]
     pub fn host_label(&self) -> &str {
-        &self.host_label
+        DEFAULT_HOST_LABEL
     }
 
     fn effective_display_name<'a>(&'a self, request: &'a JoinRequest) -> &'a str {
@@ -987,22 +1006,8 @@ impl PartyService {
         Ok(())
     }
 
-    /// Updates the short host badge label (trimmed, max 24 chars; empty resets to `"Host"`).
-    pub fn set_host_label(&mut self, label: impl Into<String>) -> Result<(), ServiceError> {
-        let raw = label.into();
-        if raw.chars().any(char::is_control) {
-            return Err(ServiceError::InvalidHostLabel(
-                "control characters are not allowed".to_owned(),
-            ));
-        }
-        let trimmed = raw.trim();
-        let chosen = if trimmed.is_empty() { "Host" } else { trimmed };
-        if chosen.chars().count() > MAX_HOST_LABEL_CHARS {
-            return Err(ServiceError::InvalidHostLabel(format!(
-                "label must be at most {MAX_HOST_LABEL_CHARS} characters"
-            )));
-        }
-        self.host_label = chosen.to_owned();
+    /// Legacy setter retained for API compatibility; the Host badge label is permanently `"Host"`.
+    pub fn set_host_label(&mut self, _label: impl Into<String>) -> Result<(), ServiceError> {
         Ok(())
     }
 
@@ -2511,7 +2516,7 @@ impl PartyService {
                 .collect(),
             skip,
             audit: self.audit.entries().to_vec(),
-            host_label: self.host_label.clone(),
+            host_label: DEFAULT_HOST_LABEL.to_owned(),
         }
     }
 }
@@ -5758,9 +5763,11 @@ mod tests {
         let _alice = service.request_join("Alice").expect("join").participant;
 
         service.set_host_display_name("DJ Alex").expect("rename");
-        service.set_host_label("Master").expect("label");
+        // Legacy/custom badge labels are ignored: the label is permanently "Host".
+        service.set_host_label("Master").expect("label ignored");
         let snapshot = service.snapshot();
-        assert_eq!(snapshot.host_label, "Master");
+        assert_eq!(snapshot.host_label, "Host");
+        assert_eq!(service.host_label(), "Host");
         let host_member = snapshot
             .members
             .iter()
@@ -5779,14 +5786,25 @@ mod tests {
             ServiceError::DisplayNameTaken(_)
         ));
 
-        service.set_host_label("   ").expect("empty resets");
+        service.set_host_label("   ").expect("empty label ignored");
         assert_eq!(service.snapshot().host_label, "Host");
         assert!(
             service
                 .set_host_label("x".repeat(MAX_HOST_LABEL_CHARS + 1))
-                .is_err()
+                .is_ok()
         );
-        assert!(service.set_host_label("bad\nlabel").is_err());
+        assert_eq!(service.snapshot().host_label, "Host");
+        assert!(service.set_host_label("bad\nlabel").is_ok());
+        assert_eq!(service.snapshot().host_label, "Host");
+
+        // Legacy serialized snapshots carrying a customized label normalize back to "Host".
+        let mut legacy_json = serde_json::to_value(service.snapshot()).expect("snapshot json");
+        legacy_json["host_label"] = serde_json::Value::String("Custom Label".to_owned());
+        let legacy_snapshot: PartySnapshot =
+            serde_json::from_value(legacy_json).expect("legacy snapshot");
+        assert_eq!(legacy_snapshot.host_label, "Host");
+        let serialized = serde_json::to_value(service.snapshot()).expect("snapshot json");
+        assert_eq!(serialized["host_label"], "Host");
 
         // Playback attribution uses the customized host display name.
         let turn = {

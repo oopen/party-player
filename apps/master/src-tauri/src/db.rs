@@ -18,7 +18,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_i
 use serde::{Deserialize, Serialize};
 
 pub const DB_FILE_NAME: &str = "party-player.db";
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 pub const MAX_HISTORY_ENTRIES: usize = 500;
 pub const MAX_NOTIFICATION_ENTRIES: usize = 100;
 pub const MAX_LEGACY_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -137,6 +137,10 @@ pub struct TrackRow {
     pub track_number: Option<u32>,
     pub disc_number: Option<u32>,
     pub container_format: Option<String>,
+    pub bitrate_kbps: Option<u32>,
+    pub sample_rate_hz: Option<u32>,
+    pub bit_depth: Option<u8>,
+    pub channels: Option<u8>,
     pub duration_secs: Option<f64>,
     pub file_size: u64,
     pub modified_secs: u64,
@@ -179,6 +183,10 @@ pub struct CollectionTrackRow {
     pub track_number: Option<u32>,
     pub disc_number: Option<u32>,
     pub container_format: Option<String>,
+    pub bitrate_kbps: Option<u32>,
+    pub sample_rate_hz: Option<u32>,
+    pub bit_depth: Option<u8>,
+    pub channels: Option<u8>,
     pub duration_secs: Option<f64>,
     pub file_size: u64,
     pub modified_secs: u64,
@@ -391,7 +399,7 @@ impl PartyDb {
                 let _ = writer.execute_batch("PRAGMA wal_checkpoint(FULL);");
                 let _ = fs::copy(path, backup);
             }
-            migrate_v1(&writer)?;
+            run_migrations(&writer, existing_version)?;
         }
         let reader = Connection::open(path).map_err(|error| format!("open reader: {error}"))?;
         configure_connection(&reader, false)?;
@@ -662,7 +670,8 @@ impl PartyDb {
                         album_artist, genre, year, track_number, disc_number, container_format,
                         duration_secs, file_size, modified_secs, added_at_secs, analysis_state,
                         analysis_error, analyzed_at_secs, location_kind, tree_uri, document_id,
-                        available, metadata_probed
+                        available, metadata_probed, bitrate_kbps, sample_rate_hz, bit_depth,
+                        channels
                  FROM tracks
                  ORDER BY folder_id ASC, path ASC, source_id ASC",
             )
@@ -1547,7 +1556,8 @@ impl PartyDb {
                         album_artist, genre, year, track_number, disc_number, container_format,
                         duration_secs, file_size, modified_secs, added_at_secs, analysis_state,
                         analysis_error, analyzed_at_secs, location_kind, tree_uri, document_id,
-                        available, metadata_probed
+                        available, metadata_probed, bitrate_kbps, sample_rate_hz, bit_depth,
+                        channels
                  FROM tracks ORDER BY folder_id ASC, path ASC, source_id ASC LIMIT ?1",
             )
             .map_err(|error| error.to_string())?
@@ -1567,6 +1577,10 @@ impl PartyDb {
                     track_number: track.track_number,
                     disc_number: track.disc_number,
                     container_format: track.container_format,
+                    bitrate_kbps: track.bitrate_kbps,
+                    sample_rate_hz: track.sample_rate_hz,
+                    bit_depth: track.bit_depth,
+                    channels: track.channels,
                     duration_secs: track.duration_secs,
                     file_size: track.file_size,
                     modified_secs: track.modified_secs,
@@ -1809,6 +1823,10 @@ impl PartyDb {
                 track_number: track.track_number,
                 disc_number: track.disc_number,
                 container_format: track.container_format.clone(),
+                bitrate_kbps: track.bitrate_kbps,
+                sample_rate_hz: track.sample_rate_hz,
+                bit_depth: track.bit_depth,
+                channels: track.channels,
                 duration_secs: track.duration_secs,
                 file_size: track.file_size,
                 modified_secs: track.modified_secs,
@@ -1997,6 +2015,14 @@ pub struct ExportTrack {
     #[serde(default)]
     pub container_format: Option<String>,
     #[serde(default)]
+    pub bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    pub sample_rate_hz: Option<u32>,
+    #[serde(default)]
+    pub bit_depth: Option<u8>,
+    #[serde(default)]
+    pub channels: Option<u8>,
+    #[serde(default)]
     pub duration_secs: Option<f64>,
     #[serde(default)]
     pub file_size: u64,
@@ -2108,6 +2134,16 @@ fn validate_export(payload: &LibraryExportV1) -> Result<(), String> {
             || track
                 .duration_secs
                 .is_some_and(|value| !value.is_finite() || value < 0.0)
+            || track
+                .bitrate_kbps
+                .is_some_and(|value| value == 0 || value > 10_000)
+            || track
+                .sample_rate_hz
+                .is_some_and(|value| value == 0 || value > 1_000_000)
+            || track
+                .bit_depth
+                .is_some_and(|value| value == 0 || value > 64)
+            || track.channels.is_some_and(|value| value == 0 || value > 32)
         {
             return Err("library export contains an invalid track".to_owned());
         }
@@ -2218,6 +2254,16 @@ fn verify_integrity(conn: &Connection) -> Result<(), String> {
     }
 }
 
+fn run_migrations(conn: &Connection, existing_version: i64) -> Result<(), String> {
+    if existing_version < 1 {
+        migrate_v1(conn)?;
+    }
+    if existing_version < 2 {
+        migrate_v2(conn)?;
+    }
+    Ok(())
+}
+
 fn migrate_v1(conn: &Connection) -> Result<(), String> {
     conn.execute_batch("BEGIN IMMEDIATE;")
         .map_err(|error| error.to_string())?;
@@ -2226,10 +2272,10 @@ fn migrate_v1(conn: &Connection) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         conn.execute(
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at_secs) VALUES (?1, ?2)",
-            params![SCHEMA_VERSION, now_secs() as i64],
+            params![1, now_secs() as i64],
         )
         .map_err(|error| error.to_string())?;
-        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+        conn.execute_batch("PRAGMA user_version = 1;")
             .map_err(|error| error.to_string())?;
         Ok(())
     })();
@@ -2241,9 +2287,58 @@ fn migrate_v1(conn: &Connection) -> Result<(), String> {
         }
         Err(error) => {
             let _ = conn.execute_batch("ROLLBACK;");
-            Err(format!("database migration failed: {error}"))
+            Err(format!("database migration v1 failed: {error}"))
         }
     }
+}
+
+fn migrate_v2(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|error| error.to_string())?;
+    let result = (|| -> Result<(), String> {
+        for column in ["bitrate_kbps", "sample_rate_hz", "bit_depth", "channels"] {
+            if !column_exists(conn, "tracks", column)? {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE tracks ADD COLUMN {column} INTEGER DEFAULT NULL;"
+                ))
+                .map_err(|error| error.to_string())?;
+            }
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at_secs) VALUES (?1, ?2)",
+            params![2, now_secs() as i64],
+        )
+        .map_err(|error| error.to_string())?;
+        conn.execute_batch("PRAGMA user_version = 2;")
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;")
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(format!("database migration v2 failed: {error}"))
+        }
+    }
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
+    let mut statement = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|error| error.to_string())?;
+    for row in rows {
+        if row.map_err(|error| error.to_string())? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 const SCHEMA_V1: &str = r#"
@@ -2555,6 +2650,22 @@ fn track_row_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRow> {
         document_id: row.get(22)?,
         available: row.get::<_, i64>(23)? != 0,
         metadata_probed: row.get::<_, i64>(24)? != 0,
+        bitrate_kbps: row
+            .get::<_, Option<i64>>(25)?
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| *value > 0),
+        sample_rate_hz: row
+            .get::<_, Option<i64>>(26)?
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| *value > 0),
+        bit_depth: row
+            .get::<_, Option<i64>>(27)?
+            .and_then(|value| u8::try_from(value).ok())
+            .filter(|value| *value > 0),
+        channels: row
+            .get::<_, Option<i64>>(28)?
+            .and_then(|value| u8::try_from(value).ok())
+            .filter(|value| *value > 0),
     })
 }
 
@@ -2595,9 +2706,10 @@ fn upsert_track_tx(tx: &Transaction<'_>, track: &TrackRow) -> Result<(), String>
                             album_artist, genre, year, track_number, disc_number, container_format,
                             duration_secs, file_size, modified_secs, added_at_secs, analysis_state,
                             analysis_error, analyzed_at_secs, location_kind, tree_uri, document_id,
-                            available, metadata_probed)
+                            available, metadata_probed, bitrate_kbps, sample_rate_hz, bit_depth,
+                            channels)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
+                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)
          ON CONFLICT(source_id) DO UPDATE SET
            folder_id = excluded.folder_id,
            path = excluded.path,
@@ -2611,6 +2723,10 @@ fn upsert_track_tx(tx: &Transaction<'_>, track: &TrackRow) -> Result<(), String>
            track_number = excluded.track_number,
            disc_number = excluded.disc_number,
            container_format = excluded.container_format,
+           bitrate_kbps = excluded.bitrate_kbps,
+           sample_rate_hz = excluded.sample_rate_hz,
+           bit_depth = excluded.bit_depth,
+           channels = excluded.channels,
            duration_secs = excluded.duration_secs,
            file_size = excluded.file_size,
            modified_secs = excluded.modified_secs,
@@ -2647,7 +2763,11 @@ fn upsert_track_tx(tx: &Transaction<'_>, track: &TrackRow) -> Result<(), String>
             track.tree_uri,
             track.document_id,
             int_bool(track.available),
-            int_bool(track.metadata_probed)
+            int_bool(track.metadata_probed),
+            track.bitrate_kbps.map(i64::from),
+            track.sample_rate_hz.map(i64::from),
+            track.bit_depth.map(i64::from),
+            track.channels.map(i64::from)
         ],
     )
     .map_err(|error| format!("upsert track {}: {error}", track.source_id))?;
@@ -3313,7 +3433,8 @@ fn collection_filter_sql(
                          EXISTS (SELECT 1 FROM waveforms w
                                  WHERE w.provider = 'local' AND w.source_id = t.source_id
                                    AND w.file_size = t.file_size AND w.waveform_version = 1),
-                         t.path";
+                         t.path,
+                         t.bitrate_kbps, t.sample_rate_hz, t.bit_depth, t.channels";
     let order = match filter.sort.trim().to_ascii_lowercase().as_str() {
         "artist" => "LOWER(COALESCE(t.artist, '')) ASC, LOWER(t.title) ASC, t.source_id ASC",
         "album" => {
@@ -3438,6 +3559,22 @@ fn collection_query_with_conn(
                 like_count: u32::try_from(row.get::<_, i64>(32)?).unwrap_or(0),
                 waveform_available: row.get::<_, i64>(33)? != 0,
                 path: row.get(34)?,
+                bitrate_kbps: row
+                    .get::<_, Option<i64>>(35)?
+                    .and_then(|value| u32::try_from(value).ok())
+                    .filter(|value| *value > 0),
+                sample_rate_hz: row
+                    .get::<_, Option<i64>>(36)?
+                    .and_then(|value| u32::try_from(value).ok())
+                    .filter(|value| *value > 0),
+                bit_depth: row
+                    .get::<_, Option<i64>>(37)?
+                    .and_then(|value| u8::try_from(value).ok())
+                    .filter(|value| *value > 0),
+                channels: row
+                    .get::<_, Option<i64>>(38)?
+                    .and_then(|value| u8::try_from(value).ok())
+                    .filter(|value| *value > 0),
             })
         })
         .map_err(|error| error.to_string())?;
@@ -3510,6 +3647,14 @@ struct LegacyTrack {
     disc_number: Option<u32>,
     #[serde(default)]
     container_format: Option<String>,
+    #[serde(default)]
+    bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    sample_rate_hz: Option<u32>,
+    #[serde(default)]
+    bit_depth: Option<u8>,
+    #[serde(default)]
+    channels: Option<u8>,
     #[serde(default)]
     duration_secs: Option<f64>,
     #[serde(default)]
@@ -3670,6 +3815,14 @@ fn read_legacy_collection(path: &Path) -> Option<LegacyCollectionData> {
                 .disc_number
                 .filter(|value| *value > 0 && *value <= 9999),
             container_format: normalized_optional(track.container_format.as_deref()),
+            bitrate_kbps: track
+                .bitrate_kbps
+                .filter(|value| *value > 0 && *value <= 10_000),
+            sample_rate_hz: track
+                .sample_rate_hz
+                .filter(|value| *value > 0 && *value <= 1_000_000),
+            bit_depth: track.bit_depth.filter(|value| *value > 0 && *value <= 64),
+            channels: track.channels.filter(|value| *value > 0 && *value <= 32),
             duration_secs: track
                 .duration_secs
                 .filter(|value| value.is_finite() && *value >= 0.0),
@@ -4028,6 +4181,10 @@ mod tests {
             track_number: Some(1),
             disc_number: Some(1),
             container_format: Some("flac".to_owned()),
+            bitrate_kbps: Some(900),
+            sample_rate_hz: Some(44_100),
+            bit_depth: Some(16),
+            channels: Some(2),
             duration_secs: Some(180.0),
             file_size: 1000,
             modified_secs: 10,
@@ -4071,7 +4228,102 @@ mod tests {
             .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
             .expect("foreign keys");
         assert_eq!(foreign_keys, 1);
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("user version");
+        assert_eq!(version, SCHEMA_VERSION);
+        for column in ["bitrate_kbps", "sample_rate_hz", "bit_depth", "channels"] {
+            assert!(
+                column_exists(&conn, "tracks", column).expect("column check"),
+                "{column}"
+            );
+        }
         drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v1_database_migrates_to_v2_adding_nullable_quality_columns() {
+        let dir = temp_dir("migrate-v2");
+        let path = dir.join("party-player.db");
+        {
+            let conn = Connection::open(&path).expect("open v1 db");
+            configure_connection(&conn, true).expect("configure");
+            conn.execute_batch(SCHEMA_V1).expect("create v1 schema");
+            conn.execute(
+                "INSERT INTO schema_migrations(version, applied_at_secs) VALUES (1, 1)",
+                [],
+            )
+            .expect("record v1");
+            conn.execute_batch("PRAGMA user_version = 1;")
+                .expect("set v1 version");
+            conn.execute(
+                "INSERT INTO folders(id, path, name, added_at_secs) VALUES ('f1', '/music', 'Music', 1)",
+                [],
+            )
+            .expect("folder");
+            conn.execute(
+                "INSERT INTO tracks(source_id, folder_id, path, file_name, title, file_size,
+                                    modified_secs, added_at_secs)
+                 VALUES ('s1', 'f1', '/music/a.mp3', 'a.mp3', 'Legacy Song', 1, 1, 1)",
+                [],
+            )
+            .expect("track");
+        }
+        let db = PartyDb::open_quarantine(&path).expect("migrate v2").db;
+        {
+            let conn = db.lock_reader();
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .expect("user version");
+            assert_eq!(version, 2);
+            let applied: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM schema_migrations WHERE version IN (1, 2)",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("migrations");
+            assert_eq!(applied, 2);
+            for column in ["bitrate_kbps", "sample_rate_hz", "bit_depth", "channels"] {
+                assert!(column_exists(&conn, "tracks", column).expect("column check"));
+            }
+        }
+        let mut tracks = db.load_tracks().expect("tracks");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].title, "Legacy Song");
+        assert_eq!(tracks[0].bitrate_kbps, None);
+        assert_eq!(tracks[0].sample_rate_hz, None);
+        assert_eq!(tracks[0].bit_depth, None);
+        assert_eq!(tracks[0].channels, None);
+        tracks[0].bitrate_kbps = Some(320);
+        tracks[0].sample_rate_hz = Some(48_000);
+        tracks[0].bit_depth = Some(24);
+        tracks[0].channels = Some(2);
+        db.apply_scan_batch(
+            &sample_folder("f1"),
+            &tracks,
+            &[],
+            &[],
+            &[],
+            &[],
+            "idle",
+            None,
+            Some(2),
+        )
+        .expect("write quality metadata");
+        let queried = db
+            .query_collection(&CollectionFilter {
+                query: "Legacy".to_owned(),
+                limit: 10,
+                ..CollectionFilter::default()
+            })
+            .expect("query");
+        assert_eq!(queried.total, 1);
+        assert_eq!(queried.items[0].bitrate_kbps, Some(320));
+        assert_eq!(queried.items[0].sample_rate_hz, Some(48_000));
+        assert_eq!(queried.items[0].bit_depth, Some(24));
+        assert_eq!(queried.items[0].channels, Some(2));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4339,6 +4591,7 @@ mod tests {
         assert!(export.collection.tracks[0].path.is_none());
         let encoded = serde_json::to_value(&export).expect("serialize");
         assert!(encoded.to_string().contains("Song"));
+        assert!(encoded.to_string().contains("bitrate_kbps"));
         assert!(!encoded.to_string().contains("/music/"));
         let (other, other_dir) = open_temp("import");
         let summary = other.import_library(&export, "replace").expect("import");
@@ -4351,9 +4604,16 @@ mod tests {
             })
             .expect("query");
         assert_eq!(imported.total, 1);
+        assert_eq!(imported.items[0].bitrate_kbps, Some(900));
+        assert_eq!(imported.items[0].sample_rate_hz, Some(44_100));
+        assert_eq!(imported.items[0].bit_depth, Some(16));
+        assert_eq!(imported.items[0].channels, Some(2));
         let mut bad = export.clone();
         bad.format_version = 99;
         assert!(other.import_library(&bad, "merge").is_err());
+        let mut bad_quality = export.clone();
+        bad_quality.collection.tracks[0].bit_depth = Some(0);
+        assert!(other.import_library(&bad_quality, "merge").is_err());
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&other_dir);
     }

@@ -14,6 +14,7 @@ import {
 	type GuestPlaybackView,
 	type GuestPresence,
 	type GuestQualityResponse,
+	type GuestSearchItem,
 	type GuestSearchResponse,
 	type GuestSuggestion,
 	type GuestSyncView,
@@ -211,6 +212,22 @@ export async function searchGuest(
 	});
 	if (!response.ok) await throwForResponse(response, 'search_failed');
 	return parseSearchResponse(await readJson(response));
+}
+
+export async function resolveGuestUrl(
+	url: string,
+	signal?: AbortSignal
+): Promise<GuestSearchItem | null> {
+	const response = await fetch('/api/resolve-url', {
+		method: 'POST',
+		credentials: 'same-origin',
+		signal,
+		headers: { ...JSON_HEADERS, 'Content-Type': 'application/json' },
+		body: JSON.stringify({ url })
+	});
+	if (!response.ok) await throwForResponse(response, 'url_resolve_failed');
+	const parsed = parseSearchResponse(await readJson(response));
+	return parsed.results[0] ?? null;
 }
 
 export async function suggestGuest(query: string): Promise<GuestSuggestion[]> {

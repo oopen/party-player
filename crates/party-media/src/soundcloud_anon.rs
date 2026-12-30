@@ -19,7 +19,8 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rsoundcloud::http::Query;
 use rsoundcloud::models::track::{Track, Transcoding};
@@ -30,12 +31,16 @@ use url::Url;
 
 use crate::discovery::{QualityInfo, quality_from_transcoding};
 use crate::download::DownloadSummary;
-use crate::http::{HttpProfile, shared_http_agent};
+use crate::http::{CONTROL_TIMEOUT_SECS, HttpProfile, shared_http_agent};
 use crate::provider::{
     MediaError, MediaProvider, SearchPage, SearchRequest, SearchResult, TrackMetadata, clamp_limit,
     normalize_query, trimmed_non_empty,
 };
 use crate::streaming::{GrowingFile, GrowingFileWriter};
+use crate::urls::{
+    MAX_SOUNDCLOUD_REDIRECTS, ParsedMusicUrl, ResolvedUrlTrack, UrlParseError, parse_music_url,
+    resolve_soundcloud_redirect_target,
+};
 
 /// Provider identifier stored in party proposals and search results.
 pub const PROVIDER_NAME: &str = "soundcloud";
@@ -314,6 +319,32 @@ impl SoundCloudAnonProvider {
         })
     }
 
+    /// Resolves a SoundCloud track permalink (or allowlisted `on.soundcloud.com` short link) to
+    /// authoritative metadata and the numeric track id via the `rsoundcloud` resolve endpoint.
+    pub fn url_track_metadata(&self, raw_url: &str) -> Result<ResolvedUrlTrack, MediaError> {
+        let permalink = resolve_soundcloud_permalink_url(raw_url)?;
+        let track = self
+            .runtime
+            .block_on(self.client.get_track(ResourceId::Url(permalink)))
+            .map_err(|error| {
+                MediaError::Upstream(format!(
+                    "SoundCloud URL resolution failed: {}",
+                    bounded_error(&error.to_string())
+                ))
+            })?;
+        if track.track.id == 0 {
+            return Err(MediaError::Upstream(
+                "SoundCloud returned a track without an id".to_owned(),
+            ));
+        }
+        if !track.track.streamable {
+            return Err(MediaError::Upstream(
+                "this SoundCloud track is not streamable".to_owned(),
+            ));
+        }
+        Ok(resolved_track_from_soundcloud(&track))
+    }
+
     /// Resolves the artwork thumbnail URL for a track id, if it has one.
     pub fn artwork_url(&self, source_id: &str) -> Result<Option<String>, MediaError> {
         let track_id = parse_source_id(source_id)?;
@@ -574,6 +605,151 @@ pub fn transcoding_quality(transcoding: &Transcoding) -> QualityInfo {
         &transcoding.preset,
         &transcoding.quality,
     )
+}
+
+fn resolved_track_from_soundcloud(track: &Track) -> ResolvedUrlTrack {
+    let title = trimmed_non_empty(&track.track.title)
+        .unwrap_or("SoundCloud track")
+        .to_owned();
+    let artist = trimmed_non_empty(&track.user.username).map(str::to_owned);
+    let thumbnail_url = soundcloud_thumbnail_url(track.track.artwork_url.as_deref())
+        .or_else(|| soundcloud_thumbnail_url(trimmed_non_empty(&track.user.avatar_url)));
+    let quality = ordered_transcodings(&track.track.media.transcodings)
+        .first()
+        .map(|transcoding| transcoding_quality(transcoding));
+    ResolvedUrlTrack {
+        provider: PROVIDER_NAME.to_owned(),
+        source_id: track.track.id.to_string(),
+        title,
+        artist,
+        duration_secs: track_duration_secs(&track.track),
+        thumbnail_url,
+        quality,
+    }
+}
+
+/// Resolves a SoundCloud permalink or allowlisted `on.soundcloud.com` short link to a canonical
+/// `https://soundcloud.com/<user>/<track>` permalink.
+///
+/// Short links are followed through at most [`MAX_SOUNDCLOUD_REDIRECTS`] redirects; every hop
+/// must remain on an allowlisted SoundCloud host over HTTPS.
+pub fn resolve_soundcloud_permalink_url(raw_url: &str) -> Result<String, MediaError> {
+    match parse_music_url(raw_url).map_err(soundcloud_url_error)? {
+        ParsedMusicUrl::SoundCloud {
+            permalink,
+            short: false,
+        } => Ok(permalink),
+        ParsedMusicUrl::SoundCloud {
+            permalink,
+            short: true,
+        } => follow_soundcloud_short_link(&permalink, fetch_soundcloud_short_redirect),
+        ParsedMusicUrl::YouTube { .. } => Err(MediaError::Parse(
+            "expected a SoundCloud track URL".to_owned(),
+        )),
+    }
+}
+
+fn soundcloud_url_error(error: UrlParseError) -> MediaError {
+    MediaError::Parse(format!("invalid music URL: {error}"))
+}
+
+fn follow_soundcloud_short_link<F>(
+    initial_short_url: &str,
+    mut fetch_redirect: F,
+) -> Result<String, MediaError>
+where
+    F: FnMut(&str) -> Result<Option<String>, MediaError>,
+{
+    let mut current = match parse_music_url(initial_short_url).map_err(soundcloud_url_error)? {
+        ParsedMusicUrl::SoundCloud {
+            permalink,
+            short: true,
+        } => permalink,
+        ParsedMusicUrl::SoundCloud {
+            permalink,
+            short: false,
+        } => return Ok(permalink),
+        ParsedMusicUrl::YouTube { .. } => {
+            return Err(MediaError::Parse(
+                "expected a SoundCloud track URL".to_owned(),
+            ));
+        }
+    };
+    for hop in 0..=MAX_SOUNDCLOUD_REDIRECTS {
+        let Some(location) = fetch_redirect(&current)? else {
+            return Err(MediaError::Upstream(
+                "SoundCloud short link did not redirect to a track URL".to_owned(),
+            ));
+        };
+        let target = resolve_soundcloud_redirect_target(&current, &location)
+            .map_err(soundcloud_url_error)?;
+        match target {
+            ParsedMusicUrl::SoundCloud {
+                permalink,
+                short: false,
+            } => return Ok(permalink),
+            ParsedMusicUrl::SoundCloud {
+                permalink,
+                short: true,
+            } => {
+                if hop == MAX_SOUNDCLOUD_REDIRECTS {
+                    break;
+                }
+                current = permalink;
+            }
+            ParsedMusicUrl::YouTube { .. } => {
+                return Err(MediaError::Upstream(
+                    "SoundCloud short link redirected outside SoundCloud".to_owned(),
+                ));
+            }
+        }
+    }
+    Err(MediaError::Upstream(
+        "SoundCloud short link exceeded the redirect limit".to_owned(),
+    ))
+}
+
+fn short_redirect_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(CONTROL_TIMEOUT_SECS)))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .build()
+            .into()
+    })
+}
+
+fn fetch_soundcloud_short_redirect(url: &str) -> Result<Option<String>, MediaError> {
+    let response = short_redirect_agent()
+        .get(url)
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .header("Accept", "text/html,application/xhtml+xml")
+        .call()
+        .map_err(|error| {
+            MediaError::Transport(format!(
+                "SoundCloud short link resolution failed: {}",
+                bounded_error(&error.to_string())
+            ))
+        })?;
+    let status = response.status().as_u16();
+    if matches!(status, 301 | 302 | 303 | 307 | 308) {
+        let location = response
+            .headers()
+            .get("location")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        return Ok(location);
+    }
+    if crate::http::status_is_success(status) {
+        return Ok(None);
+    }
+    Err(MediaError::Transport(format!(
+        "SoundCloud short link resolution failed: http status: {status}"
+    )))
 }
 
 fn track_to_search_result(track: &Track) -> Option<SearchResult> {
@@ -1651,6 +1827,89 @@ mod tests {
             "https://api-v2.soundcloud.com/p",
         )];
         assert!(track_to_search_result(&preview).is_none());
+    }
+
+    #[test]
+    fn resolves_soundcloud_track_model_to_url_track_metadata() {
+        let mut source = track(42, "  Resolved Title  ", "Artist Name", true);
+        source.track.artwork_url = Some("https://i1.sndcdn.com/artworks-abc-large.jpg".to_owned());
+        source.track.media.transcodings = vec![transcoding(
+            "hls",
+            "audio/mp4; codecs=\"mp4a.40.2\"",
+            "hq",
+            "https://api-v2.soundcloud.com/media/x/hls",
+        )];
+        let resolved = resolved_track_from_soundcloud(&source);
+        assert_eq!(resolved.provider, "soundcloud");
+        assert_eq!(resolved.source_id, "42");
+        assert_eq!(resolved.title, "Resolved Title");
+        assert_eq!(resolved.artist.as_deref(), Some("Artist Name"));
+        assert_eq!(resolved.duration_secs, Some(180));
+        assert_eq!(
+            resolved.thumbnail_url.as_deref(),
+            Some("https://i1.sndcdn.com/artworks-abc-t500x500.jpg")
+        );
+        let quality = resolved.quality.expect("quality");
+        assert_eq!(quality.codec.as_deref(), Some("aac"));
+        assert_eq!(quality.protocol.as_deref(), Some("hls"));
+        assert_eq!(quality.sample_rate_hz, None);
+        assert_eq!(quality.bit_depth, None);
+        assert_eq!(quality.channels, None);
+    }
+
+    #[test]
+    fn resolves_soundcloud_permalinks_and_bounded_short_redirects() {
+        assert_eq!(
+            resolve_soundcloud_permalink_url(
+                "https://soundcloud.com/artist/track?utm_source=x#frag"
+            )
+            .expect("permalink"),
+            "https://soundcloud.com/artist/track"
+        );
+        assert!(
+            resolve_soundcloud_permalink_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+                .is_err()
+        );
+        assert!(resolve_soundcloud_permalink_url("https://evil.example/a/b").is_err());
+
+        let direct = follow_soundcloud_short_link("https://on.soundcloud.com/abc", |url| {
+            assert_eq!(url, "https://on.soundcloud.com/abc");
+            Ok(Some("https://soundcloud.com/artist/track".to_owned()))
+        })
+        .expect("direct redirect");
+        assert_eq!(direct, "https://soundcloud.com/artist/track");
+
+        let chained = follow_soundcloud_short_link("https://on.soundcloud.com/one", |url| {
+            if url.ends_with("/one") {
+                Ok(Some("/two".to_owned()))
+            } else {
+                assert_eq!(url, "https://on.soundcloud.com/two");
+                Ok(Some("https://m.soundcloud.com/artist/track".to_owned()))
+            }
+        })
+        .expect("chained redirect");
+        assert_eq!(chained, "https://soundcloud.com/artist/track");
+
+        let evil = follow_soundcloud_short_link("https://on.soundcloud.com/abc", |_| {
+            Ok(Some("https://evil.example/artist/track".to_owned()))
+        });
+        assert!(evil.is_err());
+
+        let outside = follow_soundcloud_short_link("https://on.soundcloud.com/abc", |_| {
+            Ok(Some(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_owned(),
+            ))
+        });
+        assert!(outside.is_err());
+
+        let looped = follow_soundcloud_short_link("https://on.soundcloud.com/abc", |_| {
+            Ok(Some("https://on.soundcloud.com/abc".to_owned()))
+        });
+        assert!(looped.is_err());
+
+        let missing_location =
+            follow_soundcloud_short_link("https://on.soundcloud.com/abc", |_| Ok(None));
+        assert!(missing_location.is_err());
     }
 
     #[test]

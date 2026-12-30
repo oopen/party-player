@@ -12,6 +12,7 @@ publish.workspace = true
 [dependencies]
 party-core = { path = "../party-core" }
 party-node = { path = "../party-node" }
+party-media = { path = "../party-media" }
 axum.workspace = true
 mdns-sd.workspace = true
 qrcode.workspace = true

@@ -17,10 +17,12 @@ export { default as NowPlayingBackdrop } from './components/NowPlayingBackdrop.s
 export { default as NowPlayingDeck } from './components/NowPlayingDeck.svelte';
 export { default as Panel } from './components/Panel.svelte';
 export { default as Progress } from './components/Progress.svelte';
+export { default as QualityBadge } from './components/QualityBadge.svelte';
 export { default as QueueList } from './components/QueueList.svelte';
 export { default as SearchField } from './components/SearchField.svelte';
 export { default as SearchResultRow } from './components/SearchResultRow.svelte';
 export { default as SearchSourceBadges } from './components/SearchSourceBadges.svelte';
+export { default as SearchWorkspace } from './components/SearchWorkspace.svelte';
 export { default as Sheet } from './components/Sheet.svelte';
 export { default as Skeleton } from './components/Skeleton.svelte';
 export { default as SkipVotePanel } from './components/SkipVotePanel.svelte';
