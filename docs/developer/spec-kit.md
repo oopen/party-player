@@ -59,13 +59,13 @@ updates it locally. Do not commit it.
 | `specs/016-guest-relay` | Automatic salted-hash IPv4/IPv6 + throughput detection, consent-based browser Audio Fetch Relay, IPv4/IPv6 relay lanes, optional native helper and Master fallback (planned) |
 | `specs/017-smart-transition-cuts` | Smart Auto-DJ early intro/outro cuts, outro-aware handoffs, Echo out timing and long-cue analysis (implemented locally) |
 | `specs/018-party-ux-fixes` | Automatic search pagination, cached/local result badges, leave-party playback preservation, skip-vote guest notifications, guest search concurrency, party-screen HUD and Android folder-picker build fix (implemented locally) |
-| `specs/019-ci-flow` | CI/release deduplication, dependency caching, shared frontend build and main-artifact reuse for tag publishing (planned) |
-| `specs/020-mobile-sessions-notifications` | Desktop/Android update lifecycle, Media3/Mpris controls, SAF folders, persistent guest sessions, online-only skip quorum and mobile UX fixes (planned) |
-| `specs/021-search-discovery` | Unlimited search pagination, cross-source merge, clickable artists/album grouping, artist filters and quality labels (planned) |
-| `specs/022-library-autofill` | Extended local formats/tags, low-priority analysis, SQLite index, Sounds liked filter, queue-empty auto-fill and custom host name (planned) |
-| `specs/023-autodj-dsp` | Richer deterministic DSP effects, bolder Smart mixing, mode overrides, loudness normalization and plan caching (planned) |
-| `specs/024-shared-ui-guest-redesign` | Shared Svelte UI/logic packages, embedded Guest/TV apps, CSP/PWA, accessibility, i18n and full Guest redesign (planned) |
-| `specs/025-funding-support` | GitHub Funding config, public sponsor data, Support/Contributors pages and discreet local reminders (planned) |
+| `specs/019-ci-flow` | CI/release deduplication, dependency caching, shared frontend build and main-artifact reuse for tag publishing implemented locally (CI/release matrix pending) |
+| `specs/020-mobile-sessions-notifications` | Desktop/Android update lifecycle, Media3/Mpris controls, SAF folders, persistent guest sessions, online-only skip quorum and mobile UX fixes implemented locally (SAF audio analysis and manual device audit pending) |
+| `specs/021-search-discovery` | Unlimited search pagination, cross-source merge, clickable artists/album grouping, artist filters and quality labels implemented locally |
+| `specs/022-library-autofill` | Extended local formats/tags, low-priority analysis, SQLite index, Sounds liked filter, queue-empty auto-fill and custom host name implemented locally (benchmark harness and SAF analysis pending) |
+| `specs/023-autodj-dsp` | Richer deterministic DSP effects, bolder Smart mixing, mode overrides, loudness normalization and plan caching implemented locally (manual audio verification pending) |
+| `specs/024-shared-ui-guest-redesign` | Shared Svelte UI/logic packages, embedded Guest/TV apps, CSP/PWA, accessibility, i18n and full Guest redesign implemented locally (partial Master decomposition/ts-rs and thumbnail variants deferred) |
+| `specs/025-funding-support` | GitHub Funding config, public sponsor data, Support/Contributors pages and discreet local reminders implemented locally (funding accounts and token secret pending) |
 
 Historical specs are retained as the feature record. Do not rewrite merged specs to match
 later behavior; add a new spec or an architecture/decision note instead.

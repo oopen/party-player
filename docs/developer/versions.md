@@ -48,6 +48,9 @@ same change as any version bump.
 | Tailwind CSS | 4.3.5 (`tailwindcss` and `@tailwindcss/vite`) |
 | Prettier | 3.10.3 with `prettier-plugin-svelte` 4.2.0, `prettier-plugin-tailwindcss` 0.8.1 |
 | UI helpers | `@lucide/svelte` 1.96.0, `clsx` 2.1.1, `tailwind-merge` 3.7.3 |
+| Shared UI/logic | workspace `@party-player/ui` / `@party-player/shared`; `bits-ui` 2.24.4, `lucide` icons via `@lucide/svelte` |
+| Frontend tests | `vitest` 5.1.2, `@testing-library/svelte` 5.4.2, `@testing-library/user-event` 14.6.15, `@testing-library/jest-dom` 8.0.0, `jsdom` 31.3.0, `axe-core` 4.14.1 |
+| Guest/TV web | Svelte 5.63.0 + Vite 8.4.6 multi-page build to `build/guest`, embedded into `party-server` |
 
 TypeScript 7 requires the Svelte content mapper configured in `apps/master/tsconfig.json`.
 `svelte-check` reports this mode as experimental TypeScript 7 support; `just check-js`
@@ -63,7 +66,8 @@ lines:
 | Tauri / plugins | 2.13.1 / opener 2.7.3 / updater 2.14.1 / dialog 2.9.0 |
 | HTTP/server | axum 0.8.9, ureq 3.6.1, tokio 1.55.1, tokio-tungstenite 0.30.0 |
 | Serialization/utilities | serde 1.0.230, serde_json 1.0.157, semver 1.0.28, thiserror 2.0.27, hex 0.4.3, base64 0.23.1, sha2 0.11.3 |
-| Audio/media | rodio 0.23.0, symphonia 0.6.1, opus-decoder 0.1.1 (vendored patch), biquad 0.6.0, beat-this 1.1.0, souvlaki 0.9.3, lofty 0.26.0 |
+| Audio/media | rodio 0.23.0, symphonia 0.6.1 (`aac`, `adpcm`, `alac`, `caf`, `flac`, `isomp4`, `mkv`, `mp3`, `ogg`, `pcm`, `vorbis`, `wav`), opus-decoder 0.1.1 (vendored patch), biquad 0.6.0, beat-this 1.1.0, souvlaki 0.9.3, lofty 0.26.0 |
+| Storage | rusqlite 0.44.0 (`bundled` SQLite with FTS5; already locked transitively before 022) |
 | Analysis/scheduling | rten 0.24.0, rayon 1.12.0, rustix 1.1.7 (`process`/`thread` features for background thread priority) |
 | Providers/tunnel | innertube-rs 0.15.0, rsoundcloud 0.2.6, opentunnel 0.7.0, mdns-sd 0.23.1 |
 | Android/scripts | rquickjs 0.14.0 (bindgen feature for Android), glib 0.22.11, rand 0.10.5, getrandom 0.4.4, chrono 0.4.46 |
@@ -84,6 +88,8 @@ by Dependabot:
 - `Swatinem/rust-cache` v2.9.3
 - `extractions/setup-just` v4.0.0
 - `dtolnay/rust-toolchain` toolchain branch `1.101.0` pinned by commit SHA
+- GitHub Actions linting: `actionlint` 1.7.7 pinned in the `just check-workflows` recipe
+- Android notifications: AndroidX Media3 1.11.2 (`media3-session`, `media3-common`)
 
 ## Exceptions and notes
 

@@ -22,8 +22,14 @@ just build-web
 just build-tauri-debug
 ```
 
-`build-web` writes `apps/master/build`; `build-tauri-debug` runs
-`tauri build --debug --no-bundle --ci` and writes under the workspace `target/`.
+`build-web` builds the Master SvelteKit SPA into `apps/master/build` and the embedded
+Guest/TV Vite apps into `build/guest` (`build-master` / `build-guest` build each half).
+`party-server/build.rs` embeds `build/guest` at compile time, so a fresh checkout must run
+`just build-web` (or build/download the Guest artifact in CI) before Rust checks/tests or
+Tauri builds. `just check-web-build` validates strict CSP/asset graph/PWA files and gzip
+budgets for both outputs. `build-tauri-debug` runs `tauri build --debug --no-bundle --ci`
+and writes under the workspace `target/`; set `PARTY_PREBUILT_WEB=1` to reuse existing
+Master + Guest outputs.
 
 ## Linux arm64 release bundles in a container
 
@@ -114,7 +120,7 @@ passwords remain in environment variables and are never read from committed file
 ## Cleanup
 
 ```bash
-just clean-dist     # generated frontend, staging, release-assets, Wiki build
+just clean-dist     # generated Master/Guest frontend, staging, release-assets, Wiki build
 just clean-build    # cargo clean
 just clean-android  # Android build outputs
 just clean-all

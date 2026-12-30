@@ -193,6 +193,28 @@ Each decision includes the chosen style and reasons. Missing, stale or low-confi
 analysis, or a missing next track, falls back cleanly to a timed fade. The upcoming plan
 is exposed through `party://insights` and can be overridden per handoff in the UI.
 
+## Rich DSP effects, mix modes, loudness and preloading
+
+- **Styles:** the Director exposes ten deterministic transitions: `fade_out_in`,
+  `beat_aligned_fade`, `crossfade_bar_aligned`, `bass_swap_crossfade`,
+  `filter_sweep_crossfade`, `downbeat_cut`, `long_blend`, `echo_out`, `reverb_blend` and
+  `riser_build`. Smart still falls back to a timed fade when analysis/grids are missing or
+  incompatible.
+- **Mix modes:** Smart runs in `balanced` (default, conservative effect gates) or `bold`
+  (prefers higher-impact recipes when musical/energy/safety gates pass). The mode is
+  persisted in `AppSettings.mix_mode` and selectable in the Master Transition sheet.
+- **Effects/render:** preallocated bounded delay (mono and ping-pong), reverb, soft
+  saturation, deterministic riser, bass-swap low shelf and resonant logarithmic
+  low/high-pass sweeps are scheduled on a sample-clocked dual-deck renderer. Offline
+  render is bit-identical across repeats/versions and covered by golden tests and RT
+  memory bounds.
+- **Loudness and limiting:** streaming EBU R128 integrated loudness + true-peak metering
+  feeds a pure gain plan with cached per-track keys and deterministic lookahead limiting
+  that keeps quiet material transparent.
+- **Preloading/caching:** the next track preload handle is single-active, bounded by
+  duration/bytes and cancellable/replaceable; planned mixes and curve caches are bounded
+  and invalidated by analysis/settings/version changes.
+
 ## Prefetch, streaming and waveform
 
 - A prefetch worker runs independently of playback state, prioritizing current startup
@@ -225,9 +247,11 @@ cache version is `v3` and keys include the resolved artist.
 ## Platform integration
 
 - **Linux:** MPRIS2 media controls via `souvlaki` (pure-Rust zbus backend), skipped
-  non-fatally when no D-Bus session is available.
-- **Android:** foreground media-playback service with MediaStyle notification,
-  MediaSession, audio focus, partial wake lock and notification permission.
+  non-fatally when no D-Bus session is available; Next triggers the same vote-skip flow as
+  the UI.
+- **Android:** foreground media-playback service with Media3 `MediaSession`/notification,
+  progress throttling, play/pause/Next-vote actions, headset/Bluetooth controls, audio
+  focus, partial wake lock and notification permission.
 - **Desktop/mobile UI:** compact sticky Now Playing dock, full-screen player, responsive
   mobile layout, waveform, queue/history panels and keyboard shortcuts.
 
