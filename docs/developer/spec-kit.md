@@ -66,6 +66,8 @@ updates it locally. Do not commit it.
 | `specs/023-autodj-dsp` | Richer deterministic DSP effects, bolder Smart mixing, mode overrides, loudness normalization and plan caching implemented locally (manual audio verification pending) |
 | `specs/024-shared-ui-guest-redesign` | Shared Svelte UI/logic packages, embedded Guest/TV apps, CSP/PWA, accessibility, i18n and full Guest redesign implemented locally (partial Master decomposition/ts-rs and thumbnail variants deferred) |
 | `specs/025-funding-support` | GitHub Funding config, public sponsor data, Support/Contributors pages and discreet local reminders implemented locally (funding accounts and token secret pending) |
+| `specs/026-post-v020-fixes` | Auto-fill lifecycle/manual action, permanent Host label, YouTube/SoundCloud URL paste/share/open, shared search/quality badges and Android SAF reliability fix implemented locally (device SAF audit pending) |
+| `specs/027-ci-pipeline-flow` | Git-flow CI triggers, `develop -> main` reuse/coalescing, concurrency isolation, CI-sequenced Release `workflow_run` with frontend artifact reuse and tag publish provenance hardening (remote pipeline validation pending) |
 | `specs/026-post-v020-fixes` | Post-v0.2.0 fixes: auto-fill arming/manual action, permanent Host label, YouTube/SoundCloud URL paste/share/open, shared Guest/Master search, color-coded quality badges and Android SAF permission reliability (implemented locally) |
 
 Historical specs are retained as the feature record. Do not rewrite merged specs to match
