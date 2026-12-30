@@ -36,7 +36,7 @@ env-linux-deps:
 # Install the JavaScript workspace dependencies from the frozen lockfile.
 [group('env')]
 env-js:
-    pnpm install --frozen-lockfile
+    @if [[ "${PARTY_DEPS_READY:-0}" == "1" && -d node_modules && -d apps/master/node_modules ]]; then echo "JavaScript dependencies already installed (PARTY_DEPS_READY=1)."; else pnpm install --frozen-lockfile --prefer-offline; fi
 
 # Check host prerequisites and print actionable diagnostics.
 [group('env')]
@@ -100,9 +100,70 @@ check-docs:
 check-versions:
     node scripts/check-versions.mjs
 
+# Lint GitHub Actions workflows with a pinned stable actionlint release.
+[group('check')]
+check-workflows:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    version="${ACTIONLINT_VERSION:-1.7.7}"
+    if command -v actionlint >/dev/null 2>&1; then
+      exec actionlint -config-file .github/actionlint.yaml
+    fi
+    cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/party-player/actionlint/${version}"
+    bin="${cache_dir}/actionlint"
+    if [[ ! -x "${bin}" ]]; then
+      if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1; then
+        echo "actionlint ${version} is not installed and curl/tar are unavailable to fetch it." >&2
+        echo "Install actionlint ${version} or provide curl and tar." >&2
+        exit 1
+      fi
+      case "$(uname -s)" in
+        Linux) os="linux" ;;
+        Darwin) os="darwin" ;;
+        *)
+          echo "Unsupported OS for automatic actionlint install: $(uname -s)" >&2
+          exit 1
+          ;;
+      esac
+      case "$(uname -m)" in
+        x86_64 | amd64) arch="amd64" ;;
+        aarch64 | arm64) arch="arm64" ;;
+        *)
+          echo "Unsupported architecture for automatic actionlint install: $(uname -m)" >&2
+          exit 1
+          ;;
+      esac
+      archive="actionlint_${version}_${os}_${arch}.tar.gz"
+      tmp_dir="$(mktemp -d)"
+      trap 'rm -rf "${tmp_dir}"' EXIT
+      base_url="https://github.com/rhysd/actionlint/releases/download/v${version}"
+      echo "Downloading actionlint ${version} (${os}/${arch})..."
+      curl -fsSL --retry 3 -o "${tmp_dir}/${archive}" "${base_url}/${archive}"
+      curl -fsSL --retry 3 -o "${tmp_dir}/checksums.txt" "${base_url}/actionlint_${version}_checksums.txt"
+      (
+        cd "${tmp_dir}"
+        awk -v file="${archive}" '{ name=$2; sub(/^\*/, "", name); if (name == file) print $1 "  " name }' checksums.txt > expected.sha256
+        test -s expected.sha256
+        if command -v sha256sum >/dev/null 2>&1; then
+          sha256sum -c expected.sha256
+        else
+          shasum -a 256 -c expected.sha256
+        fi
+        tar -xzf "${archive}" actionlint
+      )
+      mkdir -p "${cache_dir}"
+      install -m 0755 "${tmp_dir}/actionlint" "${bin}"
+    fi
+    "${bin}" -config-file .github/actionlint.yaml
+
+# Measure Rust workspace build timings (writes target/cargo-timings/).
+[group('check')]
+profile-rust-timings:
+    source scripts/host-env.sh && cargo build --workspace --timings
+
 # Run all non-build quality gates sequentially.
 [group('check')]
-check-all: check-rust check-js check-scripts check-docs check-versions test-rust test-js
+check-all: check-rust check-js check-scripts check-docs check-versions check-workflows test-rust test-js
 
 # --- Tests -----------------------------------------------------------------------
 
@@ -148,9 +209,10 @@ build-web: env-js
     pnpm --dir apps/master build
 
 # Build the Master Tauri debug binary without bundles.
+# Set PARTY_PREBUILT_WEB=1 to reuse an existing apps/master/build directory.
 [group('build')]
 build-tauri-debug: env-js
-    source scripts/host-env.sh && pnpm --dir apps/master tauri build --debug --no-bundle --ci
+    @if [[ "${PARTY_PREBUILT_WEB:-0}" == "1" ]]; then if [[ ! -f apps/master/build/index.html ]]; then echo "PARTY_PREBUILT_WEB=1 requires apps/master/build/index.html; run 'just build-web' or download the master-frontend artifact first." >&2; exit 1; fi; source scripts/host-env.sh && pnpm --dir apps/master tauri build --debug --no-bundle --ci --config '{"build":{"beforeBuildCommand":""}}'; else source scripts/host-env.sh && pnpm --dir apps/master tauri build --debug --no-bundle --ci; fi
 
 # Build the Linux arm64 release bundles in the cached Podman builder.
 [group('build')]
@@ -216,10 +278,27 @@ release-stage-android name suffix:
 release-sbom suffix:
     bash scripts/release-sbom.sh "{{suffix}}"
 
+# Rename downloaded main-matrix artifacts from the commit suffix to the tag suffix.
+[group('release')]
+release-restage-artifacts source_suffix target_suffix source_sha="":
+    bash scripts/release-restage-artifacts.sh "{{source_suffix}}" "{{target_suffix}}" "{{source_sha}}"
+
 # Assemble downloaded matrix artifacts, manifests, updater signatures and checksums.
 [group('release')]
 release-assemble suffix commit:
     bash scripts/release-assemble.sh "{{suffix}}" "{{commit}}"
+
+# Report release artifact sizes, write a workflow summary and size-report.json.
+[group('release')]
+release-size-report dir="release-assets" report_dir="build/size-report":
+    bash scripts/release-size-report.sh "{{dir}}" "{{report_dir}}"
+
+# Dry-run tag assembly from downloaded main artifacts in dist/ (no publish, no tags).
+[group('release')]
+release-reuse-dry-run source_suffix target_suffix commit:
+    bash scripts/release-restage-artifacts.sh "{{source_suffix}}" "{{target_suffix}}" "{{commit}}"
+    bash scripts/release-assemble.sh "{{target_suffix}}" "{{commit}}"
+    node scripts/verify-release.mjs "{{target_suffix}}" release-assets
 
 # Verify assembled release assets, signatures, manifests and SHA-256 checksums.
 [group('release')]

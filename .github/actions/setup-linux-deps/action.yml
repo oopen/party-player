@@ -1,0 +1,44 @@
+name: Setup Linux Tauri build dependencies
+description: Cache apt packages/lists and install Linux prerequisites through just.
+
+inputs:
+  cache-schema:
+    description: Cache schema/version prefix
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Detect Linux distribution version
+      id: os
+      shell: bash
+      run: |
+        set -euo pipefail
+        version_id="$(sed -n 's/^VERSION_ID="\?\([^"]*\)"\?$/\1/p' /etc/os-release 2>/dev/null | head -n 1 || true)"
+        echo "version_id=${version_id:-unknown}" >> "${GITHUB_OUTPUT}"
+    - name: Restore apt package and list cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/apt-cache
+        key: apt-${{ inputs.cache-schema }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.os.outputs.version_id }}-${{ hashFiles('scripts/install-linux-deps.sh') }}
+        restore-keys: |
+          apt-${{ inputs.cache-schema }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.os.outputs.version_id }}-
+    - name: Install Linux/Tauri build dependencies
+      shell: bash
+      env:
+        DEBIAN_FRONTEND: noninteractive
+        NEEDRESTART_MODE: a
+        NEEDRESTART_SUSPEND: "1"
+        PARTY_APT_CACHE_DIR: ${{ runner.temp }}/apt-cache
+      run: |
+        set -euo pipefail
+        just env-linux-deps
+    - name: Normalize apt cache ownership for cache save
+      shell: bash
+      env:
+        PARTY_APT_CACHE_DIR: ${{ runner.temp }}/apt-cache
+      run: |
+        set -euo pipefail
+        if [[ -d "${PARTY_APT_CACHE_DIR}" && "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
+          sudo chown -R "$(id -u):$(id -g)" "${PARTY_APT_CACHE_DIR}" || true
+        fi
