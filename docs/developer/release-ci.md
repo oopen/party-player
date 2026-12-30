@@ -22,14 +22,51 @@ Android `versionCode` is derived from the semantic version; review `just check-v
 before tagging. Never rewrite Git history or force-push release branches/tags without an
 explicit maintainer decision.
 
+## Git-flow trigger matrix
+
+| Git-flow step | Event | Workflow behavior |
+| --- | --- | --- |
+| Push `feature/*`, `bugfix/*`, `release/*` or `hotfix/*` | `push` | No CI until a pull request is opened (or a maintainer runs `workflow_dispatch`). |
+| Pull request to `develop` | `pull_request` | One CI run for the PR head; new pushes cancel the previous PR run. |
+| Pull request to `main` from `release/*`, `hotfix/*` or `develop` | `pull_request` | Same CI checks; `develop -> main` promotion reuses completed successful `develop` push CI for the same SHA. |
+| Merge to `develop` | `push` to `develop` | Full CI. Shares the promotion concurrency group with an open `develop -> main` PR. |
+| Merge to `main` | `push` to `main` | Full CI; a successful CI run triggers the Release workflow via `workflow_run`. |
+| Release tag | `push` tag `v*` | Release only runs `verify-source` and `publish`; it never rebuilds the matrix. |
+| Manual validation | `workflow_dispatch` (CI) | Full CI on the selected branch/commit. |
+| Release rehearsal | `workflow_dispatch` (Release, non-tag ref) | Builds its own frontend and full matrix; never publishes. |
+
+Short-lived branch pushes do not get a separate push CI run, so opening their PR never
+produces duplicate `push` + `pull_request` runs. Feature/bugfix/release/hotfix PRs all
+receive the required check names:
+
+- `Rust workspace (fmt, clippy, tests)`
+- `JavaScript workspace and repository checks`
+- `Tauri Linux debug build`
+
 ## CI workflow
 
-`.github/workflows/ci.yml` runs on pushes to `main` and `develop` (feature branches are
-validated through pull requests to `develop`, avoiding duplicate push+PR runs) and on pull
-requests to `main`/`develop`. A conservative `changes` job skips heavy work only for
-docs/spec-only PRs; the `web` job runs `just build-web` once and uploads `master-frontend`
-(`apps/master/build`) and `guest-web` (`build/guest`). Downstream jobs download both
-artifacts:
+`.github/workflows/ci.yml` runs on pushes to `main` and `develop`, pull requests to
+`main`/`develop`, and `workflow_dispatch`. It has read-only permissions
+(`contents: read`, `actions: read`) and a conservative `changes` job:
+
+- **Docs/spec-only PRs** (`docs/**` excluding `docs/website/**`, `specs/**` and root
+  `*.md`, classified by `scripts/ci-classify-changes.sh`) skip heavy work; `js` still
+  runs `just check-scripts` and `just check-docs`, and all required checks report
+  success.
+- **Develop→main promotion reuse**: for a same-repository `develop -> main` PR, the
+  classifier queries GitHub Actions API for a completed successful `ci.yml` push run on
+  `develop` for the exact PR head SHA. When present, heavy jobs are skipped with an
+  explicit reuse notice while the required checks still report success. If the run is
+  missing, failed, cancelled, still in progress or the API call fails, full CI runs.
+- **In-flight promotion coalescing**: `push develop` and same-repository `develop -> main`
+  PR runs share the `ci-promote-develop` concurrency group. Opening the promotion PR
+  while the `develop` push CI is still running cancels the push run and runs full CI
+  once instead of building the same SHA twice concurrently. When the push run already
+  completed successfully, the PR uses the reuse path above.
+
+The `web` job runs `just build-web` once and uploads `master-frontend`
+(`apps/master/build`) and `guest-web` (`build/guest`) with 7-day retention so the
+Release `workflow_run` can reuse them. Downstream jobs download both artifacts:
 
 - **rust:** Linux dependencies, `just check-rust`, `just test-rust` (party-server embeds
   `build/guest` at compile time);
@@ -38,23 +75,62 @@ artifacts:
 - **tauri:** Linux dependencies and `just build-tauri-debug` with `PARTY_PREBUILT_WEB=1`.
 
 Composite actions under `.github/actions/` cache apt/Rust/Node/pnpm/Gradle dependencies;
-`just check-workflows` runs pinned `actionlint` 1.7.7. The release workflow likewise has a
-single frontend job that builds both web artifacts (`master-frontend-release` and
-`guest-web-release`) and downloads them into every desktop/Android matrix job with
-`PARTY_PREBUILT_WEB=1`, so no matrix job rebuilds the frontend. Tag publishing reuses the
-verified `main` matrix artifacts after verifying provenance/ancestry instead of rebuilding.
+`just check-workflows` runs pinned `actionlint` 1.7.7.
 
-CI has read-only repository permissions and cancels superseded runs on the same ref.
-Workflow actions are pinned to commit SHAs with version comments and kept current by
-Dependabot.
+### CI concurrency
 
-## Release matrix
+| Group | Events | Cancellation |
+| --- | --- | --- |
+| `ci-promote-develop` | `push develop` and same-repository `develop -> main` PRs | `cancel-in-progress: true`; coalesces promotion runs for the same SHA |
+| `ci-pr-<number>` | Other pull requests | `cancel-in-progress: true`; new PR commits cancel the previous run |
+| `ci-ref-<ref>` | Branch pushes (except `develop`) | `cancel-in-progress: true`; newer branch pushes supersede older ones |
+| `ci-dispatch-<ref>` | Manual CI dispatch | `cancel-in-progress: true`, isolated from PR and branch runs |
 
-`.github/workflows/release.yml` runs on pushes to `main`, on version tags `v*` and
-manually via `workflow_dispatch`. Merging to `main` starts the full build matrix to
-validate every target and stage artifacts without publishing; manual dispatch does the
-same. Only tag refs run the `publish` job. Wait for the CI workflow (and the `main` matrix
-run) to be green before creating and pushing a release tag.
+CI jobs have bounded timeouts (classifier 10 min, web/JS 15 min, Rust/Tauri 30 min).
+Tags are not handled by CI; a newer `main` push cancels a superseded `main` CI run, so
+tags must target a `main` commit whose CI run completed successfully.
+
+## Release workflow
+
+`.github/workflows/release.yml` is triggered by:
+
+- `workflow_run` when the `CI` workflow completes on `main` (build jobs only run when
+  the triggering CI run succeeded for a `push` to `main`);
+- `push` of a version tag `v*` (provenance and publish only);
+- manual `workflow_dispatch` on a non-tag ref (release rehearsal build, no publish).
+
+### Main matrix sequencing and frontend reuse
+
+When CI succeeds on `main`, the Release `workflow_run` builds the full desktop/Android/
+SBOM matrix for the exact triggering `head_sha`:
+
+- matrix checkouts use `github.event.workflow_run.head_sha`;
+- `RELEASE_COMMIT_SHA` is set to that SHA so `just release-suffix` and artifact names
+  use that commit's `g<short-sha>` even when the Actions-provided `GITHUB_SHA` points to
+  the default branch;
+- the lightweight `frontend` job does not rebuild; desktop and Android jobs download
+  `master-frontend` and `guest-web` from the triggering CI run (`run-id:
+  github.event.workflow_run.id`) using the workflow token (`actions: read`);
+- manual non-tag dispatch builds `master-frontend-release` and `guest-web-release` in
+  the `frontend` job and uploads them for the same run's matrix.
+
+A failed or cancelled CI run never starts the Release matrix. Target artifacts upload
+with 30-day retention. Release workflow permissions are `contents: read` and
+`actions: read`; `publish` additionally grants `contents: write`.
+
+### Release concurrency
+
+| Group | Events | Cancellation |
+| --- | --- | --- |
+| `release-main` | `workflow_run` after successful CI on `main` | `cancel-in-progress: true`; newer main matrix cancels stale main matrix |
+| `release-tag-<tag>` | Tag push `v*` | `cancel-in-progress: false`; publishing is never cancelled by main or dispatch runs |
+| `release-dispatch-<ref>` | Manual Release dispatch | `cancel-in-progress: true`; isolated from main and tag runs |
+
+Release jobs have bounded timeouts (frontend/SBOM/verify 15 min, publish 30 min,
+desktop 90 min, Android 120 min) and the desktop/Android matrices keep
+`fail-fast: false`.
+
+### Targets and artifact names
 
 | Target name | Runner | Build outputs |
 | --- | --- | --- |
@@ -70,7 +146,7 @@ run) to be green before creating and pushing a release tag.
 Apple builds are intentionally excluded. `deb`/`rpm`/`msi`/`.dmg` are not published.
 
 Artifact names use `<build>-<suffix>.<ext>`, where suffix is the tag on tag builds or
-`g<short-sha>` for manual/branch builds:
+`g<short-sha>` for branch/manual builds:
 
 - `party-player-master-<target>-<suffix>[.exe|.AppImage|.apk]`
 - `party-player-master-windows-<arch>-<suffix>-setup.exe`
@@ -85,28 +161,44 @@ Every build job calls `just` recipes:
 `release-build-android`/`release-stage-android`, and `release-sbom`. The publish job
 uses `release-assemble`, `release-publish` and `release-dispatch-site`.
 
-## Assembly and publishing flow
+## Tag provenance and publishing flow
 
-1. Matrix jobs build and stage artifacts, then upload GitHub Actions artifacts.
-2. The publish job downloads all artifacts into `dist/`, then runs
-   `just release-assemble <suffix> <commit>`:
-   - rejects forbidden/duplicate assets;
-   - validates all required files;
-   - generates the release manifest, signed updater `latest.json` and
-     `SHA256SUMS-<suffix>`;
-   - runs `scripts/verify-release.mjs`.
-3. `just release-publish <tag>` creates or updates the GitHub release and uploads all
-   assets with `gh release upload --clobber`.
-4. `just release-dispatch-site <tag>` sends a repository dispatch to
-   `oOpen/oopen.github.io` when `SITE_DISPATCH_TOKEN` is configured.
+1. Merge to `main`; CI runs the quality gates. When CI succeeds, the Release
+   `workflow_run` builds the full matrix and uploads target artifacts with 30-day
+   retention. A newer `main` push cancels superseded CI/Release matrices.
+2. Wait for both the CI run and the Release matrix on the latest `main` commit to be
+   green, then create and push the `v*` tag on that commit.
+3. On the tag, `verify-source` checks:
+   - the tag commit is reachable from `origin/main`;
+   - a successful `ci.yml` `push` run on `main` exists for the exact commit SHA;
+   - a successful `release.yml` main matrix run exists for the exact commit and either
+     event `workflow_run` (current flow) or legacy `push` (commits built before this
+     workflow change), excluding the current tag run;
+   - all nine expected matrix artifacts are present, non-expired and non-empty.
+4. `publish` downloads the verified run's `party-player-*` artifacts with `run-id`,
+   restages files from `g<short-sha>` to the tag suffix without changing bytes or
+   signatures, and runs `just release-assemble <tag> <commit>`, `just
+   release-verify`, `just release-publish` and `just release-dispatch-site`.
 
-Local dry checks:
+If CI or the Release matrix for the tagged commit was superseded, cancelled, failed or
+its artifacts expired (30 days), provenance fails with an actionable error. Re-run or
+rebuild on main for that commit, or tag the latest verified main commit instead.
+`workflow_dispatch` never publishes, including when dispatched on a tag ref.
+
+## Local checks
 
 ```bash
+just check-workflows
+just test-js
 just release-suffix
 just release-verify <suffix> release-assets
 just release-bump <version>
 ```
+
+`scripts/release-suffix.sh` respects `GITHUB_REF_TYPE=tag`/`GITHUB_REF_NAME` for tag
+builds and otherwise prefers `RELEASE_COMMIT_SHA`, then `GITHUB_SHA`, then
+`git rev-parse HEAD`. `scripts/ci-classify-changes.sh` and the suffix override are
+covered by `scripts/ci-workflow.test.mjs` through `just test-js`.
 
 ## Signing keys and local arguments
 
