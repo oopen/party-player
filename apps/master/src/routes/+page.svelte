@@ -2,6 +2,7 @@
 	import { onMount, tick } from 'svelte';
 	import {
 		Activity,
+		BatteryCharging,
 		Bell,
 		BellOff,
 		Captions,
@@ -10,8 +11,12 @@
 		CircleCheck,
 		Clock3,
 		Copy,
+		Database,
 		Download,
+		Eraser,
 		ExternalLink,
+		FileDown,
+		FileUp,
 		FolderOpen,
 		FolderPlus,
 		FolderSearch,
@@ -37,6 +42,7 @@
 		RefreshCw,
 		RotateCcw,
 		RotateCw,
+		Save,
 		ScrollText,
 		Search,
 		Settings,
@@ -46,12 +52,15 @@
 		SkipForward,
 		Sparkles,
 		Square,
+		Tag,
 		Trash2,
 		TriangleExclamationPoint,
 		UserMinus,
+		UserRound,
 		Users,
 		Volume2,
 		VolumeX,
+		WandSparkles,
 		Wifi,
 		X,
 		type LucideIcon
@@ -63,26 +72,33 @@
 		auditSummary,
 		checkForUpdate,
 		checkProviderHealth,
+		clearCache,
 		clearNotifications,
 		downloadAndInstallAndroidUpdate,
 		errorMessage,
+		exportLibrary,
 		formatDuration,
 		getAppInfo,
 		getCollection,
+		getCollectionFilterOptions,
 		getCurrentWaveform,
 		getHistory,
 		getLyrics,
 		getNotifications,
 		getPlaybackStatus,
+		getPowerStatus,
 		getPresence,
 		getProviderHealth,
 		getRuntimeStatus,
 		getSettings,
 		getSnapshot,
+		getStorageStats,
 		getTrackInsights,
 		getTransitionOptions,
 		getUpdateState,
+		importLibrary,
 		installSelfUpdate,
+		isUnsupportedCommandError,
 		historyFromSnapshot,
 		hostAddTrack,
 		hostVoteSkip,
@@ -97,6 +113,7 @@
 		pausePlayback,
 		pickCollectionFolders,
 		publicInviteUrl,
+		queryCollection,
 		reanalyzeCollection,
 		rejectJoin,
 		removeCollectionFolder,
@@ -112,8 +129,11 @@
 		searchMusicSuggestions,
 		seekPlayback,
 		setAutoDjProfile,
+		setAutoFillEnabled,
+		setHostIdentity,
 		setJoinPolicy,
 		setNotificationPreferences,
+		setPauseAnalysisOnBattery,
 		setPlaybackVolume,
 		setReccobeatsEnabled,
 		setSearchDurationFilter,
@@ -124,10 +144,15 @@
 		subscribePartyEvents,
 		takeUpdateInstalledNotification,
 		toggleCurrentLike,
+		toggleTrackLike,
 		type AppInfo,
 		type AppSettings,
 		type AutoDjProfile,
+		type CacheClearScope,
+		type CollectionFilterOptions,
 		type CollectionFolder,
+		type CollectionQuery,
+		type CollectionQuerySort,
 		type CollectionSnapshot,
 		type CollectionTrack,
 		type GuestInviteView,
@@ -161,7 +186,36 @@
 	import appLogoUrl from '../lib/assets/app-logo.svg';
 	import { EYEBROW, ICON_TILE, buttonClass, clamp01 } from '../lib/ui';
 	import { toasts } from '../lib/toast.svelte';
-	import { t } from '../lib/i18n';
+	import { t, type MessageKey } from '../lib/i18n';
+	import {
+		CACHE_CLEAR_SCOPES,
+		COLLECTION_PAGE_SIZE,
+		HOST_LABEL_MAX_CHARS,
+		HOST_NAME_MAX_CHARS,
+		analysisPowerStatusCode,
+		autoFillPendingProposal,
+		collectionTagOptions,
+		collectionTrackSearchText,
+		effectiveYearRange,
+		formatByteSize,
+		mergeCollectionPageItems,
+		mergeCollectionSnapshot,
+		mergeSortedFilterOptions,
+		normalizePowerState,
+		parseCollectionYear,
+		queryCollectionFallback,
+		resolveHostDisplayName,
+		resolveHostLabel,
+		trackFormatLabel,
+		trackLikeCount,
+		trackLiked,
+		trackYear,
+		validateHostLabelInput,
+		validateHostNameInput,
+		type CollectionFilterValues,
+		type NormalizedPowerState,
+		type NormalizedStorageStats
+	} from '../lib/library';
 	import {
 		bestQualityForResult,
 		cleanArtist,
@@ -206,7 +260,18 @@
 	type Workspace = 'search' | 'sounds' | 'history' | 'share' | 'salon' | 'settings';
 	type ProviderFilter = 'all' | 'youtube' | 'soundcloud';
 	type CollectionOriginFilter = 'all' | 'cache' | 'folder';
-	type CollectionSort = 'title' | 'artist' | 'duration' | 'bpm' | 'recent';
+	type CollectionSort = CollectionQuerySort;
+	type CollectionFilterKey =
+		| 'query'
+		| 'liked'
+		| 'origin'
+		| 'style'
+		| 'artist'
+		| 'album'
+		| 'genre'
+		| 'year'
+		| 'format'
+		| 'sort';
 	type SearchSuggestionItem =
 		| { kind: 'collection'; key: string; track: CollectionTrack }
 		| { kind: 'artist'; key: string; suggestion: SearchSuggestion }
@@ -216,7 +281,7 @@
 	type RuntimeAction = 'start' | 'stop' | 'restart';
 	type ConfirmRuntimeAction = 'stop' | 'restart';
 	type HostAccessAction = 'rotate' | 'revoke';
-	type NotificationCategoryKey = 'guest_presence' | 'skip_votes' | 'likes';
+	type NotificationCategoryKey = 'guest_presence' | 'skip_votes' | 'likes' | 'queue';
 
 	interface QrState {
 		url: string;
@@ -258,9 +323,12 @@
 	const COLLECTION_SORTS: { value: CollectionSort; label: string }[] = [
 		{ value: 'title', label: 'Title A–Z' },
 		{ value: 'artist', label: 'Artist A–Z' },
+		{ value: 'album', label: 'Album A–Z' },
 		{ value: 'duration', label: 'Duration (longest)' },
 		{ value: 'bpm', label: 'BPM (low to high)' },
-		{ value: 'recent', label: 'Recently added' }
+		{ value: 'year', label: 'Year (newest)' },
+		{ value: 'recent', label: 'Recently added' },
+		{ value: 'likes', label: 'Likes (most liked)' }
 	];
 
 	const COLLECTION_STAGE_LABELS: Record<string, string> = {
@@ -305,8 +373,31 @@
 		master_muted: false,
 		guest_presence: true,
 		skip_votes: true,
-		likes: true
+		likes: true,
+		queue: true
 	};
+
+	const CACHE_SCOPE_LABEL_KEYS = {
+		audio: 'settings.storage.scope.audio',
+		thumbnails: 'settings.storage.scope.thumbnails',
+		lyrics: 'settings.storage.scope.lyrics',
+		models: 'settings.storage.scope.models',
+		analyses: 'settings.storage.scope.analyses',
+		waveforms: 'settings.storage.scope.waveforms',
+		inference_cache: 'settings.storage.scope.inference_cache',
+		all_derived: 'settings.storage.scope.all_derived'
+	} as const satisfies Record<CacheClearScope, MessageKey>;
+
+	const CACHE_SCOPE_HINT_KEYS = {
+		audio: 'settings.storage.scopeHint.audio',
+		thumbnails: 'settings.storage.scopeHint.thumbnails',
+		lyrics: 'settings.storage.scopeHint.lyrics',
+		models: 'settings.storage.scopeHint.models',
+		analyses: 'settings.storage.scopeHint.analyses',
+		waveforms: 'settings.storage.scopeHint.waveforms',
+		inference_cache: 'settings.storage.scopeHint.inference_cache',
+		all_derived: 'settings.storage.scopeHint.all_derived'
+	} as const satisfies Record<CacheClearScope, MessageKey>;
 
 	const NOTIFICATION_CATEGORY_OPTIONS: {
 		key: NotificationCategoryKey;
@@ -329,6 +420,11 @@
 			key: 'likes',
 			label: 'Likes',
 			description: 'Track likes and unlikes stay in the durable notification history.'
+		},
+		{
+			key: 'queue',
+			label: t('notifications.queue.label'),
+			description: t('notifications.queue.description')
 		}
 	];
 
@@ -343,6 +439,25 @@
 	let appSettings = $state<AppSettings | null>(null);
 	let settingsBusy = $state(false);
 	let lastAutoDjEnabledProfile = $state<'smooth' | 'smart'>('smart');
+	let hostNameDraft = $state('Host');
+	let hostLabelDraft = $state('Host');
+	let hostIdentityBusy = $state(false);
+	let hostIdentityError = $state<string | null>(null);
+	let hostIdentityDirty = $state(false);
+	let powerStatus = $state<NormalizedPowerState | null>(null);
+	let powerStatusLoading = $state(false);
+	let pauseOnBatteryBusy = $state(false);
+	let autoFillBusy = $state(false);
+	let storageStats = $state<NormalizedStorageStats | null>(null);
+	let storageLoading = $state(false);
+	let storageError = $state<string | null>(null);
+	let storageSupported = $state<boolean | null>(null);
+	let storageClearBusy = $state<CacheClearScope | null>(null);
+	let storageExportBusy = $state(false);
+	let storageImportBusy = $state(false);
+	let storageExportIncludePaths = $state(false);
+	let confirmClearScope = $state<CacheClearScope | null>(null);
+	let confirmImportMode = $state<'merge' | 'replace' | null>(null);
 	let booted = $state(false);
 	let booting = $state(true);
 	let bootError = $state<string | null>(null);
@@ -423,7 +538,28 @@
 	let collectionOrigin = $state('all');
 	let collectionStyle = $state('all');
 	let collectionArtist = $state('all');
-	let collectionSort = $state('title');
+	let collectionAlbum = $state('all');
+	let collectionGenre = $state('all');
+	let collectionFormat = $state('all');
+	let collectionYearFrom = $state('');
+	let collectionYearTo = $state('');
+	let collectionLikedOnly = $state(false);
+	let collectionSort = $state<CollectionSort>('title');
+	let collectionServerSupported = $state<boolean | null>(null);
+	let collectionServerLoading = $state(false);
+	let collectionServerLoadingMore = $state(false);
+	let collectionServerError = $state<string | null>(null);
+	let collectionPageItems = $state<CollectionTrack[]>([]);
+	let collectionPageTotal = $state(0);
+	let collectionPageHasMore = $state(false);
+	let collectionPageRevision = $state<number | null>(null);
+	let collectionPageLoaded = $state(false);
+	let collectionServerFilterOptions = $state<CollectionFilterOptions | null>(null);
+	let collectionFallbackLimit = $state(COLLECTION_PAGE_SIZE);
+	let collectionLikeBusyKey = $state<string | null>(null);
+	let collectionQuerySeq = 0;
+	let collectionQueryTimer: ReturnType<typeof setTimeout> | undefined;
+	let collectionRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 	let collectionManualPath = $state('');
 	let collectionPathOpen = $state(false);
 	let collectionPickBusy = $state(false);
@@ -994,9 +1130,77 @@
 		return 'One title per person per round';
 	});
 
-	const notificationPreferences = $derived<NotificationPreferences>({
-		...DEFAULT_NOTIFICATION_PREFERENCES,
-		...(appSettings?.notifications ?? {})
+	const notificationPreferences = $derived<Required<NotificationPreferences>>({
+		master_muted: appSettings?.notifications?.master_muted ?? false,
+		guest_presence: appSettings?.notifications?.guest_presence ?? true,
+		skip_votes: appSettings?.notifications?.skip_votes ?? true,
+		likes: appSettings?.notifications?.likes ?? true,
+		queue: appSettings?.notifications?.queue ?? true
+	});
+	const hostLabelText = $derived(resolveHostLabel(snapshot, appSettings));
+	const hostDisplayName = $derived(resolveHostDisplayName(snapshot, appSettings));
+	const currentIsHost = $derived(
+		Boolean(
+			current && (current.participant === 'host' || current.participant === hostParticipantId)
+		)
+	);
+	const autoFillEnabled = $derived(appSettings?.auto_fill_enabled ?? true);
+	const autoFillPending = $derived(autoFillPendingProposal(snapshot));
+	const pauseAnalysisOnBattery = $derived(appSettings?.pause_analysis_on_battery ?? true);
+	const effectivePowerStatus = $derived.by<NormalizedPowerState | null>(() => {
+		const fromCommand = powerStatus ?? normalizePowerState(appSettings?.power_state);
+		if (fromCommand) return fromCommand;
+		if (
+			typeof appSettings?.analysis_paused_by_power === 'boolean' ||
+			appSettings?.analysis_pause_reason
+		) {
+			return {
+				available: true,
+				onBattery: null,
+				charging: null,
+				lowBattery: null,
+				powerSaver: null,
+				batteryPercent: null,
+				backgroundPaused: appSettings.analysis_paused_by_power ?? null,
+				reason: appSettings.analysis_pause_reason ?? null
+			};
+		}
+		return null;
+	});
+	const powerStatusCode = $derived(
+		analysisPowerStatusCode(effectivePowerStatus, pauseAnalysisOnBattery)
+	);
+	const powerStatusText = $derived.by(() => {
+		const code = powerStatusCode;
+		if (code === 'unavailable') return t('settings.analysis.statusUnavailable');
+		if (code === 'paused') {
+			const reason = effectivePowerStatus?.reason?.trim();
+			return reason
+				? t('settings.analysis.statusPaused', { reason })
+				: t('settings.analysis.statusPausedDefault');
+		}
+		if (code === 'power_saver') return t('settings.analysis.statusPowerSaver');
+		if (code === 'low_battery') return t('settings.analysis.statusLowBattery');
+		if (code === 'on_battery') return t('settings.analysis.statusOnBattery');
+		if (code === 'charging') return t('settings.analysis.statusCharging');
+		if (!pauseAnalysisOnBattery) return t('settings.analysis.statusPluggedInPolicyOff');
+		return t('settings.analysis.statusPluggedIn');
+	});
+	const powerBatteryLabel = $derived(
+		effectivePowerStatus?.available && effectivePowerStatus.batteryPercent != null
+			? t('settings.analysis.batteryPercent', { percent: effectivePowerStatus.batteryPercent })
+			: null
+	);
+	const autoFillStatusText = $derived.by(() => {
+		if (autoFillPending) {
+			return t('settings.autofill.statusPending', { title: autoFillPending.title });
+		}
+		if (current?.auto_filled) {
+			return t('settings.autofill.statusPlaying', { title: current.title });
+		}
+		return autoFillEnabled
+			? t('settings.autofill.statusEnabled')
+			: t('settings.autofill.statusDisabled');
 	});
 	const notificationUnreadCount = $derived(
 		Math.max(0, Math.floor(Number(notifications.unread_count) || 0))
@@ -1088,26 +1292,23 @@
 
 	const collectionFolders = $derived(collection?.folders ?? []);
 	const collectionTracks = $derived(collection?.tracks ?? []);
+	const collectionServerTracks = $derived(
+		collectionServerSupported === true && collectionPageLoaded ? collectionPageItems : []
+	);
+	const collectionKnownTracks = $derived(
+		collectionTracks.length > 0 ? collectionTracks : collectionServerTracks
+	);
 	const collectionSearchSuggestions = $derived.by<CollectionTrack[]>(() => {
 		const raw = query.trim().toLowerCase();
 		if (!raw) return [];
 		const terms = raw.split(/\s+/).filter(Boolean);
 		const seen = new Set<string>();
 		const matches: CollectionTrack[] = [];
-		for (const track of collectionTracks) {
+		for (const track of collectionKnownTracks) {
 			if (!track.cached) continue;
 			const key = `${track.provider}:${track.source_id}`;
 			if (seen.has(key)) continue;
-			const haystack = [
-				track.title,
-				track.artist ?? '',
-				track.folder_name ?? '',
-				track.file_name ?? '',
-				providerLabel(track.provider),
-				track.origin === 'cache' ? 'cached offline' : 'local folder'
-			]
-				.join(' ')
-				.toLowerCase();
+			const haystack = collectionTrackSearchText(track);
 			if (!terms.every((term) => haystack.includes(term))) continue;
 			seen.add(key);
 			matches.push(track);
@@ -1176,121 +1377,192 @@
 	const hasSuggestionDropdown = $derived(suggestionsOpen && combinedSuggestions.length > 0);
 	const collectionPendingCount = $derived(collection?.pending_count ?? 0);
 	const collectionAnalyzingCount = $derived(collection?.analyzing_count ?? 0);
+	const collectionFolderStatsFromFolders = $derived.by(() => {
+		let tracks = 0;
+		let analyzed = 0;
+		let failed = 0;
+		for (const folder of collectionFolders) {
+			tracks += folder.track_count ?? 0;
+			analyzed += folder.analyzed_count ?? 0;
+			failed += folder.failed_count ?? 0;
+		}
+		return { tracks, analyzed, failed };
+	});
 	const collectionCacheCount = $derived(
-		collectionTracks.filter((track) => track.origin === 'cache').length
+		typeof collection?.cache_track_count === 'number'
+			? collection.cache_track_count
+			: collectionTracks.filter((track) => track.origin === 'cache').length
 	);
 	const collectionFolderTrackCount = $derived(
-		collectionTracks.filter((track) => track.origin === 'folder').length
+		typeof collection?.folder_track_count === 'number'
+			? collection.folder_track_count
+			: collectionTracks.length > 0
+				? collectionTracks.filter((track) => track.origin === 'folder').length
+				: collectionFolderStatsFromFolders.tracks
 	);
 	const collectionAnalyzedCount = $derived(
-		collectionTracks.filter((track) => track.analysis_state === 'done').length
+		typeof collection?.analyzed_track_count === 'number'
+			? collection.analyzed_track_count
+			: collectionTracks.length > 0
+				? collectionTracks.filter((track) => track.analysis_state === 'done').length
+				: collectionFolderStatsFromFolders.analyzed
 	);
 	const collectionFailedCount = $derived(
-		collectionTracks.filter((track) => track.analysis_state === 'failed').length
+		typeof collection?.failed_track_count === 'number'
+			? collection.failed_track_count
+			: collectionTracks.length > 0
+				? collectionTracks.filter((track) => track.analysis_state === 'failed').length
+				: collectionFolderStatsFromFolders.failed
 	);
 	const collectionFolderAnalyzedCount = $derived(
-		collectionTracks.filter((track) => track.origin === 'folder' && track.analysis_state === 'done')
-			.length
+		collectionTracks.length > 0
+			? collectionTracks.filter(
+					(track) => track.origin === 'folder' && track.analysis_state === 'done'
+				).length
+			: collectionFolderStatsFromFolders.analyzed
+	);
+	const collectionTotalTracks = $derived(
+		typeof collection?.total_tracks === 'number' && collection.total_tracks > 0
+			? collection.total_tracks
+			: collectionTracks.length > 0
+				? collectionTracks.length
+				: collectionFolderTrackCount + collectionCacheCount > 0
+					? collectionFolderTrackCount + collectionCacheCount
+					: collectionPageTotal
 	);
 	const collectionAnalysisPercent = $derived(
 		collectionFolderTrackCount > 0
 			? Math.round((collectionFolderAnalyzedCount / collectionFolderTrackCount) * 100)
 			: 100
 	);
-	const collectionStyles = $derived.by<string[]>(() => {
-		const tags = new Set<string>();
-		for (const track of collectionTracks) {
-			for (const tag of track.style_tags) {
-				if (tag.trim()) tags.add(tag);
-			}
-		}
-		return [...tags].sort((left, right) =>
-			styleTagLabel(left).localeCompare(styleTagLabel(right), undefined, {
-				sensitivity: 'base'
-			})
-		);
+	const collectionFilterOptions = $derived.by(() => {
+		const local = collectionTagOptions(collectionKnownTracks);
+		const server = collectionServerFilterOptions;
+		return {
+			styles: local.styles,
+			artists: mergeSortedFilterOptions(server?.artists ?? [], local.artists),
+			albums: mergeSortedFilterOptions(server?.albums ?? [], local.albums),
+			genres: mergeSortedFilterOptions(server?.genres ?? [], local.genres),
+			formats: local.formats,
+			years: [...new Set([...(server?.years ?? []), ...local.years])].sort(
+				(left, right) => left - right
+			)
+		};
 	});
-	const collectionArtists = $derived.by<string[]>(() => {
-		const artists = new Set<string>();
-		for (const track of collectionTracks) {
-			const artist = track.artist?.trim();
-			if (artist) artists.add(artist);
-		}
-		return [...artists].sort((left, right) =>
-			left.localeCompare(right, undefined, { sensitivity: 'base' })
-		);
-	});
+	const collectionStyles = $derived(collectionFilterOptions.styles);
+	const collectionArtists = $derived(collectionFilterOptions.artists);
+	const collectionAlbums = $derived(collectionFilterOptions.albums);
+	const collectionGenres = $derived(collectionFilterOptions.genres);
+	const collectionFormats = $derived(collectionFilterOptions.formats);
 	const collectionHasLibrary = $derived(
-		collectionTracks.length > 0 || collectionFolders.length > 0
+		collectionTotalTracks > 0 || collectionKnownTracks.length > 0 || collectionFolders.length > 0
 	);
+	const collectionYearFromValue = $derived(parseCollectionYear(collectionYearFrom));
+	const collectionYearToValue = $derived(parseCollectionYear(collectionYearTo));
+	const collectionEffectiveYear = $derived(
+		effectiveYearRange(collectionYearFromValue, collectionYearToValue)
+	);
+	const collectionFilterValues = $derived.by<CollectionFilterValues>(() => ({
+		query: collectionQuery,
+		origin: collectionOrigin,
+		likedOnly: collectionLikedOnly,
+		style: collectionStyle,
+		artist: collectionArtist,
+		album: collectionAlbum,
+		genre: collectionGenre,
+		format: collectionFormat,
+		yearFrom: collectionEffectiveYear.from,
+		yearTo: collectionEffectiveYear.to,
+		sort: collectionSort
+	}));
 	const collectionFiltersActive = $derived(
 		Boolean(
 			collectionQuery.trim() ||
 			collectionOrigin !== 'all' ||
 			collectionStyle !== 'all' ||
 			collectionArtist !== 'all' ||
+			collectionAlbum !== 'all' ||
+			collectionGenre !== 'all' ||
+			collectionFormat !== 'all' ||
+			collectionYearFrom.trim() ||
+			collectionYearTo.trim() ||
+			collectionLikedOnly ||
 			collectionSort !== 'title'
 		)
 	);
-	const filteredCollectionTracks = $derived.by<CollectionTrack[]>(() => {
-		const needle = collectionQuery.trim().toLowerCase();
-		const matching = collectionTracks.filter((track) => {
-			if (collectionOrigin === 'cache' && track.origin !== 'cache') return false;
-			if (collectionOrigin === 'folder' && track.origin !== 'folder') return false;
-			if (collectionStyle !== 'all' && !track.style_tags.includes(collectionStyle)) return false;
-			if (collectionArtist !== 'all' && (track.artist?.trim() ?? '') !== collectionArtist) {
-				return false;
-			}
-			if (needle) {
-				const haystack = [
-					track.title,
-					track.artist ?? '',
-					track.folder_name ?? '',
-					track.file_name ?? '',
-					providerLabel(track.provider),
-					track.origin === 'cache' ? 'cached offline' : 'local folder'
-				]
-					.join(' ')
-					.toLowerCase();
-				if (!haystack.includes(needle)) return false;
-			}
-			return true;
-		});
-		const sorted = [...matching];
-		const byTitle = (left: CollectionTrack, right: CollectionTrack) =>
-			left.title.localeCompare(right.title, undefined, { sensitivity: 'base' });
-		switch (collectionSort) {
-			case 'artist':
-				sorted.sort(
-					(left, right) =>
-						(left.artist ?? '~').localeCompare(right.artist ?? '~', undefined, {
-							sensitivity: 'base'
-						}) || byTitle(left, right)
-				);
-				break;
-			case 'duration':
-				sorted.sort(
-					(left, right) =>
-						(right.duration_secs ?? -1) - (left.duration_secs ?? -1) || byTitle(left, right)
-				);
-				break;
-			case 'bpm':
-				sorted.sort(
-					(left, right) =>
-						(left.bpm ?? Number.POSITIVE_INFINITY) - (right.bpm ?? Number.POSITIVE_INFINITY) ||
-						byTitle(left, right)
-				);
-				break;
-			case 'recent':
-				sorted.sort(
-					(left, right) =>
-						(right.added_at_secs ?? 0) - (left.added_at_secs ?? 0) || byTitle(left, right)
-				);
-				break;
-			default:
-				sorted.sort(byTitle);
+	const filteredCollectionTracks = $derived.by<CollectionTrack[]>(() =>
+		queryCollectionFallback(collectionTracks, collectionFilterValues)
+	);
+	const collectionFallbackVisibleTracks = $derived(
+		filteredCollectionTracks.slice(0, collectionFallbackLimit)
+	);
+	const collectionUsingServerQuery = $derived(
+		collectionServerSupported === true && collectionPageLoaded
+	);
+	const displayedCollectionTracks = $derived(
+		collectionUsingServerQuery ? collectionPageItems : collectionFallbackVisibleTracks
+	);
+	const collectionResultTotal = $derived(
+		collectionUsingServerQuery
+			? Math.max(collectionPageTotal, collectionPageItems.length)
+			: filteredCollectionTracks.length
+	);
+	const collectionHasMore = $derived(
+		collectionUsingServerQuery
+			? collectionPageHasMore
+			: filteredCollectionTracks.length > collectionFallbackVisibleTracks.length
+	);
+	const collectionRemainingCount = $derived(
+		Math.max(0, collectionResultTotal - displayedCollectionTracks.length)
+	);
+	const collectionActiveFilterChips = $derived.by<
+		Array<{ key: CollectionFilterKey; label: string }>
+	>(() => {
+		const chips: Array<{ key: CollectionFilterKey; label: string }> = [];
+		const queryText = collectionQuery.trim();
+		if (queryText) {
+			chips.push({ key: 'query', label: t('sounds.chipQuery', { value: queryText }) });
 		}
-		return sorted;
+		if (collectionLikedOnly) {
+			chips.push({ key: 'liked', label: t('sounds.chipLiked') });
+		}
+		if (collectionOrigin !== 'all') {
+			const originLabel =
+				COLLECTION_ORIGINS.find((option) => option.value === collectionOrigin)?.label ??
+				collectionOrigin;
+			chips.push({ key: 'origin', label: t('sounds.chipOrigin', { value: originLabel }) });
+		}
+		if (collectionStyle !== 'all') {
+			chips.push({
+				key: 'style',
+				label: t('sounds.chipStyle', { value: styleTagLabel(collectionStyle) })
+			});
+		}
+		if (collectionArtist !== 'all') {
+			chips.push({ key: 'artist', label: t('sounds.chipArtist', { value: collectionArtist }) });
+		}
+		if (collectionAlbum !== 'all') {
+			chips.push({ key: 'album', label: t('sounds.chipAlbum', { value: collectionAlbum }) });
+		}
+		if (collectionGenre !== 'all') {
+			chips.push({ key: 'genre', label: t('sounds.chipGenre', { value: collectionGenre }) });
+		}
+		if (collectionFormat !== 'all') {
+			chips.push({ key: 'format', label: t('sounds.chipFormat', { value: collectionFormat }) });
+		}
+		if (collectionYearFromValue != null || collectionYearToValue != null) {
+			const from = collectionEffectiveYear.from;
+			const to = collectionEffectiveYear.to;
+			const yearText =
+				from != null && to != null ? `${from}–${to}` : from != null ? `≥ ${from}` : `≤ ${to}`;
+			chips.push({ key: 'year', label: t('sounds.chipYear', { value: yearText }) });
+		}
+		if (collectionSort !== 'title') {
+			const sortLabel =
+				COLLECTION_SORTS.find((option) => option.value === collectionSort)?.label ?? collectionSort;
+			chips.push({ key: 'sort', label: t('sounds.chipSort', { value: sortLabel }) });
+		}
+		return chips;
 	});
 
 	const hasMoreResults = $derived(Boolean(nextCursor));
@@ -1857,6 +2129,20 @@
 	});
 
 	$effect(() => {
+		const settingsName = appSettings?.host_name;
+		const settingsLabel = appSettings?.host_label;
+		const dirty = hostIdentityDirty;
+		const busy = hostIdentityBusy;
+		if (dirty || busy) return;
+		const nextName =
+			typeof settingsName === 'string' && settingsName.trim() ? settingsName.trim() : 'Host';
+		const nextLabel =
+			typeof settingsLabel === 'string' && settingsLabel.trim() ? settingsLabel.trim() : 'Host';
+		hostNameDraft = nextName;
+		hostLabelDraft = nextLabel;
+	});
+
+	$effect(() => {
 		if (expandedOpen) {
 			void tick().then(() => expandedCloseEl?.focus());
 		}
@@ -1931,6 +2217,9 @@
 		const pollTimer = setInterval(() => void pollPlayback(), 3000);
 		// Presence arrives over `party://presence`; this low-frequency poll is only a safety net.
 		const presenceTimer = setInterval(() => void pollPresence(), 5000);
+		const powerTimer = setInterval(() => {
+			if (!document.hidden && workspace === 'settings') void refreshPowerStatus();
+		}, 30000);
 		void pollPresence();
 		const tickTimer = setInterval(() => {
 			if (anchorRunning) clockNow = Date.now();
@@ -1944,6 +2233,7 @@
 			document.removeEventListener('pointerdown', handleOutsidePointerDown, true);
 			clearInterval(pollTimer);
 			clearInterval(presenceTimer);
+			clearInterval(powerTimer);
 			clearInterval(tickTimer);
 			if (awaitTimer) clearTimeout(awaitTimer);
 			if (volumeTimer) clearTimeout(volumeTimer);
@@ -1952,6 +2242,8 @@
 			if (lyricsManualScrollTimer) clearTimeout(lyricsManualScrollTimer);
 			if (updateAutoTimer) clearTimeout(updateAutoTimer);
 			if (qualityFlushTimer) clearTimeout(qualityFlushTimer);
+			if (collectionQueryTimer) clearTimeout(collectionQueryTimer);
+			if (collectionRefreshTimer) clearTimeout(collectionRefreshTimer);
 			qualityFlushTimer = undefined;
 			qualityObserver?.disconnect();
 			qualityObserver = null;
@@ -2325,6 +2617,7 @@
 	}): boolean {
 		const title = (toast.title ?? '').trim().toLowerCase();
 		const detail = (toast.detail ?? '').trim().toLowerCase();
+		if (toast.category === 'queue') return true;
 		if (toast.category === 'likes') return false;
 		if (toast.category === 'skip_votes') {
 			if (
@@ -3255,6 +3548,7 @@
 		const next: NotificationPreferences = {
 			...DEFAULT_NOTIFICATION_PREFERENCES,
 			...(current.notifications ?? {}),
+			queue: patch.queue ?? current.notifications?.queue ?? true,
 			...patch
 		};
 		settingsBusy = true;
@@ -3264,7 +3558,8 @@
 			const base = returned && typeof returned === 'object' ? returned : current;
 			const preferences: NotificationPreferences = {
 				...DEFAULT_NOTIFICATION_PREFERENCES,
-				...(returned?.notifications ?? next)
+				...(returned?.notifications ?? next),
+				queue: returned?.notifications?.queue ?? next.queue ?? true
 			};
 			appSettings = { ...base, notifications: preferences };
 			if (patch.master_muted !== undefined) {
@@ -3283,6 +3578,325 @@
 			[key]: !notificationPreferences[key]
 		};
 		void updateNotificationPreferences(patch);
+	}
+
+	// -----------------------------------------------------------------------
+	// Host identity, analysis power policy, auto-fill and storage (spec 022)
+	// -----------------------------------------------------------------------
+
+	function hostValidationMessage(
+		reason: 'empty' | 'too_long' | 'control',
+		field: 'name' | 'label'
+	): string {
+		if (reason === 'control') return t('settings.host.errorControl');
+		if (reason === 'too_long') {
+			return field === 'label' ? t('settings.host.labelTooLong') : t('settings.host.errorTooLong');
+		}
+		return t('settings.host.errorEmpty');
+	}
+
+	async function saveHostIdentityAction() {
+		if (hostIdentityBusy) return;
+		hostIdentityError = null;
+		const nameCheck = validateHostNameInput(hostNameDraft);
+		if (!nameCheck.ok) {
+			hostIdentityError = hostValidationMessage(nameCheck.reason, 'name');
+			return;
+		}
+		const labelCheck = validateHostLabelInput(hostLabelDraft);
+		if (!labelCheck.ok) {
+			hostIdentityError = hostValidationMessage(
+				labelCheck.reason === 'empty' ? 'empty' : labelCheck.reason,
+				'label'
+			);
+			return;
+		}
+		hostIdentityBusy = true;
+		try {
+			const result = await setHostIdentity(nameCheck.value, labelCheck.value);
+			if (disposed) return;
+			const hasCompleteSettings =
+				Boolean(result.settings) && typeof result.settings?.auto_dj_profile === 'string';
+			const hasCompleteSnapshot =
+				Boolean(result.snapshot) && Array.isArray(result.snapshot?.members);
+			let nextSettings = result.settings ?? appSettings;
+			let nextSnapshot = result.snapshot ?? snapshot;
+			if (!hasCompleteSettings || !hasCompleteSnapshot) {
+				const [settingsResult, snapshotResult] = await Promise.all([
+					hasCompleteSettings
+						? Promise.resolve(result.settings)
+						: getSettings().catch(() => result.settings ?? null),
+					hasCompleteSnapshot
+						? Promise.resolve(result.snapshot)
+						: getSnapshot().catch(() => result.snapshot ?? null)
+				]);
+				if (disposed) return;
+				if (settingsResult) nextSettings = settingsResult;
+				if (snapshotResult) nextSnapshot = snapshotResult;
+			}
+			if (nextSettings) {
+				appSettings = {
+					...nextSettings,
+					host_name: nextSettings.host_name?.trim() || nameCheck.value,
+					host_label: nextSettings.host_label?.trim() || labelCheck.value
+				};
+			}
+			if (nextSnapshot) {
+				snapshot = {
+					...nextSnapshot,
+					host_label: labelCheck.value,
+					members: (nextSnapshot.members ?? []).map((member) =>
+						member.is_host || member.participant === 'host'
+							? { ...member, display_name: nameCheck.value }
+							: member
+					)
+				};
+			}
+			hostNameDraft = nameCheck.value;
+			hostLabelDraft = labelCheck.value;
+			hostIdentityDirty = false;
+			hostIdentityError = null;
+			toasts.success(
+				t('settings.host.saved'),
+				t('settings.host.savedDetail', { name: nameCheck.value, label: labelCheck.value })
+			);
+		} catch (err) {
+			if (!disposed) {
+				const message = errorMessage(err);
+				hostIdentityError = message;
+				toasts.error(t('settings.host.errorGeneric'), message);
+			}
+		} finally {
+			if (!disposed) hostIdentityBusy = false;
+		}
+	}
+
+	async function refreshPowerStatus() {
+		if (powerStatusLoading) return;
+		powerStatusLoading = true;
+		try {
+			const next = await getPowerStatus();
+			if (disposed) return;
+			powerStatus = next;
+		} catch {
+			if (!disposed) powerStatus = null;
+		} finally {
+			if (!disposed) powerStatusLoading = false;
+		}
+	}
+
+	async function updatePauseAnalysisOnBattery(enabled: boolean) {
+		if (pauseOnBatteryBusy || !appSettings) return;
+		pauseOnBatteryBusy = true;
+		try {
+			const updated = await setPauseAnalysisOnBattery(enabled);
+			if (disposed) return;
+			const base = updated && typeof updated === 'object' ? updated : appSettings;
+			appSettings = {
+				...base,
+				pause_analysis_on_battery: updated?.pause_analysis_on_battery ?? enabled
+			};
+			toasts.success(
+				t('settings.analysis.updated'),
+				enabled ? t('settings.analysis.updatedEnabled') : t('settings.analysis.updatedDisabled')
+			);
+			void refreshPowerStatus();
+		} catch (err) {
+			if (!disposed) toasts.error(t('settings.analysis.error'), err);
+		} finally {
+			if (!disposed) pauseOnBatteryBusy = false;
+		}
+	}
+
+	function togglePauseAnalysisOnBattery() {
+		if (!appSettings || pauseOnBatteryBusy) return;
+		void updatePauseAnalysisOnBattery(!pauseAnalysisOnBattery);
+	}
+
+	async function toggleAutoFillEnabledAction() {
+		if (autoFillBusy || !appSettings) return;
+		const enabled = !autoFillEnabled;
+		autoFillBusy = true;
+		try {
+			const updated = await setAutoFillEnabled(enabled);
+			if (disposed) return;
+			const base = updated && typeof updated === 'object' ? updated : appSettings;
+			appSettings = { ...base, auto_fill_enabled: updated?.auto_fill_enabled ?? enabled };
+			toasts.success(
+				enabled ? t('settings.autofill.enabledToast') : t('settings.autofill.disabledToast'),
+				enabled ? t('settings.autofill.enabledDetail') : t('settings.autofill.disabledDetail')
+			);
+		} catch (err) {
+			if (!disposed) toasts.error(t('settings.autofill.error'), err);
+		} finally {
+			if (!disposed) autoFillBusy = false;
+		}
+	}
+
+	async function loadStorageStats() {
+		if (storageLoading) return;
+		storageLoading = true;
+		storageError = null;
+		try {
+			const next = await getStorageStats();
+			if (disposed) return;
+			if (next == null) {
+				storageSupported = false;
+				storageStats = null;
+				return;
+			}
+			storageSupported = true;
+			storageStats = next;
+		} catch (err) {
+			if (disposed) return;
+			if (isUnsupportedCommandError(err)) {
+				storageSupported = false;
+				storageStats = null;
+				storageError = null;
+			} else {
+				storageSupported = true;
+				storageError = errorMessage(err);
+			}
+		} finally {
+			if (!disposed) storageLoading = false;
+		}
+	}
+
+	function openClearCacheConfirm(scope: CacheClearScope) {
+		if (storageClearBusy) return;
+		confirmClearScope = scope;
+	}
+
+	async function confirmClearCacheAction() {
+		const scope = confirmClearScope;
+		if (!scope || storageClearBusy) return;
+		storageClearBusy = scope;
+		try {
+			await clearCache(scope);
+			if (disposed) return;
+			confirmClearScope = null;
+			toasts.success(
+				t('settings.storage.cleared', { scope: t(CACHE_SCOPE_LABEL_KEYS[scope]) }),
+				t('settings.storage.clearedDetail')
+			);
+			await Promise.allSettled([loadStorageStats(), refreshAfterLibraryDataChange()]);
+		} catch (err) {
+			if (!disposed) {
+				const message = isUnsupportedCommandError(err)
+					? t('settings.storage.unavailable')
+					: errorMessage(err);
+				toasts.error(t('settings.storage.clearFailed'), message);
+			}
+		} finally {
+			if (!disposed) storageClearBusy = null;
+		}
+	}
+
+	async function exportLibraryAction() {
+		if (storageExportBusy) return;
+		storageExportBusy = true;
+		try {
+			const result = await exportLibrary(storageExportIncludePaths);
+			if (disposed) return;
+			if (result.cancelled) {
+				toasts.info(t('settings.storage.exportCancelled'));
+				return;
+			}
+			if (!result.ok) {
+				toasts.error(t('settings.storage.exportFailed'), result.message ?? undefined);
+				return;
+			}
+			toasts.success(
+				t('settings.storage.exported'),
+				result.path
+					? t('settings.storage.exportedDetail', { path: result.path })
+					: (result.message ?? undefined)
+			);
+		} catch (err) {
+			if (!disposed) {
+				const message = isUnsupportedCommandError(err)
+					? t('settings.storage.unavailable')
+					: errorMessage(err);
+				toasts.error(t('settings.storage.exportFailed'), message);
+			}
+		} finally {
+			if (!disposed) storageExportBusy = false;
+		}
+	}
+
+	function openImportConfirm(mode: 'merge' | 'replace') {
+		if (storageImportBusy) return;
+		confirmImportMode = mode;
+	}
+
+	async function confirmImportAction() {
+		const mode = confirmImportMode;
+		if (!mode || storageImportBusy) return;
+		storageImportBusy = true;
+		try {
+			const result = await importLibrary(mode);
+			if (disposed) return;
+			if (result.cancelled) {
+				toasts.info(t('settings.storage.importCancelled'));
+				return;
+			}
+			if (!result.ok) {
+				toasts.error(t('settings.storage.importFailed'), result.message ?? undefined);
+				return;
+			}
+			toasts.success(
+				t('settings.storage.imported'),
+				result.message ?? t('settings.storage.importedDetail')
+			);
+			await Promise.allSettled([refreshAfterLibraryDataChange(), loadStorageStats()]);
+		} catch (err) {
+			if (!disposed) {
+				const message = isUnsupportedCommandError(err)
+					? t('settings.storage.unavailable')
+					: errorMessage(err);
+				toasts.error(t('settings.storage.importFailed'), message);
+			}
+		} finally {
+			if (!disposed) {
+				storageImportBusy = false;
+				confirmImportMode = null;
+			}
+		}
+	}
+
+	async function refreshAfterLibraryDataChange() {
+		const tasks: Promise<unknown>[] = [
+			loadCollection({ silent: true }),
+			getNotifications()
+				.then((next) => {
+					if (!disposed) notifications = normalizeNotificationState(next);
+				})
+				.catch(() => undefined),
+			getSnapshot()
+				.then((next) => {
+					if (!disposed) snapshot = next;
+				})
+				.catch(() => undefined),
+			getHistory()
+				.then((next) => {
+					if (!disposed) {
+						history = sortHistoryNewestFirst(
+							Array.isArray(next) ? next : historyFromSnapshot(snapshot?.history)
+						);
+					}
+				})
+				.catch(() => undefined),
+			refreshTrackInsights(),
+			refreshPowerStatus()
+		];
+		if (collectionServerSupported !== false) {
+			const page = collectionPageLoaded
+				? refreshCollectionQuery({ silent: true })
+				: Promise.resolve();
+			tasks.push(page);
+			tasks.push(loadCollectionFilterOptions());
+		}
+		await Promise.allSettled(tasks);
 	}
 
 	// -----------------------------------------------------------------------
@@ -3369,7 +3983,8 @@
 				category:
 					item.category === 'guest_presence' ||
 					item.category === 'skip_votes' ||
-					item.category === 'likes'
+					item.category === 'likes' ||
+					item.category === 'queue'
 						? item.category
 						: ('guest_presence' as const),
 				tone: item.tone === 'success' || item.tone === 'warning' ? item.tone : ('info' as const),
@@ -3691,7 +4306,19 @@
 		mobileQueueOpen = false;
 		volumeMenuOpen = false;
 		workspace = next;
-		if (next === 'sounds' && !collection && !collectionLoading) void loadCollection();
+		if (next === 'sounds') {
+			if (!collection && !collectionLoading) void loadCollection();
+			if (collectionServerSupported !== false) {
+				void refreshCollectionQuery({ silent: collectionPageLoaded });
+				void loadCollectionFilterOptions();
+			}
+		}
+		if (next === 'settings') {
+			void refreshPowerStatus();
+			if (!storageStats && !storageLoading && storageSupported !== false) {
+				void loadStorageStats();
+			}
+		}
 		void tick().then(() => mainEl?.scrollTo({ top: 0 }));
 	}
 
@@ -3983,6 +4610,20 @@
 			if (event.key === 'Escape' && !removeFolderBusy) {
 				event.preventDefault();
 				confirmRemoveFolder = null;
+			}
+			return;
+		}
+		if (confirmClearScope) {
+			if (event.key === 'Escape' && storageClearBusy === null) {
+				event.preventDefault();
+				confirmClearScope = null;
+			}
+			return;
+		}
+		if (confirmImportMode) {
+			if (event.key === 'Escape' && !storageImportBusy) {
+				event.preventDefault();
+				confirmImportMode = null;
 			}
 			return;
 		}
@@ -5032,25 +5673,64 @@
 	// -----------------------------------------------------------------------
 
 	function applyCollectionSnapshot(next: CollectionSnapshot) {
-		collection = next;
+		if (!next || typeof next !== 'object') return;
+		const previous = collection;
+		const merged = mergeCollectionSnapshot(previous, next);
+		if (!merged) return;
+		collection = merged;
 		collectionLoading = false;
 		collectionError = null;
-		if (
-			collectionStyle !== 'all' &&
-			!next.tracks.some((track) => track.style_tags.includes(collectionStyle))
-		) {
-			collectionStyle = 'all';
+		const incomingTracks = Array.isArray(next.tracks) ? next.tracks : null;
+		if (incomingTracks && incomingTracks.length > 0 && collectionPageItems.length > 0) {
+			const byKey = new Map(incomingTracks.map((track) => [track.key, track]));
+			collectionPageItems = collectionPageItems.map((track) => byKey.get(track.key) ?? track);
 		}
+		if (collectionServerSupported !== true && incomingTracks) {
+			if (
+				collectionStyle !== 'all' &&
+				!incomingTracks.some((track) => track.style_tags.includes(collectionStyle))
+			) {
+				collectionStyle = 'all';
+			}
+			if (
+				collectionArtist !== 'all' &&
+				!incomingTracks.some((track) => (track.artist?.trim() ?? '') === collectionArtist)
+			) {
+				collectionArtist = 'all';
+			}
+			if (
+				collectionAlbum !== 'all' &&
+				!incomingTracks.some((track) => (track.album?.trim() ?? '') === collectionAlbum)
+			) {
+				collectionAlbum = 'all';
+			}
+			if (
+				collectionGenre !== 'all' &&
+				!incomingTracks.some((track) => (track.genre?.trim() ?? '') === collectionGenre)
+			) {
+				collectionGenre = 'all';
+			}
+		}
+		const previousRevision = collectionPageRevision;
+		const eventRevision =
+			typeof next.revision === 'number' && Number.isFinite(next.revision) ? next.revision : null;
+		const eventHasRevision = eventRevision != null;
+		const nextRevision = eventRevision ?? previousRevision;
+		collectionPageRevision = nextRevision;
+		const revisionChanged = eventHasRevision && nextRevision !== previousRevision;
 		if (
-			collectionArtist !== 'all' &&
-			!next.tracks.some((track) => (track.artist?.trim() ?? '') === collectionArtist)
+			collectionServerSupported !== false &&
+			collectionPageLoaded &&
+			workspace === 'sounds' &&
+			(revisionChanged ||
+				(!eventHasRevision && (incomingTracks == null || incomingTracks.length === 0)))
 		) {
-			collectionArtist = 'all';
+			scheduleCollectionRefresh();
 		}
 	}
 
-	async function loadCollection() {
-		collectionLoading = true;
+	async function loadCollection(options: { silent?: boolean } = {}) {
+		if (!options.silent) collectionLoading = true;
 		collectionError = null;
 		try {
 			const next = await getCollection();
@@ -5060,6 +5740,249 @@
 				collectionError = errorMessage(err);
 				collectionLoading = false;
 			}
+		}
+	}
+
+	function buildCollectionQuery(offset: number): CollectionQuery {
+		const { from, to } = collectionEffectiveYear;
+		return {
+			query: collectionQuery.trim(),
+			origin:
+				collectionOrigin === 'cache' || collectionOrigin === 'folder' ? collectionOrigin : 'all',
+			liked_only: collectionLikedOnly,
+			style: collectionStyle === 'all' ? null : collectionStyle,
+			artist: collectionArtist === 'all' ? null : collectionArtist,
+			album: collectionAlbum === 'all' ? null : collectionAlbum,
+			genre: collectionGenre === 'all' ? null : collectionGenre,
+			year_from: from,
+			year_to: to,
+			format: collectionFormat === 'all' ? null : collectionFormat,
+			sort: collectionSort,
+			limit: COLLECTION_PAGE_SIZE,
+			offset
+		};
+	}
+
+	async function loadCollectionFilterOptions() {
+		if (collectionServerSupported === false) return;
+		const options = await getCollectionFilterOptions();
+		if (!disposed && options) collectionServerFilterOptions = options;
+	}
+
+	async function refreshCollectionQuery(options: { append?: boolean; silent?: boolean } = {}) {
+		if (collectionServerSupported === false) return;
+		const append = Boolean(options.append);
+		if (append && collectionServerLoadingMore) return;
+		const offset = append ? collectionPageItems.length : 0;
+		const seq = ++collectionQuerySeq;
+		if (append) {
+			collectionServerLoadingMore = true;
+			collectionServerLoading = false;
+		} else {
+			collectionServerLoadingMore = false;
+			if (!options.silent) collectionServerLoading = true;
+			collectionServerError = null;
+		}
+		try {
+			const page = await queryCollection(buildCollectionQuery(offset));
+			if (disposed || seq !== collectionQuerySeq) return;
+			collectionServerSupported = true;
+			collectionPageLoaded = true;
+			collectionServerError = null;
+			collectionPageTotal = page.total;
+			if (page.revision != null) collectionPageRevision = page.revision;
+			collectionPageItems = append
+				? mergeCollectionPageItems(collectionPageItems, page.items)
+				: page.items;
+			collectionPageHasMore =
+				page.has_more ??
+				(page.next_offset != null
+					? page.items.length > 0
+					: offset + page.items.length < page.total);
+		} catch (err) {
+			if (disposed || seq !== collectionQuerySeq) return;
+			if (isUnsupportedCommandError(err)) {
+				collectionServerSupported = false;
+				collectionPageLoaded = false;
+				collectionServerError = null;
+			} else {
+				collectionServerError = errorMessage(err);
+			}
+		} finally {
+			if (!disposed && seq === collectionQuerySeq) {
+				collectionServerLoading = false;
+				collectionServerLoadingMore = false;
+			}
+		}
+	}
+
+	function scheduleCollectionQuery() {
+		collectionFallbackLimit = COLLECTION_PAGE_SIZE;
+		if (collectionQueryTimer) {
+			clearTimeout(collectionQueryTimer);
+			collectionQueryTimer = undefined;
+		}
+		if (collectionServerSupported === false) return;
+		collectionQueryTimer = setTimeout(() => {
+			collectionQueryTimer = undefined;
+			if (disposed) return;
+			void refreshCollectionQuery({ silent: collectionPageLoaded });
+		}, 300);
+	}
+
+	function applyCollectionFilterChange() {
+		collectionFallbackLimit = COLLECTION_PAGE_SIZE;
+		if (collectionQueryTimer) {
+			clearTimeout(collectionQueryTimer);
+			collectionQueryTimer = undefined;
+		}
+		if (collectionServerSupported === false) return;
+		void refreshCollectionQuery({ silent: collectionPageLoaded });
+	}
+
+	function scheduleCollectionRefresh() {
+		if (collectionServerSupported === false) return;
+		if (collectionRefreshTimer) clearTimeout(collectionRefreshTimer);
+		collectionRefreshTimer = setTimeout(() => {
+			collectionRefreshTimer = undefined;
+			if (disposed || collectionServerSupported === false) return;
+			void refreshCollectionQuery({ silent: true });
+		}, 400);
+	}
+
+	async function loadMoreCollectionAction() {
+		if (collectionServerLoading || collectionServerLoadingMore || !collectionHasMore) return;
+		if (collectionUsingServerQuery) {
+			await refreshCollectionQuery({ append: true, silent: true });
+		} else {
+			collectionFallbackLimit += COLLECTION_PAGE_SIZE;
+		}
+	}
+
+	function removeCollectionFilter(key: CollectionFilterKey) {
+		switch (key) {
+			case 'query':
+				collectionQuery = '';
+				break;
+			case 'liked':
+				collectionLikedOnly = false;
+				break;
+			case 'origin':
+				collectionOrigin = 'all';
+				break;
+			case 'style':
+				collectionStyle = 'all';
+				break;
+			case 'artist':
+				collectionArtist = 'all';
+				break;
+			case 'album':
+				collectionAlbum = 'all';
+				break;
+			case 'genre':
+				collectionGenre = 'all';
+				break;
+			case 'year':
+				collectionYearFrom = '';
+				collectionYearTo = '';
+				break;
+			case 'format':
+				collectionFormat = 'all';
+				break;
+			case 'sort':
+				collectionSort = 'title';
+				break;
+		}
+		applyCollectionFilterChange();
+	}
+
+	function collectionFilterSelectChange(
+		event: Event,
+		field: 'origin' | 'style' | 'artist' | 'album' | 'genre' | 'format' | 'sort'
+	) {
+		const value = (event.currentTarget as HTMLSelectElement).value;
+		switch (field) {
+			case 'origin':
+				collectionOrigin = value;
+				break;
+			case 'style':
+				collectionStyle = value;
+				break;
+			case 'artist':
+				collectionArtist = value;
+				break;
+			case 'album':
+				collectionAlbum = value;
+				break;
+			case 'genre':
+				collectionGenre = value;
+				break;
+			case 'format':
+				collectionFormat = value;
+				break;
+			case 'sort':
+				collectionSort = value as CollectionSort;
+				break;
+		}
+		applyCollectionFilterChange();
+	}
+
+	function collectionYearInput(event: Event, field: 'from' | 'to') {
+		const value = (event.currentTarget as HTMLInputElement).value;
+		if (field === 'from') collectionYearFrom = value;
+		else collectionYearTo = value;
+		scheduleCollectionQuery();
+	}
+
+	function collectionQueryInput(event: Event) {
+		collectionQuery = (event.currentTarget as HTMLInputElement).value;
+		scheduleCollectionQuery();
+	}
+
+	function clearCollectionQuery() {
+		collectionQuery = '';
+		applyCollectionFilterChange();
+	}
+
+	function toggleCollectionLikedFilter() {
+		collectionLikedOnly = !collectionLikedOnly;
+		applyCollectionFilterChange();
+	}
+
+	async function toggleCollectionTrackLike(track: CollectionTrack) {
+		if (collectionLikeBusyKey) return;
+		collectionLikeBusyKey = track.key;
+		const previousLiked = trackLiked(track);
+		const previousCount = trackLikeCount(track);
+		try {
+			const outcome = await toggleTrackLike(track.provider, track.source_id);
+			if (disposed) return;
+			if (outcome.snapshot) snapshot = outcome.snapshot;
+			const nextLiked = outcome.liked ?? !previousLiked;
+			const nextCount =
+				outcome.likeCount ??
+				Math.max(0, previousCount + (nextLiked === previousLiked ? 0 : nextLiked ? 1 : -1));
+			const patchTrack = (item: CollectionTrack): CollectionTrack =>
+				item.key === track.key ? { ...item, liked: nextLiked, like_count: nextCount } : item;
+			collectionPageItems = collectionPageItems.map(patchTrack);
+			if (collection) {
+				collection = {
+					...collection,
+					tracks: collection.tracks ? collection.tracks.map(patchTrack) : collection.tracks
+				};
+			}
+			history = history.map((entry) =>
+				entry.provider === track.provider && entry.source_id === track.source_id
+					? { ...entry, liked: nextLiked, like_count: nextCount }
+					: entry
+			);
+			if (collectionLikedOnly && !nextLiked && collectionUsingServerQuery) {
+				void refreshCollectionQuery({ silent: true });
+			}
+		} catch (err) {
+			if (!disposed) toasts.error("Couldn't update that like", err);
+		} finally {
+			if (!disposed) collectionLikeBusyKey = null;
 		}
 	}
 
@@ -5099,10 +6022,11 @@
 			if (disposed) return;
 			const changed =
 				!previous ||
-				previous.folders.length !== next.folders.length ||
-				previous.tracks.length !== next.tracks.length ||
+				(previous.folders?.length ?? 0) !== (next.folders?.length ?? 0) ||
+				(previous.tracks?.length ?? 0) !== (next.tracks?.length ?? 0) ||
 				JSON.stringify(previous.folders) !== JSON.stringify(next.folders);
 			applyCollectionSnapshot(next);
+			if (collectionServerSupported !== false) scheduleCollectionRefresh();
 			if (changed) {
 				toasts.success(
 					'Music folders updated',
@@ -5127,6 +6051,7 @@
 			const next = await addCollectionFolder(path);
 			if (disposed) return;
 			applyCollectionSnapshot(next);
+			if (collectionServerSupported !== false) scheduleCollectionRefresh();
 			collectionManualPath = '';
 			collectionPathOpen = false;
 			toasts.success('Folder added', 'Scanning and analyzing tracks in the background.');
@@ -5144,6 +6069,7 @@
 			const next = await rescanCollectionFolder(folder.id);
 			if (disposed) return;
 			applyCollectionSnapshot(next);
+			if (collectionServerSupported !== false) scheduleCollectionRefresh();
 			toasts.success('Folder rescanned', folder.name);
 		} catch (err) {
 			if (!disposed) toasts.error("Couldn't rescan that folder", err);
@@ -5154,7 +6080,7 @@
 
 	async function reanalyzeCollectionFolderAction(folder: CollectionFolder) {
 		if (collectionFolderBusyId) return;
-		const sourceIds = collectionTracks
+		const sourceIds = collectionKnownTracks
 			.filter((track) => track.folder_id === folder.id && track.cached)
 			.map((track) => track.source_id);
 		if (sourceIds.length === 0) {
@@ -5166,6 +6092,7 @@
 			const next = await reanalyzeCollection(sourceIds);
 			if (disposed) return;
 			applyCollectionSnapshot(next);
+			if (collectionServerSupported !== false) scheduleCollectionRefresh();
 			toasts.success(
 				'Reanalysis queued',
 				`${sourceIds.length} ${sourceIds.length === 1 ? 'track' : 'tracks'} in ${folder.name}.`
@@ -5179,7 +6106,7 @@
 
 	async function reanalyzeAllCollectionAction() {
 		if (collectionReanalyzeAllBusy) return;
-		const sourceIds = collectionTracks
+		const sourceIds = collectionKnownTracks
 			.filter((track) => track.origin === 'folder' && track.cached)
 			.map((track) => track.source_id);
 		if (sourceIds.length === 0) {
@@ -5191,6 +6118,7 @@
 			const next = await reanalyzeCollection(sourceIds);
 			if (disposed) return;
 			applyCollectionSnapshot(next);
+			if (collectionServerSupported !== false) scheduleCollectionRefresh();
 			toasts.success(
 				'Reanalysis queued',
 				`${sourceIds.length} ${sourceIds.length === 1 ? 'track' : 'tracks'} will be analyzed again.`
@@ -5209,6 +6137,7 @@
 			const next = await reanalyzeCollection([track.source_id]);
 			if (disposed) return;
 			applyCollectionSnapshot(next);
+			if (collectionServerSupported !== false) scheduleCollectionRefresh();
 			toasts.success('Analysis queued', track.title);
 		} catch (err) {
 			if (!disposed) toasts.error("Couldn't reanalyze that track", err);
@@ -5225,6 +6154,7 @@
 			const next = await removeCollectionFolder(folder.id);
 			if (disposed) return;
 			applyCollectionSnapshot(next);
+			if (collectionServerSupported !== false) scheduleCollectionRefresh();
 			confirmRemoveFolder = null;
 			toasts.info('Folder removed', `${folder.name} and its files stay on disk.`);
 		} catch (err) {
@@ -5271,7 +6201,14 @@
 		collectionOrigin = 'all';
 		collectionStyle = 'all';
 		collectionArtist = 'all';
+		collectionAlbum = 'all';
+		collectionGenre = 'all';
+		collectionFormat = 'all';
+		collectionYearFrom = '';
+		collectionYearTo = '';
+		collectionLikedOnly = false;
 		collectionSort = 'title';
+		applyCollectionFilterChange();
 	}
 
 	// -----------------------------------------------------------------------
@@ -7011,7 +7948,7 @@
 													<p
 														class="font-mono text-xl font-extrabold text-white tabular-nums sm:text-2xl"
 													>
-														{collectionTracks.length}
+														{collectionTotalTracks}
 													</p>
 													<p
 														class="text-[10.5px] font-semibold tracking-[0.12em] text-white/40 uppercase"
@@ -7160,7 +8097,7 @@
 														<span
 															class="inline-flex h-5 min-w-5 items-center justify-center rounded-full border border-white/[0.07] bg-white/[0.04] px-1.5 font-mono text-[10px] font-semibold text-white/55 tabular-nums"
 														>
-															{collectionTracks.length}
+															{collectionTotalTracks}
 														</span>
 													</div>
 													{#if collectionFiltersActive}
@@ -7170,7 +8107,7 @@
 															onclick={clearCollectionFilters}
 														>
 															<X class="h-3.5 w-3.5" />
-															Clear filters
+															{t('sounds.clearFilters')}
 														</button>
 													{/if}
 												</div>
@@ -7180,40 +8117,81 @@
 														class="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-white/35"
 													/>
 													<input
-														bind:value={collectionQuery}
+														value={collectionQuery}
+														oninput={collectionQueryInput}
 														type="search"
 														maxlength="160"
-														placeholder="Search title, artist, album or folder…"
+														placeholder={t('sounds.searchPlaceholder')}
 														autocomplete="off"
 														autocapitalize="none"
 														autocorrect="off"
 														spellcheck="false"
 														inputmode="search"
-														aria-label="Search Sounds library"
+														aria-label={t('sounds.searchAria')}
 														class="h-11 w-full rounded-2xl border border-white/10 bg-black/25 pr-9 pl-9 text-sm text-white placeholder:text-white/30 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
 													/>
 													{#if collectionQuery}
 														<button
 															type="button"
 															class="absolute top-1/2 right-1.5 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full text-white/45 transition hover:bg-white/[0.08] hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
-															onclick={() => (collectionQuery = '')}
-															aria-label="Clear library search"
-															title="Clear search"
+															onclick={clearCollectionQuery}
+															aria-label={t('sounds.clearSearchAria')}
+															title={t('sounds.clearSearchAria')}
 														>
 															<X class="h-3.5 w-3.5" />
 														</button>
 													{/if}
 												</div>
 
-												<div class="grid grid-cols-2 gap-2 sm:gap-3 xl:grid-cols-4">
+												<div class="flex flex-wrap items-center gap-2">
+													<button
+														type="button"
+														role="switch"
+														aria-checked={collectionLikedOnly}
+														aria-label={t('sounds.likedOnlyToggle')}
+														title={t('sounds.likedOnlyToggle')}
+														class="inline-flex h-10 shrink-0 items-center gap-2 rounded-full border px-3 text-xs font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none sm:h-9 {collectionLikedOnly
+															? 'border-rose-400/35 bg-rose-500/15 text-rose-50'
+															: 'border-white/10 bg-white/[0.04] text-white/65 hover:border-white/20 hover:bg-white/[0.08] hover:text-white'}"
+														onclick={toggleCollectionLikedFilter}
+													>
+														<Heart
+															class="h-3.5 w-3.5 shrink-0 {collectionLikedOnly
+																? 'fill-current'
+																: ''}"
+														/>
+														{t('sounds.likedOnly')}
+													</button>
+													<span class="text-[11px] text-white/40">
+														{#if collectionServerLoading || collectionServerLoadingMore}
+															<span class="inline-flex items-center gap-1.5">
+																<LoaderCircle class="h-3 w-3 animate-spin" />
+																{t('sounds.updating')}
+															</span>
+														{:else}
+															{t('sounds.showing', {
+																shown: displayedCollectionTracks.length,
+																total: collectionResultTotal,
+																tracks: collectionResultTotal === 1 ? 'track' : 'tracks'
+															})}
+														{/if}
+													</span>
+												</div>
+
+												<div
+													class="grid grid-cols-2 gap-2 sm:grid-cols-3 sm:gap-3 xl:grid-cols-4"
+													role="group"
+													aria-label={t('sounds.filtersAria')}
+												>
 													<label class="block min-w-0">
 														<span
 															class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
 														>
-															Source
+															{t('sounds.source')}
 														</span>
 														<select
-															bind:value={collectionOrigin}
+															value={collectionOrigin}
+															onchange={(event) => collectionFilterSelectChange(event, 'origin')}
 															class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-[#120f1c] px-3 text-xs font-medium text-white/85 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
 														>
 															{#each COLLECTION_ORIGINS as option (option.value)}
@@ -7225,13 +8203,14 @@
 														<span
 															class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
 														>
-															Style
+															{t('sounds.style')}
 														</span>
 														<select
-															bind:value={collectionStyle}
+															value={collectionStyle}
+															onchange={(event) => collectionFilterSelectChange(event, 'style')}
 															class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-[#120f1c] px-3 text-xs font-medium text-white/85 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
 														>
-															<option value="all">All styles</option>
+															<option value="all">{t('sounds.allStyles')}</option>
 															{#each collectionStyles as style (style)}
 																<option value={style}>{styleTagLabel(style)}</option>
 															{/each}
@@ -7241,13 +8220,14 @@
 														<span
 															class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
 														>
-															Artist
+															{t('sounds.artist')}
 														</span>
 														<select
-															bind:value={collectionArtist}
+															value={collectionArtist}
+															onchange={(event) => collectionFilterSelectChange(event, 'artist')}
 															class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-[#120f1c] px-3 text-xs font-medium text-white/85 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
 														>
-															<option value="all">All artists</option>
+															<option value="all">{t('sounds.allArtists')}</option>
 															{#each collectionArtists as artist (artist)}
 																<option value={artist}>{artist}</option>
 															{/each}
@@ -7257,10 +8237,100 @@
 														<span
 															class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
 														>
-															Sort
+															{t('sounds.album')}
 														</span>
 														<select
-															bind:value={collectionSort}
+															value={collectionAlbum}
+															onchange={(event) => collectionFilterSelectChange(event, 'album')}
+															class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-[#120f1c] px-3 text-xs font-medium text-white/85 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
+														>
+															<option value="all">{t('sounds.allAlbums')}</option>
+															{#each collectionAlbums as album (album)}
+																<option value={album}>{album}</option>
+															{/each}
+														</select>
+													</label>
+													<label class="block min-w-0">
+														<span
+															class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+														>
+															{t('sounds.genre')}
+														</span>
+														<select
+															value={collectionGenre}
+															onchange={(event) => collectionFilterSelectChange(event, 'genre')}
+															class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-[#120f1c] px-3 text-xs font-medium text-white/85 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
+														>
+															<option value="all">{t('sounds.allGenres')}</option>
+															{#each collectionGenres as genre (genre)}
+																<option value={genre}>{genre}</option>
+															{/each}
+														</select>
+													</label>
+													<label class="block min-w-0">
+														<span
+															class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+														>
+															{t('sounds.format')}
+														</span>
+														<select
+															value={collectionFormat}
+															onchange={(event) => collectionFilterSelectChange(event, 'format')}
+															class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-[#120f1c] px-3 text-xs font-medium text-white/85 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
+														>
+															<option value="all">{t('sounds.allFormats')}</option>
+															{#each collectionFormats as format (format)}
+																<option value={format}>{format}</option>
+															{/each}
+														</select>
+													</label>
+													<label class="block min-w-0">
+														<span
+															class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+														>
+															{t('sounds.yearFrom')}
+														</span>
+														<input
+															value={collectionYearFrom}
+															oninput={(event) => collectionYearInput(event, 'from')}
+															type="number"
+															min="1000"
+															max="2999"
+															step="1"
+															inputmode="numeric"
+															placeholder={t('sounds.yearPlaceholder')}
+															aria-label={t('sounds.yearFrom')}
+															class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-black/25 px-3 font-mono text-xs text-white placeholder:text-white/25 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
+														/>
+													</label>
+													<label class="block min-w-0">
+														<span
+															class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+														>
+															{t('sounds.yearTo')}
+														</span>
+														<input
+															value={collectionYearTo}
+															oninput={(event) => collectionYearInput(event, 'to')}
+															type="number"
+															min="1000"
+															max="2999"
+															step="1"
+															inputmode="numeric"
+															placeholder={t('sounds.yearPlaceholder')}
+															aria-label={t('sounds.yearTo')}
+															class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-black/25 px-3 font-mono text-xs text-white placeholder:text-white/25 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
+														/>
+													</label>
+													<label class="block min-w-0">
+														<span
+															class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+														>
+															{t('sounds.sort')}
+														</span>
+														<select
+															value={collectionSort}
+															onchange={(event) => collectionFilterSelectChange(event, 'sort')}
 															class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-[#120f1c] px-3 text-xs font-medium text-white/85 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
 														>
 															{#each COLLECTION_SORTS as option (option.value)}
@@ -7269,40 +8339,116 @@
 														</select>
 													</label>
 												</div>
-												<p class="text-[11px] text-white/40">
-													Showing {filteredCollectionTracks.length} of {collectionTracks.length}
-													{collectionTracks.length === 1 ? 'track' : 'tracks'}
-												</p>
+
+												{#if collectionActiveFilterChips.length > 0}
+													<div
+														class="flex flex-wrap items-center gap-1.5"
+														role="group"
+														aria-label={t('sounds.activeFilters')}
+													>
+														{#each collectionActiveFilterChips as chip (chip.key)}
+															<button
+																type="button"
+																class="inline-flex h-8 max-w-full items-center gap-1.5 rounded-full border border-fuchsia-300/20 bg-fuchsia-500/[0.08] px-2.5 text-[11px] font-semibold text-fuchsia-100/90 transition hover:border-fuchsia-300/35 hover:bg-fuchsia-500/15 focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
+																onclick={() => removeCollectionFilter(chip.key)}
+																aria-label={t('sounds.removeFilter', { filter: chip.label })}
+																title={t('sounds.removeFilter', { filter: chip.label })}
+															>
+																<span class="max-w-[13rem] truncate">{chip.label}</span>
+																<X class="h-3 w-3 shrink-0" />
+															</button>
+														{/each}
+														<button
+															type="button"
+															class={buttonClass('ghost', 'xs')}
+															onclick={clearCollectionFilters}
+														>
+															<Eraser class="h-3.5 w-3.5" />
+															{t('sounds.clearFilters')}
+														</button>
+													</div>
+												{/if}
+
+												{#if collectionServerSupported === false}
+													<p class="text-[10.5px] leading-relaxed text-white/35">
+														{t('sounds.fallbackNotice')}
+													</p>
+												{/if}
+
+												{#if collectionServerError}
+													<div
+														role="alert"
+														class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-rose-400/25 bg-rose-500/[0.1] px-3 py-2 text-[11px] leading-relaxed text-rose-100"
+													>
+														<span class="min-w-0 flex-1">
+															{t('sounds.queryError')} · {collectionServerError}
+														</span>
+														<button
+															type="button"
+															class={buttonClass('secondary', 'xs')}
+															onclick={() => void refreshCollectionQuery()}
+														>
+															{t('sounds.retry')}
+														</button>
+													</div>
+												{/if}
 											</div>
 
-											{#if filteredCollectionTracks.length === 0}
-												<div class="px-4 py-10 text-center">
-													<span
-														class="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl border border-white/[0.07] bg-white/[0.04] text-white/35"
+											{#if displayedCollectionTracks.length === 0}
+												{#if collectionServerLoading || collectionLoading}
+													<div
+														class="space-y-2 p-3"
+														aria-busy="true"
+														aria-label="Loading library tracks"
 													>
-														<Search class="h-5 w-5" />
-													</span>
-													<p class="mt-3 text-sm font-semibold text-white/80">
-														No tracks match these filters
-													</p>
-													<p class="mx-auto mt-1 max-w-sm text-xs leading-relaxed text-white/45">
-														Try a different search, or clear the filters to see the whole library
-														again.
-													</p>
-													<button
-														type="button"
-														class={buttonClass('secondary', 'sm', 'mt-3')}
-														onclick={clearCollectionFilters}
-													>
-														Clear filters
-													</button>
-												</div>
+														{#each [0, 1, 2] as index (index)}
+															<div
+																class="flex items-center gap-3 rounded-2xl border border-white/[0.04] bg-white/[0.025] p-2.5"
+															>
+																<div class="skeleton h-12 w-12 shrink-0 rounded-2xl"></div>
+																<div class="min-w-0 flex-1 space-y-2">
+																	<div class="skeleton h-3.5 w-3/5 rounded-full"></div>
+																	<div class="skeleton h-3 w-2/5 rounded-full"></div>
+																</div>
+															</div>
+														{/each}
+													</div>
+												{:else}
+													<div class="px-4 py-10 text-center">
+														<span
+															class="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl border border-white/[0.07] bg-white/[0.04] text-white/35"
+														>
+															<Search class="h-5 w-5" />
+														</span>
+														<p class="mt-3 text-sm font-semibold text-white/80">
+															{t('sounds.noMatches')}
+														</p>
+														<p class="mx-auto mt-1 max-w-sm text-xs leading-relaxed text-white/45">
+															{t('sounds.noMatchesDetail')}
+														</p>
+														<button
+															type="button"
+															class={buttonClass('secondary', 'sm', 'mt-3')}
+															onclick={clearCollectionFilters}
+														>
+															{t('sounds.clearFilters')}
+														</button>
+													</div>
+												{/if}
 											{:else}
-												<ul class="divide-y divide-white/[0.06]">
-													{#each filteredCollectionTracks as track (track.key)}
+												<ul
+													class="divide-y divide-white/[0.06]"
+													aria-busy={collectionServerLoading || collectionServerLoadingMore}
+												>
+													{#each displayedCollectionTracks as track (track.key)}
 														{const qState = $derived(queueState(track.provider, track.source_id))}
 														{const queueBusy = $derived(qState === 'submitting')}
 														{const reanalyzing = $derived(collectionTrackBusyId === track.key)}
+														{const likeBusy = $derived(collectionLikeBusyKey === track.key)}
+														{const likedNow = $derived(trackLiked(track))}
+														{const likeCount = $derived(trackLikeCount(track))}
+														{const formatLabel = $derived(trackFormatLabel(track))}
+														{const yearValue = $derived(trackYear(track))}
 														<li
 															class="flex flex-wrap items-start gap-3 px-3 py-3 sm:flex-nowrap sm:px-4 sm:py-3.5"
 														>
@@ -7371,6 +8517,68 @@
 																		</span>
 																	{/if}
 																</p>
+																{#if track.album || track.album_artist || track.genre || yearValue != null || track.track_number != null || formatLabel}
+																	<div
+																		class="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-white/50"
+																		aria-label={t('sounds.metadataLabel')}
+																	>
+																		{#if track.album}
+																			<span
+																				class="max-w-[14rem] truncate rounded-full border border-white/[0.06] bg-white/[0.03] px-2 py-0.5"
+																				title="{t('sounds.album')}: {track.album}"
+																			>
+																				{track.album}
+																			</span>
+																		{/if}
+																		{#if track.album_artist && track.album_artist !== track.artist}
+																			<span
+																				class="max-w-[12rem] truncate rounded-full border border-white/[0.06] bg-white/[0.03] px-2 py-0.5"
+																				title="{t(
+																					'sounds.metadataAlbumArtist'
+																				)}: {track.album_artist}"
+																			>
+																				{t('sounds.metadataAlbumArtist')}: {track.album_artist}
+																			</span>
+																		{/if}
+																		{#if yearValue != null}
+																			<span
+																				class="rounded-full border border-white/[0.06] bg-white/[0.03] px-2 py-0.5 font-mono tabular-nums"
+																				title="Year"
+																			>
+																				{yearValue}
+																			</span>
+																		{/if}
+																		{#if track.genre}
+																			<span
+																				class="max-w-[10rem] truncate rounded-full border border-white/[0.06] bg-white/[0.03] px-2 py-0.5"
+																				title="Genre: {track.genre}"
+																			>
+																				{track.genre}
+																			</span>
+																		{/if}
+																		{#if track.track_number != null}
+																			<span class="font-mono text-[10px] text-white/40">
+																				{track.disc_number != null
+																					? t('sounds.metadataDiscTrack', {
+																							disc: track.disc_number,
+																							track: track.track_number
+																						})
+																					: t('sounds.metadataTrack', {
+																							track: track.track_number
+																						})}
+																			</span>
+																		{/if}
+																		{#if formatLabel}
+																			<span
+																				class="inline-flex items-center gap-1 rounded-full border border-sky-300/15 bg-sky-500/[0.08] px-2 py-0.5 font-mono text-[10px] font-semibold text-sky-100/85 uppercase"
+																				title="Audio format"
+																			>
+																				<Tag class="h-2.5 w-2.5" />
+																				{formatLabel}
+																			</span>
+																		{/if}
+																	</div>
+																{/if}
 																<div class="mt-1.5 flex flex-wrap items-center gap-1.5">
 																	{#if track.analysis_state === 'analyzing'}
 																		<span
@@ -7454,6 +8662,32 @@
 																{/if}
 															</div>
 															<div class="ml-auto flex shrink-0 items-center gap-1.5 sm:ml-0">
+																<button
+																	type="button"
+																	class="inline-flex h-11 shrink-0 items-center justify-center gap-1.5 rounded-full border px-2.5 text-[11px] font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40 sm:h-9 {likedNow
+																		? 'border-rose-400/40 bg-rose-500/15 text-rose-100 hover:bg-rose-500/25'
+																		: 'border-white/10 bg-white/[0.04] text-white/65 hover:bg-white/[0.09] hover:text-white'}"
+																	onclick={() => void toggleCollectionTrackLike(track)}
+																	disabled={collectionLikeBusyKey !== null}
+																	aria-pressed={likedNow}
+																	aria-label={likedNow
+																		? t('sounds.unlikeAria', { title: track.title })
+																		: t('sounds.likeAria', { title: track.title })}
+																	title={likedNow
+																		? t('sounds.unlikeAria', { title: track.title })
+																		: t('sounds.likeAria', { title: track.title })}
+																>
+																	{#if likeBusy}
+																		<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+																	{:else}
+																		<Heart
+																			class="h-3.5 w-3.5 shrink-0 {likedNow ? 'fill-current' : ''}"
+																		/>
+																	{/if}
+																	<span class="font-mono text-[10px] tabular-nums">
+																		{likeCount}
+																	</span>
+																</button>
 																{#if track.origin === 'folder'}
 																	<button
 																		type="button"
@@ -7525,6 +8759,40 @@
 														</li>
 													{/each}
 												</ul>
+											{/if}
+
+											{#if collectionHasMore}
+												<div
+													class="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] p-3 sm:p-4"
+												>
+													<button
+														type="button"
+														class={buttonClass('secondary', 'sm', 'h-11 sm:h-9')}
+														onclick={() => void loadMoreCollectionAction()}
+														disabled={collectionServerLoading || collectionServerLoadingMore}
+													>
+														{#if collectionServerLoadingMore}
+															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+															{t('sounds.loadingMore')}
+														{:else}
+															<ChevronDown class="h-3.5 w-3.5" />
+															{collectionRemainingCount > 0
+																? t('sounds.loadMoreRemaining', {
+																		remaining: collectionRemainingCount
+																	})
+																: t('sounds.loadMore')}
+														{/if}
+													</button>
+													{#if collectionServerLoadingMore}
+														<span
+															class="text-[11px] text-white/45"
+															role="status"
+															aria-live="polite"
+														>
+															{t('sounds.loadingMoreStatus')}
+														</span>
+													{/if}
+												</div>
 											{/if}
 										</section>
 									{/if}
@@ -8252,8 +9520,12 @@
 																{#if row.isHost}
 																	<span
 																		class="rounded-full border border-fuchsia-300/25 bg-fuchsia-500/10 px-1.5 py-0.5 text-[10px] font-bold tracking-wider text-fuchsia-100 uppercase"
+																		aria-label={t('settings.host.badgeAria', {
+																			label: hostLabelText
+																		})}
+																		title={t('settings.host.badgeAria', { label: hostLabelText })}
 																	>
-																		Host
+																		{hostLabelText}
 																	</span>
 																{/if}
 															</div>
@@ -8324,6 +9596,224 @@
 											Playback, runtime, notifications, audio health and recent activity.
 										</p>
 									</header>
+
+									<!-- Host identity (spec 022) -->
+									<section
+										aria-labelledby="settings-host-title"
+										class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6"
+									>
+										<div class="flex items-start gap-2.5 sm:gap-3">
+											<span class="{ICON_TILE} text-fuchsia-200">
+												<UserRound class="h-5 w-5" />
+											</span>
+											<div class="min-w-0">
+												<h3
+													id="settings-host-title"
+													class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
+												>
+													{t('settings.host.title')}
+												</h3>
+												<p class="mt-0.5 text-[11px] leading-relaxed text-white/45 sm:text-xs">
+													{t('settings.host.subtitle')}
+												</p>
+											</div>
+										</div>
+										<form
+											class="mt-3 space-y-3 sm:mt-4"
+											onsubmit={(event) => {
+												event.preventDefault();
+												void saveHostIdentityAction();
+											}}
+										>
+											<div class="grid gap-3 sm:grid-cols-2">
+												<label class="block min-w-0">
+													<span
+														class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+													>
+														{t('settings.host.nameLabel')}
+													</span>
+													<input
+														value={hostNameDraft}
+														oninput={(event) => {
+															hostNameDraft = (event.currentTarget as HTMLInputElement).value;
+															hostIdentityDirty = true;
+															hostIdentityError = null;
+														}}
+														type="text"
+														maxlength={HOST_NAME_MAX_CHARS}
+														placeholder={t('settings.host.namePlaceholder')}
+														autocomplete="off"
+														spellcheck="false"
+														aria-describedby="settings-host-name-hint"
+														class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-black/25 px-3 text-sm text-white placeholder:text-white/30 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
+													/>
+													<span
+														id="settings-host-name-hint"
+														class="mt-1 block text-[10.5px] leading-relaxed text-white/40"
+													>
+														{t('settings.host.nameHint')}
+													</span>
+												</label>
+												<label class="block min-w-0">
+													<span
+														class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+													>
+														{t('settings.host.labelLabel')}
+													</span>
+													<input
+														value={hostLabelDraft}
+														oninput={(event) => {
+															hostLabelDraft = (event.currentTarget as HTMLInputElement).value;
+															hostIdentityDirty = true;
+															hostIdentityError = null;
+														}}
+														type="text"
+														maxlength={HOST_LABEL_MAX_CHARS}
+														placeholder={t('settings.host.labelPlaceholder')}
+														autocomplete="off"
+														spellcheck="false"
+														aria-describedby="settings-host-label-hint"
+														class="mt-1 h-11 w-full rounded-2xl border border-white/10 bg-black/25 px-3 text-sm text-white placeholder:text-white/30 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 focus:outline-none sm:h-10"
+													/>
+													<span
+														id="settings-host-label-hint"
+														class="mt-1 block text-[10.5px] leading-relaxed text-white/40"
+													>
+														{t('settings.host.labelHint')}
+													</span>
+												</label>
+											</div>
+											<div
+												class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] px-3 py-2.5"
+											>
+												<div class="flex min-w-0 flex-wrap items-center gap-2">
+													<span
+														class="text-[10px] font-semibold tracking-[0.14em] text-white/35 uppercase"
+													>
+														{t('settings.host.preview')}
+													</span>
+													<span class="truncate text-xs font-semibold text-white/80">
+														{hostNameDraft.trim() || hostDisplayName}
+													</span>
+													<span
+														class="inline-flex items-center rounded-full border border-fuchsia-300/25 bg-fuchsia-500/10 px-1.5 py-0.5 text-[10px] font-bold tracking-wider text-fuchsia-100 uppercase"
+														aria-label={t('settings.host.badgeAria', {
+															label: hostLabelDraft.trim() || 'Host'
+														})}
+													>
+														{hostLabelDraft.trim() || 'Host'}
+													</span>
+												</div>
+												<button
+													type="submit"
+													class={buttonClass('primary', 'sm', 'h-11 sm:h-9')}
+													disabled={hostIdentityBusy || !hostIdentityDirty}
+												>
+													{#if hostIdentityBusy}
+														<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+														{t('settings.host.saving')}
+													{:else}
+														<Save class="h-3.5 w-3.5" />
+														{t('settings.host.save')}
+													{/if}
+												</button>
+											</div>
+											{#if hostIdentityError}
+												<p
+													role="alert"
+													class="rounded-2xl border border-rose-400/25 bg-rose-500/[0.1] px-3 py-2 text-xs leading-relaxed text-rose-100"
+												>
+													{hostIdentityError}
+												</p>
+											{/if}
+										</form>
+									</section>
+
+									<!-- Analysis & power policy (spec 022) -->
+									<section
+										aria-labelledby="settings-analysis-title"
+										class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6"
+									>
+										<div class="flex items-start gap-2.5 sm:gap-3">
+											<span class="{ICON_TILE} text-amber-200">
+												<BatteryCharging class="h-5 w-5" />
+											</span>
+											<div class="min-w-0">
+												<h3
+													id="settings-analysis-title"
+													class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
+												>
+													{t('settings.analysis.title')}
+												</h3>
+												<p class="mt-0.5 text-[11px] leading-relaxed text-white/45 sm:text-xs">
+													{t('settings.analysis.subtitle')}
+												</p>
+											</div>
+										</div>
+										<div class="mt-3 space-y-2.5 sm:mt-4">
+											<div
+												class="flex items-start justify-between gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:p-4"
+											>
+												<div class="min-w-0">
+													<p class="text-sm font-semibold text-white/90">
+														{t('settings.analysis.pauseBattery')}
+													</p>
+													<p class="mt-0.5 text-[11px] leading-relaxed text-white/45 sm:text-xs">
+														{t('settings.analysis.pauseBatteryHint')}
+													</p>
+												</div>
+												<button
+													type="button"
+													role="switch"
+													aria-checked={pauseAnalysisOnBattery}
+													aria-label={t('settings.analysis.pauseBattery')}
+													class="relative h-7 w-12 shrink-0 rounded-full border transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 {pauseAnalysisOnBattery
+														? 'border-emerald-300/30 bg-emerald-400/30'
+														: 'border-white/10 bg-white/[0.06]'}"
+													disabled={pauseOnBatteryBusy || !appSettings}
+													onclick={togglePauseAnalysisOnBattery}
+													title={t('settings.analysis.pauseBattery')}
+												>
+													<span
+														class="absolute top-1/2 h-5 w-5 -translate-y-1/2 rounded-full bg-white shadow transition-all {pauseAnalysisOnBattery
+															? 'left-6'
+															: 'left-1'}"
+													></span>
+												</button>
+											</div>
+											<div
+												class="rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:p-4"
+												role="status"
+												aria-live="polite"
+											>
+												<div class="flex flex-wrap items-center justify-between gap-2">
+													<p
+														class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+													>
+														{t('settings.analysis.powerStatus')}
+													</p>
+													{#if powerStatusLoading}
+														<LoaderCircle class="h-3.5 w-3.5 animate-spin text-white/45" />
+													{:else if powerBatteryLabel}
+														<span class="font-mono text-[10.5px] text-white/45 tabular-nums">
+															{powerBatteryLabel}
+														</span>
+													{/if}
+												</div>
+												<p class="mt-1 text-xs leading-relaxed text-white/70">
+													{powerStatusText}
+												</p>
+												<div class="mt-2.5 border-t border-white/[0.06] pt-2.5">
+													<p class="text-xs font-semibold text-white/80">
+														{t('settings.analysis.priorityTitle')}
+													</p>
+													<p class="mt-0.5 text-[11px] leading-relaxed text-white/45">
+														{t('settings.analysis.priorityText')}
+													</p>
+												</div>
+											</div>
+										</div>
+									</section>
 
 									<!-- Playback volume + Auto-DJ -->
 									<section
@@ -8609,6 +10099,375 @@
 												</div>
 											</div>
 										</div>
+									</section>
+
+									<!-- Queue auto-fill (spec 022) -->
+									<section
+										aria-labelledby="settings-autofill-title"
+										class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6"
+									>
+										<div class="flex items-start gap-2.5 sm:gap-3">
+											<span class="{ICON_TILE} text-sky-200">
+												<WandSparkles class="h-5 w-5" />
+											</span>
+											<div class="min-w-0">
+												<h3
+													id="settings-autofill-title"
+													class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
+												>
+													{t('settings.autofill.title')}
+												</h3>
+												<p class="mt-0.5 text-[11px] leading-relaxed text-white/45 sm:text-xs">
+													{t('settings.autofill.subtitle')}
+												</p>
+											</div>
+										</div>
+										<div class="mt-3 space-y-2.5 sm:mt-4">
+											<div
+												class="flex items-start justify-between gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:p-4"
+											>
+												<div class="min-w-0">
+													<p class="text-sm font-semibold text-white/90">
+														{t('settings.autofill.toggle')}
+													</p>
+													<p class="mt-0.5 text-[11px] leading-relaxed text-white/45 sm:text-xs">
+														{t('settings.autofill.toggleHint')}
+													</p>
+												</div>
+												<button
+													type="button"
+													role="switch"
+													aria-checked={autoFillEnabled}
+													aria-label={t('settings.autofill.toggle')}
+													class="relative h-7 w-12 shrink-0 rounded-full border transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 {autoFillEnabled
+														? 'border-emerald-300/30 bg-emerald-400/30'
+														: 'border-white/10 bg-white/[0.06]'}"
+													disabled={autoFillBusy || !appSettings}
+													onclick={() => void toggleAutoFillEnabledAction()}
+													title={t('settings.autofill.toggle')}
+												>
+													<span
+														class="absolute top-1/2 h-5 w-5 -translate-y-1/2 rounded-full bg-white shadow transition-all {autoFillEnabled
+															? 'left-6'
+															: 'left-1'}"
+													></span>
+												</button>
+											</div>
+											<div
+												class="rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:p-4"
+											>
+												<p class="text-[11px] leading-relaxed text-white/45">
+													{t('settings.autofill.limits')}
+												</p>
+												<div
+													class="mt-2 flex flex-wrap items-center gap-2 border-t border-white/[0.06] pt-2.5"
+													role="status"
+													aria-live="polite"
+												>
+													<span
+														class="text-[10px] font-semibold tracking-[0.14em] text-white/35 uppercase"
+													>
+														{t('settings.autofill.statusTitle')}
+													</span>
+													<span class="text-xs font-medium text-white/75">
+														{autoFillStatusText}
+													</span>
+													{#if autoFillPending || current?.auto_filled}
+														<span
+															class="inline-flex items-center gap-1 rounded-full border border-sky-300/20 bg-sky-500/10 px-2 py-0.5 text-[10px] font-semibold text-sky-100"
+														>
+															<WandSparkles class="h-2.5 w-2.5" />
+															{t('queue.autoFilledBadge')}
+														</span>
+													{/if}
+												</div>
+											</div>
+										</div>
+									</section>
+
+									<!-- Storage, cache and data export/import (spec 022) -->
+									<section
+										aria-labelledby="settings-storage-title"
+										class="panel rounded-3xl p-3.5 sm:rounded-[28px] sm:p-5 lg:p-6"
+									>
+										<div class="flex flex-wrap items-start justify-between gap-3">
+											<div class="flex min-w-0 items-start gap-2.5 sm:gap-3">
+												<span class="{ICON_TILE} text-emerald-200">
+													<Database class="h-5 w-5" />
+												</span>
+												<div class="min-w-0">
+													<h3
+														id="settings-storage-title"
+														class="text-[15px] font-extrabold tracking-tight text-white sm:text-base"
+													>
+														{t('settings.storage.title')}
+													</h3>
+													<p class="mt-0.5 text-[11px] leading-relaxed text-white/45 sm:text-xs">
+														{t('settings.storage.subtitle')}
+													</p>
+												</div>
+											</div>
+											<button
+												type="button"
+												class={buttonClass('secondary', 'sm', 'h-10 shrink-0')}
+												onclick={() => void loadStorageStats()}
+												disabled={storageLoading || storageSupported === false}
+												title={t('settings.storage.refresh')}
+											>
+												{#if storageLoading}
+													<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+													{t('settings.storage.refreshing')}
+												{:else}
+													<RefreshCw class="h-3.5 w-3.5" />
+													{t('settings.storage.refresh')}
+												{/if}
+											</button>
+										</div>
+
+										{#if storageSupported === false}
+											<p
+												class="mt-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] px-3 py-3 text-xs leading-relaxed text-white/50 sm:mt-4"
+											>
+												{t('settings.storage.unavailable')}
+											</p>
+										{:else}
+											{#if storageError}
+												<div
+													role="alert"
+													class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-rose-400/25 bg-rose-500/[0.1] px-3 py-2.5 text-xs leading-relaxed text-rose-100 sm:mt-4"
+												>
+													<span class="min-w-0 flex-1">
+														{t('settings.storage.error')} · {storageError}
+													</span>
+													<button
+														type="button"
+														class={buttonClass('secondary', 'xs')}
+														onclick={() => void loadStorageStats()}
+													>
+														{t('sounds.retry')}
+													</button>
+												</div>
+											{/if}
+											{#if storageStats}
+												<div
+													class="mt-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:mt-4 sm:p-4"
+												>
+													<p
+														class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
+													>
+														{t('settings.storage.breakdown')}
+													</p>
+													<dl class="mt-2 divide-y divide-white/[0.05]">
+														<div class="flex items-center justify-between gap-3 py-2">
+															<dt class="text-xs font-semibold text-white/80">
+																{t('settings.storage.total')}
+															</dt>
+															<dd
+																class="font-mono text-xs font-semibold text-white/90 tabular-nums"
+															>
+																{formatByteSize(storageStats.totalBytes, '0 B')}
+															</dd>
+														</div>
+														{#if storageStats.freeBytes != null}
+															<div class="flex items-center justify-between gap-3 py-2">
+																<dt class="text-xs text-white/55">
+																	{t('settings.storage.free')}
+																</dt>
+																<dd class="font-mono text-xs text-white/70 tabular-nums">
+																	{formatByteSize(storageStats.freeBytes, '—')}
+																</dd>
+															</div>
+														{/if}
+														{#each storageStats.categories as category (category.key)}
+															<div class="flex items-start justify-between gap-3 py-2">
+																<dt class="min-w-0">
+																	<span class="block text-xs text-white/70">
+																		{category.label}
+																	</span>
+																	{#if category.detail}
+																		<span class="mt-0.5 block text-[10px] text-white/35">
+																			{category.detail}
+																		</span>
+																	{/if}
+																</dt>
+																<dd class="shrink-0 font-mono text-xs text-white/70 tabular-nums">
+																	{formatByteSize(category.bytes, '0 B')}
+																</dd>
+															</div>
+														{/each}
+													</dl>
+												</div>
+
+												<div
+													class="mt-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:p-4"
+												>
+													<div class="flex items-start gap-2.5">
+														<span
+															class="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-amber-300/20 bg-amber-400/10 text-amber-100"
+														>
+															<Eraser class="h-4 w-4" />
+														</span>
+														<div class="min-w-0">
+															<p class="text-sm font-semibold text-white/90">
+																{t('settings.storage.clearTitle')}
+															</p>
+															<p class="mt-0.5 text-[11px] leading-relaxed text-white/45">
+																{t('settings.storage.clearHint')}
+															</p>
+														</div>
+													</div>
+													<div class="mt-3 grid gap-2 sm:grid-cols-2">
+														{#each CACHE_CLEAR_SCOPES as scope (scope)}
+															<button
+																type="button"
+																class="flex w-full items-start justify-between gap-2 rounded-2xl border border-white/[0.07] bg-white/[0.03] px-3 py-2.5 text-left transition hover:border-white/15 hover:bg-white/[0.06] focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-45"
+																onclick={() => openClearCacheConfirm(scope)}
+																disabled={storageClearBusy !== null ||
+																	storageExportBusy ||
+																	storageImportBusy}
+															>
+																<span class="min-w-0">
+																	<span class="block text-xs font-semibold text-white/85">
+																		{t(CACHE_SCOPE_LABEL_KEYS[scope])}
+																	</span>
+																	<span
+																		class="mt-0.5 block text-[10.5px] leading-relaxed text-white/40"
+																	>
+																		{t(CACHE_SCOPE_HINT_KEYS[scope])}
+																	</span>
+																</span>
+																{#if storageClearBusy === scope}
+																	<LoaderCircle
+																		class="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-amber-200"
+																	/>
+																{:else}
+																	<Eraser class="mt-0.5 h-3.5 w-3.5 shrink-0 text-white/35" />
+																{/if}
+															</button>
+														{/each}
+													</div>
+												</div>
+
+												<div class="mt-3 grid gap-2.5 sm:grid-cols-2">
+													<div
+														class="rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:p-4"
+													>
+														<div class="flex items-start gap-2.5">
+															<span
+																class="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-sky-300/20 bg-sky-500/10 text-sky-100"
+															>
+																<FileDown class="h-4 w-4" />
+															</span>
+															<div class="min-w-0">
+																<p class="text-sm font-semibold text-white/90">
+																	{t('settings.storage.exportTitle')}
+																</p>
+																<p class="mt-0.5 text-[11px] leading-relaxed text-white/45">
+																	{t('settings.storage.exportHint')}
+																</p>
+															</div>
+														</div>
+														<label
+															class="mt-3 flex items-start gap-2 text-[11px] leading-relaxed text-white/55"
+														>
+															<input
+																type="checkbox"
+																class="mt-0.5 h-4 w-4 shrink-0 accent-fuchsia-500"
+																checked={storageExportIncludePaths}
+																disabled={storageExportBusy || storageImportBusy}
+																onchange={(event) => {
+																	storageExportIncludePaths = (
+																		event.currentTarget as HTMLInputElement
+																	).checked;
+																}}
+															/>
+															<span>
+																<span class="block font-semibold text-white/75">
+																	{t('settings.storage.includePaths')}
+																</span>
+																{t('settings.storage.includePathsHint')}
+															</span>
+														</label>
+														<button
+															type="button"
+															class={buttonClass('secondary', 'sm', 'mt-3 h-11 w-full sm:h-9')}
+															onclick={() => void exportLibraryAction()}
+															disabled={storageExportBusy || storageImportBusy}
+														>
+															{#if storageExportBusy}
+																<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+																{t('settings.storage.exporting')}
+															{:else}
+																<FileDown class="h-3.5 w-3.5" />
+																{t('settings.storage.exportAction')}
+															{/if}
+														</button>
+													</div>
+													<div
+														class="rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:p-4"
+													>
+														<div class="flex items-start gap-2.5">
+															<span
+																class="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-fuchsia-300/20 bg-fuchsia-500/10 text-fuchsia-100"
+															>
+																<FileUp class="h-4 w-4" />
+															</span>
+															<div class="min-w-0">
+																<p class="text-sm font-semibold text-white/90">
+																	{t('settings.storage.importTitle')}
+																</p>
+																<p class="mt-0.5 text-[11px] leading-relaxed text-white/45">
+																	{t('settings.storage.importHint')}
+																</p>
+															</div>
+														</div>
+														<div class="mt-3 flex flex-wrap items-center gap-2">
+															<button
+																type="button"
+																class={buttonClass('secondary', 'sm', 'h-11 flex-1 sm:h-9')}
+																onclick={() => openImportConfirm('merge')}
+																disabled={storageImportBusy || storageExportBusy}
+															>
+																{#if storageImportBusy}
+																	<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
+																	{t('settings.storage.importing')}
+																{:else}
+																	<FileUp class="h-3.5 w-3.5" />
+																	{t('settings.storage.importMerge')}
+																{/if}
+															</button>
+															<button
+																type="button"
+																class={buttonClass('danger', 'sm', 'h-11 flex-1 sm:h-9')}
+																onclick={() => openImportConfirm('replace')}
+																disabled={storageImportBusy || storageExportBusy}
+															>
+																<FileUp class="h-3.5 w-3.5" />
+																{t('settings.storage.importReplace')}
+															</button>
+														</div>
+													</div>
+												</div>
+											{:else if storageLoading}
+												<div
+													class="mt-3 space-y-2 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:mt-4 sm:p-4"
+													aria-busy="true"
+													aria-label={t('settings.storage.loading')}
+												>
+													<p class="text-xs text-white/45">{t('settings.storage.loading')}</p>
+													<div class="skeleton h-4 w-2/3 rounded-full"></div>
+													<div class="skeleton h-4 w-1/2 rounded-full"></div>
+												</div>
+											{:else}
+												<div
+													class="mt-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3 sm:mt-4 sm:p-4"
+												>
+													<p class="text-xs leading-relaxed text-white/45">
+														{t('settings.storage.loading')}
+													</p>
+												</div>
+											{/if}
+										{/if}
 									</section>
 
 									<!-- Party runtime (moved from Share) -->
@@ -9124,11 +10983,30 @@
 																<span class="text-white/30" aria-hidden="true">·</span>
 															{/if}
 															<span class="min-w-0 truncate">
-																Proposed by
+																{current.auto_filled ? 'Auto-filled by' : 'Proposed by'}
 																<span class="font-semibold text-white/85">
 																	{current.display_name ?? 'a guest'}
 																</span>
 															</span>
+															{#if currentIsHost}
+																<span
+																	class="shrink-0 rounded-full border border-fuchsia-300/25 bg-fuchsia-500/10 px-1.5 py-0.5 text-[9.5px] font-bold tracking-wider text-fuchsia-100 uppercase"
+																	aria-label={t('settings.host.badgeAria', {
+																		label: hostLabelText
+																	})}
+																>
+																	{hostLabelText}
+																</span>
+															{/if}
+															{#if current.auto_filled}
+																<span
+																	class="inline-flex shrink-0 items-center gap-1 rounded-full border border-sky-300/20 bg-sky-500/10 px-1.5 py-0.5 text-[9.5px] font-bold tracking-wide text-sky-100 uppercase"
+																	title={t('queue.autoFilledTitle')}
+																>
+																	<WandSparkles class="h-2.5 w-2.5" />
+																	{t('queue.autoFilledBadge')}
+																</span>
+															{/if}
 															<span class="text-white/30" aria-hidden="true">·</span>
 															<span class="shrink-0">{providerLabel(current.provider)}</span>
 															<span class="text-white/30" aria-hidden="true">·</span>
@@ -9483,6 +11361,15 @@
 														</span>
 													</span>
 												{/if}
+												{#if current.auto_filled}
+													<span
+														class="inline-flex shrink-0 items-center gap-1 rounded-full border border-sky-300/20 bg-sky-500/10 px-1.5 py-0.5 text-[9px] font-bold tracking-wide text-sky-100 uppercase"
+														title={t('queue.autoFilledTitle')}
+													>
+														<WandSparkles class="h-2.5 w-2.5" />
+														{t('queue.autoFilledBadge')}
+													</span>
+												{/if}
 												{#if current.cached || current.origin}
 													<SearchSourceBadges
 														cached={Boolean(current.cached)}
@@ -9645,6 +11532,15 @@
 								{queueDurationLabel}
 							</span>
 						{/if}
+						{#if autoFillPending}
+							<span
+								class="inline-flex h-6 items-center gap-1 rounded-full border border-sky-300/20 bg-sky-500/10 px-2 text-[10.5px] font-semibold text-sky-100"
+								title={t('queue.autoFilledTitle')}
+							>
+								<WandSparkles class="h-3 w-3" />
+								{t('queue.autoFillPendingChip')}
+							</span>
+						{/if}
 						<p
 							class="cursor-help text-[11.5px] leading-relaxed text-white/55"
 							title={fairnessTooltip}
@@ -9683,10 +11579,18 @@
 							>
 								<ListMusic class="h-5 w-5" />
 							</span>
-							<p class="mt-3 text-sm font-semibold text-white/80">The queue is empty</p>
+							<p class="mt-3 text-sm font-semibold text-white/80">{t('queue.emptyTitle')}</p>
 							<p class="mt-1 max-w-[240px] text-xs leading-relaxed text-white/45">
-								Guests can propose from their phone, or search a track yourself. It starts
-								automatically once it's first in line.
+								{t('queue.emptyDetail')}
+							</p>
+							<p
+								class="mt-2 max-w-[260px] text-[11px] leading-relaxed {autoFillEnabled
+									? 'text-sky-200/75'
+									: 'text-white/40'}"
+								role="status"
+								aria-live="polite"
+							>
+								{autoFillEnabled ? t('queue.emptyAutoFillOn') : t('queue.emptyAutoFillOff')}
 							</p>
 							<button
 								type="button"
@@ -9762,11 +11666,30 @@
 													/>
 												</div>
 											{/if}
-											<p class="mt-1 flex min-w-0 items-center gap-1.5 text-[11.5px] text-white/60">
+											<p
+												class="mt-1 flex min-w-0 flex-wrap items-center gap-1.5 text-[11.5px] text-white/60"
+											>
 												<span class="shrink-0 font-mono text-[10px] text-white/45 tabular-nums">
 													{String(itemIndex + 1).padStart(2, '0')}
 												</span>
 												<span class="truncate">{proposal.display_name}</span>
+												{#if proposal.auto_filled}
+													<span
+														class="inline-flex shrink-0 items-center gap-1 rounded-full border border-sky-300/20 bg-sky-500/10 px-1.5 py-0.5 text-[9px] font-bold tracking-wide text-sky-100 uppercase"
+														title={t('queue.autoFilledTitle')}
+													>
+														<WandSparkles class="h-2.5 w-2.5" />
+														{t('queue.autoFilledBadge')}
+													</span>
+												{/if}
+												{#if proposal.participant === 'host' || proposal.participant === hostParticipantId}
+													<span
+														class="shrink-0 rounded-full border border-fuchsia-300/25 bg-fuchsia-500/10 px-1.5 py-0.5 text-[9px] font-bold tracking-wider text-fuchsia-100 uppercase"
+														aria-label={t('settings.host.badgeAria', { label: hostLabelText })}
+													>
+														{hostLabelText}
+													</span>
+												{/if}
 												{#if groupIndex === 0 && itemIndex === 0}
 													<span
 														class="ml-auto inline-flex shrink-0 items-center gap-1 text-[10px] font-bold tracking-[0.12em] text-fuchsia-200 uppercase"
@@ -9809,8 +11732,12 @@
 											class="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/10 bg-black/20 text-white/55 transition after:absolute after:-inset-1 after:content-[''] hover:border-rose-400/30 hover:bg-rose-500/15 hover:text-rose-100 focus-visible:ring-2 focus-visible:ring-rose-400/70 focus-visible:outline-none disabled:opacity-40 sm:h-8 sm:w-8"
 											onclick={() => void removePendingProposalAction(proposal)}
 											disabled={removingProposalId !== null}
-											aria-label="Remove {proposal.title} from the queue"
-											title="Remove from queue (host moderation)"
+											aria-label={proposal.auto_filled
+												? t('queue.autoFilledRemoveAria', { title: proposal.title })
+												: `Remove ${proposal.title} from the queue`}
+											title={proposal.auto_filled
+												? t('queue.autoFilledTitle')
+												: 'Remove from queue (host moderation)'}
 										>
 											{#if removingProposalId === proposal.proposal_id}
 												<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
@@ -10263,11 +12190,28 @@
 							>
 								<Avatar name={current.display_name ?? current.participant ?? 'Guest'} size="sm" />
 								<span>
-									Proposed by
+									{current.auto_filled ? 'Auto-filled by' : 'Proposed by'}
 									<span class="font-semibold text-white/90">
 										{current.display_name ?? 'a guest'}
 									</span>
 								</span>
+								{#if currentIsHost}
+									<span
+										class="rounded-full border border-fuchsia-300/25 bg-fuchsia-500/10 px-1.5 py-0.5 text-[10px] font-bold tracking-wider text-fuchsia-100 uppercase"
+										aria-label={t('settings.host.badgeAria', { label: hostLabelText })}
+									>
+										{hostLabelText}
+									</span>
+								{/if}
+								{#if current.auto_filled}
+									<span
+										class="inline-flex items-center gap-1 rounded-full border border-sky-300/20 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-sky-100 uppercase"
+										title={t('queue.autoFilledTitle')}
+									>
+										<WandSparkles class="h-2.5 w-2.5" />
+										{t('queue.autoFilledBadge')}
+									</span>
+								{/if}
 							</div>
 							<TrackStatusBadges
 								insight={currentInsight}
@@ -10811,6 +12755,38 @@
 		onconfirm={() => void confirmHostAccessActionNow()}
 		oncancel={() => {
 			if (!hostActionBusy) confirmHostAccessAction = null;
+		}}
+	/>
+{/if}
+
+{#if confirmClearScope}
+	<ConfirmDialog
+		title={t('settings.storage.clearConfirmTitle', {
+			scope: t(CACHE_SCOPE_LABEL_KEYS[confirmClearScope])
+		})}
+		message="{t(CACHE_SCOPE_HINT_KEYS[confirmClearScope])} {t('settings.storage.clearHint')}"
+		confirmLabel={t('settings.storage.clearConfirmAction')}
+		busy={storageClearBusy !== null}
+		onconfirm={() => void confirmClearCacheAction()}
+		oncancel={() => {
+			if (storageClearBusy === null) confirmClearScope = null;
+		}}
+	/>
+{/if}
+
+{#if confirmImportMode}
+	<ConfirmDialog
+		title={confirmImportMode === 'replace'
+			? t('settings.storage.importReplaceConfirmTitle')
+			: t('settings.storage.importMergeConfirmTitle')}
+		message={confirmImportMode === 'replace'
+			? t('settings.storage.importReplaceConfirmMessage')
+			: t('settings.storage.importMergeConfirmMessage')}
+		confirmLabel={t('settings.storage.importConfirmAction')}
+		busy={storageImportBusy}
+		onconfirm={() => void confirmImportAction()}
+		oncancel={() => {
+			if (!storageImportBusy) confirmImportMode = null;
 		}}
 	/>
 {/if}

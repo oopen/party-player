@@ -1,6 +1,20 @@
 import { invoke, Channel } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { normalizeSuggestions } from './discovery';
+import {
+	extractHostIdentityResult,
+	extractToggleLikeOutcome,
+	normalizeCollectionPage,
+	normalizePowerState,
+	normalizeStorageStats,
+	normalizeTransferResult,
+	type HostIdentityResult,
+	type NormalizedCollectionPage,
+	type NormalizedPowerState,
+	type NormalizedStorageStats,
+	type NormalizedTransferResult,
+	type ToggleLikeOutcome
+} from './library';
 
 // ---------------------------------------------------------------------------
 // Contract types (nested fields snake_case, mirrored from the Tauri backend)
@@ -67,11 +81,13 @@ export interface PendingProposalView {
 	bpm?: number | null;
 	style_tags?: string[];
 	analysis_confidence?: number;
+	/** True when the Master proposed this track automatically on an empty queue (spec 022). */
+	auto_filled?: boolean;
 }
 
 export type AutoDjProfile = 'off' | 'smooth' | 'smart';
 
-export type NotificationCategory = 'guest_presence' | 'skip_votes' | 'likes';
+export type NotificationCategory = 'guest_presence' | 'skip_votes' | 'likes' | 'queue';
 export type NotificationTone = 'info' | 'success' | 'warning';
 
 export interface NotificationEntry {
@@ -107,6 +123,8 @@ export interface NotificationPreferences {
 	guest_presence: boolean;
 	skip_votes: boolean;
 	likes: boolean;
+	/** Queue-empty and auto-fill category (spec 022); defaults to enabled when omitted. */
+	queue?: boolean;
 }
 
 export interface AppSettings {
@@ -117,6 +135,31 @@ export interface AppSettings {
 	search_duration_filter_minutes?: number;
 	/** Older persisted settings may omit this; callers default to all enabled. */
 	notifications?: NotificationPreferences;
+	/** Custom host display name (spec 022); defaults to "Host". */
+	host_name?: string;
+	/** Short host badge label; defaults to "Host", empty resets to "Host". */
+	host_label?: string;
+	/** Queue auto-fill toggle; defaults to enabled. */
+	auto_fill_enabled?: boolean;
+	/** Pause background collection analysis on battery/low power; defaults to enabled. */
+	pause_analysis_on_battery?: boolean;
+	/** Optional live power/scheduler snapshot when the backend includes it. */
+	power_state?: PowerState | Record<string, unknown> | null;
+	analysis_paused_by_power?: boolean | null;
+	analysis_pause_reason?: string | null;
+}
+
+/** Host-only platform power state exposed for the Analysis settings panel. */
+export interface PowerState {
+	on_battery?: boolean | null;
+	charging?: boolean | null;
+	low_battery?: boolean | null;
+	power_saver?: boolean | null;
+	battery_percent?: number | null;
+	background_paused?: boolean | null;
+	background_analysis_paused?: boolean | null;
+	reason?: string | null;
+	pause_reason?: string | null;
 }
 
 export interface RoundView {
@@ -138,6 +181,8 @@ export interface PlaybackView {
 	played_count?: number;
 	like_count: number;
 	liked_by: string[];
+	/** True when this playback was proposed by queue auto-fill (spec 022). */
+	auto_filled?: boolean;
 }
 
 export interface HistoryEntry {
@@ -219,6 +264,8 @@ export interface PartySnapshot {
 	history?: HistoryEntry[];
 	skip: SkipView | null;
 	audit: AuditEntry[];
+	/** Configured short Host badge label (serde default "Host"). */
+	host_label?: string;
 }
 
 export interface TransitionInsight {
@@ -391,6 +438,9 @@ export interface CollectionFolder {
 	available: boolean;
 	added_at_secs: number;
 	last_scanned_secs: number | null;
+	/** Optional resumable scan metadata (spec 022). */
+	scan_state?: string | null;
+	scan_progress?: number | null;
 }
 
 export interface CollectionTrack {
@@ -425,14 +475,99 @@ export interface CollectionTrack {
 	style_tags: string[];
 	confidence: number;
 	analyzed_at_secs: number | null;
+	/** Rich tags read from local audio headers (spec 022, additive/optional). */
+	album?: string | null;
+	album_artist?: string | null;
+	genre?: string | null;
+	year?: number | null;
+	track_number?: number | null;
+	disc_number?: number | null;
+	/** Liked state/count joined from the likes store. */
+	liked?: boolean;
+	like_count?: number;
+	/** Local container/codec hint and waveform availability. */
+	format?: string | null;
+	container_format?: string | null;
+	codec?: string | null;
+	waveform_available?: boolean;
 }
 
 export interface CollectionSnapshot {
-	folders: CollectionFolder[];
-	tracks: CollectionTrack[];
+	folders?: CollectionFolder[];
+	tracks?: CollectionTrack[];
 	pending_count: number;
 	analyzing_count: number;
+	/** Optional thin summary fields when the backend omits full track arrays. */
+	revision?: number;
+	total_tracks?: number;
+	folder_track_count?: number;
+	cache_track_count?: number;
+	analyzed_track_count?: number;
+	failed_track_count?: number;
 }
+
+export type CollectionQuerySort =
+	'title' | 'artist' | 'album' | 'duration' | 'bpm' | 'year' | 'recent' | 'likes';
+
+/** Host-only collection query DTO matching `CollectionQueryDto`. */
+export interface CollectionQuery {
+	query: string;
+	origin: CollectionTrackOrigin | 'all';
+	liked_only: boolean;
+	style: string | null;
+	artist: string | null;
+	album: string | null;
+	genre: string | null;
+	year_from: number | null;
+	year_to: number | null;
+	format?: string | null;
+	sort: CollectionQuerySort;
+	limit: number;
+	offset: number;
+}
+
+export interface CollectionPage {
+	items: CollectionTrack[];
+	total: number;
+	revision?: number | null;
+	has_more?: boolean;
+	next_offset?: number | null;
+}
+
+export interface CollectionFilterOptions {
+	artists: string[];
+	albums: string[];
+	genres: string[];
+	years: number[];
+}
+
+export type CacheClearScope =
+	| 'audio'
+	| 'thumbnails'
+	| 'lyrics'
+	| 'models'
+	| 'analyses'
+	| 'waveforms'
+	| 'inference_cache'
+	| 'all_derived';
+
+/** Loose storage DTO normalized defensively by `normalizeStorageStats`. */
+export interface StorageStats {
+	categories?: Array<{
+		key?: string;
+		scope?: string;
+		label?: string;
+		bytes?: number;
+		size_bytes?: number;
+		files?: number;
+		detail?: string;
+	}>;
+	total_bytes?: number;
+	free_bytes?: number | null;
+	[key: string]: unknown;
+}
+
+export type StorageStatsNormalized = NormalizedStorageStats;
 
 export interface GuestServerInfo {
 	base_url: string;
@@ -695,6 +830,183 @@ export const setSearchDurationFilter = (enabled: boolean, minutes: number) =>
 	invoke<AppSettings>('set_search_duration_filter', { enabled, minutes });
 
 // ---------------------------------------------------------------------------
+// Spec 022 commands (defensive against older backend builds)
+// ---------------------------------------------------------------------------
+
+/** True when an invoke error indicates a missing command or command argument shape. */
+export function isUnsupportedCommandError(error: unknown): boolean {
+	const raw = errorMessage(error).toLowerCase();
+	return (
+		/command\s+[`'"]?[\w-]+[`'"]?\s+not found/.test(raw) ||
+		/unknown command/.test(raw) ||
+		/command\s+[`'"]?[\w-]+[`'"]?\s+not registered/.test(raw) ||
+		/not registered in invoke_handler/.test(raw) ||
+		/invalid command/.test(raw) ||
+		/unsupported command/.test(raw) ||
+		/missing required key/.test(raw) ||
+		/invalid args/.test(raw)
+	);
+}
+
+async function invokeAttempts<T>(
+	attempts: Array<{ command: string; args: Record<string, unknown> }>
+): Promise<T> {
+	let lastError: unknown;
+	for (const attempt of attempts) {
+		try {
+			return await invoke<T>(attempt.command, attempt.args);
+		} catch (error) {
+			lastError = error;
+			if (!isUnsupportedCommandError(error)) throw error;
+		}
+	}
+	throw lastError;
+}
+
+/** Host-only paginated/filtered library query. Falls back to client filtering when absent. */
+export async function queryCollection(query: CollectionQuery): Promise<NormalizedCollectionPage> {
+	const raw = await invokeAttempts<unknown>([
+		{ command: 'query_collection', args: { query } },
+		{ command: 'query_collection_page', args: { query } },
+		{ command: 'get_collection_page', args: { query } },
+		{ command: 'get_collection_query', args: { query } },
+		{ command: 'query_collection', args: { request: query } },
+		{ command: 'query_collection', args: { filter: query } },
+		{ command: 'query_collection', args: { ...query } },
+		{ command: 'get_collection_page', args: { ...query } }
+	]);
+	return normalizeCollectionPage(raw, query.offset ?? 0);
+}
+
+/** Bounded filter option lists from the backend when available (spec 022). */
+export async function getCollectionFilterOptions(): Promise<CollectionFilterOptions | null> {
+	let raw: unknown;
+	try {
+		raw = await invokeAttempts<unknown>([
+			{ command: 'get_collection_filter_options', args: {} },
+			{ command: 'collection_filter_options', args: {} },
+			{ command: 'get_collection_filters', args: {} }
+		]);
+	} catch {
+		return null;
+	}
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+	const record = raw as Record<string, unknown>;
+	const stringList = (value: unknown): string[] =>
+		Array.isArray(value)
+			? value
+					.filter((item): item is string => typeof item === 'string')
+					.map((item) => item.trim())
+					.filter(Boolean)
+			: [];
+	const yearList = Array.isArray(record.years)
+		? record.years
+				.filter((item): item is number => typeof item === 'number' && Number.isFinite(item))
+				.map((item) => Math.floor(item))
+				.filter((item) => item >= 1000 && item <= 2999)
+		: [];
+	return {
+		artists: stringList(record.artists),
+		albums: stringList(record.albums),
+		genres: stringList(record.genres),
+		years: yearList
+	};
+}
+
+export async function toggleTrackLike(
+	provider: string,
+	sourceId: string
+): Promise<ToggleLikeOutcome> {
+	const raw = await invokeAttempts<unknown>([
+		{ command: 'toggle_track_like', args: { provider, sourceId } },
+		{ command: 'toggle_track_like', args: { provider, source_id: sourceId } }
+	]);
+	return extractToggleLikeOutcome(raw);
+}
+
+export async function setHostIdentity(
+	hostName: string,
+	hostLabel: string
+): Promise<HostIdentityResult> {
+	const raw = await invokeAttempts<unknown>([
+		{ command: 'set_host_identity', args: { hostName, hostLabel } },
+		{ command: 'set_host_identity', args: { host_name: hostName, host_label: hostLabel } }
+	]);
+	return extractHostIdentityResult(raw);
+}
+
+export async function setAutoFillEnabled(enabled: boolean): Promise<AppSettings> {
+	return invokeAttempts<AppSettings>([
+		{ command: 'set_auto_fill_enabled', args: { enabled } },
+		{ command: 'set_autofill_enabled', args: { enabled } },
+		{ command: 'set_auto_fill', args: { enabled } }
+	]);
+}
+
+export async function setPauseAnalysisOnBattery(enabled: boolean): Promise<AppSettings> {
+	return invokeAttempts<AppSettings>([
+		{ command: 'set_pause_analysis_on_battery', args: { enabled } },
+		{ command: 'set_analysis_pause_on_battery', args: { enabled } }
+	]);
+}
+
+export async function getPowerStatus(): Promise<NormalizedPowerState | null> {
+	let raw: unknown;
+	try {
+		raw = await invokeAttempts<unknown>([
+			{ command: 'get_power_status', args: {} },
+			{ command: 'get_power_state', args: {} },
+			{ command: 'get_analysis_power_status', args: {} },
+			{ command: 'get_analysis_status', args: {} }
+		]);
+	} catch {
+		return null;
+	}
+	return normalizePowerState(raw);
+}
+
+/** Returns normalized storage stats, or null when the command is unsupported. */
+export async function getStorageStats(): Promise<NormalizedStorageStats | null> {
+	let raw: unknown;
+	try {
+		raw = await invokeAttempts<unknown>([
+			{ command: 'get_storage_stats', args: {} },
+			{ command: 'storage_stats', args: {} }
+		]);
+	} catch (error) {
+		if (isUnsupportedCommandError(error)) return null;
+		throw error;
+	}
+	return normalizeStorageStats(raw);
+}
+
+export async function clearCache(scope: CacheClearScope): Promise<unknown> {
+	return invokeAttempts<unknown>([
+		{ command: 'clear_cache', args: { scope } },
+		{ command: 'clear_derived_cache', args: { scope } }
+	]);
+}
+
+export async function exportLibrary(includePaths: boolean): Promise<NormalizedTransferResult> {
+	const raw = await invokeAttempts<unknown>([
+		{ command: 'export_library_data', args: { includePaths } },
+		{ command: 'export_library', args: { includePaths } },
+		{ command: 'export_data', args: { includePaths } },
+		{ command: 'export_library', args: { include_paths: includePaths } }
+	]);
+	return normalizeTransferResult(raw, 'export');
+}
+
+export async function importLibrary(mode: 'merge' | 'replace'): Promise<NormalizedTransferResult> {
+	const raw = await invokeAttempts<unknown>([
+		{ command: 'import_library_data', args: { mode } },
+		{ command: 'import_library', args: { mode } },
+		{ command: 'import_data', args: { mode } }
+	]);
+	return normalizeTransferResult(raw, 'import');
+}
+
+// ---------------------------------------------------------------------------
 // Events
 // ---------------------------------------------------------------------------
 
@@ -953,6 +1265,26 @@ export function auditSummary(event: AuditEntry['event']): string {
 			return `Guest removed: ${text(event.participant, 'guest')}`;
 		case 'join_policy_changed':
 			return `Join policy set to ${humanize(text(event.policy, 'updated'))}`;
+		case 'auto_fill_added': {
+			const title = text(event.title, 'a track');
+			const artist = text(event.artist);
+			return `Auto-filled the empty queue with ${title}${artist ? ` by ${artist}` : ''}`;
+		}
+		case 'auto_fill_removed': {
+			const reason = text(event.reason);
+			return reason
+				? `Auto-filled track removed (${humanize(reason)})`
+				: 'Auto-filled track removed';
+		}
+		case 'host_identity_changed':
+		case 'host_renamed':
+		case 'host_label_changed': {
+			const name = text(event.host_name, text(event.display_name, 'Host'));
+			const label = text(event.host_label);
+			return label ? `Host identity updated: ${name} · ${label}` : `Host identity updated: ${name}`;
+		}
+		case 'queue_empty':
+			return 'Queue became empty';
 		default:
 			return type ? humanize(type) : 'Event';
 	}

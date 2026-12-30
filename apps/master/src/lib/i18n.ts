@@ -157,7 +157,234 @@ export const messages = {
 	'queue.notCachedOfflineAria': '{title} is not cached — connect to the internet to replay',
 	'queue.alreadyQueuedTitle': 'Already in the queue',
 	'queue.playingTitle': 'Currently playing',
-	'queue.addToQueueTitle': 'Add to the party queue'
+	'queue.addToQueueTitle': 'Add to the party queue',
+	'queue.emptyTitle': 'The queue is empty',
+	'queue.emptyDetail':
+		"Guests can propose from their phone, or search a track yourself. It starts automatically once it's first in line.",
+	'queue.emptyAutoFillOn':
+		'Auto-fill is on — one track will be proposed when the queue becomes empty.',
+	'queue.emptyAutoFillOff': 'Auto-fill is off — an empty queue only sends a notification.',
+	'queue.autoFilledBadge': 'Auto-filled',
+	'queue.autoFilledTitle': 'Added automatically when the queue was empty',
+	'queue.autoFilledRemoveAria': 'Remove auto-filled track {title} from the queue',
+	'queue.autoFillPendingChip': 'Auto-fill pending',
+	'queue.autoFillPlayingBadge': 'Auto-filled playback',
+
+	// Sounds library filters, liked state and rich tags (spec 022)
+	'sounds.likedOnly': 'Liked only',
+	'sounds.likedOnlyToggle': 'Show liked tracks only',
+	'sounds.liked': 'Liked',
+	'sounds.likeAria': 'Like {title}',
+	'sounds.unlikeAria': 'Unlike {title}',
+	'sounds.likeCountAria': '{count} likes',
+	'sounds.filtersAria': 'Library filters',
+	'sounds.activeFilters': 'Active filters',
+	'sounds.removeFilter': 'Remove {filter} filter',
+	'sounds.clearFilters': 'Clear filters',
+	'sounds.searchPlaceholder': 'Search title, artist, album, genre or folder…',
+	'sounds.searchAria': 'Search Sounds library',
+	'sounds.clearSearchAria': 'Clear library search',
+	'sounds.source': 'Source',
+	'sounds.style': 'Style',
+	'sounds.artist': 'Artist',
+	'sounds.album': 'Album',
+	'sounds.genre': 'Genre',
+	'sounds.format': 'Format',
+	'sounds.yearFrom': 'Year from',
+	'sounds.yearTo': 'Year to',
+	'sounds.sort': 'Sort',
+	'sounds.allStyles': 'All styles',
+	'sounds.allArtists': 'All artists',
+	'sounds.allAlbums': 'All albums',
+	'sounds.allGenres': 'All genres',
+	'sounds.allFormats': 'All formats',
+	'sounds.yearPlaceholder': 'e.g. 1998',
+	'sounds.showing': 'Showing {shown} of {total} {tracks}',
+	'sounds.trackCountOne': '1 track',
+	'sounds.trackCount': '{count} tracks',
+	'sounds.loadMore': 'Load more',
+	'sounds.loadingMore': 'Loading…',
+	'sounds.loadMoreRemaining': 'Load more ({remaining} remaining)',
+	'sounds.loadingMoreStatus': 'Loading more tracks…',
+	'sounds.loadMoreError': "Couldn't load more tracks: {error}",
+	'sounds.queryError': "Couldn't refresh the library view",
+	'sounds.retry': 'Try again',
+	'sounds.updating': 'Updating…',
+	'sounds.noMatches': 'No tracks match these filters',
+	'sounds.noMatchesDetail':
+		'Try a different search, or clear the filters to see the whole library again.',
+	'sounds.fallbackNotice':
+		'Server-side library queries are unavailable; showing the local collection snapshot.',
+	'sounds.chipQuery': 'Search: {value}',
+	'sounds.chipLiked': 'Liked',
+	'sounds.chipOrigin': 'Source: {value}',
+	'sounds.chipStyle': 'Style: {value}',
+	'sounds.chipArtist': 'Artist: {value}',
+	'sounds.chipAlbum': 'Album: {value}',
+	'sounds.chipGenre': 'Genre: {value}',
+	'sounds.chipYear': 'Year: {value}',
+	'sounds.chipFormat': 'Format: {value}',
+	'sounds.chipSort': 'Sort: {value}',
+	'sounds.metadataLabel': 'File metadata',
+	'sounds.metadataAlbumArtist': 'Album artist',
+	'sounds.metadataTrack': 'Track {track}',
+	'sounds.metadataDiscTrack': 'Disc {disc} · Track {track}',
+
+	// Host identity settings (spec 022)
+	'settings.host.title': 'Host identity',
+	'settings.host.subtitle':
+		'Name and badge shown on Master, guest and TV surfaces, notifications and audit.',
+	'settings.host.nameLabel': 'Host display name',
+	'settings.host.nameHint':
+		'Shown wherever the host is mentioned. Must be unique among party members (max 32 characters).',
+	'settings.host.namePlaceholder': 'Host',
+	'settings.host.labelLabel': 'Host badge label',
+	'settings.host.labelHint':
+		'Short badge shown next to host entries; leave empty to use Host (max 24 characters).',
+	'settings.host.labelPlaceholder': 'Host',
+	'settings.host.preview': 'Preview',
+	'settings.host.save': 'Save host identity',
+	'settings.host.saving': 'Saving…',
+	'settings.host.saved': 'Host identity updated',
+	'settings.host.savedDetail': '{name} · {label}',
+	'settings.host.errorEmpty': 'Enter a host display name.',
+	'settings.host.errorTooLong': 'Host display name must be 32 characters or fewer.',
+	'settings.host.labelTooLong': 'Host badge label must be 24 characters or fewer.',
+	'settings.host.errorControl': 'Host identity cannot contain control characters.',
+	'settings.host.errorGeneric': "Couldn't update the host identity",
+	'settings.host.badgeAria': 'Host badge: {label}',
+
+	// Analysis power policy (spec 022)
+	'settings.analysis.title': 'Analysis & power',
+	'settings.analysis.subtitle':
+		'Background collection analysis yields to playback so the party stays responsive.',
+	'settings.analysis.pauseBattery': 'Pause background analysis on battery / low power',
+	'settings.analysis.pauseBatteryHint':
+		'When enabled, collection analysis pauses on battery, low battery or power-saver mode. Analysis of the current and queued tracks keeps priority.',
+	'settings.analysis.powerStatus': 'Power status',
+	'settings.analysis.statusUnavailable': 'Power status is unavailable on this device.',
+	'settings.analysis.statusPaused': 'Background analysis is paused: {reason}',
+	'settings.analysis.statusPausedDefault': 'Background analysis is paused by the power policy.',
+	'settings.analysis.statusPowerSaver': 'Power saver is on — background analysis is paused.',
+	'settings.analysis.statusLowBattery': 'Low battery — background analysis is paused.',
+	'settings.analysis.statusOnBattery':
+		'On battery — background analysis pauses until charging or plugged in.',
+	'settings.analysis.statusCharging':
+		'Charging — background analysis can run when playback is idle.',
+	'settings.analysis.statusPluggedIn':
+		'Plugged in — background analysis can run when playback is idle.',
+	'settings.analysis.statusPluggedInPolicyOff':
+		'Battery pause is off — background analysis follows playback and priority rules only.',
+	'settings.analysis.batteryPercent': '{percent}% battery',
+	'settings.analysis.priorityTitle': 'Priority order',
+	'settings.analysis.priorityText':
+		'Current and queued tracks first, then manual reanalysis, then automatic library discovery.',
+	'settings.analysis.updated': 'Analysis power policy updated',
+	'settings.analysis.updatedEnabled': 'Collection analysis now pauses on battery and low power.',
+	'settings.analysis.updatedDisabled':
+		'Collection analysis no longer pauses because of battery state.',
+	'settings.analysis.error': "Couldn't update the analysis power policy",
+
+	// Queue auto-fill settings and status (spec 022)
+	'settings.autofill.title': 'Queue auto-fill',
+	'settings.autofill.subtitle':
+		'When the queue becomes empty, Party Player notifies you and can propose one track.',
+	'settings.autofill.toggle': 'Auto-fill an empty queue',
+	'settings.autofill.toggleHint':
+		'Adds at most one track from your most-liked artists, then playback history. Never repeats the last 20 played tracks. A user proposal always wins and removes a pending auto-filled track.',
+	'settings.autofill.limits':
+		'Limits: 1 track per empty queue · excludes the last 20 played tracks',
+	'settings.autofill.statusTitle': 'Status',
+	'settings.autofill.statusPending': 'Auto-filled proposal waiting: {title}',
+	'settings.autofill.statusPlaying': 'Auto-filled playback: {title}',
+	'settings.autofill.statusEnabled': 'Enabled — waiting for the queue to empty.',
+	'settings.autofill.statusDisabled': 'Disabled — an empty queue only sends a notification.',
+	'settings.autofill.enabledToast': 'Auto-fill enabled',
+	'settings.autofill.disabledToast': 'Auto-fill disabled',
+	'settings.autofill.enabledDetail':
+		'One track will be proposed the next time the queue becomes empty.',
+	'settings.autofill.disabledDetail': 'An empty queue will notify you without adding a track.',
+	'settings.autofill.error': "Couldn't update queue auto-fill",
+
+	// Storage, cache and export/import (spec 022)
+	'settings.storage.title': 'Storage & cache',
+	'settings.storage.subtitle':
+		'Inspect app data usage, clear derived caches, or export/import library data without touching your music files.',
+	'settings.storage.refresh': 'Refresh storage',
+	'settings.storage.refreshing': 'Refreshing…',
+	'settings.storage.loading': 'Measuring storage usage…',
+	'settings.storage.unavailable': 'Storage maintenance commands are not available in this build.',
+	'settings.storage.error': "Couldn't load storage usage",
+	'settings.storage.breakdown': 'Storage breakdown',
+	'settings.storage.total': 'Total app data',
+	'settings.storage.free': 'Free space',
+	'settings.storage.clearTitle': 'Clear derived caches',
+	'settings.storage.clearHint':
+		'Only derived caches are removed. Local music folders, library metadata and settings are never deleted.',
+	'settings.storage.clearConfirmTitle': 'Clear {scope}?',
+	'settings.storage.clearConfirmAction': 'Clear cache',
+	'settings.storage.clearing': 'Clearing…',
+	'settings.storage.cleared': '{scope} cleared',
+	'settings.storage.clearedDetail': 'Derived cache cleared. Local music files are untouched.',
+	'settings.storage.clearFailed': "Couldn't clear that cache",
+	'settings.storage.exportTitle': 'Export library data',
+	'settings.storage.exportHint':
+		'Saves a versioned JSON backup with collection metadata, analyses, history, likes and notifications. Audio files, settings and secrets are never included.',
+	'settings.storage.includePaths': 'Include local folder paths',
+	'settings.storage.includePathsHint':
+		'Off by default. Paths are host-only and never exposed to guests.',
+	'settings.storage.exportAction': 'Export data',
+	'settings.storage.exporting': 'Exporting…',
+	'settings.storage.exported': 'Library data exported',
+	'settings.storage.exportedDetail': 'Saved to {path}',
+	'settings.storage.exportCancelled': 'Export cancelled',
+	'settings.storage.exportFailed': "Couldn't export library data",
+	'settings.storage.importTitle': 'Import library data',
+	'settings.storage.importHint':
+		'Opens a previously exported JSON backup. Audio files and settings are never modified.',
+	'settings.storage.importMerge': 'Import (merge)',
+	'settings.storage.importReplace': 'Import (replace)',
+	'settings.storage.importing': 'Importing…',
+	'settings.storage.importMergeConfirmTitle': 'Import library data in merge mode?',
+	'settings.storage.importMergeConfirmMessage':
+		'Choose a backup JSON file. Existing tracks are kept, likes are merged and history entries are deduplicated.',
+	'settings.storage.importReplaceConfirmTitle': 'Replace library data from a backup?',
+	'settings.storage.importReplaceConfirmMessage':
+		'Choose a backup JSON file. Collection metadata, analyses, history, likes and notifications are replaced. Audio files and settings are never touched.',
+	'settings.storage.importConfirmAction': 'Choose file',
+	'settings.storage.imported': 'Library data imported',
+	'settings.storage.importedDetail': 'The library was updated from the backup.',
+	'settings.storage.importCancelled': 'Import cancelled',
+	'settings.storage.importFailed': "Couldn't import library data",
+	'settings.storage.scope.audio': 'Audio cache',
+	'settings.storage.scope.thumbnails': 'Thumbnails',
+	'settings.storage.scope.lyrics': 'Lyrics',
+	'settings.storage.scope.models': 'Models',
+	'settings.storage.scope.analyses': 'Analyses',
+	'settings.storage.scope.waveforms': 'Waveforms',
+	'settings.storage.scope.inference_cache': 'Inference cache',
+	'settings.storage.scope.all_derived': 'All derived caches',
+	'settings.storage.scopeHint.audio':
+		'Removes downloaded audio cache files. Cached tracks will need the internet to play again.',
+	'settings.storage.scopeHint.thumbnails':
+		'Clears cached artwork thumbnails. They will be downloaded again when needed.',
+	'settings.storage.scopeHint.lyrics':
+		'Clears cached lyrics. They will be fetched again when needed.',
+	'settings.storage.scopeHint.models':
+		'Removes locally stored analysis models. They will be downloaded and validated again before analysis resumes.',
+	'settings.storage.scopeHint.analyses':
+		'Clears stored analyses and style tags. Affected tracks return to the analysis queue.',
+	'settings.storage.scopeHint.waveforms':
+		'Clears stored waveform peaks. Waveforms are recomputed when tracks are analyzed or played.',
+	'settings.storage.scopeHint.inference_cache':
+		'Clears cached model inference results. Future analyses will run inference again.',
+	'settings.storage.scopeHint.all_derived':
+		'Clears every derived cache: audio, thumbnails, lyrics, models, analyses, waveforms and inference cache. Local music files and library metadata are never deleted.',
+
+	// Queue notification category (spec 022)
+	'notifications.queue.label': 'Queue & auto-fill',
+	'notifications.queue.description':
+		'Queue-empty notices and auto-fill updates. One concise toast per empty transition.'
 } as const;
 
 export type MessageKey = keyof typeof messages;

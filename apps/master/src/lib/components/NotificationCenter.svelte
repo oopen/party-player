@@ -6,6 +6,7 @@
 		CheckCheck,
 		Heart,
 		Inbox,
+		ListMusic,
 		LoaderCircle,
 		SkipForward,
 		Trash2,
@@ -38,13 +39,15 @@
 		{ value: 'all', label: 'All' },
 		{ value: 'guest_presence', label: 'Guests' },
 		{ value: 'skip_votes', label: 'Skip votes' },
-		{ value: 'likes', label: 'Likes' }
+		{ value: 'likes', label: 'Likes' },
+		{ value: 'queue', label: 'Queue' }
 	];
 
 	const CATEGORY_LABELS: Record<NotificationCategory, string> = {
 		guest_presence: 'Guests',
 		skip_votes: 'Skip votes',
-		likes: 'Likes'
+		likes: 'Likes',
+		queue: 'Queue'
 	};
 
 	const TONE_CLASSES: Record<NotificationTone, string> = {
@@ -268,7 +271,7 @@
 					</p>
 					<p class="mt-1 max-w-[260px] text-xs leading-relaxed text-white/45">
 						{filter === 'all'
-							? 'Guest joins, skip votes and likes will appear here. Muted categories stay in history without toasts.'
+							? 'Guest joins, skip votes, likes and queue events will appear here. Muted categories stay in history without toasts.'
 							: 'Try another category or show all notifications.'}
 					</p>
 					{#if filter !== 'all'}
@@ -310,6 +313,8 @@
 										<SkipForward class="h-4 w-4" />
 									{:else if item.category === 'likes'}
 										<Heart class="h-4 w-4" />
+									{:else if item.category === 'queue'}
+										<ListMusic class="h-4 w-4" />
 									{:else}
 										<Bell class="h-4 w-4" />
 									{/if}
