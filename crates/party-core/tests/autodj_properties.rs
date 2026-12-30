@@ -72,6 +72,8 @@ fn is_overlap(style: TransitionStyle) -> bool {
             | TransitionStyle::FilterSweepCrossfade
             | TransitionStyle::LongBlend
             | TransitionStyle::EchoOut
+            | TransitionStyle::ReverbBlend
+            | TransitionStyle::RiserBuild
     )
 }
 

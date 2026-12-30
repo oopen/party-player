@@ -1,0 +1,20 @@
+{
+  "style": "reverb_blend",
+  "outgoing_start_secs": 8.0,
+  "outgoing_end_secs": 10.0,
+  "incoming_play_at_secs": 8.0,
+  "incoming_start_secs": 0.0,
+  "overlap_secs": 2.0,
+  "fade_in_secs": 2.0,
+  "fade_out_secs": 2.0,
+  "crossfade_bars": 1,
+  "effects": [
+    { "type": "reverb", "room_size": 0.55, "damping": 0.4, "wet_mix": 0.28, "tail_secs": 1.5 }
+  ],
+  "score": 82,
+  "reasons": ["golden reverb blend"],
+  "effective_mix_mode": "balanced",
+  "mode_source": "party_setting",
+  "recipe": "balanced_reverb_blend",
+  "score_components": [{ "name": "base_score", "delta": 82 }]
+}

@@ -19,8 +19,12 @@ pub mod vote;
 
 pub use audit::{AuditEntry, AuditEvent, AuditLog, HostOverride};
 pub use autodj::{
-    AutoDjDirector, AutoDjProfile, AutoDjSettings, BeatGrid, CuePoint, TrackAnalysis,
-    TransitionDecision, TransitionEffect, TransitionStyle,
+    AutoDjDirector, AutoDjMixMode, AutoDjProfile, AutoDjSettings, BeatGrid, CuePoint,
+    DIRECTOR_ALGORITHM_VERSION, DSP_ALGORITHM_VERSION, EFFECTS_VERSION, GAIN_ALGORITHM_VERSION,
+    GAIN_CACHE_SCHEMA_VERSION, LOUDNESS_ALGORITHM_VERSION, MixModeSource,
+    PLAN_CACHE_SCHEMA_VERSION, PlanCache, PlanCacheKey, PlanCacheStats, ScoreComponent,
+    TrackAnalysis, TransitionDecision, TransitionEffect, TransitionHistory, TransitionOption,
+    TransitionPlan, TransitionPlanOptions, TransitionStyle,
 };
 pub use error::CoreError;
 pub use events::{

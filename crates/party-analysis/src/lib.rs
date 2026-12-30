@@ -233,6 +233,15 @@ pub struct TrackAnalysisData {
     /// Full-track sample peak in dBFS.
     #[serde(default)]
     pub peak_dbfs: Option<f32>,
+    /// EBU R128 integrated loudness in LUFS when measured (schema v2 additive).
+    #[serde(default)]
+    pub integrated_lufs: Option<f32>,
+    /// 4x oversampled true peak in dBTP when measured (schema v2 additive).
+    #[serde(default)]
+    pub true_peak_dbfs: Option<f32>,
+    /// Loudness measurement algorithm version when measured (schema v2 additive).
+    #[serde(default)]
+    pub loudness_version: Option<u32>,
     /// Camelot key code (for example `8A` / `8B`) when confidently detected.
     #[serde(default)]
     pub key_camelot: Option<String>,
@@ -279,6 +288,9 @@ impl Default for TrackAnalysisData {
             energy_curve: Vec::new(),
             rms_dbfs: None,
             peak_dbfs: None,
+            integrated_lufs: None,
+            true_peak_dbfs: None,
+            loudness_version: None,
             key_camelot: None,
             key_name: None,
             key_confidence: None,
@@ -617,6 +629,9 @@ impl AnalysisEngine {
             energy_curve: dsp_summary.energy_curve,
             rms_dbfs: dsp_summary.rms_dbfs,
             peak_dbfs: dsp_summary.peak_dbfs,
+            integrated_lufs: dsp_summary.integrated_lufs,
+            true_peak_dbfs: dsp_summary.true_peak_dbfs,
+            loudness_version: dsp_summary.loudness_version,
             key_camelot: key_estimate.as_ref().map(|key| key.camelot.clone()),
             key_name: key_estimate.as_ref().map(|key| key.key_name.clone()),
             key_confidence: key_estimate.as_ref().map(|key| key.confidence),
@@ -1143,6 +1158,11 @@ fn is_valid_record(record: &TrackAnalysisData, file_size: u64) -> bool {
         && record.energy_curve.iter().all(|value| value.is_finite())
         && record.rms_dbfs.is_none_or(f32::is_finite)
         && record.peak_dbfs.is_none_or(f32::is_finite)
+        && record.integrated_lufs.is_none_or(f32::is_finite)
+        && record.true_peak_dbfs.is_none_or(f32::is_finite)
+        && record
+            .loudness_version
+            .is_none_or(|version| version > 0 && version <= 10_000)
         && valid_key_string(&record.key_camelot, MAX_KEY_STRING_BYTES)
         && valid_key_string(&record.key_name, MAX_KEY_NAME_BYTES)
         && record
@@ -2188,5 +2208,58 @@ mod tests {
                 .any(|value| (*value - 71.4285).abs() < 0.01)
         );
         assert!(tempo_alternates(Some(150.0), None).contains(&75.0));
+    }
+
+    #[test]
+    fn loudness_fields_are_additive_validated_and_backward_compatible() {
+        let mut record = TrackAnalysisData {
+            file_size: 4096,
+            duration_secs: 180.0,
+            integrated_lufs: Some(-14.5),
+            true_peak_dbfs: Some(-1.0),
+            loudness_version: Some(party_audio::LOUDNESS_ALGORITHM_VERSION),
+            ..TrackAnalysisData::default()
+        };
+        assert!(is_valid_record(&record, 4096));
+        let json = serde_json::to_string(&record).expect("serialize loudness sidecar");
+        let parsed: TrackAnalysisData = serde_json::from_str(&json).expect("parse sidecar");
+        assert_eq!(parsed, record);
+
+        // Old sidecars without loudness fields parse with None fields.
+        let legacy = r#"{
+            "version": 2,
+            "file_size": 4096,
+            "models_version": "test",
+            "duration_secs": 180.0,
+            "bpm": null,
+            "bpm_confidence": 0.0,
+            "beats": [],
+            "downbeats": [],
+            "intro_cue_secs": null,
+            "outro_cue_secs": null,
+            "energy": null,
+            "low_band_energy": 0.0,
+            "brightness": 0.0,
+            "style_scores": [],
+            "style_vector": [],
+            "style_tags": [],
+            "confidence": 0.0,
+            "source": "none"
+        }"#;
+        let legacy_parsed: TrackAnalysisData =
+            serde_json::from_str(legacy).expect("legacy sidecar parses");
+        assert_eq!(legacy_parsed.integrated_lufs, None);
+        assert_eq!(legacy_parsed.true_peak_dbfs, None);
+        assert_eq!(legacy_parsed.loudness_version, None);
+
+        // Non-finite loudness fields are rejected by validation.
+        record.integrated_lufs = Some(f32::NAN);
+        assert!(!is_valid_record(&record, 4096));
+        record.integrated_lufs = Some(-14.5);
+        record.true_peak_dbfs = Some(f32::INFINITY);
+        assert!(!is_valid_record(&record, 4096));
+        record.true_peak_dbfs = Some(-1.0);
+        record.loudness_version = Some(0);
+        assert!(!is_valid_record(&record, 4096));
     }
 }

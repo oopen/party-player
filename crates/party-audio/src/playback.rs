@@ -1003,6 +1003,68 @@ fn open_raw_source(path: &Path) -> Result<Box<dyn Source<Item = f32> + Send>, Au
     open_source_spec(&RawSourceSpec::from_path(path))
 }
 
+/// Bounded preload decode helper: opens/seeks the incoming source to `incoming_start_secs`,
+/// decodes at most `limits.max_frames(...)` frames, applies the static deck gain and returns the
+/// preallocated PCM window for adoption by the live transition path.
+pub(crate) fn preload_transition_frames(
+    path: &Path,
+    incoming_start_secs: f64,
+    gain: f32,
+    limits: crate::preload::PreloadLimits,
+    cancel: &AtomicBool,
+) -> Result<crate::preload::PreloadBuffer, AudioError> {
+    let limits = limits.sanitized();
+    let mut source = open_raw_source(path)?;
+    let sample_rate = source.sample_rate().get();
+    let channel_count = source.channels().get();
+    let channels = usize::from(channel_count.max(1));
+    let start_secs = if incoming_start_secs.is_finite() && incoming_start_secs > 0.0 {
+        incoming_start_secs
+    } else {
+        0.0
+    };
+    if start_secs > 0.0 {
+        let cue = Duration::try_from_secs_f64(start_secs)
+            .map_err(|error| AudioError::decode(path, format!("invalid preload cue: {error}")))?;
+        source.try_seek(cue).map_err(|error| {
+            AudioError::decode(
+                path,
+                format!("cannot seek preload source to {start_secs:.3}s: {error}"),
+            )
+        })?;
+    }
+    let max_frames = limits.max_frames(sample_rate, channel_count);
+    let max_samples = max_frames.saturating_mul(channels);
+    let mut samples = Vec::with_capacity(max_samples.min(256 * 1024));
+    let gain = sanitize_track_gain(gain);
+    for frame in 0..max_frames {
+        if frame.is_multiple_of(64) && cancel.load(Ordering::Relaxed) {
+            return Err(AudioError::decode(path, "preload cancelled"));
+        }
+        for _ in 0..channels {
+            match source.next() {
+                Some(sample) => samples.push(sample * gain),
+                None => {
+                    return Ok(crate::preload::PreloadBuffer::new(
+                        sample_rate,
+                        channel_count,
+                        start_secs,
+                        limits,
+                        samples,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(crate::preload::PreloadBuffer::new(
+        sample_rate,
+        channel_count,
+        start_secs,
+        limits,
+        samples,
+    ))
+}
+
 fn open_source_spec(
     spec: &RawSourceSpec,
 ) -> Result<Box<dyn Source<Item = f32> + Send>, AudioError> {
@@ -3553,6 +3615,10 @@ mod tests {
             effects: Vec::new(),
             score: 0,
             reasons: Vec::new(),
+            effective_mix_mode: party_core::AutoDjMixMode::Balanced,
+            mode_source: party_core::MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         }
     }
 
@@ -4210,6 +4276,10 @@ mod tests {
             effects: Vec::new(),
             score: 0,
             reasons: Vec::new(),
+            effective_mix_mode: party_core::AutoDjMixMode::Balanced,
+            mode_source: party_core::MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         };
         let error = player
             .play_transition(&corrupt, &good, &decision)
@@ -4277,6 +4347,10 @@ mod tests {
             effects: Vec::new(),
             score: 0,
             reasons: Vec::new(),
+            effective_mix_mode: party_core::AutoDjMixMode::Balanced,
+            mode_source: party_core::MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         };
         let automation = TransitionAutomation::new(&decision)
             .with_outgoing_fade_in(DEFAULT_OUTGOING_FADE_IN_SECS);
@@ -4319,6 +4393,10 @@ mod tests {
             }],
             score: 0,
             reasons: Vec::new(),
+            effective_mix_mode: party_core::AutoDjMixMode::Balanced,
+            mode_source: party_core::MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         };
         let automation = TransitionAutomation::new(&decision);
         let deck = TransitionDeckSource::new(Box::new(source), Deck::Incoming, &automation, 1.0);
@@ -4401,6 +4479,10 @@ mod tests {
             effects: Vec::new(),
             score: 0,
             reasons: Vec::new(),
+            effective_mix_mode: party_core::AutoDjMixMode::Balanced,
+            mode_source: party_core::MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         };
         let automation = TransitionAutomation::new(&decision);
         let deck = TransitionDeckSource::new(Box::new(source), Deck::Outgoing, &automation, 2.0);
@@ -4671,6 +4753,10 @@ mod tests {
             effects: Vec::new(),
             score: 0,
             reasons: Vec::new(),
+            effective_mix_mode: party_core::AutoDjMixMode::Balanced,
+            mode_source: party_core::MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         };
         player
             .start_tail_transition(&incoming_path, &decision)
@@ -5229,6 +5315,10 @@ mod tests {
             effects: Vec::new(),
             score: 0,
             reasons: Vec::new(),
+            effective_mix_mode: party_core::AutoDjMixMode::Balanced,
+            mode_source: party_core::MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         };
         *hook.lock().expect("hook") =
             AutomationHookValue::Active(TransitionAutomation::new(&decision));
@@ -5295,6 +5385,10 @@ mod tests {
             effects: Vec::new(),
             score: 0,
             reasons: Vec::new(),
+            effective_mix_mode: party_core::AutoDjMixMode::Balanced,
+            mode_source: party_core::MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         };
         player
             .start_tail_transition(&incoming_path, &decision)
@@ -5362,6 +5456,10 @@ mod tests {
             effects: Vec::new(),
             score: 0,
             reasons: Vec::new(),
+            effective_mix_mode: party_core::AutoDjMixMode::Balanced,
+            mode_source: party_core::MixModeSource::Default,
+            recipe: None,
+            score_components: Vec::new(),
         };
         player
             .start_tail_transition(&third_path, &chained)
