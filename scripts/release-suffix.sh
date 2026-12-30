@@ -5,7 +5,13 @@ set -euo pipefail
 
 if [[ "${GITHUB_REF_TYPE:-}" == "tag" && -n "${GITHUB_REF_NAME:-}" ]]; then
   printf '%s\n' "$GITHUB_REF_NAME"
-else
-  sha="${GITHUB_SHA:-$(git rev-parse HEAD)}"
-  printf 'g%s\n' "${sha:0:7}"
+  exit 0
 fi
+
+sha="${RELEASE_COMMIT_SHA:-${GITHUB_SHA:-$(git rev-parse HEAD)}}"
+if [[ ! "$sha" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+  echo "Invalid commit SHA for release suffix: '${sha}'" >&2
+  exit 1
+fi
+sha="${sha,,}"
+printf 'g%s\n' "${sha:0:7}"
