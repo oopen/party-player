@@ -19,7 +19,7 @@ mod power;
 mod support;
 mod update;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -122,6 +122,8 @@ struct AppState {
     analysis_notify: Arc<tokio::sync::Notify>,
     heavy_cpu: Arc<tokio::sync::Semaphore>,
     collection: Arc<CollectionManager>,
+    collection_scan_queue: Arc<CollectionScanQueue>,
+    collection_scan_notify: Arc<tokio::sync::Notify>,
     lyrics: Arc<Mutex<LyricsClient>>,
     settings: Arc<Mutex<AppSettings>>,
     settings_path: Arc<OnceLock<PathBuf>>,
@@ -144,6 +146,40 @@ struct AppState {
     db: Arc<OnceLock<Arc<PartyDb>>>,
     power: Arc<power::PowerMonitor>,
     app: Arc<OnceLock<tauri::AppHandle>>,
+}
+
+#[derive(Default)]
+struct CollectionScanQueue {
+    state: Mutex<CollectionScanQueueState>,
+}
+
+#[derive(Default)]
+struct CollectionScanQueueState {
+    pending: VecDeque<CollectionScanRequest>,
+    queued_keys: HashSet<String>,
+    running: Option<(String, Arc<AtomicBool>)>,
+    worker_started: bool,
+}
+
+#[derive(Clone, Debug)]
+enum CollectionScanRequest {
+    Path {
+        folder_id: String,
+        path: String,
+    },
+    Tree {
+        folder_id: String,
+        tree_uri: String,
+        display_name: String,
+    },
+}
+
+impl CollectionScanRequest {
+    fn folder_id(&self) -> &str {
+        match self {
+            Self::Path { folder_id, .. } | Self::Tree { folder_id, .. } => folder_id,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1356,6 +1392,8 @@ impl AppState {
             analysis_notify: Arc::new(tokio::sync::Notify::new()),
             heavy_cpu: Arc::new(tokio::sync::Semaphore::new(ANALYSIS_LANE_COUNT)),
             collection,
+            collection_scan_queue: Arc::new(CollectionScanQueue::default()),
+            collection_scan_notify: Arc::new(tokio::sync::Notify::new()),
             lyrics: Arc::new(Mutex::new(LyricsClient::new())),
             settings,
             settings_path: Arc::new(OnceLock::new()),
@@ -6105,6 +6143,261 @@ fn publish_collection_snapshot(state: &AppState) -> CollectionSnapshotDto {
     snapshot
 }
 
+fn enqueue_collection_scan(state: &AppState, request: CollectionScanRequest) -> bool {
+    let key = request.folder_id().to_owned();
+    let should_spawn = {
+        let Ok(mut queue) = state.collection_scan_queue.state.lock() else {
+            return false;
+        };
+        if queue.queued_keys.contains(&key)
+            || queue
+                .running
+                .as_ref()
+                .is_some_and(|(running_key, _)| running_key == &key)
+        {
+            return false;
+        }
+        queue.queued_keys.insert(key);
+        queue.pending.push_back(request);
+        if !queue.worker_started {
+            queue.worker_started = true;
+            true
+        } else {
+            false
+        }
+    };
+    state.collection_scan_notify.notify_one();
+    if should_spawn {
+        tauri::async_runtime::spawn(collection_scan_loop(state.clone()));
+    }
+    true
+}
+
+fn cancel_collection_scan(state: &AppState, folder_id: &str) {
+    let Ok(mut queue) = state.collection_scan_queue.state.lock() else {
+        return;
+    };
+    queue
+        .pending
+        .retain(|request| request.folder_id() != folder_id);
+    queue.queued_keys.remove(folder_id);
+    if let Some((running_key, cancel)) = queue.running.as_ref()
+        && running_key == folder_id
+    {
+        cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+async fn collection_scan_loop(state: AppState) {
+    loop {
+        let next = {
+            let Ok(mut queue) = state.collection_scan_queue.state.lock() else {
+                eprintln!("collection scan queue lock is poisoned");
+                return;
+            };
+            queue.pending.pop_front().map(|request| {
+                let cancel = Arc::new(AtomicBool::new(false));
+                queue.running = Some((request.folder_id().to_owned(), Arc::clone(&cancel)));
+                (request, cancel)
+            })
+        };
+        let Some((request, cancel)) = next else {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(250),
+                state.collection_scan_notify.notified(),
+            )
+            .await;
+            continue;
+        };
+        let folder_id = request.folder_id().to_owned();
+        process_collection_scan_request(&state, request, Arc::clone(&cancel)).await;
+        if let Ok(mut queue) = state.collection_scan_queue.state.lock() {
+            queue.running = None;
+            queue.queued_keys.remove(&folder_id);
+        }
+        state.analysis_notify.notify_one();
+    }
+}
+
+async fn process_collection_scan_request(
+    state: &AppState,
+    request: CollectionScanRequest,
+    cancel: Arc<AtomicBool>,
+) {
+    match request {
+        CollectionScanRequest::Path { folder_id, path } => {
+            match state.collection.mark_folder_scanning(&folder_id) {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    eprintln!("collection folder scan state failed: {error}");
+                }
+            }
+            publish_collection_snapshot(state);
+            let manager = Arc::clone(&state.collection);
+            let progress_state = state.clone();
+            let progress_folder = folder_id.clone();
+            let scan_cancel = Arc::clone(&cancel);
+            let result = run_low_priority_task("party-collection-scan", move || {
+                let mut progress = |value: Option<f32>| {
+                    if progress_state
+                        .collection
+                        .set_scan_progress(&progress_folder, value)
+                    {
+                        publish_collection_snapshot(&progress_state);
+                    }
+                };
+                manager.scan_folder_with_progress(&path, &mut progress, Some(scan_cancel.as_ref()))
+            })
+            .await;
+            match result {
+                Ok(Ok(())) => {
+                    state.collection.set_scan_progress(&folder_id, None);
+                    publish_collection_snapshot(state);
+                }
+                Ok(Err(error)) if error == "scan cancelled" => {
+                    let _ = state.collection.finish_folder_scan_state(&folder_id, None);
+                    publish_collection_snapshot(state);
+                }
+                Ok(Err(error)) => {
+                    eprintln!("collection folder scan failed: {error}");
+                    state.emit_notice("error", format!("Couldn't scan folder: {error}"));
+                    let _ = state.collection.finish_folder_scan_state(&folder_id, None);
+                    publish_collection_snapshot(state);
+                }
+                Err(error) => {
+                    eprintln!("collection folder scan task failed: {error}");
+                    state.emit_notice("error", "Couldn't scan the selected folder.");
+                    let _ = state.collection.finish_folder_scan_state(&folder_id, None);
+                    publish_collection_snapshot(state);
+                }
+            }
+        }
+        CollectionScanRequest::Tree {
+            folder_id,
+            tree_uri,
+            display_name,
+        } => {
+            match state.collection.mark_folder_scanning(&folder_id) {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    eprintln!("collection SAF folder scan state failed: {error}");
+                }
+            }
+            publish_collection_snapshot(state);
+            #[cfg(target_os = "android")]
+            {
+                let scan_tree = tree_uri.clone();
+                let scanned = run_low_priority_task("party-collection-scan", move || {
+                    android_saf::scan_tree(&scan_tree)
+                })
+                .await;
+                let entries = match scanned {
+                    Ok(Ok(entries)) => entries,
+                    Ok(Err(error)) => {
+                        if cancel.load(Ordering::SeqCst) || error == "scan cancelled" {
+                            let _ = state.collection.finish_folder_scan_state(&folder_id, None);
+                            publish_collection_snapshot(state);
+                            return;
+                        }
+                        if is_saf_access_error(&error) {
+                            let _ = state
+                                .collection
+                                .set_tree_folder_available(&folder_id, false);
+                            state.emit_notice(
+                                "warning",
+                                "Folder access was revoked. Pick the folder again to re-authorize it.",
+                            );
+                        } else {
+                            eprintln!("collection SAF folder scan failed: {error}");
+                            state.emit_notice("error", format!("Couldn't scan folder: {error}"));
+                        }
+                        let _ = state.collection.finish_folder_scan_state(&folder_id, None);
+                        publish_collection_snapshot(state);
+                        return;
+                    }
+                    Err(error) => {
+                        eprintln!("collection SAF folder scan task failed: {error}");
+                        state.emit_notice("error", "Couldn't scan the selected folder.");
+                        let _ = state.collection.finish_folder_scan_state(&folder_id, None);
+                        publish_collection_snapshot(state);
+                        return;
+                    }
+                };
+                if cancel.load(Ordering::SeqCst) {
+                    let _ = state.collection.finish_folder_scan_state(&folder_id, None);
+                    publish_collection_snapshot(state);
+                    return;
+                }
+                let manager = Arc::clone(&state.collection);
+                let add_tree = tree_uri.clone();
+                let add_name = display_name.clone();
+                let added = run_low_priority_task("party-collection-tree", move || {
+                    manager.add_tree_folder(&add_tree, &add_name, entries)
+                })
+                .await;
+                match added {
+                    Ok(Ok(())) => {
+                        state.collection.set_scan_progress(&folder_id, None);
+                        publish_collection_snapshot(state);
+                    }
+                    Ok(Err(error)) => {
+                        if is_saf_access_error(&error) {
+                            let _ = state
+                                .collection
+                                .set_tree_folder_available(&folder_id, false);
+                            state.emit_notice(
+                                "warning",
+                                "Folder access was revoked. Pick the folder again to re-authorize it.",
+                            );
+                        } else {
+                            eprintln!("collection SAF folder import failed: {error}");
+                            state.emit_notice("error", format!("Couldn't scan folder: {error}"));
+                        }
+                        let _ = state.collection.finish_folder_scan_state(&folder_id, None);
+                        publish_collection_snapshot(state);
+                    }
+                    Err(error) => {
+                        eprintln!("collection SAF folder import task failed: {error}");
+                        state.emit_notice("error", "Couldn't scan the selected folder.");
+                        let _ = state.collection.finish_folder_scan_state(&folder_id, None);
+                        publish_collection_snapshot(state);
+                    }
+                }
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let _ = (cancel, tree_uri, display_name);
+                state.emit_notice(
+                    "error",
+                    "Android SAF folder scanning is only available on Android.",
+                );
+                let _ = state.collection.finish_folder_scan_state(&folder_id, None);
+                publish_collection_snapshot(state);
+            }
+        }
+    }
+}
+
+fn enqueue_resumed_collection_scans(state: &AppState) {
+    for (folder_id, kind, value, name) in state.collection.folders_needing_resume() {
+        let request = if kind == "tree" {
+            CollectionScanRequest::Tree {
+                folder_id,
+                tree_uri: value,
+                display_name: name,
+            }
+        } else {
+            CollectionScanRequest::Path {
+                folder_id,
+                path: value,
+            }
+        };
+        enqueue_collection_scan(state, request);
+    }
+}
+
 /// Lists downloaded YouTube/SoundCloud audio from the app audio cache as library rows.
 ///
 /// File names in the cache are provider-scoped identifiers; no filesystem path is exposed.
@@ -7592,17 +7885,7 @@ async fn play_saf_track(
             state.audio.stop_with_fade(0.3);
             return Ok(PlayOutcome::Aborted);
         }
-        let generation = state.waveform_generation.load(Ordering::SeqCst);
-        if let Some(dto) = mark_waveform_unavailable(
-            state,
-            playback_id,
-            generation,
-            "Waveform analysis is not available for SAF folders yet.",
-            duration_hint,
-        ) {
-            state.emit_event("party://waveform", &dto);
-            state.publish_guest_waveform();
-        }
+        spawn_saf_waveform_task(state, playback_id, source_id, file_size, duration_hint);
         Ok(PlayOutcome::Started)
     }
     #[cfg(not(target_os = "android"))]
@@ -7678,6 +7961,87 @@ async fn play_complete_file(
         write_waveform_sidecar,
     );
     Ok(PlayOutcome::Started)
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn spawn_saf_waveform_task(
+    state: &AppState,
+    playback_id: &str,
+    source_id: &str,
+    file_size: Option<u64>,
+    duration_hint_secs: Option<f64>,
+) {
+    if !playback_is_current(state, playback_id) {
+        return;
+    }
+    let generation = {
+        let Ok(mut waveform) = state.waveform.lock() else {
+            return;
+        };
+        if waveform.playback_id.as_deref() != Some(playback_id) {
+            return;
+        }
+        let generation = next_waveform_generation(state);
+        waveform.path = Some(format!("saf:{source_id}"));
+        waveform.status = "loading".to_owned();
+        waveform.error = None;
+        waveform.ready = false;
+        waveform.duration_secs = None;
+        generation
+    };
+    if state.app.get().is_some() {
+        let dto = state
+            .waveform
+            .lock()
+            .map(|guard| waveform_dto(&guard))
+            .unwrap_or(WaveformDto {
+                playback_id: Some(playback_id.to_owned()),
+                peaks: Vec::new(),
+                ready: false,
+                duration_secs: None,
+                status: "loading".to_owned(),
+                error: None,
+            });
+        state.emit_event("party://waveform", &dto);
+    }
+    let stored = state.db.get().and_then(|db| {
+        let size = file_size?;
+        db.load_waveform("local", source_id, size).ok().flatten()
+    });
+    let emitted_dto = if let Some(decoded) = stored {
+        let peaks_ready = valid_waveform_peaks(&decoded.peaks);
+        let duration = (decoded.duration_secs.is_finite() && decoded.duration_secs > 0.0)
+            .then_some(decoded.duration_secs);
+        let mut dto = None;
+        if let Ok(mut waveform) = state.waveform.lock()
+            && waveform.playback_id.as_deref() == Some(playback_id)
+            && waveform_generation_is_current(state, generation)
+        {
+            waveform.peaks = decoded.peaks;
+            waveform.duration_secs = duration;
+            waveform.ready = peaks_ready;
+            waveform.status = if peaks_ready { "ready" } else { "unavailable" }.to_owned();
+            waveform.error = if peaks_ready {
+                None
+            } else {
+                Some("decoded waveform is empty".to_owned())
+            };
+            dto = Some(waveform_dto(&waveform));
+        }
+        dto
+    } else {
+        mark_waveform_unavailable(
+            state,
+            playback_id,
+            generation,
+            "Waveform is not available yet. Analysis runs in the background.",
+            duration_hint_secs,
+        )
+    };
+    if let Some(dto) = emitted_dto {
+        state.emit_event("party://waveform", &dto);
+        state.publish_guest_waveform();
+    }
 }
 
 fn spawn_waveform_task(
@@ -9088,11 +9452,23 @@ fn apply_due_analysis_retries(
     true
 }
 
+fn foreground_local_source(
+    state: &AppState,
+    provider: &str,
+    source_id: &str,
+) -> Option<LocalSource> {
+    if provider == "local" {
+        state.collection.local_source_for(source_id)
+    } else {
+        cached_audio_path(state, provider, source_id).map(LocalSource::Path)
+    }
+}
+
 fn start_local_analysis_lane(
     state: &AppState,
     lane_index: usize,
     candidate: &AnalysisCandidate,
-    path: PathBuf,
+    source: LocalSource,
 ) -> bool {
     let provider = candidate.provider.clone();
     let source_id = candidate.source_id.clone();
@@ -9148,7 +9524,10 @@ fn start_local_analysis_lane(
     let task_source = source_id.clone();
     let wave_provider = provider.clone();
     let wave_source = source_id.clone();
-    let wave_path = path.clone();
+    let waveform_file_size = match &source {
+        LocalSource::Path(path) => fs::metadata(path).ok().map(|metadata| metadata.len()),
+        LocalSource::Tree { file_size, .. } => *file_size,
+    };
     let use_cache_sidecar = state.db.get().is_none();
     let write_primary_sidecar = provider != "local" && state.db.get().is_none();
     let finish_key = key;
@@ -9205,8 +9584,9 @@ fn start_local_analysis_lane(
                 let mut engine = lock_analysis_engine(&lane_engine);
                 engine.set_reccobeats_enabled(reccobeats_enabled);
                 let cache_sidecar = use_cache_sidecar.then_some(store_sidecar.as_path());
-                let outcome = engine.analyze_file_with_options_and_waveform(
-                    &path,
+                let outcome = analyze_collection_source(
+                    &mut engine,
+                    &source,
                     cache_sidecar,
                     &task_title,
                     None,
@@ -9221,12 +9601,12 @@ fn start_local_analysis_lane(
                     && let Some(waveform) = outcome.waveform.as_ref()
                     && waveform.duration_secs.is_finite()
                     && waveform.duration_secs > 0.0
-                    && let Ok(metadata) = fs::metadata(&wave_path)
+                    && let Some(file_size) = waveform_file_size
                 {
                     let _ = db.store_waveform(
                         &wave_provider,
                         &wave_source,
-                        metadata.len(),
+                        file_size,
                         &waveform.peaks,
                         waveform.duration_secs,
                     );
@@ -9523,6 +9903,87 @@ fn spawn_model_warmup(state: AppState) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn analyze_collection_source(
+    engine: &mut AnalysisEngine,
+    source: &LocalSource,
+    cache_sidecar: Option<&Path>,
+    title: &str,
+    artist: Option<&str>,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&mut dyn FnMut(AnalysisStage)>,
+    partial: Option<&mut dyn FnMut(&TrackAnalysisData)>,
+    force: bool,
+    write_primary_sidecar: bool,
+) -> Result<party_analysis::AnalysisOutcome, String> {
+    match source {
+        LocalSource::Path(path) => engine.analyze_file_with_options_and_waveform(
+            path,
+            cache_sidecar,
+            title,
+            artist,
+            cancel,
+            progress,
+            partial,
+            force,
+            write_primary_sidecar,
+        ),
+        LocalSource::Tree {
+            tree_uri,
+            document_id,
+            file_name,
+            file_size,
+        } => {
+            #[cfg(target_os = "android")]
+            {
+                let input = android_saf::analysis_input(
+                    tree_uri.clone(),
+                    document_id.clone(),
+                    file_name,
+                    *file_size,
+                )?;
+                engine.analyze_reader_with_options_and_waveform(
+                    &input,
+                    cache_sidecar,
+                    title,
+                    artist,
+                    cancel,
+                    progress,
+                    partial,
+                    force,
+                    false,
+                )
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let _ = (
+                    tree_uri,
+                    document_id,
+                    file_name,
+                    file_size,
+                    cache_sidecar,
+                    title,
+                    artist,
+                    cancel,
+                    progress,
+                    partial,
+                    force,
+                    write_primary_sidecar,
+                );
+                Err("Android SAF analysis is only available on Android.".to_owned())
+            }
+        }
+    }
+}
+
+fn is_saf_access_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("revoked")
+        || lower.contains("permission")
+        || lower.contains("securityexception")
+        || lower.contains("lost access")
+}
+
 fn start_collection_analysis_lane(state: &AppState, lane_index: usize, job: CollectionJob) -> bool {
     let Ok(heavy_permit) = state.heavy_cpu.clone().try_acquire_owned() else {
         state.collection.requeue_job(job);
@@ -9553,7 +10014,7 @@ fn start_collection_analysis_lane(state: &AppState, lane_index: usize, job: Coll
     tauri::async_runtime::spawn(async move {
         let CollectionJob {
             source_id,
-            path,
+            source,
             title,
             artist,
             force,
@@ -9563,9 +10024,13 @@ fn start_collection_analysis_lane(state: &AppState, lane_index: usize, job: Coll
         } = job;
         let finish_source = source_id.clone();
         let store_source = finish_source.clone();
+        let waveform_file_size = match &source {
+            LocalSource::Path(path) => fs::metadata(path).ok().map(|metadata| metadata.len()),
+            LocalSource::Tree { file_size, .. } => *file_size,
+        };
         let requeue_template = CollectionJob {
             source_id: source_id.clone(),
-            path: path.clone(),
+            source: source.clone(),
             title: title.clone(),
             artist: artist.clone(),
             force,
@@ -9604,8 +10069,9 @@ fn start_collection_analysis_lane(state: &AppState, lane_index: usize, job: Coll
                     .get()
                     .is_none()
                     .then_some(store_sidecar.as_path());
-                let outcome = engine.analyze_file_with_options_and_waveform(
-                    &path,
+                let outcome = analyze_collection_source(
+                    &mut engine,
+                    &source,
                     cache_sidecar,
                     &title,
                     artist.as_deref(),
@@ -9620,12 +10086,12 @@ fn start_collection_analysis_lane(state: &AppState, lane_index: usize, job: Coll
                     && let Some(waveform) = outcome.waveform.as_ref()
                     && waveform.duration_secs.is_finite()
                     && waveform.duration_secs > 0.0
-                    && let Ok(metadata) = fs::metadata(&path)
+                    && let Some(file_size) = waveform_file_size
                 {
                     let _ = db.store_waveform(
                         "local",
                         &store_source,
-                        metadata.len(),
+                        file_size,
                         &waveform.peaks,
                         waveform.duration_secs,
                     );
@@ -9689,10 +10155,26 @@ fn start_collection_analysis_lane(state: &AppState, lane_index: usize, job: Coll
             );
         }
         let analysis_succeeded = result.is_ok();
+        let access_error = result
+            .as_ref()
+            .err()
+            .filter(|error| is_saf_access_error(error))
+            .cloned();
         if let Err(error) = task_state.collection.finish_job(&finish_source, result) {
             eprintln!(
                 "collection analysis persist failed for local:{finish_source}: {}",
                 truncate_error_detail(&error, ERROR_DETAIL_MAX_CHARS)
+            );
+        }
+        if access_error.is_some()
+            && task_state
+                .collection
+                .mark_tree_source_unavailable(&finish_source)
+                .unwrap_or(false)
+        {
+            task_state.emit_notice(
+                "warning",
+                "Folder access was revoked. Pick the folder again to re-authorize it.",
             );
         }
         if analysis_succeeded {
@@ -9738,7 +10220,7 @@ fn foreground_analysis_pending(state: &AppState, candidates: &[AnalysisCandidate
         if running.contains(&key) || inflight_keys.contains(&key) || errors.contains_key(&key) {
             continue;
         }
-        if cached_audio_path(state, &candidate.provider, &candidate.source_id).is_some() {
+        if foreground_local_source(state, &candidate.provider, &candidate.source_id).is_some() {
             if !local_done.contains(&key) {
                 return true;
             }
@@ -9860,15 +10342,15 @@ async fn analysis_loop(state: AppState) {
                     {
                         continue;
                     }
-                    if let Some(path) =
-                        cached_audio_path(&state, &candidate.provider, &candidate.source_id)
+                    if let Some(source) =
+                        foreground_local_source(&state, &candidate.provider, &candidate.source_id)
                     {
-                        picked_local = Some((candidate.clone(), path));
+                        picked_local = Some((candidate.clone(), source));
                         break;
                     }
                 }
-                if let Some((candidate, path)) = picked_local {
-                    if !start_local_analysis_lane(&state, lane_index, &candidate, path) {
+                if let Some((candidate, source)) = picked_local {
+                    if !start_local_analysis_lane(&state, lane_index, &candidate, source) {
                         break;
                     }
                     continue;
@@ -9883,7 +10365,7 @@ async fn analysis_loop(state: AppState) {
                     {
                         continue;
                     }
-                    if cached_audio_path(&state, &candidate.provider, &candidate.source_id)
+                    if foreground_local_source(&state, &candidate.provider, &candidate.source_id)
                         .is_some()
                     {
                         continue;
@@ -11190,25 +11672,22 @@ fn toggle_track_like(
     })
 }
 
-async fn add_collection_paths(
+fn enqueue_collection_paths(
     state: &AppState,
     paths: Vec<String>,
-) -> Result<(CollectionSnapshotDto, Vec<String>), String> {
-    let manager = Arc::clone(&state.collection);
-    let failures = run_low_priority_task("party-collection-scan", move || {
-        let mut failures = Vec::new();
-        for path in paths {
-            let label = path.trim().to_owned();
-            if let Err(error) = manager.add_folder(&path) {
-                failures.push(format!("{label}: {error}"));
+) -> (CollectionSnapshotDto, Vec<String>) {
+    let mut failures = Vec::new();
+    for path in paths {
+        let label = path.trim().to_owned();
+        match state.collection.register_path_folder(&path) {
+            Ok(folder_id) => {
+                enqueue_collection_scan(state, CollectionScanRequest::Path { folder_id, path });
             }
+            Err(error) => failures.push(format!("{label}: {error}")),
         }
-        failures
-    })
-    .await
-    .map_err(|error| format!("folder scan task failed: {error}"))?;
+    }
     let snapshot = publish_collection_snapshot(state);
-    Ok((snapshot, failures))
+    (snapshot, failures)
 }
 
 #[tauri::command]
@@ -11217,20 +11696,11 @@ async fn add_collection_folder(
     path: String,
 ) -> Result<CollectionSnapshotDto, String> {
     let state = state.inner().clone();
-    let (snapshot, failures) = add_collection_paths(&state, vec![path]).await?;
+    let (snapshot, failures) = enqueue_collection_paths(&state, vec![path]);
     if let Some(error) = failures.into_iter().next() {
         return Err(error);
     }
     Ok(snapshot)
-}
-
-#[cfg(target_os = "android")]
-fn is_saf_permission_error(error: &str) -> bool {
-    let lower = error.to_ascii_lowercase();
-    lower.contains("revoked")
-        || lower.contains("securityexception")
-        || lower.contains("lost permission")
-        || lower.contains("permission denied")
 }
 
 #[cfg(target_os = "android")]
@@ -11260,51 +11730,6 @@ fn reconcile_android_collection_permissions(state: &AppState) {
             ),
         );
     }
-}
-
-#[cfg(target_os = "android")]
-async fn add_android_tree_folder(
-    state: &AppState,
-    picked: android_saf::PickedTree,
-) -> Result<CollectionSnapshotDto, String> {
-    let tree_uri = picked.tree_uri.clone();
-    let scan_tree = tree_uri.clone();
-    let scanned = run_low_priority_task("party-collection-scan", move || {
-        android_saf::scan_tree(&scan_tree)
-    })
-    .await
-    .map_err(|error| format!("folder scan task failed: {error}"))?;
-    let entries = match scanned {
-        Ok(entries) => entries,
-        Err(error) => {
-            if is_saf_permission_error(&error) {
-                if let Some((folder_id, _)) = state
-                    .collection
-                    .tree_folders()
-                    .into_iter()
-                    .find(|(_, uri)| uri == &tree_uri)
-                {
-                    let _ = state
-                        .collection
-                        .set_tree_folder_available(&folder_id, false);
-                }
-                state.emit_notice(
-                    "warning",
-                    "Folder access was revoked. Pick the folder again to re-authorize it.",
-                );
-            }
-            return Err(error);
-        }
-    };
-    let manager = Arc::clone(&state.collection);
-    let display_name = picked.display_name;
-    let add_tree = tree_uri.clone();
-    run_low_priority_task("party-collection-scan", move || {
-        manager.add_tree_folder(&add_tree, &display_name, entries)
-    })
-    .await
-    .map_err(|error| format!("folder scan task failed: {error}"))??;
-    Ok(publish_collection_snapshot(state))
 }
 
 #[cfg(not(any(desktop, target_os = "android")))]
@@ -11351,7 +11776,7 @@ async fn pick_collection_folders(
             .filter_map(|folder| folder.into_path().ok())
             .collect::<Vec<_>>();
         let paths = picked_folder_path_strings(picked_paths)?;
-        let (snapshot, failures) = add_collection_paths(&state, paths).await?;
+        let (snapshot, failures) = enqueue_collection_paths(&state, paths);
         if !failures.is_empty() {
             state.emit_notice(
                 "error",
@@ -11370,7 +11795,18 @@ async fn pick_collection_folders(
         let Some(picked) = picked else {
             return Ok(build_collection_snapshot(&state));
         };
-        return add_android_tree_folder(&state, picked).await;
+        let folder_id = state
+            .collection
+            .register_tree_folder(&picked.tree_uri, &picked.display_name)?;
+        enqueue_collection_scan(
+            &state,
+            CollectionScanRequest::Tree {
+                folder_id,
+                tree_uri: picked.tree_uri,
+                display_name: picked.display_name,
+            },
+        );
+        return Ok(publish_collection_snapshot(&state));
     }
     #[cfg(not(any(desktop, target_os = "android")))]
     {
@@ -11386,59 +11822,38 @@ async fn rescan_collection_folder(
 ) -> Result<CollectionSnapshotDto, String> {
     let state = state.inner().clone();
     let folder_id = folder_id.trim().to_owned();
-    if let Some(tree_uri) = state.collection.folder_tree_uri(&folder_id) {
+    let (kind, value, name) = state
+        .collection
+        .folder_location(&folder_id)
+        .ok_or_else(|| "Folder is not in the collection.".to_owned())?;
+    if kind == "tree" {
         #[cfg(target_os = "android")]
         {
-            let scan_tree = tree_uri.clone();
-            let scanned = run_low_priority_task("party-collection-rescan", move || {
-                android_saf::scan_tree(&scan_tree)
-            })
-            .await
-            .map_err(|error| format!("folder rescan task failed: {error}"))?;
-            let entries = match scanned {
-                Ok(entries) => entries,
-                Err(error) => {
-                    if is_saf_permission_error(&error) {
-                        let _ = state
-                            .collection
-                            .set_tree_folder_available(&folder_id, false);
-                        state.emit_notice(
-                            "warning",
-                            "Folder access was revoked. Pick the folder again to re-authorize it.",
-                        );
-                    }
-                    return Err(error);
-                }
-            };
-            let name = state
-                .collection
-                .snapshot()
-                .folders
-                .into_iter()
-                .find(|folder| folder.id == folder_id)
-                .map(|folder| folder.name)
-                .unwrap_or_else(|| "Music folder".to_owned());
-            let manager = Arc::clone(&state.collection);
-            let add_tree = tree_uri.clone();
-            run_low_priority_task("party-collection-rescan", move || {
-                manager.add_tree_folder(&add_tree, &name, entries)
-            })
-            .await
-            .map_err(|error| format!("folder rescan task failed: {error}"))??;
+            let registered = state.collection.register_tree_folder(&value, &name)?;
+            enqueue_collection_scan(
+                &state,
+                CollectionScanRequest::Tree {
+                    folder_id: registered,
+                    tree_uri: value,
+                    display_name: name,
+                },
+            );
             return Ok(publish_collection_snapshot(&state));
         }
         #[cfg(not(target_os = "android"))]
         {
-            let _ = tree_uri;
+            let _ = (value, name);
             return Err("SAF folders are only available on Android.".to_owned());
         }
     }
-    let manager = Arc::clone(&state.collection);
-    run_low_priority_task("party-collection-rescan", move || {
-        manager.rescan_folder(&folder_id)
-    })
-    .await
-    .map_err(|error| format!("folder rescan task failed: {error}"))??;
+    let registered = state.collection.register_path_folder(&value)?;
+    enqueue_collection_scan(
+        &state,
+        CollectionScanRequest::Path {
+            folder_id: registered,
+            path: value,
+        },
+    );
     Ok(publish_collection_snapshot(&state))
 }
 
@@ -11450,6 +11865,7 @@ async fn remove_collection_folder(
     let state = state.inner().clone();
     let manager = Arc::clone(&state.collection);
     let folder_id = folder_id.trim().to_owned();
+    cancel_collection_scan(&state, &folder_id);
     #[cfg(target_os = "android")]
     let tree_uri = state.collection.folder_tree_uri(&folder_id);
     run_low_priority_task("party-collection-remove", move || {
@@ -14312,13 +14728,8 @@ pub fn run() {
                     "Couldn't open the guest invite automatically. Use Start party to try again.",
                 );
             }
-            let resume_collection = Arc::clone(&state.collection);
-            tauri::async_runtime::spawn(async move {
-                let _ = run_low_priority_task("party-collection-resume", move || {
-                    resume_collection.resume_pending_scans()
-                })
-                .await;
-            });
+            enqueue_resumed_collection_scans(&state);
+            state.analysis_notify.notify_one();
             tauri::async_runtime::spawn(monitor_loop(state.clone()));
             tauri::async_runtime::spawn(controller_loop(state.clone()));
             tauri::async_runtime::spawn(analysis_loop(state.clone()));

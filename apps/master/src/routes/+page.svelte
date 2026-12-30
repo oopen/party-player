@@ -216,6 +216,9 @@
 		analysisPowerStatusCode,
 		autoFillPendingProposal,
 		localTrackQuality,
+		collectionActivityState,
+		collectionFolderScanPercent,
+		collectionFolderScanState,
 		collectionTagOptions,
 		collectionTrackSearchText,
 		effectiveYearRange,
@@ -261,6 +264,7 @@
 	import ArtistIcon from '../lib/components/ArtistIcon.svelte';
 	import ArtistLink from '../lib/components/ArtistLink.svelte';
 	import Avatar from '../lib/components/Avatar.svelte';
+	import CollectionActivityBar from '../lib/components/CollectionActivityBar.svelte';
 	import ConfirmDialog from '../lib/components/ConfirmDialog.svelte';
 	import InviteCard from '../lib/components/InviteCard.svelte';
 	import NowPlayingBackdrop from '../lib/components/NowPlayingBackdrop.svelte';
@@ -1235,6 +1239,12 @@
 			? t('settings.analysis.batteryPercent', { percent: effectivePowerStatus.batteryPercent })
 			: null
 	);
+	const collectionPlaybackActive = $derived(
+		Boolean(playback && (playback.playing || playback.preparing)) || audioBusy || awaitingAudio
+	);
+	const collectionActivity = $derived(
+		collectionActivityState(collection, effectivePowerStatus, collectionPlaybackActive)
+	);
 	const autoFillStatusText = $derived.by(() => {
 		if (autoFillPending) {
 			return t('settings.autofill.statusPending', { title: autoFillPending.title });
@@ -1529,13 +1539,6 @@
 				? collectionTracks.filter((track) => track.analysis_state === 'failed').length
 				: collectionFolderStatsFromFolders.failed
 	);
-	const collectionFolderAnalyzedCount = $derived(
-		collectionTracks.length > 0
-			? collectionTracks.filter(
-					(track) => track.origin === 'folder' && track.analysis_state === 'done'
-				).length
-			: collectionFolderStatsFromFolders.analyzed
-	);
 	const collectionTotalTracks = $derived(
 		typeof collection?.total_tracks === 'number' && collection.total_tracks > 0
 			? collection.total_tracks
@@ -1544,11 +1547,6 @@
 				: collectionFolderTrackCount + collectionCacheCount > 0
 					? collectionFolderTrackCount + collectionCacheCount
 					: collectionPageTotal
-	);
-	const collectionAnalysisPercent = $derived(
-		collectionFolderTrackCount > 0
-			? Math.round((collectionFolderAnalyzedCount / collectionFolderTrackCount) * 100)
-			: 100
 	);
 	const collectionFilterOptions = $derived.by(() => {
 		const local = collectionTagOptions(collectionKnownTracks);
@@ -6497,6 +6495,16 @@
 		return singleLine.length > 140 ? `${singleLine.slice(0, 139)}…` : singleLine;
 	}
 
+	function collectionFolderScanSignature(snapshot: CollectionSnapshot | null | undefined): string {
+		return JSON.stringify(
+			(snapshot?.folders ?? []).map((folder) => [
+				folder.id,
+				folder.scan_state ?? 'idle',
+				folder.scan_progress ?? null
+			])
+		);
+	}
+
 	async function pickCollectionFoldersAction() {
 		if (collectionPickBusy) return;
 		dismissKeyboard();
@@ -6510,10 +6518,15 @@
 				!previous ||
 				(previous.folders?.length ?? 0) !== (next.folders?.length ?? 0) ||
 				(previous.tracks?.length ?? 0) !== (next.tracks?.length ?? 0) ||
-				JSON.stringify(previous.folders) !== JSON.stringify(next.folders);
+				JSON.stringify(previous.folders) !== JSON.stringify(next.folders) ||
+				collectionFolderScanSignature(previous) !== collectionFolderScanSignature(next);
 			applyCollectionSnapshot(next);
 			if (collectionServerSupported !== false) scheduleCollectionRefresh();
 			if (changed) {
+				collectionManualPath = '';
+				collectionPathOpen = false;
+				collectionPickError = null;
+				if (collectionFoldersOpen) closeCollectionFoldersDialog();
 				toasts.success(
 					'Music folders updated',
 					'New and changed tracks are scanned and analyzed in the background.'
@@ -6540,6 +6553,8 @@
 			if (collectionServerSupported !== false) scheduleCollectionRefresh();
 			collectionManualPath = '';
 			collectionPathOpen = false;
+			collectionPickError = null;
+			if (collectionFoldersOpen) closeCollectionFoldersDialog();
 			toasts.success('Folder added', 'Scanning and analyzing tracks in the background.');
 		} catch (err) {
 			if (!disposed) toasts.error("Couldn't add that folder", err);
@@ -7706,6 +7721,8 @@
 			</div>
 		</header>
 
+		<CollectionActivityBar activity={collectionActivity} />
+
 		{#if updateBannerVisible && updateStatus}
 			<UpdateBanner
 				status={updateStatus}
@@ -8580,50 +8597,6 @@
 												</div>
 											</div>
 										</section>
-
-										{#if collectionAnalyzingCount > 0 || collectionPendingCount > 0}
-											<section
-												role="status"
-												aria-live="polite"
-												class="panel flex items-start gap-3 rounded-3xl p-3 sm:p-4"
-											>
-												<span class="{ICON_TILE} text-fuchsia-200">
-													<LoaderCircle class="h-4 w-4 animate-spin" />
-												</span>
-												<div class="min-w-0 flex-1">
-													<div class="flex flex-wrap items-center justify-between gap-2">
-														<p class="text-sm font-bold text-white">
-															{#if collectionAnalyzingCount > 0}
-																Analyzing {collectionAnalyzingCount}
-																{collectionAnalyzingCount === 1 ? 'track' : 'tracks'}…
-															{:else}
-																{collectionPendingCount}
-																{collectionPendingCount === 1 ? 'track' : 'tracks'} queued for analysis
-															{/if}
-														</p>
-														<span class="font-mono text-[11px] text-white/50 tabular-nums">
-															{collectionFolderAnalyzedCount} / {collectionFolderTrackCount} analyzed
-														</span>
-													</div>
-													<div
-														class="mt-2 h-1.5 overflow-hidden rounded-full bg-white/[0.08]"
-														role="progressbar"
-														aria-label="Local folder analysis progress"
-														aria-valuemin="0"
-														aria-valuemax="100"
-														aria-valuenow={collectionAnalysisPercent}
-													>
-														<div
-															class="bg-accent-gradient h-full rounded-full transition-[width] duration-500"
-															style="width: {collectionAnalysisPercent}%"
-														></div>
-													</div>
-													<p class="mt-1.5 text-[11px] text-white/45">
-														Analysis runs in the background and keeps CPU headroom for playback.
-													</p>
-												</div>
-											</section>
-										{/if}
 
 										<section
 											aria-labelledby="collection-tracks-title"
@@ -10265,7 +10238,7 @@
 												void saveHostIdentityAction();
 											}}
 										>
-											<div class="grid gap-3 sm:grid-cols-2">
+											<div class="grid gap-3">
 												<label class="block min-w-0">
 													<span
 														class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
@@ -10294,25 +10267,6 @@
 														{t('settings.host.nameHint')}
 													</span>
 												</label>
-												<div class="block min-w-0">
-													<span
-														class="text-[10px] font-semibold tracking-[0.14em] text-white/40 uppercase"
-													>
-														{t('settings.host.labelLabel')}
-													</span>
-													<div
-														class="mt-1 flex h-11 items-center gap-2 rounded-2xl border border-white/[0.08] bg-white/[0.03] px-3 text-sm text-white/75 sm:h-10"
-													>
-														<span
-															class="inline-flex items-center rounded-full border border-fuchsia-300/25 bg-fuchsia-500/10 px-1.5 py-0.5 text-[10px] font-bold tracking-wider text-fuchsia-100 uppercase"
-														>
-															Host
-														</span>
-														<span class="text-[11px] leading-relaxed text-white/45">
-															{t('settings.host.labelFixedHint')}
-														</span>
-													</div>
-												</div>
 											</div>
 											<div
 												class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] px-3 py-2.5"
@@ -12762,9 +12716,12 @@
 					<ul class="space-y-2">
 						{#each collectionFolders as folder (folder.id)}
 							{const folderBusy = $derived(collectionFolderBusyId === folder.id)}
+							{const folderScanState = $derived(collectionFolderScanState(folder))}
+							{const folderScanPercent = $derived(collectionFolderScanPercent(folder))}
+							{const folderScanActive = $derived(folderScanState !== 'idle')}
 							<li
 								class="rounded-2xl border border-white/[0.06] bg-white/[0.025] p-3"
-								aria-busy={folderBusy}
+								aria-busy={folderBusy || folderScanState === 'scanning'}
 							>
 								<div class="flex flex-wrap items-start gap-3">
 									<span
@@ -12788,6 +12745,25 @@
 													class="inline-flex shrink-0 items-center rounded-full border border-rose-400/25 bg-rose-500/10 px-2 py-0.5 text-[9.5px] font-bold tracking-wide text-rose-100 uppercase"
 												>
 													Unavailable
+												</span>
+											{/if}
+											{#if folderScanState === 'queued'}
+												<span
+													class="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-300/25 bg-amber-400/10 px-2 py-0.5 text-[9.5px] font-bold tracking-wide text-amber-100"
+												>
+													<Clock3 class="h-2.5 w-2.5" aria-hidden="true" />
+													{t('collection.folder.queued')}
+												</span>
+											{:else if folderScanState === 'scanning'}
+												<span
+													class="inline-flex shrink-0 items-center gap-1 rounded-full border border-fuchsia-300/25 bg-fuchsia-500/10 px-2 py-0.5 text-[9.5px] font-bold tracking-wide text-fuchsia-100"
+												>
+													<LoaderCircle class="h-2.5 w-2.5 animate-spin" aria-hidden="true" />
+													{folderScanPercent != null
+														? t('collection.folder.scanningPercent', {
+																percent: folderScanPercent
+															})
+														: t('collection.folder.scanning')}
 												</span>
 											{/if}
 										</div>
@@ -12848,11 +12824,15 @@
 											type="button"
 											class={buttonClass('ghost', 'iconSm', 'h-11 w-11 sm:h-9 sm:w-9')}
 											onclick={() => void rescanCollectionFolderAction(folder)}
-											disabled={folderBusy}
+											disabled={folderBusy || folderScanActive}
 											title="Rescan folder for new and removed files"
 											aria-label="Rescan {folder.name}"
 										>
-											<FolderSearch class="h-4 w-4" />
+											{#if folderBusy || folderScanActive}
+												<LoaderCircle class="h-4 w-4 animate-spin" />
+											{:else}
+												<FolderSearch class="h-4 w-4" />
+											{/if}
 										</button>
 										<button
 											type="button"

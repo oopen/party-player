@@ -7,6 +7,7 @@
 //! - Validated `.analysis.v1` JSON sidecar (schema v2) cached next to the audio file.
 
 pub mod audio;
+pub use audio::ReaderInput;
 pub mod cache;
 pub mod dsp;
 mod key;
@@ -422,6 +423,11 @@ pub fn cached_gain_for_analysis(
     Some((key, party_audio::CachedGain::new(measurement, plan)))
 }
 
+enum AnalysisMedia<'a> {
+    Path(&'a Path),
+    Reader(&'a ReaderInput),
+}
+
 /// Result of an analysis pass including the waveform produced by the same single decode.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AnalysisOutcome {
@@ -681,8 +687,8 @@ impl AnalysisEngine {
         title: &str,
         artist: Option<&str>,
         cancel: Option<&AtomicBool>,
-        mut progress: Option<&mut dyn FnMut(AnalysisStage)>,
-        mut partial: Option<&mut dyn FnMut(&TrackAnalysisData)>,
+        progress: Option<&mut dyn FnMut(AnalysisStage)>,
+        partial: Option<&mut dyn FnMut(&TrackAnalysisData)>,
         force: bool,
         write_primary_sidecar: bool,
     ) -> Result<AnalysisOutcome, String> {
@@ -692,8 +698,74 @@ impl AnalysisEngine {
         let metadata = fs::metadata(path).map_err(|error| format!("analysis metadata: {error}"))?;
         let file_size = metadata.len();
         let sidecar = sidecar_path(path);
+        self.analyze_media_with_options_and_waveform(
+            AnalysisMedia::Path(path),
+            file_size,
+            Some(&sidecar),
+            cache_sidecar,
+            title,
+            artist,
+            cancel,
+            progress,
+            partial,
+            force,
+            write_primary_sidecar,
+        )
+    }
+
+    /// Reader-backed equivalent of [`Self::analyze_file_with_options_and_waveform`] used for
+    /// Android SAF documents. No primary sidecar is written next to the audio source; only the
+    /// optional app-data cache sidecar and caller-owned database records are persisted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn analyze_reader_with_options_and_waveform(
+        &mut self,
+        input: &ReaderInput,
+        cache_sidecar: Option<&Path>,
+        title: &str,
+        artist: Option<&str>,
+        cancel: Option<&AtomicBool>,
+        progress: Option<&mut dyn FnMut(AnalysisStage)>,
+        partial: Option<&mut dyn FnMut(&TrackAnalysisData)>,
+        force: bool,
+        write_primary_sidecar: bool,
+    ) -> Result<AnalysisOutcome, String> {
+        self.analyze_media_with_options_and_waveform(
+            AnalysisMedia::Reader(input),
+            input.byte_len,
+            None,
+            cache_sidecar,
+            title,
+            artist,
+            cancel,
+            progress,
+            partial,
+            force,
+            write_primary_sidecar,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn analyze_media_with_options_and_waveform(
+        &mut self,
+        media: AnalysisMedia<'_>,
+        file_size: u64,
+        sidecar: Option<&Path>,
+        cache_sidecar: Option<&Path>,
+        title: &str,
+        artist: Option<&str>,
+        cancel: Option<&AtomicBool>,
+        mut progress: Option<&mut dyn FnMut(AnalysisStage)>,
+        mut partial: Option<&mut dyn FnMut(&TrackAnalysisData)>,
+        force: bool,
+        write_primary_sidecar: bool,
+    ) -> Result<AnalysisOutcome, String> {
+        if is_cancelled(cancel) {
+            return Err(cancelled_error());
+        }
         if !force {
-            if let Some(cached) = Self::read_valid_sidecar_file(&sidecar, file_size) {
+            if let Some(sidecar_path) = sidecar
+                && let Some(cached) = Self::read_valid_sidecar_file(sidecar_path, file_size)
+            {
                 emit_stage(&mut progress, AnalysisStage::Done);
                 return Ok(AnalysisOutcome {
                     data: cached,
@@ -717,7 +789,13 @@ impl AnalysisEngine {
         let log_timings = std::env::var_os("PARTY_ANALYSIS_TIMINGS").is_some();
         let stage_started = Instant::now();
         emit_stage(&mut progress, AnalysisStage::Decoding);
-        let audio = match audio::load_bounded_audio_cancellable(path, cancel) {
+        let audio = match media {
+            AnalysisMedia::Path(path) => audio::load_bounded_audio_cancellable(path, cancel),
+            AnalysisMedia::Reader(input) => {
+                audio::load_bounded_audio_reader_cancellable(input, cancel)
+            }
+        };
+        let audio = match audio {
             Ok(audio) => audio,
             Err(error) if error == ANALYSIS_CANCELLED_ERROR || is_cancelled(cancel) => {
                 return Err(cancelled_error());
@@ -951,11 +1029,11 @@ impl AnalysisEngine {
             }
         }
         if let Ok(text) = serde_json::to_string(&data) {
-            if write_primary_sidecar {
-                let _ = write_sidecar_atomic(&sidecar, &text);
+            if write_primary_sidecar && let Some(sidecar_path) = sidecar {
+                let _ = write_sidecar_atomic(sidecar_path, &text);
             }
             if let Some(cache_path) = cache_sidecar
-                && (!write_primary_sidecar || cache_path != sidecar)
+                && (!write_primary_sidecar || Some(cache_path) != sidecar)
             {
                 let _ = write_sidecar_atomic(cache_path, &text);
             }
@@ -1782,6 +1860,80 @@ mod tests {
             "energy should be non-zero"
         );
         assert_eq!(data.source, "dsp");
+    }
+
+    #[test]
+    fn reader_backed_analysis_matches_path_analysis_and_uses_cache_sidecar() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../party-audio/tests/fixtures/opus_stereo_tone.webm");
+        let audio_path = dir.path().join("opus_stereo_tone.webm");
+        fs::copy(&fixture, &audio_path).expect("copy fixture");
+        let bytes = Arc::new(fs::read(&fixture).expect("read fixture"));
+        let byte_len = bytes.len() as u64;
+        let input = ReaderInput {
+            extension: Some("webm".to_owned()),
+            byte_len,
+            open: Arc::new(move || {
+                let bytes = Arc::clone(&bytes);
+                Ok(Box::new(std::io::Cursor::new(bytes.as_ref().clone()))
+                    as Box<dyn party_audio::ReadSeek>)
+            }),
+        };
+        let options = || AnalysisOptions {
+            models_dir: dir.path().join("models"),
+            reccobeats_enabled: false,
+            local_models_enabled: false,
+            allow_audio_upload: false,
+        };
+        let mut path_engine = AnalysisEngine::new(options());
+        let path_outcome = path_engine
+            .analyze_file_with_options_and_waveform(
+                &audio_path,
+                None,
+                "Tone",
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
+            .expect("path analysis");
+        let cache_sidecar = dir.path().join("cache/local-saf.analysis.v1");
+        let mut reader_engine = AnalysisEngine::new(options());
+        let reader_outcome = reader_engine
+            .analyze_reader_with_options_and_waveform(
+                &input,
+                Some(&cache_sidecar),
+                "Tone",
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
+            .expect("reader analysis");
+        assert_eq!(reader_outcome.data, path_outcome.data);
+        assert_eq!(reader_outcome.waveform, path_outcome.waveform);
+        assert!(!sidecar_path(&audio_path).exists());
+        assert!(cache_sidecar.is_file());
+        let cached_outcome = reader_engine
+            .analyze_reader_with_options_and_waveform(
+                &input,
+                Some(&cache_sidecar),
+                "Tone",
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
+            .expect("cached reader analysis");
+        assert_eq!(cached_outcome.data, path_outcome.data);
+        assert!(cached_outcome.waveform.is_none());
     }
 
     #[test]

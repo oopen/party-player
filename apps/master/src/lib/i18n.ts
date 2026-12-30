@@ -247,10 +247,6 @@ export const messages = {
 	'settings.host.nameHint':
 		'Shown wherever the host is mentioned. Must be unique among party members (max 32 characters).',
 	'settings.host.namePlaceholder': 'Host',
-	'settings.host.labelLabel': 'Host badge label',
-	'settings.host.labelHint': 'The Host badge is fixed to Host.',
-	'settings.host.labelPlaceholder': 'Host',
-	'settings.host.labelFixedHint': 'Fixed label for Master, guests and TV',
 	'settings.host.preview': 'Preview',
 	'settings.host.save': 'Save host name',
 	'settings.host.saving': 'Saving…',
@@ -258,7 +254,6 @@ export const messages = {
 	'settings.host.savedDetail': '{name} · Host',
 	'settings.host.errorEmpty': 'Enter a host display name.',
 	'settings.host.errorTooLong': 'Host display name must be 32 characters or fewer.',
-	'settings.host.labelTooLong': 'Host badge label must be 24 characters or fewer.',
 	'settings.host.errorControl': 'Host identity cannot contain control characters.',
 	'settings.host.errorGeneric': "Couldn't update the host identity",
 	'settings.host.badgeAria': 'Host badge: {label}',
@@ -519,7 +514,33 @@ export const messages = {
 	'settings.support.privacyNote':
 		'Reminder choices are stored only in local settings. Party Player sends no analytics or tracking.',
 	'settings.support.updateFailed':
-		"Couldn't update support reminder preferences. Try again in a moment."
+		"Couldn't update support reminder preferences. Try again in a moment.",
+
+	// Background collection activity and folder scan status (spec 028)
+	'collection.activity.regionLabel': 'Collection background activity',
+	'collection.activity.scanning': 'Scanning {count} folders…',
+	'collection.activity.scanningOne': 'Scanning 1 folder…',
+	'collection.activity.scanningPercent': 'Scanning {count} folders · {percent}%',
+	'collection.activity.scanningPercentOne': 'Scanning 1 folder · {percent}%',
+	'collection.activity.queuedFolders': '{count} folders queued',
+	'collection.activity.queuedFoldersOne': '1 folder queued',
+	'collection.activity.scanningNames': 'Scanning: {names}',
+	'collection.activity.queuedNames': 'Queued: {names}',
+	'collection.activity.analyzing': 'Analyzing {count} tracks…',
+	'collection.activity.analyzingOne': 'Analyzing 1 track…',
+	'collection.activity.analysisQueued': '{count} tracks queued for analysis',
+	'collection.activity.analysisQueuedOne': '1 track queued for analysis',
+	'collection.activity.analysisProgress': '{analyzed} of {total} analyzed · {percent}%',
+	'collection.activity.scanProgressLabel': 'Folder scan progress',
+	'collection.activity.analysisProgressLabel': 'Track analysis progress',
+	'collection.activity.indeterminate': 'In progress',
+	'collection.activity.pausedLabel': 'Paused',
+	'collection.activity.pausedPlayback': 'Paused during playback',
+	'collection.activity.pausedPower': 'Paused: {reason}',
+	'collection.activity.pausedPowerDefault': 'Paused by power policy',
+	'collection.folder.queued': 'Queued',
+	'collection.folder.scanning': 'Scanning…',
+	'collection.folder.scanningPercent': 'Scanning {percent}%'
 } as const;
 
 export type MessageKey = keyof typeof messages;

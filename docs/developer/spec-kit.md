@@ -68,7 +68,7 @@ updates it locally. Do not commit it.
 | `specs/025-funding-support` | GitHub Funding config, public sponsor data, Support/Contributors pages and discreet local reminders implemented locally (funding accounts and token secret pending) |
 | `specs/026-post-v020-fixes` | Auto-fill lifecycle/manual action, permanent Host label, YouTube/SoundCloud URL paste/share/open, shared search/quality badges and Android SAF reliability fix implemented locally (device SAF audit pending) |
 | `specs/027-ci-pipeline-flow` | Git-flow CI triggers, `develop -> main` reuse/coalescing, concurrency isolation, CI-sequenced Release `workflow_run` with frontend artifact reuse and tag publish provenance hardening (remote pipeline validation pending) |
-| `specs/026-post-v020-fixes` | Post-v0.2.0 fixes: auto-fill arming/manual action, permanent Host label, YouTube/SoundCloud URL paste/share/open, shared Guest/Master search, color-coded quality badges and Android SAF permission reliability (implemented locally) |
+| `specs/028-background-local-folder-analysis` | Background folder scan queue with non-blocking folder dialog, global top activity progress bar, complete Android SAF streaming analysis/waveforms and legacy SAF failure healing implemented locally (device SAF audit pending) |
 
 Historical specs are retained as the feature record. Do not rewrite merged specs to match
 later behavior; add a new spec or an architecture/decision note instead.

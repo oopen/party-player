@@ -3,6 +3,7 @@ import type {
 	AppSettings,
 	QualityInfo,
 	CacheClearScope,
+	CollectionFolder,
 	CollectionPage,
 	CollectionSnapshot,
 	CollectionTrack,
@@ -808,6 +809,164 @@ export function analysisPowerStatusCode(
 	if (state.onBattery && state.charging !== true) return 'on_battery';
 	if (state.onBattery && state.charging) return 'charging';
 	return 'plugged_in';
+}
+
+// ---------------------------------------------------------------------------
+// Collection background activity (spec 028)
+// ---------------------------------------------------------------------------
+
+export type CollectionFolderScanState = 'idle' | 'queued' | 'scanning';
+export type CollectionActivityPhase = 'idle' | 'scanning' | 'analyzing';
+export type CollectionActivityPauseSource = 'power' | 'playback' | null;
+
+export interface CollectionActivityState {
+	idle: boolean;
+	phase: CollectionActivityPhase;
+	activePhase: Exclude<CollectionActivityPhase, 'idle'> | null;
+	scanningFolders: string[];
+	queuedFolders: string[];
+	scanningFolderCount: number;
+	queuedFolderCount: number;
+	/** Aggregate scan percentage `0..100`, or `null` when the scan is indeterminate. */
+	scanProgress: number | null;
+	analyzedCount: number;
+	folderTrackCount: number;
+	pendingCount: number;
+	analyzingCount: number;
+	/** Analysis percentage `0..100`, clamped to a valid range. */
+	analysisPercent: number;
+	paused: boolean;
+	pauseReason: string | null;
+	pauseSource: CollectionActivityPauseSource;
+}
+
+function nonNegativeCount(value: unknown): number | null {
+	if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
+	return Math.floor(value);
+}
+
+export function collectionFolderScanState(
+	folder: Pick<CollectionFolder, 'scan_state'> | null | undefined
+): CollectionFolderScanState {
+	const raw = typeof folder?.scan_state === 'string' ? folder.scan_state.trim().toLowerCase() : '';
+	if (raw === 'queued') return 'queued';
+	if (raw === 'scanning') return 'scanning';
+	return 'idle';
+}
+
+export function collectionFolderScanPercent(
+	folder: Pick<CollectionFolder, 'scan_progress'> | null | undefined
+): number | null {
+	const raw = folder?.scan_progress;
+	if (typeof raw !== 'number' || !Number.isFinite(raw)) return null;
+	return Math.round(Math.min(1, Math.max(0, raw)) * 100);
+}
+
+/**
+ * Derives the global background collection activity shown below the Master
+ * header. Returns an idle state when no folder is queued/scanning and no track
+ * analysis is pending or running.
+ */
+export function collectionActivityState(
+	collection: CollectionSnapshot | null | undefined,
+	powerStatus?: NormalizedPowerState | null,
+	playbackActive = false
+): CollectionActivityState {
+	const folders = Array.isArray(collection?.folders) ? collection.folders : [];
+	const tracks = Array.isArray(collection?.tracks) ? collection.tracks : [];
+	const scanning: CollectionFolder[] = [];
+	const queued: CollectionFolder[] = [];
+	const knownScanPercents: number[] = [];
+	for (const folder of folders) {
+		const state = collectionFolderScanState(folder);
+		if (state === 'scanning') {
+			scanning.push(folder);
+			const percent = collectionFolderScanPercent(folder);
+			if (percent != null) knownScanPercents.push(percent);
+		} else if (state === 'queued') {
+			queued.push(folder);
+		}
+	}
+	const folderLabel = (folder: CollectionFolder) =>
+		folder.name?.trim() || folder.path?.trim() || folder.id;
+	const scanningFolders = scanning.map(folderLabel);
+	const queuedFolders = queued.map(folderLabel);
+
+	const folderTrackSum = folders.reduce(
+		(sum, folder) => sum + (nonNegativeCount(folder.track_count) ?? 0),
+		0
+	);
+	const folderAnalyzedSum = folders.reduce(
+		(sum, folder) => sum + (nonNegativeCount(folder.analyzed_count) ?? 0),
+		0
+	);
+	const folderPendingSum = folders.reduce(
+		(sum, folder) => sum + (nonNegativeCount(folder.pending_count) ?? 0),
+		0
+	);
+	const folderTrackCount =
+		nonNegativeCount(collection?.folder_track_count) ??
+		(folders.length > 0
+			? folderTrackSum
+			: tracks.filter((track) => track.origin === 'folder').length);
+	const analyzedCount =
+		folders.length > 0
+			? folderAnalyzedSum
+			: (nonNegativeCount(collection?.analyzed_track_count) ??
+				tracks.filter((track) => track.origin === 'folder' && track.analysis_state === 'done')
+					.length);
+	const pendingCount =
+		nonNegativeCount(collection?.pending_count) ?? (folders.length > 0 ? folderPendingSum : 0);
+	const analyzingCount =
+		nonNegativeCount(collection?.analyzing_count) ??
+		tracks.filter((track) => track.analysis_state === 'analyzing').length;
+	const analysisPercent =
+		folderTrackCount > 0
+			? Math.min(100, Math.max(0, Math.round((analyzedCount / folderTrackCount) * 100)))
+			: 0;
+	const scanProgress =
+		knownScanPercents.length > 0
+			? Math.round(
+					knownScanPercents.reduce((sum, value) => sum + value, 0) / knownScanPercents.length
+				)
+			: null;
+	const active =
+		scanningFolders.length > 0 || queuedFolders.length > 0 || pendingCount + analyzingCount > 0;
+	const activePhase: Exclude<CollectionActivityPhase, 'idle'> | null = !active
+		? null
+		: scanningFolders.length > 0 || queuedFolders.length > 0
+			? 'scanning'
+			: 'analyzing';
+	const phase: CollectionActivityPhase = activePhase ?? 'idle';
+	const powerReason = typeof powerStatus?.reason === 'string' ? powerStatus.reason.trim() : '';
+	const pausedByPower =
+		powerStatus?.backgroundPaused === true ||
+		(powerStatus?.backgroundPaused == null && powerReason.length > 0);
+	const pausedByPlayback = !pausedByPower && playbackActive === true;
+	const paused = phase === 'analyzing' && (pausedByPower || pausedByPlayback);
+	const pauseSource: CollectionActivityPauseSource = paused
+		? pausedByPower
+			? 'power'
+			: 'playback'
+		: null;
+	return {
+		idle: !active,
+		phase,
+		activePhase,
+		scanningFolders,
+		queuedFolders,
+		scanningFolderCount: scanningFolders.length,
+		queuedFolderCount: queuedFolders.length,
+		scanProgress,
+		analyzedCount,
+		folderTrackCount,
+		pendingCount,
+		analyzingCount,
+		analysisPercent,
+		paused,
+		pauseReason: paused && pausedByPower ? powerReason || null : null,
+		pauseSource
+	};
 }
 
 // ---------------------------------------------------------------------------

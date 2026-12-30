@@ -285,15 +285,27 @@ pub(crate) fn streaming_input(
     Err("Android SAF playback is only available on Android.".to_owned())
 }
 
+#[cfg(not(target_os = "android"))]
+pub(crate) fn analysis_input(
+    _tree_uri: String,
+    _document_id: String,
+    _file_name: &str,
+    _file_size: Option<u64>,
+) -> Result<party_analysis::ReaderInput, String> {
+    Err("Android SAF analysis is only available on Android.".to_owned())
+}
+
 #[cfg(target_os = "android")]
-pub(crate) use imp::{has_tree_permission, pick_tree, release_tree, scan_tree, streaming_input};
+pub(crate) use imp::{
+    analysis_input, has_tree_permission, pick_tree, release_tree, scan_tree, streaming_input,
+};
 
 #[cfg(target_os = "android")]
 mod imp {
     use std::fs::File;
     use std::io::{Cursor, Seek, SeekFrom};
     use std::path::PathBuf;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     use serde::Deserialize;
     use serde_json::{Value, json};
@@ -588,6 +600,35 @@ mod imp {
             file_size,
             open,
         ))
+    }
+
+    pub(crate) fn analysis_input(
+        tree_uri: String,
+        document_id: String,
+        file_name: &str,
+        file_size: Option<u64>,
+    ) -> Result<party_analysis::ReaderInput, String> {
+        let byte_len = {
+            let file = open_document_fd(&tree_uri, &document_id)?;
+            file.metadata()
+                .map(|metadata| metadata.len())
+                .unwrap_or_else(|_| file_size.unwrap_or(0))
+        };
+        let extension = std::path::Path::new(file_name)
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(|value| value.to_ascii_lowercase());
+        let reopen_tree = tree_uri;
+        let reopen_document = document_id;
+        let open = move || -> Result<Box<dyn party_audio::ReadSeek>, String> {
+            let file = open_document_fd(&reopen_tree, &reopen_document)?;
+            Ok(Box::new(file) as Box<dyn party_audio::ReadSeek>)
+        };
+        Ok(party_analysis::ReaderInput {
+            extension,
+            byte_len,
+            open: Arc::new(open),
+        })
     }
 }
 
