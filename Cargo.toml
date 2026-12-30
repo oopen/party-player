@@ -9,6 +9,7 @@ members = [
     "crates/party-toolchain",
     "crates/party-server",
     "crates/party-tunnel",
+    "crates/party-relay",
     "apps/master/src-tauri",
 ]
 

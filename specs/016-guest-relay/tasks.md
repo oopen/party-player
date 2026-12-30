@@ -2,7 +2,7 @@
 
 **Spec**: [spec.md](spec.md) | **Plan**: [plan.md](plan.md)
 
-**Status**: Planned (not implemented)
+**Status**: In progress — Phase 1 pure relay core implemented (`crates/party-relay` + `packages/shared/src/relay`); integration pending
 
 ## Phase 0 - Measurement, ADR and decisions (no feature code)
 
@@ -16,29 +16,29 @@
 
 ## Phase 1 - Pure relay core
 
-- [ ] T003 Create `crates/party-relay` workspace crate (document any new stable dependencies
+- [x] T003 Create `crates/party-relay` workspace crate (document any new stable dependencies
   in `docs/developer/versions.md`) with salted SHA-1 canonical IPv4/IPv6 hashing, optional
   salted IPv6 `/64` prefix hash, JS-compatible test vectors and clearing/redaction rules
   (FR-002, FR-005, FR-018).
-- [ ] T004 Implement lane/consent/eligibility state machine: per-device/session/party/family
+- [x] T004 Implement lane/consent/eligibility state machine: per-device/session/party/family
   consent, eligibility requiring different family hash + probe pass + >= 500 kbit/s, decline
   memory, IP-change automatic re-evaluation without re-prompt, pause/reassign/auto-resume,
   shared device quotas; deterministic fake-time tests (FR-002, FR-005, FR-006, FR-013, FR-016).
-- [ ] T005 Implement canonical signed job/chunk payloads, nonce/expiry/single-use and
+- [x] T005 Implement canonical signed job/chunk payloads, nonce/expiry/single-use and
   party/relay/provider binding with tamper/replay/wrong-relay/expiry tests (FR-008, FR-012).
-- [ ] T006 Implement provider domain allowlist and SSRF policy (HTTPS/443 only, no IP
+- [x] T006 Implement provider domain allowlist and SSRF policy (HTTPS/443 only, no IP
   literals/userinfo/off-allowlist redirects, public-IP-only DNS resolution with pinning, block
   loopback/private/ULA/link-local/CGNAT/multicast/metadata/IPv4-mapped IPv6, DNS rebinding)
   with exhaustive unit tests (FR-011).
-- [ ] T007 Implement chunk planner/reassembly state with property tests for out-of-order,
+- [x] T007 Implement chunk planner/reassembly state with property tests for out-of-order,
   parallel, duplicate, overlapping, missing/failed chunks, no-range whole-file fallback,
   bounded retries and max-size enforcement (FR-009, FR-016).
-- [ ] T008 Implement relay/provider capability matrix and scheduler/scoring (success rate,
+- [x] T008 Implement relay/provider capability matrix and scheduler/scoring (success rate,
   EWMA RTT/throughput, stability, load, quota, capability mode, IPv4/IPv6 lanes, ephemeral
   egress diversity, provider budgets/cooldowns/`Retry-After`, fallback order relays→other
   relay/family→Master, preemption/current-track fast fallback) with deterministic tests
   (FR-004, FR-013, FR-014, FR-015).
-- [ ] T009 Implement quota, pause/revoke/metered/low-battery/hidden-tab accounting rules with
+- [x] T009 Implement quota, pause/revoke/metered/low-battery/hidden-tab accounting rules with
   tests for soft/hard caps, concurrency/rate limits and immediate ineligibility (FR-007,
   FR-016).
 

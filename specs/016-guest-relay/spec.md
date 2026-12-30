@@ -4,7 +4,7 @@
 
 **Created**: 2026-12-28
 
-**Status**: Planned (not implemented)
+**Status**: In progress — pure relay core + shared JS primitives implemented and tested; server/Master/guest integration pending
 
 **Input**: Automatically detect each guest and party-screen device's IPv4/IPv6 egress
 capabilities and download throughput, compare only salted SHA-1 egress hashes with the Master,

@@ -80,3 +80,4 @@ export {
 } from './i18n';
 export * from './protocol';
 export * from './virtual';
+export * from './relay';
