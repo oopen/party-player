@@ -84,13 +84,21 @@ folders on the host device in one library.
   (MP3, M4A/M4B/MP4 AAC/ALAC, AAC, FLAC, WAV PCM/ADPCM, CAF, OGG/OGA Vorbis/Opus, Opus,
   WebM, MKV with supported codecs). Embedded tags (title, artist, album, album artist,
   genre, year, track/disc, format) are read, with filename `Artist - Title` fallback.
+- Adding or rescanning folders runs in a low-priority background queue: the folder
+  manager closes immediately after selection, folders show queued/scanning status, and
+  you can reopen it to add more folders while earlier scans and analyses continue.
 - On Android, the folder picker uses the system Storage Access Framework (SAF) on
   internal storage and SD cards, keeping persistent read access without copying files.
   Library rows show the detected container/codec, bitrate, bit depth and sample rate in
-  the coloured quality badge.
+  the coloured quality badge. SAF tracks use the same background analysis and waveform
+  pipeline as desktop folders by reading documents directly through their system
+  descriptors; no audio is copied into app storage.
 - New files are analyzed in the background for BPM, key, style tags, energy, vocal
-  score and loudness. Progress appears in the library and rows. Results persist in app
-  data across restarts. Analysis runs below playback/UI priority with bounded CPU threads;
+  score and loudness. A global progress bar below the top header on every tab shows
+  active scans, queued folders, analyzed/total tracks, percentage and pause reasons
+  (playback or battery policy), then hides automatically when work finishes. Per-row
+  progress and folder counts remain available in Sounds. Results persist in app data
+  across restarts. Analysis runs below playback/UI priority with bounded CPU threads;
   interrupted tracks are retried instead of being saved as partial results.
 - The native multi-folder picker is available on desktop (path entry remains available)
   and on Android via the system folder picker (internal storage or SD card). If a

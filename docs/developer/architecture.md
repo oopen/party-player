@@ -163,8 +163,13 @@ the session exchange.
   (title, artist, album, album artist, genre, year, track/disc, container format) and
   query with search/filter/sort/pagination through SQLite WAL + FTS5 (schema migrations,
   legacy JSON import, batched writes, storage stats, scoped cache clearing, validated
-  merge/replace JSON export/import). Local tracks use `provider = "local"` with an opaque
-  stable `source_id` and never expose paths to guests. The audio cache is also listed as
+  merge/replace JSON export/import). Folder add/rescan commands register the folder as
+  queued and return immediately; a serialized low-priority scan queue performs walking,
+  metadata probing and batched persistence while publishing throttled scan progress
+  snapshots, preserving checkpoints and cancellation on removal so users can keep adding
+  folders. The Master shows a global activity bar below the header for scans/analysis and
+  pause states. Local tracks use `provider = "local"` with an opaque stable `source_id`
+  and never expose paths to guests. The audio cache is also listed as
   cached YouTube/SoundCloud rows. Automatic queue fill never triggers on a cold start:
   it arms when the user first starts playback of a user-provided queue and then proposes
   exactly one track from the host's most-liked artists (history fallback, excluding
@@ -173,10 +178,14 @@ the session exchange.
   automatically"). User submissions remove/suppress auto-fill before playback and guests
   see an `auto_filled` flag. Only the host display name is configurable; the `host_label`
   wire field is permanently `Host` and legacy custom labels normalize to it without
-  trusting guest input. On Android, SAF folder metadata/playback work while streaming
-  audio analysis/waveform remains a known limitation; folder permission persistence uses
-  granted result flags and authority/tree-id matching, and per-file metadata probing is
-  non-fatal so unreadable files do not abort the whole folder.
+  trusting guest input. On Android, SAF tracks are analyzed and waveforms stored through
+  reopenable document descriptors feeding `party-analysis` reader-backed input (no copy
+  into app storage; results stay in the app database/app data). Legacy SAF tracks failed
+  with the old unsupported-analysis message are healed to pending automatically. Folder
+  permission persistence uses granted result flags and authority/tree-id matching;
+  per-file metadata probing is non-fatal so unreadable files do not abort the whole
+  folder, and revocation during scan/analysis marks the folder unavailable with clear
+  re-authorization guidance.
 - **URL support and OS sharing:** `party-media::parse_music_url` validates YouTube and
   SoundCloud track URLs strictly (no arbitrary hosts/credentials/ports). The Master
   resolves URLs via `resolve_music_url` (Innertube/SoundCloud metadata), accepts pasted

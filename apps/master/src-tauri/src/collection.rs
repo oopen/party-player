@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,6 +27,8 @@ const MAX_TITLE_CHARS: usize = 300;
 const MAX_ARTIST_CHARS: usize = 200;
 const MAX_GENRE_CHARS: usize = 120;
 const PROGRESS_EMIT_DELTA: f32 = 0.05;
+const SCAN_PROGRESS_EMIT_DELTA: f32 = 0.05;
+const LEGACY_SAF_ANALYSIS_ERROR: &str = "Audio analysis is not available for SAF folders yet.";
 const SCAN_BATCH_SIZE: usize = 250;
 const LOCATION_PATH: &str = "path";
 const LOCATION_TREE: &str = "tree";
@@ -38,6 +40,10 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
+}
+
+fn scan_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
 fn default_pending_state() -> String {
@@ -502,13 +508,23 @@ pub enum LocalSource {
 #[derive(Clone, Debug)]
 pub(crate) struct CollectionJob {
     pub source_id: String,
-    pub path: PathBuf,
+    pub source: LocalSource,
     pub title: String,
     pub artist: Option<String>,
     pub force: bool,
     pub store_sidecar: PathBuf,
     pub priority: AnalysisPriority,
     pub attempts: u32,
+}
+
+fn is_legacy_saf_analysis_failure(track: &CollectionTrackRecord) -> bool {
+    if track.location_kind != LOCATION_TREE || track.analysis_state != "failed" {
+        return false;
+    }
+    match track.analysis_error.as_deref().map(str::trim) {
+        None | Some("") => true,
+        Some(message) => message == LEGACY_SAF_ANALYSIS_ERROR,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -527,6 +543,7 @@ struct CollectionInner {
     index: CollectionIndex,
     jobs: Vec<QueuedJob>,
     progress: HashMap<String, CollectionProgressDto>,
+    scan_progress: HashMap<String, f32>,
     configured: bool,
 }
 
@@ -583,10 +600,15 @@ impl CollectionManager {
         inner.configured = true;
         inner.jobs.clear();
         inner.progress.clear();
+        inner.scan_progress.clear();
         let mut resume_ids = Vec::new();
         for track in &mut inner.index.tracks {
             if track.analysis_state == "analyzing" {
                 track.analysis_state = "pending".to_owned();
+            }
+            if is_legacy_saf_analysis_failure(track) {
+                track.analysis_state = "pending".to_owned();
+                track.analysis_error = None;
             }
             if track.analysis_state == "pending" {
                 resume_ids.push(track.source_id.clone());
@@ -623,6 +645,7 @@ impl CollectionManager {
             .map_err(|error| format!("create collection analysis dir: {error}"))?;
         inner.configured = true;
         inner.progress.clear();
+        inner.scan_progress.clear();
         self.hydrate_from_db_locked(&mut inner)?;
         self.bump_revision();
         Ok(())
@@ -677,6 +700,11 @@ impl CollectionManager {
         for track in &mut inner.index.tracks {
             if track.analysis_state == "analyzing" {
                 track.analysis_state = "pending".to_owned();
+                reset_ids.push(track.source_id.clone());
+            }
+            if is_legacy_saf_analysis_failure(track) {
+                track.analysis_state = "pending".to_owned();
+                track.analysis_error = None;
                 reset_ids.push(track.source_id.clone());
             }
             if track.analysis_state == "pending" && !job_ids.contains(&track.source_id) {
@@ -842,12 +870,7 @@ impl CollectionManager {
                         analysis_progress: entry.and_then(|value| value.progress),
                         analysis_error: (analysis_state == "failed").then(|| {
                             track.analysis_error.clone().unwrap_or_else(|| {
-                                if is_tree {
-                                    "Audio analysis is not available for SAF folders yet."
-                                        .to_owned()
-                                } else {
-                                    "Analysis failed. Try reanalyzing this track.".to_owned()
-                                }
+                                "Analysis failed. Try reanalyzing this track.".to_owned()
                             })
                         }),
                         analysis_source: summary
@@ -898,7 +921,7 @@ impl CollectionManager {
                         added_at_secs: folder.added_at_secs,
                         last_scanned_secs: folder.last_scanned_secs,
                         scan_state: folder.scan_state.clone(),
-                        scan_progress: None,
+                        scan_progress: inner.scan_progress.get(folder.id.as_str()).copied(),
                     }
                 })
                 .collect();
@@ -938,7 +961,340 @@ impl CollectionManager {
         snapshot
     }
 
+    /// Registers a path folder immediately so the UI can show it as queued before the
+    /// background worker starts scanning.
+    pub fn register_path_folder(&self, raw_path: &str) -> Result<String, String> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Err("Enter a folder path.".to_owned());
+        }
+        let canonical = fs::canonicalize(trimmed)
+            .map_err(|error| format!("Folder not found or unreadable: {error}"))?;
+        if !canonical.is_dir() {
+            return Err("The selected path is not a folder.".to_owned());
+        }
+        let canonical_text = canonical.to_string_lossy().to_string();
+        let folder_id = hash_id("folder", &canonical_text, 16);
+        let folder_name = canonical
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Music folder")
+            .to_owned();
+        let scanned_at = now_secs();
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "Collection lock is poisoned.".to_owned())?;
+        if !inner.configured {
+            return Err("Collection storage is not initialized.".to_owned());
+        }
+        let previous = inner
+            .index
+            .folders
+            .iter()
+            .find(|folder| folder.id == folder_id)
+            .cloned();
+        let scan_state = if previous
+            .as_ref()
+            .is_some_and(|folder| folder.scan_state == "scanning")
+        {
+            "scanning".to_owned()
+        } else {
+            "queued".to_owned()
+        };
+        let record = CollectionFolderRecord {
+            id: folder_id.clone(),
+            path: canonical_text,
+            name: folder_name,
+            added_at_secs: previous
+                .as_ref()
+                .map(|folder| folder.added_at_secs)
+                .unwrap_or(scanned_at),
+            last_scanned_secs: previous
+                .as_ref()
+                .and_then(|folder| folder.last_scanned_secs),
+            location_kind: LOCATION_PATH.to_owned(),
+            tree_uri: None,
+            available: true,
+            scan_state,
+            scan_checkpoint: previous
+                .as_ref()
+                .and_then(|folder| folder.scan_checkpoint.clone()),
+        };
+        upsert_folder_record(&mut inner.index, record);
+        inner.scan_progress.remove(&folder_id);
+        if inner.db.is_none() {
+            self.persist_locked(&inner)?;
+        } else if let Some(db) = inner.db.clone()
+            && let Some(folder) = inner
+                .index
+                .folders
+                .iter()
+                .find(|folder| folder.id == folder_id)
+                .cloned()
+        {
+            db.upsert_folder(&folder_to_row(&folder))?;
+        }
+        drop(inner);
+        self.bump_revision();
+        Ok(folder_id)
+    }
+
+    /// Registers an Android SAF tree immediately as queued before scanning its documents.
+    #[allow(dead_code)]
+    pub fn register_tree_folder(
+        &self,
+        tree_uri: &str,
+        display_name: &str,
+    ) -> Result<String, String> {
+        let tree_uri = tree_uri.trim();
+        if tree_uri.is_empty() {
+            return Err("The selected folder has no usable document tree URI.".to_owned());
+        }
+        let scanned_at = now_secs();
+        let folder_id = hash_id("folder-tree", tree_uri, 16);
+        let folder_name = clean_metadata_text(display_name, MAX_TITLE_CHARS)
+            .unwrap_or_else(|| "Music folder".to_owned());
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "Collection lock is poisoned.".to_owned())?;
+        if !inner.configured {
+            return Err("Collection storage is not initialized.".to_owned());
+        }
+        let previous = inner
+            .index
+            .folders
+            .iter()
+            .find(|folder| folder.id == folder_id)
+            .cloned();
+        let scan_state = if previous
+            .as_ref()
+            .is_some_and(|folder| folder.scan_state == "scanning")
+        {
+            "scanning".to_owned()
+        } else {
+            "queued".to_owned()
+        };
+        let record = CollectionFolderRecord {
+            id: folder_id.clone(),
+            path: tree_uri.to_owned(),
+            name: folder_name,
+            added_at_secs: previous
+                .as_ref()
+                .map(|folder| folder.added_at_secs)
+                .unwrap_or(scanned_at),
+            last_scanned_secs: previous
+                .as_ref()
+                .and_then(|folder| folder.last_scanned_secs),
+            location_kind: LOCATION_TREE.to_owned(),
+            tree_uri: Some(tree_uri.to_owned()),
+            available: true,
+            scan_state,
+            scan_checkpoint: Some("{\"phase\":\"tree_scan\"}".to_owned()),
+        };
+        upsert_folder_record(&mut inner.index, record);
+        inner.scan_progress.remove(&folder_id);
+        if inner.db.is_none() {
+            self.persist_locked(&inner)?;
+        } else if let Some(db) = inner.db.clone()
+            && let Some(folder) = inner
+                .index
+                .folders
+                .iter()
+                .find(|folder| folder.id == folder_id)
+                .cloned()
+        {
+            db.upsert_folder(&folder_to_row(&folder))?;
+        }
+        drop(inner);
+        self.bump_revision();
+        Ok(folder_id)
+    }
+
+    pub fn mark_folder_scanning(&self, folder_id: &str) -> Result<bool, String> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "Collection lock is poisoned.".to_owned())?;
+        let Some(position) = inner
+            .index
+            .folders
+            .iter()
+            .position(|folder| folder.id == folder_id)
+        else {
+            return Ok(false);
+        };
+        {
+            let folder = &mut inner.index.folders[position];
+            folder.scan_state = "scanning".to_owned();
+            folder.available = true;
+        }
+        inner.scan_progress.remove(folder_id);
+        let row = folder_to_row(&inner.index.folders[position]);
+        let db = inner.db.clone();
+        if let Some(db) = db {
+            db.upsert_folder(&row)?;
+        } else {
+            let inner = &inner;
+            self.persist_locked(inner)?;
+        }
+        drop(inner);
+        self.bump_revision();
+        Ok(true)
+    }
+
+    pub fn finish_folder_scan_state(
+        &self,
+        folder_id: &str,
+        available: Option<bool>,
+    ) -> Result<bool, String> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "Collection lock is poisoned.".to_owned())?;
+        let Some(position) = inner
+            .index
+            .folders
+            .iter()
+            .position(|folder| folder.id == folder_id)
+        else {
+            inner.scan_progress.remove(folder_id);
+            return Ok(false);
+        };
+        {
+            let folder = &mut inner.index.folders[position];
+            folder.scan_state = "idle".to_owned();
+            folder.scan_checkpoint = None;
+            if let Some(available) = available {
+                folder.available = available;
+            }
+        }
+        inner.scan_progress.remove(folder_id);
+        let row = folder_to_row(&inner.index.folders[position]);
+        let db = inner.db.clone();
+        if let Some(db) = db {
+            db.upsert_folder(&row)?;
+        } else {
+            self.persist_locked(&inner)?;
+        }
+        drop(inner);
+        self.bump_revision();
+        Ok(true)
+    }
+
+    /// Updates visible scan progress (0..1, `None` = indeterminate). Returns whether the
+    /// change is large enough to emit a progress snapshot.
+    pub fn set_scan_progress(&self, folder_id: &str, progress: Option<f32>) -> bool {
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        if !inner
+            .index
+            .folders
+            .iter()
+            .any(|folder| folder.id == folder_id)
+        {
+            return false;
+        }
+        let previous = inner.scan_progress.get(folder_id).copied();
+        match progress {
+            Some(value) => {
+                let next = if value.is_finite() {
+                    value.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let changed = match previous {
+                    Some(old) => (old - next).abs() >= SCAN_PROGRESS_EMIT_DELTA,
+                    None => true,
+                };
+                inner.scan_progress.insert(folder_id.to_owned(), next);
+                changed
+            }
+            None => {
+                let changed = previous.is_some();
+                inner.scan_progress.remove(folder_id);
+                changed
+            }
+        }
+    }
+
+    /// Returns `(location_kind, path_or_tree_uri, name)` for lightweight command lookups.
+    pub fn folder_location(&self, folder_id: &str) -> Option<(String, String, String)> {
+        let inner = self.inner.lock().ok()?;
+        let folder = inner
+            .index
+            .folders
+            .iter()
+            .find(|folder| folder.id == folder_id)?;
+        let value = if folder.location_kind == LOCATION_TREE {
+            folder.tree_uri.clone().unwrap_or_default()
+        } else {
+            folder.path.clone()
+        };
+        Some((folder.location_kind.clone(), value, folder.name.clone()))
+    }
+
+    /// Folders whose persisted scan was interrupted and should be resumed at startup.
+    pub fn folders_needing_resume(&self) -> Vec<(String, String, String, String)> {
+        self.inner
+            .lock()
+            .ok()
+            .map(|inner| {
+                inner
+                    .index
+                    .folders
+                    .iter()
+                    .filter(|folder| {
+                        folder.scan_state != "idle"
+                            && if folder.location_kind == LOCATION_TREE {
+                                folder.available
+                            } else {
+                                Path::new(&folder.path).is_dir()
+                            }
+                    })
+                    .map(|folder| {
+                        let value = if folder.location_kind == LOCATION_TREE {
+                            folder.tree_uri.clone().unwrap_or_default()
+                        } else {
+                            folder.path.clone()
+                        };
+                        (
+                            folder.id.clone(),
+                            folder.location_kind.clone(),
+                            value,
+                            folder.name.clone(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn add_folder(&self, raw_path: &str) -> Result<(), String> {
+        self.add_folder_with_progress(raw_path, &mut |_| {}, None)
+    }
+
+    pub fn scan_folder_with_progress(
+        &self,
+        raw_path: &str,
+        progress_cb: &mut dyn FnMut(Option<f32>),
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), String> {
+        self.add_folder_with_progress(raw_path, progress_cb, cancel)
+    }
+
+    fn add_folder_with_progress(
+        &self,
+        raw_path: &str,
+        progress_cb: &mut dyn FnMut(Option<f32>),
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), String> {
+        if scan_cancelled(cancel) {
+            return Err("scan cancelled".to_owned());
+        }
         let trimmed = raw_path.trim();
         if trimmed.is_empty() {
             return Err("Enter a folder path.".to_owned());
@@ -970,7 +1326,11 @@ impl CollectionManager {
                 .ok_or_else(|| "Collection storage is not initialized.".to_owned())?
         };
         let scanned_at = now_secs();
+        progress_cb(None);
         let walked = walk_audio_files(&canonical)?;
+        if scan_cancelled(cancel) {
+            return Err("scan cancelled".to_owned());
+        }
         let scanned: Vec<ScannedPath> = walked
             .into_iter()
             .map(|path| {
@@ -1080,8 +1440,13 @@ impl CollectionManager {
             }
         }
 
+        let total_scanned = scanned.len().max(1);
+        progress_cb(Some(0.0));
         let mut processed = 0usize;
         for chunk in scanned.chunks(SCAN_BATCH_SIZE) {
+            if scan_cancelled(cancel) {
+                return Err("scan cancelled".to_owned());
+            }
             struct PreparedFile {
                 entry: ScannedPath,
                 tags: Option<TrackTags>,
@@ -1334,6 +1699,9 @@ impl CollectionManager {
                 )?;
             }
             processed = checkpoint_processed;
+            progress_cb(Some(
+                (processed as f32 / total_scanned as f32).clamp(0.0, 1.0),
+            ));
         }
 
         let mut removed_ids = Vec::new();
@@ -1371,6 +1739,7 @@ impl CollectionManager {
                 folder.scan_checkpoint = None;
                 folder.last_scanned_secs = Some(scanned_at);
             }
+            inner.scan_progress.remove(&folder_id);
             if inner.db.is_none() {
                 self.persist_locked(&inner)?;
             }
@@ -1472,7 +1841,9 @@ impl CollectionManager {
         };
         let mut removed_ids = Vec::new();
         let mut db_upserts: Vec<TrackRow> = Vec::new();
+        let mut db_jobs_add: Vec<AnalysisJobRow> = Vec::new();
         let mut db_jobs_remove: Vec<String> = Vec::new();
+        let mut db_invalidated: Vec<String> = Vec::new();
         let db;
         let folder_snapshot;
         {
@@ -1537,35 +1908,63 @@ impl CollectionManager {
                     .iter()
                     .position(|track| track.source_id == source_id);
                 if let Some(index) = existing {
-                    let track = &mut inner.index.tracks[index];
-                    let content_changed = track.file_size != entry.file_size
-                        || track.modified_secs != entry.modified_secs
-                        || track.file_name != display_name
-                        || track.tree_uri.as_deref() != Some(tree_uri)
-                        || track.document_id.as_deref() != Some(document_id)
-                        || track.location_kind != LOCATION_TREE;
-                    track.folder_id = folder_id.clone();
-                    track.path.clear();
-                    track.location_kind = LOCATION_TREE.to_owned();
-                    track.tree_uri = Some(tree_uri.to_owned());
-                    track.document_id = Some(document_id.to_owned());
-                    track.available = true;
-                    track.file_name = display_name.to_owned();
-                    track.title = title;
-                    track.artist = artist;
-                    track.container_format =
-                        container_format_from_extension(Path::new(display_name));
-                    track.file_size = entry.file_size;
-                    track.modified_secs = entry.modified_secs;
-                    if content_changed {
-                        track.analysis = None;
-                        track.analyzed_at_secs = None;
-                        track.duration_secs = entry.duration_secs;
-                        track.analysis_state = "failed".to_owned();
-                    } else if track.duration_secs.is_none() {
-                        track.duration_secs = entry.duration_secs;
+                    let mut job_to_add: Option<(String, bool)> = None;
+                    {
+                        let track = &mut inner.index.tracks[index];
+                        let content_changed = track.file_size != entry.file_size
+                            || track.modified_secs != entry.modified_secs
+                            || track.file_name != display_name
+                            || track.tree_uri.as_deref() != Some(tree_uri)
+                            || track.document_id.as_deref() != Some(document_id)
+                            || track.location_kind != LOCATION_TREE;
+                        let legacy_failure = is_legacy_saf_analysis_failure(track);
+                        track.folder_id = folder_id.clone();
+                        track.path.clear();
+                        track.location_kind = LOCATION_TREE.to_owned();
+                        track.tree_uri = Some(tree_uri.to_owned());
+                        track.document_id = Some(document_id.to_owned());
+                        track.available = true;
+                        track.file_name = display_name.to_owned();
+                        track.title = title;
+                        track.artist = artist;
+                        track.container_format =
+                            container_format_from_extension(Path::new(display_name));
+                        track.file_size = entry.file_size;
+                        track.modified_secs = entry.modified_secs;
+                        if content_changed {
+                            track.analysis = None;
+                            track.analyzed_at_secs = None;
+                            track.duration_secs = entry.duration_secs;
+                            db_invalidated.push(source_id.clone());
+                        } else if track.duration_secs.is_none() {
+                            track.duration_secs = entry.duration_secs;
+                        }
+                        let needs_analysis = content_changed
+                            || legacy_failure
+                            || track.analysis.is_none()
+                            || matches!(track.analysis_state.as_str(), "pending" | "analyzing");
+                        if needs_analysis {
+                            track.analysis_state = "pending".to_owned();
+                            track.analysis_error = None;
+                            job_to_add = Some((source_id.clone(), content_changed));
+                        }
+                        db_upserts.push(track_to_row(track));
                     }
-                    db_upserts.push(track_to_row(track));
+                    if let Some((source_id, force)) = job_to_add {
+                        enqueue_job_locked(
+                            &mut inner,
+                            source_id.clone(),
+                            force,
+                            AnalysisPriority::BackgroundDiscovery,
+                        );
+                        db_jobs_add.push(job_row_for(
+                            &source_id,
+                            force,
+                            AnalysisPriority::BackgroundDiscovery,
+                            0,
+                        ));
+                        db_jobs_remove.retain(|id| id != &source_id);
+                    }
                 } else {
                     let record = CollectionTrackRecord {
                         source_id: source_id.clone(),
@@ -1590,9 +1989,7 @@ impl CollectionManager {
                         added_at_secs: scanned_at,
                         duration_secs: entry.duration_secs,
                         analysis: None,
-                        // Streaming analysis for SAF descriptors is not wired into the path-based
-                        // analysis engine yet; keep the track playable and metadata-visible.
-                        analysis_state: "failed".to_owned(),
+                        analysis_state: "pending".to_owned(),
                         analysis_error: None,
                         analyzed_at_secs: None,
                         location_kind: LOCATION_TREE.to_owned(),
@@ -1603,6 +2000,18 @@ impl CollectionManager {
                     };
                     db_upserts.push(track_to_row(&record));
                     inner.index.tracks.push(record);
+                    enqueue_job_locked(
+                        &mut inner,
+                        source_id.clone(),
+                        false,
+                        AnalysisPriority::BackgroundDiscovery,
+                    );
+                    db_jobs_add.push(job_row_for(
+                        &source_id,
+                        false,
+                        AnalysisPriority::BackgroundDiscovery,
+                        0,
+                    ));
                 }
             }
             inner.index.tracks.retain(|track| {
@@ -1624,6 +2033,7 @@ impl CollectionManager {
                     let _ = fs::remove_file(local_sidecar_path(&store_dir, source_id));
                 }
             }
+            inner.scan_progress.remove(&folder_id);
             if inner.db.is_none() {
                 self.persist_locked(&inner)?;
             }
@@ -1641,9 +2051,9 @@ impl CollectionManager {
                     &folder_snapshot,
                     &db_upserts,
                     &removed_ids,
-                    &[],
+                    &db_jobs_add,
                     &db_jobs_remove,
-                    &[],
+                    &db_invalidated,
                     "idle",
                     None,
                     Some(scanned_at),
@@ -1653,20 +2063,25 @@ impl CollectionManager {
                 scanning_folder.scan_state = "scanning".to_owned();
                 scanning_folder.scan_checkpoint = Some("{\"phase\":\"tree_scan\"}".to_owned());
                 let mut jobs_removed = false;
+                let mut jobs_added = false;
                 for chunk in db_upserts.chunks(SCAN_BATCH_SIZE) {
-                    let jobs: &[String] = if jobs_removed { &[] } else { &db_jobs_remove };
+                    let jobs_to_remove: &[String] =
+                        if jobs_removed { &[] } else { &db_jobs_remove };
+                    let jobs_to_add: &[AnalysisJobRow] =
+                        if jobs_added { &[] } else { &db_jobs_add };
                     db.apply_scan_batch(
                         &scanning_folder,
                         chunk,
                         &[],
-                        &[],
-                        jobs,
-                        &[],
+                        jobs_to_add,
+                        jobs_to_remove,
+                        &db_invalidated,
                         "scanning",
                         scanning_folder.scan_checkpoint.as_deref(),
                         None,
                     )?;
                     jobs_removed = true;
+                    jobs_added = true;
                 }
                 for chunk in removed_ids.chunks(SCAN_BATCH_SIZE) {
                     let jobs: &[String] = if jobs_removed { &[] } else { &db_jobs_remove };
@@ -1724,6 +2139,7 @@ impl CollectionManager {
     }
 
     /// Returns the persisted SAF tree URI for a tree folder, if applicable.
+    #[allow(dead_code)]
     pub fn folder_tree_uri(&self, folder_id: &str) -> Option<String> {
         let inner = self.inner.lock().ok()?;
         inner
@@ -1860,6 +2276,7 @@ impl CollectionManager {
         Ok(true)
     }
 
+    #[allow(dead_code)]
     pub fn rescan_folder(&self, folder_id: &str) -> Result<(), String> {
         let path = {
             let inner = self
@@ -1884,6 +2301,7 @@ impl CollectionManager {
     }
 
     /// Resumes interrupted folder scans persisted with a checkpoint.
+    #[allow(dead_code)]
     pub fn resume_pending_scans(&self) -> usize {
         let paths: Vec<String> = match self.inner.lock() {
             Ok(inner) => inner
@@ -1930,6 +2348,7 @@ impl CollectionManager {
             .map(|track| track.source_id.clone())
             .collect();
         inner.index.folders.remove(position);
+        inner.scan_progress.remove(folder_id);
         inner
             .index
             .tracks
@@ -1973,7 +2392,12 @@ impl CollectionManager {
                 continue;
             }
             matched += 1;
-            if track.location_kind == LOCATION_TREE || !Path::new(&track.path).is_file() {
+            let available = if track.location_kind == LOCATION_TREE {
+                track.available
+            } else {
+                Path::new(&track.path).is_file()
+            };
+            if !available {
                 track.analysis_state = "failed".to_owned();
                 failed_ids.push(track.source_id.clone());
                 continue;
@@ -2048,31 +2472,45 @@ impl CollectionManager {
                 }
                 continue;
             };
-            if inner.index.tracks[index].location_kind == LOCATION_TREE {
-                inner.index.tracks[index].analysis_state = "failed".to_owned();
-                inner.progress.remove(&queued.source_id);
-                if let Some(db) = inner.db.clone() {
-                    let _ = db.fail_collection_analysis(
-                        &queued.source_id,
-                        "Audio analysis is not available for SAF folders yet.",
-                    );
+            let source_result = {
+                let track = &inner.index.tracks[index];
+                if track.location_kind == LOCATION_TREE {
+                    if !track.available {
+                        Err("Folder access is unavailable. Pick the folder again to re-authorize it."
+                            .to_owned())
+                    } else {
+                        match (track.tree_uri.clone(), track.document_id.clone()) {
+                            (Some(tree_uri), Some(document_id)) => Ok(LocalSource::Tree {
+                                tree_uri,
+                                document_id,
+                                file_name: track.file_name.clone(),
+                                file_size: (track.file_size > 0).then_some(track.file_size),
+                            }),
+                            _ => Err("SAF document reference is missing.".to_owned()),
+                        }
+                    }
+                } else {
+                    let path = PathBuf::from(&track.path);
+                    if path.is_file() {
+                        Ok(LocalSource::Path(path))
+                    } else {
+                        Err("Audio file is missing from disk.".to_owned())
+                    }
                 }
-                changed = true;
-                continue;
-            }
-            let path = PathBuf::from(&inner.index.tracks[index].path);
-            if !path.is_file() {
-                inner.index.tracks[index].analysis_state = "failed".to_owned();
-                inner.progress.remove(&queued.source_id);
-                if let Some(db) = inner.db.clone() {
-                    let _ = db.fail_collection_analysis(
-                        &queued.source_id,
-                        "Audio file is missing from disk.",
-                    );
+            };
+            let source = match source_result {
+                Ok(source) => source,
+                Err(error) => {
+                    inner.index.tracks[index].analysis_state = "failed".to_owned();
+                    inner.index.tracks[index].analysis_error = Some(error.clone());
+                    inner.progress.remove(&queued.source_id);
+                    if let Some(db) = inner.db.clone() {
+                        let _ = db.fail_collection_analysis(&queued.source_id, &error);
+                    }
+                    changed = true;
+                    continue;
                 }
-                changed = true;
-                continue;
-            }
+            };
             let Some(store_dir) = inner.store_dir.clone() else {
                 inner.jobs.insert(0, queued);
                 break;
@@ -2089,7 +2527,7 @@ impl CollectionManager {
             let source_id = track.source_id.clone();
             let job = CollectionJob {
                 source_id: source_id.clone(),
-                path,
+                source,
                 title: track.title.clone(),
                 artist: track.artist.clone(),
                 force: queued.force,
@@ -3599,7 +4037,10 @@ mod tests {
             source: "local".to_owned(),
             ..TrackAnalysisData::default()
         };
-        analysis.file_size = job.path.metadata().expect("metadata").len();
+        let LocalSource::Path(job_path) = &job.source else {
+            panic!("expected path job");
+        };
+        analysis.file_size = job_path.metadata().expect("metadata").len();
         manager
             .finish_job(&source_id, Ok(analysis))
             .expect("finish job");
@@ -3676,6 +4117,7 @@ mod tests {
         assert_eq!(track.title, "Tagged Song");
         assert_eq!(track.artist.as_deref(), Some("Tagged Artist"));
         assert!(track.cached);
+        assert_eq!(track.analysis_state, "pending");
         assert_eq!(track.source_id.len(), 32);
         assert_eq!(
             track.source_id,
@@ -3690,6 +4132,37 @@ mod tests {
             Some(LocalSource::Tree { .. })
         ));
         assert!(manager.path_for_source(&track.source_id).is_none());
+        let job = manager.claim_next_job().expect("SAF analysis job");
+        assert_eq!(job.source_id, track.source_id);
+        assert!(matches!(job.source, LocalSource::Tree { .. }));
+        manager
+            .finish_job(
+                &track.source_id,
+                Ok(TrackAnalysisData {
+                    duration_secs: 12.0,
+                    bpm: Some(120.0),
+                    source: "local".to_owned(),
+                    ..TrackAnalysisData::default()
+                }),
+            )
+            .expect("finish SAF job");
+        assert_eq!(manager.snapshot().tracks[0].analysis_state, "done");
+        manager
+            .reanalyze(Some(vec![track.source_id.clone()]))
+            .expect("reanalyze SAF track");
+        assert_eq!(manager.snapshot().tracks[0].analysis_state, "pending");
+        let _ = manager.claim_next_job().expect("forced SAF job");
+        manager
+            .finish_job(
+                &track.source_id,
+                Ok(TrackAnalysisData {
+                    duration_secs: 12.0,
+                    bpm: Some(120.0),
+                    source: "local".to_owned(),
+                    ..TrackAnalysisData::default()
+                }),
+            )
+            .expect("finish forced SAF job");
 
         let folder_id = snapshot.folders[0].id.clone();
         assert_eq!(
@@ -3714,6 +4187,85 @@ mod tests {
         assert!(manager.local_source_for(&track.source_id).is_some());
         manager.remove_folder(&folder_id).expect("remove");
         assert!(manager.snapshot().folders.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_failed_saf_tracks_are_healed_to_pending_on_reopen() {
+        let root = temp_root("saf-heal");
+        let db = crate::db::PartyDb::open_quarantine(&root.join("party-player.db"))
+            .expect("open db")
+            .db;
+        let manager = CollectionManager::new();
+        manager
+            .configure_with_db(db.clone(), root.join("analysis"), None)
+            .expect("configure");
+        let tree_uri = "content://com.android.externalstorage.documents/tree/primary%3AMusic";
+        manager
+            .add_tree_folder(
+                tree_uri,
+                "Music",
+                vec![TreeDocumentEntry {
+                    document_id: "primary:Music/Song.mp3".to_owned(),
+                    display_name: "Song.mp3".to_owned(),
+                    mime_type: "audio/mpeg".to_owned(),
+                    file_size: 4096,
+                    modified_secs: 10,
+                    title: Some("Song".to_owned()),
+                    artist: Some("Artist".to_owned()),
+                    duration_secs: Some(100.0),
+                }],
+            )
+            .expect("add tree");
+        let source_id = manager.snapshot().tracks[0].source_id.clone();
+        db.fail_collection_analysis(&source_id, LEGACY_SAF_ANALYSIS_ERROR)
+            .expect("simulate legacy failure");
+        drop(manager);
+
+        let reopened = CollectionManager::new();
+        reopened
+            .configure_with_db(db.clone(), root.join("analysis"), None)
+            .expect("reopen");
+        let healed = reopened.snapshot();
+        assert_eq!(healed.tracks.len(), 1);
+        assert_eq!(healed.tracks[0].analysis_state, "pending");
+        assert_eq!(healed.tracks[0].analysis_error, None);
+        let job = reopened.claim_next_job().expect("healed SAF job");
+        assert_eq!(job.source_id, source_id);
+        assert!(matches!(job.source, LocalSource::Tree { .. }));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folder_registration_exposes_queued_state_and_scan_progress() {
+        let root = temp_root("scan-progress");
+        let manager = CollectionManager::new();
+        manager
+            .configure(root.join("collection.json"), root.join("analysis"))
+            .expect("configure");
+        let folder = root.join("Music");
+        fs::create_dir_all(&folder).expect("create folder");
+        let folder_id = manager
+            .register_path_folder(folder.to_str().expect("path"))
+            .expect("register");
+        let queued = manager.snapshot();
+        assert_eq!(queued.folders[0].scan_state, "queued");
+        assert_eq!(queued.folders[0].scan_progress, None);
+        assert!(manager.mark_folder_scanning(&folder_id).expect("mark"));
+        assert!(manager.set_scan_progress(&folder_id, Some(0.5)));
+        let scanning = manager.snapshot();
+        assert_eq!(scanning.folders[0].scan_state, "scanning");
+        assert_eq!(scanning.folders[0].scan_progress, Some(0.5));
+        assert!(!manager.set_scan_progress(&folder_id, Some(0.51)));
+        assert!(manager.set_scan_progress(&folder_id, None));
+        assert!(
+            manager
+                .finish_folder_scan_state(&folder_id, None)
+                .expect("finish")
+        );
+        let idle = manager.snapshot();
+        assert_eq!(idle.folders[0].scan_state, "idle");
+        assert_eq!(idle.folders[0].scan_progress, None);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -3864,7 +4416,10 @@ mod tests {
             source: "local+test".to_owned(),
             ..TrackAnalysisData::default()
         };
-        data.file_size = fs::metadata(&job.path).expect("metadata").len();
+        let LocalSource::Path(job_path) = &job.source else {
+            panic!("expected path job");
+        };
+        data.file_size = fs::metadata(job_path).expect("metadata").len();
         manager
             .finish_job(&job.source_id, Ok(data))
             .expect("finish");

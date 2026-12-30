@@ -9,16 +9,18 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use party_audio::{OpusFileDecoder, WaveformAccumulator};
+use party_audio::{OpusFileDecoder, ReadSeek, WaveformAccumulator};
 use sha2::{Digest, Sha256};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, TrackType};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 
 use crate::dsp::{DspAccumulator, DspStreamSummary};
@@ -44,6 +46,70 @@ pub const STYLE_WINDOW_COUNT: usize = 3;
 pub const STYLE_WINDOW_COUNT: usize = 4;
 /// Length of each distributed style/key window (one PANNs model input frame).
 pub const STYLE_WINDOW_SECONDS: f64 = 5.0;
+
+/// Reopenable seekable reader input used for non-path audio (Android SAF documents).
+///
+/// `open` is called for each decode/probe pass and must return a fresh independent reader
+/// positioned at byte 0. `extension` is the container hint (`mp3`, `m4a`, `opus`, ...).
+#[derive(Clone)]
+pub struct ReaderInput {
+    pub extension: Option<String>,
+    pub byte_len: u64,
+    pub open: Arc<dyn Fn() -> Result<Box<dyn ReadSeek>, String> + Send + Sync>,
+}
+
+impl std::fmt::Debug for ReaderInput {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ReaderInput")
+            .field("extension", &self.extension)
+            .field("byte_len", &self.byte_len)
+            .finish_non_exhaustive()
+    }
+}
+
+struct ReaderMediaSource {
+    inner: Box<dyn ReadSeek>,
+    byte_len: Option<u64>,
+}
+
+impl Read for ReaderMediaSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl Seek for ReaderMediaSource {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+impl MediaSource for ReaderMediaSource {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.byte_len
+    }
+}
+
+fn reader_media_source(input: &ReaderInput) -> Result<Box<dyn MediaSource>, String> {
+    let reader = (input.open)().map_err(|error| format!("cannot open audio reader: {error}"))?;
+    Ok(Box::new(ReaderMediaSource {
+        inner: reader,
+        byte_len: Some(input.byte_len),
+    }))
+}
+
+fn reader_hint(input: &ReaderInput) -> Hint {
+    let mut hint = Hint::new();
+    if let Some(extension) = input.extension.as_deref() {
+        hint.with_extension(extension);
+    }
+    hint
+}
 
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
@@ -277,6 +343,50 @@ pub(crate) fn load_bounded_audio_cancellable(
     }
 }
 
+/// Reader-backed equivalent of [`load_bounded_audio_cancellable`] for Android SAF documents.
+pub(crate) fn load_bounded_audio_reader_cancellable(
+    input: &ReaderInput,
+    cancel: Option<&AtomicBool>,
+) -> Result<BoundedAudio, String> {
+    if is_cancelled(cancel) {
+        return Err(cancelled());
+    }
+    match decode_opus_reader_bounded(input, cancel) {
+        Ok(audio) => Ok(audio),
+        Err(opus_error) => {
+            if opus_error == crate::ANALYSIS_CANCELLED_ERROR || is_cancelled(cancel) {
+                return Err(cancelled());
+            }
+            match decode_fallback_bounded_reader(input, cancel) {
+                Ok(audio) => Ok(audio),
+                Err(fallback_error)
+                    if fallback_error == crate::ANALYSIS_CANCELLED_ERROR
+                        || is_cancelled(cancel) =>
+                {
+                    Err(cancelled())
+                }
+                Err(fallback_error) => Err(format!(
+                    "opus decode failed: {opus_error}; fallback decode failed: {fallback_error}"
+                )),
+            }
+        }
+    }
+}
+
+fn decode_opus_reader_bounded(
+    input: &ReaderInput,
+    cancel: Option<&AtomicBool>,
+) -> Result<BoundedAudio, String> {
+    if is_cancelled(cancel) {
+        return Err(cancelled());
+    }
+    let reader = (input.open)().map_err(|error| format!("cannot open audio reader: {error}"))?;
+    let mut decoder =
+        OpusFileDecoder::open_reader(reader, input.extension.as_deref(), Some(input.byte_len))
+            .map_err(|error| error.to_string())?;
+    decode_opus_decoder_full_bounded(&mut decoder, None, cancel)
+}
+
 fn decode_opus_bounded(path: &Path, cancel: Option<&AtomicBool>) -> Result<BoundedAudio, String> {
     if is_cancelled(cancel) {
         return Err(cancelled());
@@ -294,13 +404,24 @@ fn decode_opus_bounded(path: &Path, cancel: Option<&AtomicBool>) -> Result<Bound
 
 fn decode_opus_full_bounded(
     path: &Path,
-    mut total_duration_secs: Option<f64>,
+    total_duration_secs: Option<f64>,
     cancel: Option<&AtomicBool>,
 ) -> Result<BoundedAudio, String> {
     if is_cancelled(cancel) {
         return Err(cancelled());
     }
     let mut decoder = OpusFileDecoder::open(path).map_err(|error| error.to_string())?;
+    decode_opus_decoder_full_bounded(&mut decoder, total_duration_secs, cancel)
+}
+
+fn decode_opus_decoder_full_bounded(
+    decoder: &mut OpusFileDecoder,
+    mut total_duration_secs: Option<f64>,
+    cancel: Option<&AtomicBool>,
+) -> Result<BoundedAudio, String> {
+    if is_cancelled(cancel) {
+        return Err(cancelled());
+    }
     let channels = usize::from(decoder.channels());
     if channels == 0 || channels > 2 {
         return Err(format!(
@@ -643,6 +764,295 @@ fn decode_fallback_bounded(
         _ => scan_symphonia_duration(path, cancel)?,
     };
     decode_symphonia_stream(path, planned_duration, duration_hint, cancel)
+}
+
+fn decode_fallback_bounded_reader(
+    input: &ReaderInput,
+    cancel: Option<&AtomicBool>,
+) -> Result<BoundedAudio, String> {
+    if is_cancelled(cancel) {
+        return Err(cancelled());
+    }
+    let header_hint = probe_symphonia_duration_reader(input)?;
+    let packet_duration = scan_symphonia_duration_by_packets_reader(input, cancel)?;
+    let duration_hint = match (packet_duration, header_hint) {
+        (Some(packet), Some(header)) => Some(packet.max(header)),
+        (Some(packet), None) => Some(packet),
+        (None, Some(header)) => Some(header),
+        (None, None) => None,
+    };
+    let planned_duration = match duration_hint {
+        Some(seconds) if seconds.is_finite() && seconds > 0.0 => seconds,
+        _ => scan_symphonia_duration_reader(input, cancel)?,
+    };
+    decode_symphonia_stream_reader(input, planned_duration, duration_hint, cancel)
+}
+
+fn probe_symphonia_duration_reader(input: &ReaderInput) -> Result<Option<f64>, String> {
+    let hint = reader_hint(input);
+    let mss = MediaSourceStream::new(reader_media_source(input)?, Default::default());
+    let format = symphonia::default::get_probe()
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(|error| format!("fallback probe failed: {error}"))?;
+    let track = format
+        .first_track_known_codec(TrackType::Audio)
+        .ok_or_else(|| "fallback decode failed: no supported audio tracks".to_owned())?;
+    if let (Some(time_base), Some(duration)) = (track.time_base, track.duration)
+        && let Some(time) = time_base.calc_duration(duration)
+    {
+        let seconds = time.as_secs_f64();
+        if seconds.is_finite() && seconds > 0.0 {
+            return Ok(Some(seconds));
+        }
+    }
+    if let Some(frames) = track.num_frames
+        && let Some(sample_rate) = track
+            .codec_params
+            .as_ref()
+            .and_then(|params| params.audio())
+            .and_then(|audio| audio.sample_rate)
+        && sample_rate > 0
+    {
+        let seconds = frames as f64 / f64::from(sample_rate);
+        if seconds.is_finite() && seconds > 0.0 {
+            return Ok(Some(seconds));
+        }
+    }
+    Ok(None)
+}
+
+fn scan_symphonia_duration_by_packets_reader(
+    input: &ReaderInput,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<f64>, String> {
+    if is_cancelled(cancel) {
+        return Err(cancelled());
+    }
+    let hint = reader_hint(input);
+    let mss = MediaSourceStream::new(reader_media_source(input)?, Default::default());
+    let mut format = symphonia::default::get_probe()
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(|error| format!("fallback probe failed: {error}"))?;
+    let track = format
+        .first_track_known_codec(TrackType::Audio)
+        .ok_or_else(|| "fallback decode failed: no supported audio tracks".to_owned())?;
+    let track_id = track.id;
+    let time_base = format
+        .media_info()
+        .time_base
+        .or_else(|| {
+            format
+                .tracks()
+                .iter()
+                .find(|candidate| candidate.id == track_id)
+                .and_then(|candidate| candidate.time_base)
+        })
+        .ok_or_else(|| "fallback duration scan: container has no time base".to_owned())?;
+    let mut end_secs = 0.0_f64;
+    loop {
+        match format.next_packet() {
+            Ok(Some(packet)) => {
+                if is_cancelled(cancel) {
+                    return Err(cancelled());
+                }
+                if packet.track_id != track_id {
+                    continue;
+                }
+                let start = time_base
+                    .calc_time(packet.pts)
+                    .map(|time| time.as_secs_f64())
+                    .unwrap_or(0.0);
+                let duration = time_base
+                    .calc_duration(packet.dur)
+                    .map(|time| time.as_secs_f64())
+                    .unwrap_or(0.0);
+                let end = start + duration;
+                if end.is_finite() && end > end_secs {
+                    end_secs = end;
+                }
+            }
+            Ok(None) => break,
+            Err(error) => {
+                return Err(format!("fallback duration scan failed: {error}"));
+            }
+        }
+    }
+    Ok((end_secs.is_finite() && end_secs > 0.0).then_some(end_secs))
+}
+
+fn scan_symphonia_duration_reader(
+    input: &ReaderInput,
+    cancel: Option<&AtomicBool>,
+) -> Result<f64, String> {
+    if is_cancelled(cancel) {
+        return Err(cancelled());
+    }
+    let hint = reader_hint(input);
+    let mss = MediaSourceStream::new(reader_media_source(input)?, Default::default());
+    let mut format = symphonia::default::get_probe()
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(|error| format!("fallback probe failed: {error}"))?;
+    let track = format
+        .first_track_known_codec(TrackType::Audio)
+        .ok_or_else(|| "fallback decode failed: no supported audio tracks".to_owned())?;
+    let track_id = track.id;
+    let codec_params = track
+        .codec_params
+        .as_ref()
+        .and_then(|params| params.audio())
+        .ok_or_else(|| "fallback decode failed: audio track missing codec parameters".to_owned())?;
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(codec_params, &AudioDecoderOptions::default())
+        .map_err(|error| format!("fallback decoder init failed: {error}"))?;
+    let mut source_sr = 0_u32;
+    let mut total_frames = 0_u64;
+    while let Some(packet) = format
+        .next_packet()
+        .map_err(|error| format!("fallback read failed: {error}"))?
+    {
+        if is_cancelled(cancel) {
+            return Err(cancelled());
+        }
+        if packet.track_id != track_id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(decoded) => {
+                let rate = decoded.spec().rate();
+                if rate == 0 || rate > 384_000 {
+                    return Err(format!(
+                        "fallback decode failed: unsupported sample rate {rate}"
+                    ));
+                }
+                source_sr = rate;
+                total_frames = total_frames.saturating_add(decoded.frames() as u64);
+            }
+            Err(SymphoniaError::DecodeError(_)) => {}
+            Err(error) => return Err(format!("fallback decode failed: {error}")),
+        }
+    }
+    if is_cancelled(cancel) {
+        return Err(cancelled());
+    }
+    if source_sr == 0 || total_frames == 0 {
+        return Err("fallback decode failed: no decodable audio packets".to_owned());
+    }
+    let seconds = total_frames as f64 / f64::from(source_sr);
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return Err("fallback decode failed: invalid duration".to_owned());
+    }
+    Ok(seconds)
+}
+
+fn decode_symphonia_stream_reader(
+    input: &ReaderInput,
+    planned_duration: f64,
+    total_duration_secs: Option<f64>,
+    cancel: Option<&AtomicBool>,
+) -> Result<BoundedAudio, String> {
+    if is_cancelled(cancel) {
+        return Err(cancelled());
+    }
+    let hint = reader_hint(input);
+    let mss = MediaSourceStream::new(reader_media_source(input)?, Default::default());
+    let mut format = symphonia::default::get_probe()
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(|error| format!("fallback probe failed: {error}"))?;
+    let track = format
+        .first_track_known_codec(TrackType::Audio)
+        .ok_or_else(|| "fallback decode failed: no supported audio tracks".to_owned())?;
+    let track_id = track.id;
+    let codec_params = track
+        .codec_params
+        .as_ref()
+        .and_then(|params| params.audio())
+        .ok_or_else(|| "fallback decode failed: audio track missing codec parameters".to_owned())?;
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(codec_params, &AudioDecoderOptions::default())
+        .map_err(|error| format!("fallback decoder init failed: {error}"))?;
+
+    let mut stream: Option<BoundedStream> = None;
+    let mut scratch: Vec<f32> = Vec::new();
+    let mut mono_scratch: Vec<f32> = Vec::new();
+    while let Some(packet) = format
+        .next_packet()
+        .map_err(|error| format!("fallback read failed: {error}"))?
+    {
+        if is_cancelled(cancel) {
+            return Err(cancelled());
+        }
+        if packet.track_id != track_id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(decoded) => {
+                let spec = decoded.spec();
+                let source_sr = spec.rate();
+                let channels = spec.channels().count();
+                if channels == 0 || source_sr == 0 {
+                    continue;
+                }
+                if channels > 32 || source_sr > 384_000 {
+                    return Err(format!(
+                        "fallback decode failed: unsupported stream format ({source_sr} Hz, {channels} channels)"
+                    ));
+                }
+                if stream.is_none() {
+                    stream = Some(BoundedStream::new(source_sr, planned_duration)?);
+                }
+                decoded.copy_to_vec_interleaved(&mut scratch);
+                let mono: &[f32] = if channels <= 1 {
+                    &scratch
+                } else {
+                    mono_scratch.clear();
+                    mono_scratch.reserve(scratch.len() / channels);
+                    mono_scratch.extend(
+                        scratch
+                            .chunks_exact(channels)
+                            .map(|frame| frame.iter().sum::<f32>() / channels as f32),
+                    );
+                    mono_scratch.as_slice()
+                };
+                if let Some(active) = stream.as_mut()
+                    && active.push_mono(mono, cancel)?
+                {
+                    break;
+                }
+            }
+            Err(SymphoniaError::DecodeError(_)) => {}
+            Err(error) => return Err(format!("fallback decode failed: {error}")),
+        }
+    }
+    if is_cancelled(cancel) {
+        return Err(cancelled());
+    }
+    let stream =
+        stream.ok_or_else(|| "fallback decode failed: no decodable audio packets".to_owned())?;
+    if stream.total_source_frames() == 0 {
+        return Err("fallback decode failed: no decodable audio packets".to_owned());
+    }
+    let total_duration = total_duration_secs.or(Some(planned_duration));
+    stream.finish(total_duration, cancel)
 }
 
 /// Resolves the authoritative analysis duration from a container hint and the actually decoded
