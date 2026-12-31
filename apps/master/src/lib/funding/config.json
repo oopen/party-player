@@ -1,12 +1,12 @@
 {
 	"schema_version": 1,
-	"updated_at": "2026-12-29T00:00:00Z",
+	"updated_at": "2026-12-31T00:00:00Z",
 	"channels": [
 		{
 			"id": "github_sponsors",
-			"enabled": false,
-			"username": null,
-			"url": null
+			"enabled": true,
+			"username": "oopen",
+			"url": "https://github.com/sponsors/oopen"
 		},
 		{
 			"id": "ko_fi",
