@@ -1156,6 +1156,7 @@ struct AppInfoDto {
     version: String,
     target: String,
     git_branch: Option<String>,
+    git_commit: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -12639,7 +12640,7 @@ fn export_library_to_path(
         .get()
         .ok_or_else(|| "Library database is not initialized.".to_owned())?;
     db.flush_pending()?;
-    let export = db.export_library(include_paths, env!("CARGO_PKG_VERSION"))?;
+    let export = db.export_library(include_paths, app_version())?;
     let bytes = serde_json::to_vec_pretty(&export)
         .map_err(|error| format!("encode library export: {error}"))?;
     if let Some(parent) = path.parent()
@@ -14170,13 +14171,33 @@ fn dev_git_branch() -> Option<String> {
     option_env!("PARTY_PLAYER_GIT_BRANCH").and_then(sanitize_git_branch)
 }
 
+fn dev_git_commit() -> Option<String> {
+    option_env!("PARTY_PLAYER_GIT_COMMIT").and_then(|raw| {
+        let commit = raw.trim();
+        if (7..=40).contains(&commit.len())
+            && commit
+                .chars()
+                .all(|character| character.is_ascii_hexdigit())
+        {
+            Some(commit[..7].to_ascii_lowercase())
+        } else {
+            None
+        }
+    })
+}
+
+pub(crate) fn app_version() -> &'static str {
+    option_env!("PARTY_PLAYER_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
 #[tauri::command]
 fn get_app_info() -> AppInfoDto {
     AppInfoDto {
         name: "Party Player".to_owned(),
-        version: env!("CARGO_PKG_VERSION").to_owned(),
+        version: app_version().to_owned(),
         target: compile_target().to_owned(),
         git_branch: dev_git_branch(),
+        git_commit: dev_git_commit(),
     }
 }
 

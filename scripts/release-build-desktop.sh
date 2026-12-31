@@ -41,8 +41,18 @@ if [[ "${PARTY_PREBUILT_WEB:-0}" == "1" ]]; then
     echo "PARTY_PREBUILT_WEB=1 requires build/guest/asset-manifest.json, index.html and screen.html; run 'just build-web' or download the guest-web artifact first." >&2
     exit 1
   fi
-  TAURI_ARGS+=(--config '{"build":{"beforeBuildCommand":""}}')
 fi
 
-echo "Building desktop artifact: $name ($target, $bundle)"
+VERSION="$(node scripts/release-version.mjs version)"
+export PARTY_PLAYER_VERSION="$VERSION"
+if [[ "$(node scripts/release-version.mjs release)" == "1" ]]; then
+  export PARTY_PLAYER_RELEASE_BUILD=1
+else
+  unset PARTY_PLAYER_RELEASE_BUILD
+fi
+# Tauri merges TAURI_CONFIG into tauri.conf.json for version injection and, when
+# PARTY_PREBUILT_WEB=1, keeps the downloaded frontend instead of rebuilding it.
+export TAURI_CONFIG="$(node scripts/release-version.mjs tauri-config)"
+
+echo "Building desktop artifact: $name ($target, $bundle, version $VERSION)"
 pnpm --dir apps/master tauri "${TAURI_ARGS[@]}"

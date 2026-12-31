@@ -29,9 +29,6 @@ if [[ "${PARTY_PREBUILT_WEB:-0}" == "1" ]]; then
     echo "PARTY_PREBUILT_WEB=1 requires build/guest/asset-manifest.json, index.html and screen.html; run 'just build-web' or download the guest-web artifact first." >&2
     exit 1
   fi
-  # Tauri merges TAURI_CONFIG into tauri.conf.json; an empty beforeBuildCommand
-  # keeps the downloaded frontend instead of rebuilding it through the wrapper.
-  export TAURI_CONFIG='{"build":{"beforeBuildCommand":""}}'
 fi
 
 echo "Building Android release APK: $tauri_target ($rust_target)"
