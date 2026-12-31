@@ -167,9 +167,11 @@
 		type CacheClearScope,
 		type CollectionFilterOptions,
 		type CollectionFolder,
+		type CollectionMetadataDelta,
 		type CollectionQuery,
 		type CollectionQuerySort,
 		type CollectionSnapshot,
+		type CollectionSummary,
 		type CollectionTrack,
 		type FollowedArtist,
 		type GuestInviteView,
@@ -232,7 +234,12 @@
 		mergeArtistSuggestions,
 		mergeCollectionPageItems,
 		mergeCollectionSnapshot,
+		mergeCollectionSummary,
+		mergeCollectionTrackUpdates,
 		mergeSortedFilterOptions,
+		advanceCollectionRevision,
+		isStaleCollectionRevision,
+		normalizeCollectionTrack,
 		normalizePowerState,
 		parseCollectionYear,
 		queryCollectionFallback,
@@ -623,6 +630,14 @@
 	let collectionQuerySeq = 0;
 	let collectionQueryTimer: ReturnType<typeof setTimeout> | undefined;
 	let collectionRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+	let collectionMetadataFlushTimer: ReturnType<typeof setTimeout> | undefined;
+	let collectionProgress = $state<CollectionSummary | null>(null);
+	let deferredCollectionProgress: CollectionSummary | null = null;
+	let collectionEventRevision = 0;
+	let pendingCollectionMetadataTracks = new Map<
+		string,
+		{ track: CollectionTrack; revision: number }
+	>();
 	let collectionManualPath = $state('');
 	let collectionPathOpen = $state(false);
 	let collectionPickBusy = $state(false);
@@ -1256,9 +1271,7 @@
 	const collectionPlaybackActive = $derived(
 		Boolean(playback && (playback.playing || playback.preparing)) || audioBusy || awaitingAudio
 	);
-	const collectionActivity = $derived(
-		collectionActivityState(collection, effectivePowerStatus, collectionPlaybackActive)
-	);
+
 	const autoFillStatusText = $derived.by(() => {
 		if (autoFillPending) {
 			return t('settings.autofill.statusPending', { title: autoFillPending.title });
@@ -1429,7 +1442,7 @@
 		});
 	});
 
-	const collectionFolders = $derived(collection?.folders ?? []);
+	const collectionFolders = $derived(collectionProgress?.folders ?? collection?.folders ?? []);
 	const collectionTracks = $derived(collection?.tracks ?? []);
 	const collectionServerTracks = $derived(
 		collectionServerSupported === true && collectionPageLoaded ? collectionPageItems : []
@@ -1525,8 +1538,12 @@
 		Boolean(submittedArtist && (searching || searched || results.length > 0))
 	);
 	const hasSuggestionDropdown = $derived(suggestionsOpen && combinedSuggestions.length > 0);
-	const collectionPendingCount = $derived(collection?.pending_count ?? 0);
-	const collectionAnalyzingCount = $derived(collection?.analyzing_count ?? 0);
+	const collectionPendingCount = $derived(
+		collectionProgress?.pending_count ?? collection?.pending_count ?? 0
+	);
+	const collectionAnalyzingCount = $derived(
+		collectionProgress?.analyzing_count ?? collection?.analyzing_count ?? 0
+	);
 	const collectionFolderStatsFromFolders = $derived.by(() => {
 		let tracks = 0;
 		let analyzed = 0;
@@ -1567,11 +1584,31 @@
 				: collectionFolderStatsFromFolders.failed
 	);
 	const collectionUnanalyzedCount = $derived(
-		typeof collection?.unanalyzed_count === 'number'
-			? collection.unanalyzed_count
-			: collectionTracks.length > 0
-				? collectionTracks.filter((track) => track.analysis_state === 'unanalyzed').length
-				: collectionFolderStatsFromFolders.unanalyzed
+		typeof collectionProgress?.unanalyzed_count === 'number'
+			? collectionProgress.unanalyzed_count
+			: typeof collection?.unanalyzed_count === 'number'
+				? collection.unanalyzed_count
+				: collectionTracks.length > 0
+					? collectionTracks.filter((track) => track.analysis_state === 'unanalyzed').length
+					: collectionFolderStatsFromFolders.unanalyzed
+	);
+	const collectionActivitySource = $derived(
+		collection
+			? {
+					...collection,
+					folders: collectionFolders,
+					pending_count: collectionPendingCount,
+					analyzing_count: collectionAnalyzingCount,
+					unanalyzed_count: collectionUnanalyzedCount
+				}
+			: collection
+	);
+	const collectionActivity = $derived(
+		collectionActivityState(
+			collectionActivitySource,
+			effectivePowerStatus,
+			collectionPlaybackActive
+		)
 	);
 	const collectionTotalTracks = $derived(
 		typeof collection?.total_tracks === 'number' && collection.total_tracks > 0
@@ -2456,6 +2493,10 @@
 			if (qualityFlushTimer) clearTimeout(qualityFlushTimer);
 			if (collectionQueryTimer) clearTimeout(collectionQueryTimer);
 			if (collectionRefreshTimer) clearTimeout(collectionRefreshTimer);
+			if (collectionMetadataFlushTimer) clearTimeout(collectionMetadataFlushTimer);
+			collectionMetadataFlushTimer = undefined;
+			pendingCollectionMetadataTracks = new Map();
+			deferredCollectionProgress = null;
 			qualityFlushTimer = undefined;
 			qualityObserver?.disconnect();
 			qualityObserver = null;
@@ -2737,6 +2778,12 @@
 					},
 					onCollection: (next) => {
 						if (!disposed) applyCollectionSnapshot(next);
+					},
+					onCollectionProgress: (next) => {
+						if (!disposed) applyCollectionProgress(next);
+					},
+					onCollectionMetadata: (next) => {
+						if (!disposed) applyCollectionMetadataDelta(next);
 					},
 					onNotifications: (next) => {
 						if (!disposed) notifications = normalizeNotificationState(next);
@@ -4618,11 +4665,18 @@
 		}
 		workspace = next;
 		if (next === 'sounds') {
+			flushPendingCollectionMetadataTracks();
 			if (!collection && !collectionLoading) void loadCollection();
 			if (collectionServerSupported !== false) {
 				void refreshCollectionQuery({ silent: collectionPageLoaded });
 				void loadCollectionFilterOptions();
 			}
+		} else {
+			if (collectionMetadataFlushTimer) {
+				clearTimeout(collectionMetadataFlushTimer);
+				collectionMetadataFlushTimer = undefined;
+			}
+			pendingCollectionMetadataTracks = new Map();
 		}
 		if (next === 'settings') {
 			void refreshPowerStatus();
@@ -6315,15 +6369,118 @@
 	// Sounds / collection library
 	// -----------------------------------------------------------------------
 
+	function collectionDeltaTracks(delta: CollectionMetadataDelta): CollectionTrack[] {
+		if (!delta || !Array.isArray(delta.tracks)) return [];
+		return delta.tracks
+			.map((track) => normalizeCollectionTrack(track))
+			.filter((track): track is CollectionTrack => track !== null);
+	}
+
+	function applyCollectionProgress(summary: CollectionSummary) {
+		if (!summary || typeof summary !== 'object') return;
+		if (typeof summary.pending_count !== 'number' || typeof summary.analyzing_count !== 'number') {
+			return;
+		}
+		if (!collection) {
+			const deferredRevision =
+				typeof deferredCollectionProgress?.revision === 'number'
+					? deferredCollectionProgress.revision
+					: 0;
+			if (!isStaleCollectionRevision(summary.revision, deferredRevision)) {
+				deferredCollectionProgress = summary;
+			}
+			return;
+		}
+		if (isStaleCollectionRevision(summary.revision, collectionEventRevision)) return;
+		collectionEventRevision = advanceCollectionRevision(summary.revision, collectionEventRevision);
+		collectionProgress = summary;
+	}
+
+	function flushPendingCollectionMetadataTracks() {
+		if (pendingCollectionMetadataTracks.size === 0 || !collection) return;
+		if (workspace !== 'sounds') return;
+		if (collectionMetadataFlushTimer) {
+			clearTimeout(collectionMetadataFlushTimer);
+			collectionMetadataFlushTimer = undefined;
+		}
+		if (!Array.isArray(collection.tracks) || collection.tracks.length === 0) return;
+		const updates = [...pendingCollectionMetadataTracks.values()]
+			.sort((left, right) => left.revision - right.revision)
+			.map((entry) => entry.track);
+		pendingCollectionMetadataTracks = new Map();
+		const tracks = mergeCollectionTrackUpdates(collection.tracks, updates, {
+			appendMissing: false
+		});
+		if (tracks !== collection.tracks) collection = { ...collection, tracks };
+	}
+
+	function scheduleCollectionMetadataFlush() {
+		if (collectionMetadataFlushTimer) return;
+		collectionMetadataFlushTimer = setTimeout(() => {
+			collectionMetadataFlushTimer = undefined;
+			flushPendingCollectionMetadataTracks();
+		}, 750);
+	}
+
+	function applyCollectionMetadataDelta(delta: CollectionMetadataDelta) {
+		if (!delta || typeof delta !== 'object') return;
+		if (!collection) return;
+		if (isStaleCollectionRevision(delta.revision, collectionEventRevision)) return;
+		if (workspace !== 'sounds') {
+			collectionEventRevision = advanceCollectionRevision(delta.revision, collectionEventRevision);
+			return;
+		}
+		const tracks = collectionDeltaTracks(delta);
+		if (tracks.length === 0) return;
+		collectionEventRevision = advanceCollectionRevision(delta.revision, collectionEventRevision);
+		const revision =
+			typeof delta.revision === 'number' && Number.isFinite(delta.revision)
+				? delta.revision
+				: collectionEventRevision;
+		if (collectionPageItems.length > 0) {
+			const updatedPage = mergeCollectionTrackUpdates(collectionPageItems, tracks, {
+				appendMissing: false
+			});
+			if (updatedPage !== collectionPageItems) collectionPageItems = updatedPage;
+		}
+		if (collection && (collection.tracks?.length ?? 0) > 0) {
+			for (const track of tracks) {
+				pendingCollectionMetadataTracks.set(track.key, { track, revision });
+			}
+			scheduleCollectionMetadataFlush();
+		}
+	}
+
 	function applyCollectionSnapshot(next: CollectionSnapshot) {
 		if (!next || typeof next !== 'object') return;
+		const eventRevision =
+			typeof next.revision === 'number' && Number.isFinite(next.revision) ? next.revision : null;
+		if (isStaleCollectionRevision(eventRevision, collectionEventRevision)) return;
+		const incomingTracks = Array.isArray(next.tracks) ? next.tracks : null;
+		if (incomingTracks) {
+			if (collectionMetadataFlushTimer) {
+				clearTimeout(collectionMetadataFlushTimer);
+				collectionMetadataFlushTimer = undefined;
+			}
+			pendingCollectionMetadataTracks = new Map();
+		}
 		const previous = collection;
 		const merged = mergeCollectionSnapshot(previous, next);
 		if (!merged) return;
 		collection = merged;
+		collectionProgress = null;
+		collectionEventRevision = advanceCollectionRevision(eventRevision, collectionEventRevision);
+		const deferred = deferredCollectionProgress;
+		deferredCollectionProgress = null;
+		if (deferred && !isStaleCollectionRevision(deferred.revision, collectionEventRevision)) {
+			collectionEventRevision = advanceCollectionRevision(
+				deferred.revision,
+				collectionEventRevision
+			);
+			collectionProgress = deferred;
+		}
 		collectionLoading = false;
 		collectionError = null;
-		const incomingTracks = Array.isArray(next.tracks) ? next.tracks : null;
 		if (incomingTracks && incomingTracks.length > 0 && collectionPageItems.length > 0) {
 			const byKey = new Map(incomingTracks.map((track) => [track.key, track]));
 			collectionPageItems = collectionPageItems.map((track) => byKey.get(track.key) ?? track);
@@ -6355,8 +6512,6 @@
 			}
 		}
 		const previousRevision = collectionPageRevision;
-		const eventRevision =
-			typeof next.revision === 'number' && Number.isFinite(next.revision) ? next.revision : null;
 		const eventHasRevision = eventRevision != null;
 		const nextRevision = eventRevision ?? previousRevision;
 		collectionPageRevision = nextRevision;
@@ -6437,6 +6592,15 @@
 			collectionPageItems = append
 				? mergeCollectionPageItems(collectionPageItems, page.items)
 				: page.items;
+			if (workspace === 'sounds' && pendingCollectionMetadataTracks.size > 0) {
+				const pendingTracks = [...pendingCollectionMetadataTracks.values()].map(
+					(entry) => entry.track
+				);
+				const replayed = mergeCollectionTrackUpdates(collectionPageItems, pendingTracks, {
+					appendMissing: false
+				});
+				if (replayed !== collectionPageItems) collectionPageItems = replayed;
+			}
 			collectionPageHasMore =
 				page.has_more ??
 				(page.next_offset != null

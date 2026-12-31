@@ -388,6 +388,26 @@ pub struct CollectionSnapshotDto {
     pub revision: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CollectionSummaryDto {
+    pub folders: Vec<CollectionFolderDto>,
+    pub pending_count: usize,
+    pub analyzing_count: usize,
+    #[serde(default)]
+    pub unanalyzed_count: usize,
+    #[serde(default)]
+    pub metadata_probed_count: usize,
+    #[serde(default)]
+    pub metadata_pending_count: usize,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CollectionMetadataDeltaDto {
+    pub revision: u64,
+    pub tracks: Vec<CollectionTrackDto>,
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CollectionRevisionDto {
@@ -553,6 +573,52 @@ pub(crate) struct MetadataUpdate {
     pub channels: Option<u8>,
 }
 
+fn apply_metadata_update_to_track(track: &mut CollectionTrackRecord, update: MetadataUpdate) {
+    if let Some(value) = update.title {
+        track.title = value;
+    }
+    if let Some(value) = update.artist {
+        track.artist = Some(value);
+    }
+    if let Some(value) = update.album {
+        track.album = Some(value);
+    }
+    if let Some(value) = update.album_artist {
+        track.album_artist = Some(value);
+    }
+    if let Some(value) = update.genre {
+        track.genre = Some(value);
+    }
+    if let Some(value) = update.year {
+        track.year = Some(value);
+    }
+    if let Some(value) = update.track_number {
+        track.track_number = Some(value);
+    }
+    if let Some(value) = update.disc_number {
+        track.disc_number = Some(value);
+    }
+    if let Some(value) = update.duration_secs {
+        track.duration_secs = Some(value);
+    }
+    if let Some(value) = update.container_format {
+        track.container_format = Some(value);
+    }
+    if let Some(value) = update.bitrate_kbps {
+        track.bitrate_kbps = Some(value);
+    }
+    if let Some(value) = update.sample_rate_hz {
+        track.sample_rate_hz = Some(value);
+    }
+    if let Some(value) = update.bit_depth {
+        track.bit_depth = Some(value);
+    }
+    if let Some(value) = update.channels {
+        track.channels = Some(value);
+    }
+    track.metadata_probed = true;
+}
+
 #[derive(Clone, Debug)]
 struct QueuedJob {
     source_id: String,
@@ -572,6 +638,8 @@ struct CollectionInner {
     scan_progress: HashMap<String, f32>,
     scan_found: HashMap<String, u64>,
     metadata_inflight: HashSet<String>,
+    metadata_cursor: usize,
+    metadata_blocked: bool,
     configured: bool,
 }
 
@@ -631,6 +699,8 @@ impl CollectionManager {
         inner.scan_progress.clear();
         inner.scan_found.clear();
         inner.metadata_inflight.clear();
+        inner.metadata_cursor = 0;
+        inner.metadata_blocked = false;
         for track in &mut inner.index.tracks {
             if matches!(
                 track.analysis_state.as_str(),
@@ -666,6 +736,8 @@ impl CollectionManager {
         inner.scan_progress.clear();
         inner.scan_found.clear();
         inner.metadata_inflight.clear();
+        inner.metadata_cursor = 0;
+        inner.metadata_blocked = false;
         self.hydrate_from_db_locked(&mut inner)?;
         self.bump_revision();
         Ok(())
@@ -699,6 +771,8 @@ impl CollectionManager {
         inner.scan_progress.clear();
         inner.scan_found.clear();
         inner.metadata_inflight.clear();
+        inner.metadata_cursor = 0;
+        inner.metadata_blocked = false;
         for track in &mut inner.index.tracks {
             if matches!(
                 track.analysis_state.as_str(),
@@ -2424,6 +2498,8 @@ impl CollectionManager {
         inner
             .metadata_inflight
             .retain(|source_id| !removed_ids.contains(source_id));
+        inner.metadata_blocked = false;
+        inner.metadata_cursor = 0;
         for source_id in &removed_ids {
             inner.progress.remove(source_id);
             if let Some(dir) = &store_dir {
@@ -2615,6 +2691,9 @@ impl CollectionManager {
         }
         if changed && inner.db.is_none() {
             let _ = self.persist_locked(&inner);
+        }
+        if changed {
+            self.bump_revision();
         }
         claimed
     }
@@ -2834,27 +2913,224 @@ impl CollectionManager {
         let Ok(mut inner) = self.inner.lock() else {
             return Vec::new();
         };
+        let track_count = inner.index.tracks.len();
+        if track_count == 0 {
+            return Vec::new();
+        }
+        let start = inner.metadata_cursor.min(track_count);
+        let mut index = start;
+        let mut scanned = 0usize;
         let mut claimed: Vec<(String, LocalSource)> = Vec::new();
         let mut new_inflight: Vec<String> = Vec::new();
-        for track in &inner.index.tracks {
-            if claimed.len() >= limit {
-                break;
+        while scanned < track_count && claimed.len() < limit {
+            if index >= track_count {
+                index = 0;
             }
-            if track.metadata_probed || inner.metadata_inflight.contains(&track.source_id) {
-                continue;
+            let track = &inner.index.tracks[index];
+            if !track.metadata_probed
+                && !inner.metadata_inflight.contains(&track.source_id)
+                && let Some(source) = source_for_record(&inner, track)
+            {
+                new_inflight.push(track.source_id.clone());
+                claimed.push((track.source_id.clone(), source));
             }
-            let Some(source) = source_for_record(&inner, track) else {
-                continue;
-            };
-            new_inflight.push(track.source_id.clone());
-            claimed.push((track.source_id.clone(), source));
+            index += 1;
+            scanned += 1;
         }
+        inner.metadata_cursor = if index >= track_count { 0 } else { index };
+        let any_unprobed = inner
+            .index
+            .tracks
+            .iter()
+            .any(|track| !track.metadata_probed);
+        inner.metadata_blocked = claimed.is_empty() && any_unprobed;
         for source_id in new_inflight {
             inner.metadata_inflight.insert(source_id);
         }
         claimed
     }
 
+    /// Persists a metadata batch outside the collection lock, then applies it in memory.
+    /// Updates whose source was removed or rescanned while probing are ignored.
+    pub fn apply_metadata_batch(&self, updates: Vec<(String, MetadataUpdate)>) -> Vec<String> {
+        if updates.is_empty() {
+            return Vec::new();
+        }
+        let mut updates_by_id: HashMap<String, MetadataUpdate> =
+            HashMap::with_capacity(updates.len());
+        for (source_id, update) in updates {
+            updates_by_id.insert(source_id, update);
+        }
+        let (rows, matched_ids, db) = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return Vec::new();
+            };
+            let mut rows = Vec::with_capacity(updates_by_id.len());
+            let mut matched_ids = Vec::with_capacity(updates_by_id.len());
+            let mut matched_set: HashSet<&str> = HashSet::with_capacity(updates_by_id.len());
+            for track in &inner.index.tracks {
+                if !updates_by_id.contains_key(&track.source_id)
+                    || !inner.metadata_inflight.contains(&track.source_id)
+                {
+                    continue;
+                }
+                let Some(update) = updates_by_id.get(&track.source_id) else {
+                    continue;
+                };
+                let mut preview = track.clone();
+                apply_metadata_update_to_track(&mut preview, update.clone());
+                rows.push(track_to_row(&preview));
+                matched_ids.push(track.source_id.clone());
+                matched_set.insert(track.source_id.as_str());
+            }
+            let unmatched_ids: Vec<String> = updates_by_id
+                .keys()
+                .filter(|id| !matched_set.contains(id.as_str()))
+                .cloned()
+                .collect();
+            for source_id in &unmatched_ids {
+                inner.metadata_inflight.remove(source_id);
+            }
+            (rows, matched_ids, inner.db.clone())
+        };
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        if let Some(db) = db {
+            if let Err(error) = db.update_track_metadata_batch(&rows) {
+                eprintln!("metadata batch persist failed: {error}");
+                self.release_metadata_inflight(&matched_ids);
+                return Vec::new();
+            }
+        } else {
+            // Legacy JSON configuration has no concurrent DB writer; keep its atomic
+            // in-memory+file update path.
+            let Ok(mut inner) = self.inner.lock() else {
+                return Vec::new();
+            };
+            for source_id in &matched_ids {
+                inner.metadata_inflight.remove(source_id);
+            }
+            let matched_set: HashSet<String> = matched_ids.iter().cloned().collect();
+            let mut updated_ids = Vec::new();
+            for track in &mut inner.index.tracks {
+                if !matched_set.contains(&track.source_id) {
+                    continue;
+                }
+                let Some(update) = updates_by_id.remove(&track.source_id) else {
+                    continue;
+                };
+                apply_metadata_update_to_track(track, update);
+                updated_ids.push(track.source_id.clone());
+            }
+            if updated_ids.is_empty() {
+                return Vec::new();
+            }
+            if let Err(error) = self.persist_locked(&inner) {
+                eprintln!("metadata batch persist failed: {error}");
+                for source_id in &updated_ids {
+                    inner.metadata_inflight.remove(source_id);
+                }
+                return Vec::new();
+            }
+            drop(inner);
+            self.bump_revision();
+            return updated_ids;
+        }
+        let Ok(mut inner) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let still_inflight: HashSet<String> = matched_ids
+            .into_iter()
+            .filter(|source_id| inner.metadata_inflight.remove(source_id))
+            .collect();
+        let mut updated_ids = Vec::with_capacity(still_inflight.len());
+        for track in &mut inner.index.tracks {
+            if !still_inflight.contains(&track.source_id) {
+                continue;
+            }
+            let Some(update) = updates_by_id.remove(&track.source_id) else {
+                continue;
+            };
+            apply_metadata_update_to_track(track, update);
+            updated_ids.push(track.source_id.clone());
+        }
+        drop(inner);
+        if updated_ids.is_empty() {
+            return updated_ids;
+        }
+        self.bump_revision();
+        updated_ids
+    }
+
+    pub fn summary(&self) -> CollectionSummaryDto {
+        let Ok(inner) = self.inner.lock() else {
+            let revision = self.revision();
+            return CollectionSummaryDto {
+                folders: Vec::new(),
+                pending_count: 0,
+                analyzing_count: 0,
+                unanalyzed_count: 0,
+                metadata_probed_count: 0,
+                metadata_pending_count: 0,
+                revision,
+            };
+        };
+        let revision = self.revision();
+        collection_summary_locked(&inner, revision)
+    }
+
+    pub fn track_dtos_for_ids(&self, source_ids: &[String]) -> (u64, Vec<CollectionTrackDto>) {
+        if source_ids.is_empty() {
+            return (self.revision(), Vec::new());
+        }
+        let (revision, mut tracks, db) = {
+            let Ok(inner) = self.inner.lock() else {
+                return (self.revision(), Vec::new());
+            };
+            let revision = self.revision();
+            let wanted: HashSet<&str> = source_ids.iter().map(String::as_str).collect();
+            let folder_map: HashMap<String, (String, bool)> = inner
+                .index
+                .folders
+                .iter()
+                .map(|folder| (folder.id.clone(), (folder.name.clone(), folder.available)))
+                .collect();
+            let mut tracks = Vec::with_capacity(source_ids.len());
+            for track in &inner.index.tracks {
+                if !wanted.contains(track.source_id.as_str()) {
+                    continue;
+                }
+                let folder_available = folder_map
+                    .get(&track.folder_id)
+                    .is_some_and(|(_, available)| *available);
+                tracks.push(track_record_to_dto(
+                    track,
+                    Some(&folder_map),
+                    inner.progress.get(&track.source_id),
+                    folder_available,
+                ));
+            }
+            (revision, tracks, inner.db.clone())
+        };
+        if let Some(db) = db
+            && let Ok((likes, waveforms)) = db.collection_likes_and_waveforms()
+        {
+            for track in &mut tracks {
+                if let Some((liked, count)) = likes.get(&track.source_id) {
+                    track.liked = *liked;
+                    track.like_count = *count;
+                }
+                if let Some(file_size) = waveforms.get(&track.source_id) {
+                    track.waveform_available =
+                        track.file_size.is_some_and(|size| size == *file_size);
+                }
+            }
+        }
+        (revision, tracks)
+    }
+
+    #[cfg(test)]
     pub fn apply_metadata_update(&self, source_id: &str, update: MetadataUpdate) -> bool {
         let Ok(mut inner) = self.inner.lock() else {
             return false;
@@ -2868,52 +3144,7 @@ impl CollectionManager {
         else {
             return false;
         };
-        {
-            let track = &mut inner.index.tracks[index];
-            if let Some(value) = update.title {
-                track.title = value;
-            }
-            if let Some(value) = update.artist {
-                track.artist = Some(value);
-            }
-            if let Some(value) = update.album {
-                track.album = Some(value);
-            }
-            if let Some(value) = update.album_artist {
-                track.album_artist = Some(value);
-            }
-            if let Some(value) = update.genre {
-                track.genre = Some(value);
-            }
-            if let Some(value) = update.year {
-                track.year = Some(value);
-            }
-            if let Some(value) = update.track_number {
-                track.track_number = Some(value);
-            }
-            if let Some(value) = update.disc_number {
-                track.disc_number = Some(value);
-            }
-            if let Some(value) = update.duration_secs {
-                track.duration_secs = Some(value);
-            }
-            if let Some(value) = update.container_format {
-                track.container_format = Some(value);
-            }
-            if let Some(value) = update.bitrate_kbps {
-                track.bitrate_kbps = Some(value);
-            }
-            if let Some(value) = update.sample_rate_hz {
-                track.sample_rate_hz = Some(value);
-            }
-            if let Some(value) = update.bit_depth {
-                track.bit_depth = Some(value);
-            }
-            if let Some(value) = update.channels {
-                track.channels = Some(value);
-            }
-            track.metadata_probed = true;
-        }
+        apply_metadata_update_to_track(&mut inner.index.tracks[index], update);
         let row = track_to_row(&inner.index.tracks[index]);
         if let Some(db) = inner.db.clone() {
             if let Err(error) = db.update_track_metadata_batch(&[row]) {
@@ -2936,6 +3167,7 @@ impl CollectionManager {
         }
     }
 
+    #[cfg(test)]
     pub fn has_pending_metadata(&self) -> bool {
         let Ok(inner) = self.inner.lock() else {
             return false;
@@ -2945,6 +3177,37 @@ impl CollectionManager {
                 && !inner.metadata_inflight.contains(&track.source_id)
                 && source_for_record(&inner, track).is_some()
         })
+    }
+
+    /// True while metadata probing is in flight or has claimable unprobed tracks.
+    pub fn has_metadata_work(&self) -> bool {
+        let Ok(inner) = self.inner.lock() else {
+            return false;
+        };
+        if !inner.metadata_inflight.is_empty() {
+            return true;
+        }
+        if inner.metadata_blocked {
+            return false;
+        }
+        inner
+            .index
+            .tracks
+            .iter()
+            .any(|track| !track.metadata_probed)
+    }
+
+    /// True while a folder scan is queued or running.
+    pub fn has_active_scan(&self) -> bool {
+        let Ok(inner) = self.inner.lock() else {
+            return false;
+        };
+        !inner.scan_progress.is_empty()
+            || inner
+                .index
+                .folders
+                .iter()
+                .any(|folder| folder.scan_state != "idle")
     }
 
     pub fn path_for_source(&self, source_id: &str) -> Option<PathBuf> {
@@ -3556,6 +3819,105 @@ fn track_record_to_dto(
             .unwrap_or_default(),
         confidence: summary.map_or(0.0, |value| value.confidence),
         analyzed_at_secs: track.analyzed_at_secs,
+    }
+}
+
+fn collection_summary_locked(inner: &CollectionInner, revision: u64) -> CollectionSummaryDto {
+    let mut analyzed_by_folder: HashMap<&str, usize> = HashMap::new();
+    let mut pending_by_folder: HashMap<&str, usize> = HashMap::new();
+    let mut failed_by_folder: HashMap<&str, usize> = HashMap::new();
+    let mut unanalyzed_by_folder: HashMap<&str, usize> = HashMap::new();
+    let mut metadata_probed_by_folder: HashMap<&str, usize> = HashMap::new();
+    let mut metadata_pending_by_folder: HashMap<&str, usize> = HashMap::new();
+    let mut total_by_folder: HashMap<&str, usize> = HashMap::new();
+    let mut pending_count = 0usize;
+    let mut analyzing_count = 0usize;
+    let mut unanalyzed_count = 0usize;
+    let mut metadata_probed_count = 0usize;
+    for track in &inner.index.tracks {
+        let analysis_state = if inner.progress.contains_key(&track.source_id) {
+            "analyzing"
+        } else {
+            track.analysis_state.as_str()
+        };
+        *total_by_folder.entry(&track.folder_id).or_default() += 1;
+        match analysis_state {
+            "done" => *analyzed_by_folder.entry(&track.folder_id).or_default() += 1,
+            "failed" => *failed_by_folder.entry(&track.folder_id).or_default() += 1,
+            "pending" => {
+                *pending_by_folder.entry(&track.folder_id).or_default() += 1;
+                pending_count += 1;
+            }
+            "unanalyzed" => {
+                *unanalyzed_by_folder.entry(&track.folder_id).or_default() += 1;
+                unanalyzed_count += 1;
+            }
+            "analyzing" => analyzing_count += 1,
+            _ => {}
+        }
+        if track.metadata_probed {
+            metadata_probed_count += 1;
+            *metadata_probed_by_folder
+                .entry(&track.folder_id)
+                .or_default() += 1;
+        } else {
+            *metadata_pending_by_folder
+                .entry(&track.folder_id)
+                .or_default() += 1;
+        }
+    }
+    let metadata_pending_count = inner
+        .index
+        .tracks
+        .len()
+        .saturating_sub(metadata_probed_count);
+    let folders = inner
+        .index
+        .folders
+        .iter()
+        .map(|folder| {
+            let is_tree = folder.location_kind == LOCATION_TREE;
+            CollectionFolderDto {
+                id: folder.id.clone(),
+                name: folder.name.clone(),
+                path: if is_tree {
+                    folder.tree_uri.clone().unwrap_or_default()
+                } else {
+                    folder.path.clone()
+                },
+                location_kind: folder.location_kind.clone(),
+                track_count: *total_by_folder.get(folder.id.as_str()).unwrap_or(&0),
+                analyzed_count: *analyzed_by_folder.get(folder.id.as_str()).unwrap_or(&0),
+                pending_count: *pending_by_folder.get(folder.id.as_str()).unwrap_or(&0),
+                failed_count: *failed_by_folder.get(folder.id.as_str()).unwrap_or(&0),
+                unanalyzed_count: *unanalyzed_by_folder.get(folder.id.as_str()).unwrap_or(&0),
+                metadata_probed_count: *metadata_probed_by_folder
+                    .get(folder.id.as_str())
+                    .unwrap_or(&0),
+                metadata_pending_count: *metadata_pending_by_folder
+                    .get(folder.id.as_str())
+                    .unwrap_or(&0),
+                scan_discovered_count: inner.scan_found.get(folder.id.as_str()).copied(),
+                available: if is_tree {
+                    folder.available
+                } else {
+                    Path::new(&folder.path).is_dir()
+                },
+                added_at_secs: folder.added_at_secs,
+                last_scanned_secs: folder.last_scanned_secs,
+                scan_state: folder.scan_state.clone(),
+                scan_progress: inner.scan_progress.get(folder.id.as_str()).copied(),
+            }
+        })
+        .collect();
+    CollectionSummaryDto {
+        folders,
+        pending_count,
+        analyzing_count,
+        unanalyzed_count,
+        metadata_probed_count,
+        metadata_pending_count,
+        revision,
     }
 }
 
@@ -5039,6 +5401,108 @@ mod tests {
         assert_eq!(reloaded.title, "Renamed Title");
         assert!(reloaded.metadata_probed);
         assert_eq!(reloaded.analysis_state, "unanalyzed");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn metadata_batch_apply_cursor_and_lightweight_summary_delta() {
+        let root = temp_root("metadata-batch");
+        let db = crate::db::PartyDb::open_quarantine(&root.join("party-player.db"))
+            .expect("open db")
+            .db;
+        let manager = CollectionManager::new();
+        manager
+            .configure_with_db(db.clone(), root.join("analysis"), None)
+            .expect("configure");
+        let tree_uri = "content://com.android.externalstorage.documents/tree/primary%3AMusic";
+        let entries: Vec<TreeDocumentEntry> = (1..=5)
+            .map(|index| TreeDocumentEntry {
+                document_id: format!("primary:Music/Track {index}.mp3"),
+                display_name: format!("Track {index}.mp3"),
+                mime_type: "audio/mpeg".to_owned(),
+                file_size: 1024,
+                modified_secs: index,
+                title: None,
+                artist: None,
+                duration_secs: None,
+            })
+            .collect();
+        manager
+            .add_tree_folder(tree_uri, "Music", entries)
+            .expect("add tree");
+        let before = manager.summary();
+        assert_eq!(before.metadata_probed_count, 0);
+        assert_eq!(before.metadata_pending_count, 5);
+        assert_eq!(before.folders[0].metadata_pending_count, 5);
+
+        let first_batch = manager.claim_metadata_batch(2);
+        assert_eq!(first_batch.len(), 2);
+        let second_batch = manager.claim_metadata_batch(2);
+        assert_eq!(second_batch.len(), 2);
+        let ids: Vec<String> = first_batch
+            .iter()
+            .chain(second_batch.iter())
+            .map(|(id, _)| id.clone())
+            .collect();
+        assert_eq!(
+            ids.iter().collect::<HashSet<_>>().len(),
+            4,
+            "cursor must not reclaim inflight rows"
+        );
+        let update = |title: &str| MetadataUpdate {
+            title: Some(title.to_owned()),
+            artist: Some("Batch Artist".to_owned()),
+            ..MetadataUpdate::default()
+        };
+        let batch: Vec<(String, MetadataUpdate)> = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (id.clone(), update(&format!("Batch {index}"))))
+            .collect();
+        let revision_before = manager.revision();
+        let updated_ids = manager.apply_metadata_batch(batch);
+        assert_eq!(updated_ids.len(), 4);
+        assert_eq!(manager.revision(), revision_before + 1);
+
+        let after = manager.summary();
+        assert_eq!(after.metadata_probed_count, 4);
+        assert_eq!(after.metadata_pending_count, 1);
+        assert_eq!(after.folders[0].metadata_probed_count, 4);
+        assert_eq!(after.folders[0].metadata_pending_count, 1);
+        let remaining = manager.claim_metadata_batch(4);
+        assert_eq!(remaining.len(), 1);
+        assert!(!ids.contains(&remaining[0].0));
+        assert!(manager.claim_metadata_batch(4).is_empty());
+        manager.release_metadata_inflight(std::slice::from_ref(&remaining[0].0));
+        assert!(
+            manager
+                .apply_metadata_batch(vec![(remaining[0].0.clone(), update("Stale"))])
+                .is_empty(),
+            "an update whose claim was cleared must not be applied"
+        );
+        let reclaimed = manager.claim_metadata_batch(4);
+        assert_eq!(reclaimed.len(), 1);
+        assert_eq!(reclaimed[0].0, remaining[0].0);
+        manager.release_metadata_inflight(std::slice::from_ref(&reclaimed[0].0));
+
+        let (delta_revision, delta_tracks) = manager.track_dtos_for_ids(&updated_ids);
+        assert_eq!(delta_revision, manager.revision());
+        assert_eq!(delta_tracks.len(), 4);
+        assert!(delta_tracks.iter().all(|track| track.metadata_probed));
+        assert!(
+            delta_tracks
+                .iter()
+                .all(|track| track.artist.as_deref() == Some("Batch Artist"))
+        );
+
+        let persisted = db.load_tracks().expect("persisted tracks");
+        assert_eq!(
+            persisted
+                .iter()
+                .filter(|row| row.metadata_probed && row.title.starts_with("Batch "))
+                .count(),
+            4
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

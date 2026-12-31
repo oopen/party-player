@@ -72,6 +72,7 @@ updates it locally. Do not commit it.
 | `specs/029-master-guest-ux-artists` | Master/Guest viewport scrolling, shared autocomplete arrow-preview and artist suggestions, artist subscriptions with daily/manual refresh, shared waveform, Keep removal, auto-fill disable toggle and restored Party screen with QR fix (implemented locally, device validation pending) |
 | `specs/030-large-library-saf-import` | Streaming SAF scan without 10 000 cap or scan-time file probing, official `tauri-plugin-fs` SAF reader, lightweight metadata worker, on-demand queue-only heavy DJ analysis, legacy migration and large-library Master UI (implemented locally, device validation pending) |
 | `specs/031-post-release-ux-fixes` | Confirm-dialog stacking, honest on-demand analysis progress/snapshots, durable always-visible Followed artists, app-data settings migration and single load-more indicators (implemented locally) |
+| `specs/032-collection-metadata-performance` | Lightweight collection progress/delta events, batched low-priority metadata worker, no full-snapshot metadata flood, and frontend lazy delta merging for 12k-track responsiveness (implemented locally, device validation pending) |
 
 Historical specs are retained as the feature record. Do not rewrite merged specs to match
 later behavior; add a new spec or an architecture/decision note instead.

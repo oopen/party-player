@@ -574,6 +574,23 @@ export interface CollectionSnapshot {
 	metadata_pending_count?: number;
 }
 
+/** Lightweight collection progress event payload (spec 032; no track array). */
+export interface CollectionSummary {
+	folders?: CollectionFolder[];
+	pending_count: number;
+	analyzing_count: number;
+	revision?: number;
+	unanalyzed_count?: number;
+	metadata_probed_count?: number;
+	metadata_pending_count?: number;
+}
+
+/** Incremental track update emitted while background metadata is probed (spec 032). */
+export interface CollectionMetadataDelta {
+	revision?: number;
+	tracks: CollectionTrack[];
+}
+
 export type CollectionQuerySort =
 	'title' | 'artist' | 'album' | 'duration' | 'bpm' | 'year' | 'recent' | 'likes';
 
@@ -1457,6 +1474,8 @@ export const PARTY_EVENT = {
 	history: 'party://history',
 	providers: 'party://providers',
 	collection: 'party://collection',
+	collectionProgress: 'party://collection-progress',
+	collectionMetadata: 'party://collection-metadata',
 	notifications: 'party://notifications',
 	notificationToast: 'party://notification-toast',
 	followedArtists: 'party://followed-artists'
@@ -1510,6 +1529,22 @@ export function onPartyCollection(
 	return listen<CollectionSnapshot>(PARTY_EVENT.collection, (event) => handler(event.payload));
 }
 
+export function onPartyCollectionProgress(
+	handler: (summary: CollectionSummary) => void
+): Promise<UnlistenFn> {
+	return listen<CollectionSummary>(PARTY_EVENT.collectionProgress, (event) =>
+		handler(event.payload)
+	);
+}
+
+export function onPartyCollectionMetadata(
+	handler: (delta: CollectionMetadataDelta) => void
+): Promise<UnlistenFn> {
+	return listen<CollectionMetadataDelta>(PARTY_EVENT.collectionMetadata, (event) =>
+		handler(event.payload)
+	);
+}
+
 export function onPartyNotifications(
 	handler: (state: NotificationState) => void
 ): Promise<UnlistenFn> {
@@ -1543,6 +1578,8 @@ export interface PartyEventHandlers {
 	onHistory?: (history: TrackHistoryEntry[]) => void;
 	onProviderHealth?: (health: ProviderHealth) => void;
 	onCollection?: (snapshot: CollectionSnapshot) => void;
+	onCollectionProgress?: (summary: CollectionSummary) => void;
+	onCollectionMetadata?: (delta: CollectionMetadataDelta) => void;
 	onNotifications?: (state: NotificationState) => void;
 	onNotificationToast?: (toast: NotificationToast) => void;
 	onFollowedArtists?: (artists: FollowedArtist[]) => void;
@@ -1566,6 +1603,12 @@ export async function subscribePartyEvents(handlers: PartyEventHandlers): Promis
 			? onPartyProviderHealth(handlers.onProviderHealth)
 			: Promise.resolve(null),
 		handlers.onCollection ? onPartyCollection(handlers.onCollection) : Promise.resolve(null),
+		handlers.onCollectionProgress
+			? onPartyCollectionProgress(handlers.onCollectionProgress)
+			: Promise.resolve(null),
+		handlers.onCollectionMetadata
+			? onPartyCollectionMetadata(handlers.onCollectionMetadata)
+			: Promise.resolve(null),
 		handlers.onNotifications
 			? onPartyNotifications(handlers.onNotifications)
 			: Promise.resolve(null),
