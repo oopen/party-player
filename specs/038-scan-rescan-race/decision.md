@@ -1,7 +1,7 @@
 # Decision Note: Ignore Rescan While a Folder Scan Is Already Active
 
 **Date**: 2026-12-31
-**Status**: Implemented locally; device validation pending
+**Status**: Validated on device (2026-12-31, signed arm64 APK `g0fd4ba2`)
 
 ## Context
 
@@ -26,3 +26,9 @@ scan/import and prevents an orphaned `queued` state.
 - Bounded sequential `just check-all` / `just test-all`.
 - Signed Android APK and Fossibot test: rescan SD folder, tap Rescan again during scan and
   during the post-scan import phase; folder must not remain orphaned queued.
+- 2026-12-31 validation on Fossibot (build `g0fd4ba2`, 10 908 SD tracks): tapped Rescan
+  during the post-scan import phase while the folder showed `idle` with the Rescan icon
+  active and the `party-collection` import thread at ~100 % CPU. After the import
+  finished the folder stayed `idle` with 10 908 tracks, no `Queued` badge, no orphaned
+  request, and Rescan available again; 2 folders / 12 158 local tracks total, no
+  ANR/skipped frames/crash in logcat.

@@ -34,3 +34,5 @@ amounts or emails are ever stored.
 - `just test-js` / `just check-js`
 - `just check-docs`, `just docs-wiki-build`
 - `just check-all` and `just test-all` (bounded, sequential)
+- 2026-12-31 validation on Fossibot (build `g0fd4ba2`): Support page shows the GitHub
+  Sponsors channel (`oopen`) with its external-link action.
