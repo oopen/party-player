@@ -723,6 +723,61 @@ describe('collection background activity helpers', () => {
 		expect(clamped.analysisPercent).toBe(100);
 	});
 
+	it('reports active per-track analysis progress instead of library-wide percentage', () => {
+		const activity = collectionActivityState(
+			makeSnapshot({
+				folders: [makeFolder({ track_count: 1000, analyzed_count: 0 })],
+				tracks: [
+					makeTrack({
+						key: 'local:active',
+						source_id: 'active',
+						analysis_state: 'analyzing',
+						analysis_progress: 0.42
+					}),
+					makeTrack({ key: 'local:idle', source_id: 'idle' })
+				],
+				analyzing_count: 1,
+				pending_count: 1
+			}),
+			null,
+			false
+		);
+		expect(activity).toMatchObject({
+			phase: 'analyzing',
+			analyzedCount: 0,
+			folderTrackCount: 1000,
+			analysisPercent: 0,
+			analysisProgress: 42
+		});
+		expect(
+			collectionActivityState(
+				makeSnapshot({
+					folders: [makeFolder({ track_count: 1000, analyzed_count: 0 })],
+					tracks: [
+						makeTrack({
+							key: 'local:active',
+							source_id: 'active',
+							analysis_state: 'analyzing',
+							analysis_progress: 0.42
+						})
+					],
+					analyzing_count: 1
+				}),
+				makePower({ backgroundPaused: true, reason: 'Running on battery' }),
+				true
+			).paused
+		).toBe(false);
+		const queued = collectionActivityState(
+			makeSnapshot({
+				tracks: [makeTrack({ analysis_state: 'pending' })],
+				pending_count: 1
+			}),
+			null,
+			false
+		);
+		expect(queued.analysisProgress).toBeNull();
+	});
+
 	it('reports pause from power policy or playback with reason precedence', () => {
 		const active = makeSnapshot({
 			folders: [makeFolder({ track_count: 4, analyzed_count: 1, pending_count: 3 })],
