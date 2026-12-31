@@ -77,8 +77,8 @@ updates it locally. Do not commit it.
 | `specs/034-analysis-model-and-controls` | Unified File scan / Tag reading / DJ analysis / DJ-ready terminology, strict on-demand bounded DJ window, playback pause/stop resume fix, removal of manual full DJ analysis with residual purge/Stop, activity bar click to Music folders and tag reading controls (implemented locally, device validation pending) |
 | `specs/035-ci-profile-artifact` | Decision note: upload a single canonical Cargo timing HTML report from the Profile workflow instead of duplicating `cargo-timing.html` and its timestamped copy (implemented locally) |
 | `specs/036-github-sponsors` | Decision note: enable GitHub Sponsors `oopen` in `.github/FUNDING.yml` and the embedded app funding config; public supporter snapshot remains empty until the optional `FUNDING_SPONSORS_TOKEN` Actions secret is configured |
-| `specs/037-saf-scan-background` | Decision note: run Android SAF tree scan batches on a dedicated background executor so folder rescans do not block the UI thread or cause ANRs (implemented locally; device validation pending) |
-| `specs/038-scan-rescan-race` | Decision note: ignore a folder rescan while that folder is already queued/running so rescanning during the post-scan import phase cannot leave it orphaned as `Queued` (implemented locally; device validation pending) |
+| `specs/037-saf-scan-background` | Decision note: run Android SAF tree scan batches on a dedicated background executor so folder rescans do not block the UI thread or cause ANRs (validated on Fossibot, `g0fd4ba2`) |
+| `specs/038-scan-rescan-race` | Decision note: ignore a folder rescan while that folder is already queued/running so rescanning during the post-scan import phase cannot leave it orphaned as `Queued` (validated on Fossibot, `g0fd4ba2`) |
 
 Historical specs are retained as the feature record. Do not rewrite merged specs to match
 later behavior; add a new spec or an architecture/decision note instead.

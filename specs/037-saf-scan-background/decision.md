@@ -1,7 +1,7 @@
 # Decision Note: Move SAF Tree Scan Batches Off the Android Main Thread
 
 **Date**: 2026-12-31
-**Status**: Implemented locally; device validation pending
+**Status**: Validated on device (2026-12-31, signed arm64 APK `g0fd4ba2`)
 
 ## Context
 
@@ -25,3 +25,7 @@ returned as a provider error batch instead of leaving the Rust scan loop waiting
 - Android release build via Release matrix
 - Fossibot: rescan a large SD-card folder while scrolling/tapping the UI; expect no
   ANR, bounded/no Choreographer stalls, and the activity bar remaining interactive.
+- 2026-12-31 validation on Fossibot (build `g0fd4ba2`, 10 908 SD tracks): rescan ran on
+  `party-saf-scan`; the activity bar stayed interactive and its click opened Music
+  folders during scanning; logcat showed no `ANR in app.partyplayer`, no
+  `Input dispatching timed out`, no `Skipped ... frames`, and no crash entries.
