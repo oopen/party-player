@@ -65,7 +65,7 @@ updates it locally. Do not commit it.
 | `specs/022-library-autofill` | Extended local formats/tags, low-priority analysis, SQLite index, Sounds liked filter, queue-empty auto-fill and custom host name implemented locally (benchmark harness and SAF analysis pending) |
 | `specs/023-autodj-dsp` | Richer deterministic DSP effects, bolder Smart mixing, mode overrides, loudness normalization and plan caching implemented locally (manual audio verification pending) |
 | `specs/024-shared-ui-guest-redesign` | Shared Svelte UI/logic packages, embedded Guest/TV apps, CSP/PWA, accessibility, i18n and full Guest redesign implemented locally (partial Master decomposition/ts-rs and thumbnail variants deferred) |
-| `specs/025-funding-support` | GitHub Funding config, public sponsor data, Support/Contributors pages and discreet local reminders implemented locally (funding accounts and token secret pending) |
+| `specs/025-funding-support` | GitHub Funding config, public sponsor data, Support/Contributors pages and discreet local reminders implemented locally (GitHub Sponsors `oopen` configured in spec 036; token secret pending) |
 | `specs/026-post-v020-fixes` | Auto-fill lifecycle/manual action, permanent Host label, YouTube/SoundCloud URL paste/share/open, shared search/quality badges and Android SAF reliability fix implemented locally (device SAF audit pending) |
 | `specs/027-ci-pipeline-flow` | Git-flow CI triggers, `develop -> main` reuse/coalescing, concurrency isolation, CI-sequenced Release `workflow_run` with frontend artifact reuse and tag publish provenance hardening (remote pipeline validation pending) |
 | `specs/028-background-local-folder-analysis` | Background folder scan queue with non-blocking folder dialog, global top activity progress bar, complete Android SAF streaming analysis/waveforms and legacy SAF failure healing implemented locally (device SAF audit pending) |
@@ -76,6 +76,7 @@ updates it locally. Do not commit it.
 | `specs/033-metadata-throughput` | Persistent low-priority metadata worker pool with larger DB batches restoring tag-reading throughput while keeping progress/delta UI responsiveness (implemented locally, device validation pending) |
 | `specs/034-analysis-model-and-controls` | Unified File scan / Tag reading / DJ analysis / DJ-ready terminology, strict on-demand bounded DJ window, playback pause/stop resume fix, removal of manual full DJ analysis with residual purge/Stop, activity bar click to Music folders and tag reading controls (implemented locally, device validation pending) |
 | `specs/035-ci-profile-artifact` | Decision note: upload a single canonical Cargo timing HTML report from the Profile workflow instead of duplicating `cargo-timing.html` and its timestamped copy (implemented locally) |
+| `specs/036-github-sponsors` | Decision note: enable GitHub Sponsors `oopen` in `.github/FUNDING.yml` and the embedded app funding config; public supporter snapshot remains empty until the optional `FUNDING_SPONSORS_TOKEN` Actions secret is configured |
 
 Historical specs are retained as the feature record. Do not rewrite merged specs to match
 later behavior; add a new spec or an architecture/decision note instead.
