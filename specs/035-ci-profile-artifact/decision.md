@@ -1,7 +1,7 @@
 # Decision Note: Single Cargo Timing Report per Profile Artifact
 
 **Date**: 2026-12-31
-**Status**: Validated locally; post-merge Profile re-dispatch pending
+**Status**: Validated (Profile run `53027572115`)
 
 ## Context
 
@@ -20,3 +20,5 @@ its run-scoped name (`cargo-timings-<run_id>`), so each run still has a unique r
 - `just check-workflows`
 - Re-dispatch `Profile` after the change lands on `main` to confirm the artifact contains a
   single HTML report.
+- 2026-12-31 re-dispatch on `main` (`53027572115`): artifact `cargo-timings-53027572115`
+  contains exactly one file, `cargo-timing.html` (716 153 bytes).
