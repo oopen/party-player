@@ -700,6 +700,8 @@ export interface AppInfo {
 	target: string;
 	/** Current Git branch in development builds; absent/null in release builds. */
 	git_branch?: string | null;
+	/** Short Git commit in development builds; absent/null in release builds. */
+	git_commit?: string | null;
 }
 
 /** Persisted update lifecycle state owned by the backend (additive contract). */

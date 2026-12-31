@@ -58,8 +58,10 @@ Tauri's updater plugin does not support Android, so Android uses a custom path:
   FileProvider.
 - Android always asks the user to confirm installation in the system dialog.
 - In-place updates require every future APK to be signed with the same release keystore.
-  The Android `versionCode` is checked by `just check-versions` and follows
-  `major * 1_000_000 + minor * 1_000 + patch` (for example `0.1.1` -> `1001`).
+  Release builds inject `versionName`/`versionCode` from the pushed `vX.Y.Z` tag; the
+  `versionCode` follows `major * 1_000_000 + minor * 1_000 + patch` (for example
+  `0.1.1` -> `1001`). `just check-versions` still validates the base development
+  manifests.
 
 `v0.1.0` APKs were debug-signed; users must install a release-signed `v0.1.1` or newer
 APK once (possibly after uninstalling the old debug build) before in-place updates work.

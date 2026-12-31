@@ -7,6 +7,10 @@ import path from 'node:path';
 
 const root = path.resolve(process.argv[2] ?? path.join(import.meta.dirname, '..'));
 const appPkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+const appVersion =
+	typeof process.env.PARTY_PLAYER_VERSION === 'string' && process.env.PARTY_PLAYER_VERSION.trim()
+		? process.env.PARTY_PLAYER_VERSION.trim()
+		: appPkg.version;
 const components = [];
 const seen = new Set();
 
@@ -69,7 +73,7 @@ components.sort((a, b) => `${a.name}@${a.version}`.localeCompare(`${b.name}@${b.
 
 const serial = crypto
 	.createHash('sha256')
-	.update(`${appPkg.name}@${appPkg.version}:${components.length}`)
+	.update(`${appPkg.name}@${appVersion}:${components.length}`)
 	.digest('hex');
 const uuid = `${serial.slice(0, 8)}-${serial.slice(8, 12)}-4${serial.slice(13, 16)}-8${serial.slice(17, 20)}-${serial.slice(20, 32)}`;
 
@@ -90,7 +94,7 @@ const bom = {
 		component: {
 			type: 'application',
 			name: appPkg.name,
-			version: appPkg.version,
+			version: appVersion,
 			licenses: [{ license: { id: 'AGPL-3.0-or-later' } }]
 		}
 	},

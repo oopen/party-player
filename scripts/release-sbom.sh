@@ -13,5 +13,6 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 mkdir -p staging/sbom
+export PARTY_PLAYER_VERSION="$(node scripts/release-version.mjs version)"
 node scripts/generate-sbom.mjs >"staging/sbom/sbom-${suffix}.cdx.json"
-echo "Wrote staging/sbom/sbom-${suffix}.cdx.json"
+echo "Wrote staging/sbom/sbom-${suffix}.cdx.json (version ${PARTY_PLAYER_VERSION})"

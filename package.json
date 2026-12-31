@@ -9,6 +9,6 @@
     "node": ">=22.17"
   },
   "scripts": {
-    "test": "node --test scripts/funding.test.mjs scripts/ci-workflow.test.mjs"
+    "test": "node --test scripts/funding.test.mjs scripts/ci-workflow.test.mjs scripts/release-version.test.mjs"
   }
 }
