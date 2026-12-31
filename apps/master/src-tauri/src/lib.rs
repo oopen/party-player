@@ -395,6 +395,8 @@ struct FollowedArtist {
     last_error: Option<String>,
     #[serde(default)]
     tracks: Vec<MusicSearchItemDto>,
+    #[serde(skip)]
+    refresh_generation: u64,
 }
 
 impl Default for AppSettings {
@@ -9629,6 +9631,11 @@ fn check_analysis_lanes(
         if let Ok(mut inflight) = state.analysis_inflight.lock() {
             inflight.remove(&key);
         }
+        if let Some(source_id) = key.strip_prefix("local:")
+            && state.collection.clear_progress(source_id)
+        {
+            let _ = publish_collection_snapshot(state);
+        }
         if let Ok(mut errors) = state.analysis_errors.lock() {
             errors.insert(key.clone(), ANALYSIS_TIMED_OUT_ERROR.to_owned());
         }
@@ -9759,7 +9766,17 @@ fn start_local_analysis_lane(
         let _ = finish_analysis_lane(state, lane_index, &cancel);
         return false;
     };
-    state.collection.promote_job_to_foreground(&source_id);
+    let is_local_collection = provider == "local";
+    if is_local_collection {
+        state.collection.promote_job_to_foreground(&source_id);
+        if state.collection.set_progress(
+            &source_id,
+            Some("decoding".to_owned()),
+            Some(AnalysisStage::Decoding.progress().clamp(0.0, 1.0)),
+        ) {
+            let _ = publish_collection_snapshot(state);
+        }
+    }
     let task_state = state.clone();
     let worker_cancel = Arc::clone(&cancel);
     let task_title = title;
@@ -9790,25 +9807,44 @@ fn start_local_analysis_lane(
                     .unwrap_or(true);
                 let progress_state = block_state.clone();
                 let progress_key = task_key.clone();
-                let mut on_progress = move |stage: AnalysisStage| {
-                    let stage_name = stage.as_str().to_owned();
-                    let progress = stage.progress().clamp(0.0, 1.0);
-                    let stage_changed = progress_state
-                        .analysis_inflight
-                        .lock()
-                        .ok()
-                        .and_then(|mut inflight| {
-                            let entry = inflight.get_mut(&progress_key)?;
-                            let changed = entry.stage != stage_name;
-                            entry.stage = stage_name.clone();
-                            entry.progress = progress;
-                            Some(changed)
-                        })
-                        .unwrap_or(false);
-                    if stage_changed {
-                        emit_track_insights(&progress_state);
-                    }
-                };
+                let progress_source = task_source.clone();
+                let progress_is_local = task_provider.as_str() == "local";
+                let mut last_collection_publish: Option<Instant> = None;
+                let mut on_progress =
+                    move |stage: AnalysisStage| {
+                        let stage_name = stage.as_str().to_owned();
+                        let progress = stage.progress().clamp(0.0, 1.0);
+                        let stage_changed = progress_state.analysis_inflight.lock().ok().and_then(
+                            |mut inflight| {
+                                let entry = inflight.get_mut(&progress_key)?;
+                                let changed = entry.stage != stage_name;
+                                entry.stage = stage_name.clone();
+                                entry.progress = progress;
+                                Some(changed)
+                            },
+                        );
+                        let Some(stage_changed) = stage_changed else {
+                            // The lane was cancelled/timed out and its inflight entry removed;
+                            // ignore late callbacks so progress cannot resurrect.
+                            return;
+                        };
+                        if progress_is_local {
+                            let collection_changed = progress_state.collection.set_progress(
+                                &progress_source,
+                                Some(stage_name),
+                                Some(progress),
+                            );
+                            let publish_due = last_collection_publish
+                                .is_none_or(|at| at.elapsed() >= Duration::from_millis(750));
+                            if collection_changed && publish_due {
+                                let _ = publish_collection_snapshot(&progress_state);
+                                last_collection_publish = Some(Instant::now());
+                            }
+                        }
+                        if stage_changed {
+                            emit_track_insights(&progress_state);
+                        }
+                    };
                 let partial_state = block_state.clone();
                 let partial_key = task_key;
                 let partial_provider = task_provider;
@@ -10057,8 +10093,8 @@ fn finish_local_analysis(
             ensure_analysis_store_mirror(state, provider, source_id, &data);
             if provider == "local" {
                 let _ = state.collection.finish_job(source_id, Ok(data.clone()));
-                let _ = publish_collection_snapshot(state);
             }
+            let _ = publish_collection_snapshot(state);
             apply_analysis_features(state, provider, source_id, &data);
             notify_auto_fill_analysis_updated(state, provider, source_id);
         }
@@ -10080,8 +10116,8 @@ fn finish_local_analysis(
                 }
                 if provider == "local" {
                     state.collection.reset_cancelled_foreground(source_id);
-                    let _ = publish_collection_snapshot(state);
                 }
+                let _ = publish_collection_snapshot(state);
             } else {
                 eprintln!("local analysis failed for {key}: {error}");
                 let clean = clean_analysis_error(&error);
@@ -10093,7 +10129,6 @@ fn finish_local_analysis(
                             "collection analysis failure persist failed for {key}: {finish_error}"
                         );
                     }
-                    let _ = publish_collection_snapshot(state);
                 } else if let Ok(mut done) = state.analysis_local_done.lock() {
                     done.insert(key.to_owned());
                 }
@@ -10105,6 +10140,7 @@ fn finish_local_analysis(
                 {
                     retry.remove(key);
                 }
+                let _ = publish_collection_snapshot(state);
             }
         }
     }
@@ -13949,11 +13985,18 @@ fn configure_host_identity(state: &AppState) {
             "Host".to_owned()
         }
     };
-    if let Ok(mut settings) = state.settings.lock() {
+    let normalized = if let Ok(mut settings) = state.settings.lock() {
+        let changed =
+            settings.host_name != applied_name || settings.host_label != default_host_label();
         settings.host_name = applied_name;
         settings.host_label = default_host_label();
+        changed
+    } else {
+        false
+    };
+    if normalized {
+        persist_settings(state);
     }
-    persist_settings(state);
     if let Some(notice) = notice {
         state.emit_notice("warning", notice);
     }
@@ -14126,29 +14169,37 @@ async fn refresh_followed_artists_entries(
     targets: Option<Vec<String>>,
     only_due: bool,
 ) -> Result<Vec<FollowedArtist>, String> {
+    static FOLLOWED_REFRESH_COUNTER: AtomicU64 = AtomicU64::new(0);
     let now = unix_secs_now();
     let selected: Vec<FollowedArtist> = {
-        let settings = state
+        let mut settings = state
             .settings
             .lock()
             .map_err(|_| "settings lock is poisoned".to_owned())?;
-        settings
-            .followed_artists
-            .iter()
-            .filter(|artist| {
-                if let Some(targets) = targets.as_ref() {
-                    targets
-                        .iter()
-                        .any(|name| name.eq_ignore_ascii_case(&artist.name))
-                } else if only_due {
-                    followed_artist_refresh_due(artist.last_attempt_secs, now)
-                } else {
-                    true
-                }
-            })
-            .cloned()
-            .collect()
+        let mut selected = Vec::new();
+        for artist in &mut settings.followed_artists {
+            let matches = if let Some(targets) = targets.as_ref() {
+                targets
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&artist.name))
+            } else if only_due {
+                followed_artist_refresh_due(artist.last_attempt_secs, now)
+            } else {
+                true
+            };
+            if matches {
+                artist.refresh_generation = FOLLOWED_REFRESH_COUNTER
+                    .fetch_add(1, Ordering::Relaxed)
+                    .wrapping_add(1);
+                selected.push(artist.clone());
+            }
+        }
+        selected
     };
+    if selected.is_empty() {
+        return Ok(followed_artists_snapshot(state));
+    }
+    let mut changed = false;
     for artist in selected {
         let discovery = Arc::clone(&state.discovery);
         let query = artist.name.clone();
@@ -14168,10 +14219,10 @@ async fn refresh_followed_artists_entries(
             Err(error) => (None, Some(format!("artist refresh task failed: {error}"))),
         };
         if let Ok(mut settings) = state.settings.lock()
-            && let Some(entry) = settings
-                .followed_artists
-                .iter_mut()
-                .find(|entry| entry.name.eq_ignore_ascii_case(&artist.name))
+            && let Some(entry) = settings.followed_artists.iter_mut().find(|entry| {
+                entry.name.eq_ignore_ascii_case(&artist.name)
+                    && entry.refresh_generation == artist.refresh_generation
+            })
         {
             entry.last_attempt_secs = Some(now);
             if let Some(tracks) = tracks {
@@ -14181,9 +14232,12 @@ async fn refresh_followed_artists_entries(
             } else {
                 entry.last_error = error;
             }
+            changed = true;
         }
     }
-    persist_settings(state);
+    if changed {
+        persist_settings(state);
+    }
     let list = followed_artists_snapshot(state);
     state.emit_event("party://followed-artists", &list);
     Ok(list)
@@ -14227,6 +14281,7 @@ async fn set_followed_artist(
                     last_attempt_secs: None,
                     last_error: None,
                     tracks: Vec::new(),
+                    refresh_generation: 0,
                 });
                 true
             }
@@ -14239,6 +14294,9 @@ async fn set_followed_artist(
         }
     };
     if followed {
+        // Persist before the network refresh so a slow/failed refresh or app exit cannot
+        // drop a newly followed artist.
+        persist_settings(&state);
         return refresh_followed_artists_entries(&state, Some(vec![name]), false).await;
     }
     if changed {
@@ -14290,16 +14348,60 @@ async fn refresh_followed_artists_due(state: AppState) {
     let _ = refresh_followed_artists_entries(&state, None, true).await;
 }
 
+fn write_text_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("settings.json");
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_file_name(format!(
+        ".{file_name}.{}.{}.{}.tmp",
+        std::process::id(),
+        unix_nanos_now(),
+        counter
+    ));
+    let write_result = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        });
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn persist_settings(state: &AppState) {
     let Some(path) = state.settings_path.get() else {
         return;
     };
-    let Ok(mut settings) = state.settings.lock().map(|settings| settings.clone()) else {
+    // Hold the settings lock across serialization and write so concurrent callers cannot
+    // overwrite a newer snapshot with a stale one.
+    let Ok(mut settings) = state.settings.lock() else {
         return;
     };
     settings.host_label = default_host_label();
-    if let Ok(text) = serde_json::to_string_pretty(&settings) {
-        let _ = fs::write(path, text);
+    if let Ok(text) = serde_json::to_string_pretty(&*settings)
+        && let Err(error) = write_text_atomic(path, &text)
+    {
+        eprintln!(
+            "settings persist failed: {}",
+            truncate_error_detail(&error.to_string(), ERROR_DETAIL_MAX_CHARS)
+        );
     }
 }
 
@@ -15053,17 +15155,75 @@ pub fn run() {
             prune_audio_cache(&cache_dir, MAX_AUDIO_CACHE_BYTES);
             let models_dir = cache_root.join("models");
             configure_analysis_engines(&state, &models_dir);
-            let settings_path = cache_root.join("settings.json");
-            if let Ok(text) = fs::read_to_string(&settings_path)
-                && let Ok(loaded) = serde_json::from_str::<AppSettings>(&text)
-            {
+            let app_data_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| cache_root.clone());
+            let app_data_ready = match fs::create_dir_all(&app_data_dir) {
+                Ok(()) => true,
+                Err(error) => {
+                    eprintln!(
+                        "history data dir unavailable: {}",
+                        truncate_error_detail(&error.to_string(), ERROR_DETAIL_MAX_CHARS)
+                    );
+                    false
+                }
+            };
+            let legacy_settings_path = cache_root.join("settings.json");
+            let settings_path = if app_data_ready {
+                app_data_dir.join("settings.json")
+            } else {
+                legacy_settings_path.clone()
+            };
+            let mut migrated_from_legacy = false;
+            let mut settings_file_unreadable = false;
+            let mut settings_text = None;
+            match fs::read_to_string(&settings_path) {
+                Ok(text) => settings_text = Some(text),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if settings_path != legacy_settings_path {
+                        match fs::read_to_string(&legacy_settings_path) {
+                            Ok(text) => {
+                                settings_text = Some(text);
+                                migrated_from_legacy = true;
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => {
+                                eprintln!("legacy settings read failed: {error}");
+                                settings_file_unreadable = true;
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!("settings read failed: {error}");
+                    settings_file_unreadable = true;
+                }
+            }
+            let loaded_settings = settings_text.and_then(|text| match serde_json::from_str::<AppSettings>(&text) {
+                Ok(loaded) => Some(loaded),
+                Err(error) => {
+                    eprintln!("settings parse failed: {error}");
+                    migrated_from_legacy = false;
+                    settings_file_unreadable = true;
+                    None
+                }
+            });
+            let migrate_settings = migrated_from_legacy && loaded_settings.is_some();
+            if let Some(loaded) = loaded_settings {
                 if let Ok(mut settings) = state.settings.lock() {
                     *settings = loaded.clone();
                     settings.host_label = default_host_label();
                 }
                 configure_analysis_reccobeats(&state, loaded.reccobeats_enabled);
             }
-            let _ = state.settings_path.set(settings_path);
+            let _ = state.settings_path.set(settings_path.clone());
+            if migrate_settings {
+                persist_settings(&state);
+                if settings_path.exists() {
+                    let _ = fs::remove_file(&legacy_settings_path);
+                }
+            }
             let support_first_seen_initialized = state
                 .settings
                 .lock()
@@ -15076,23 +15236,12 @@ pub fn run() {
                     }
                 })
                 .unwrap_or(false);
-            if support_first_seen_initialized {
+            if support_first_seen_initialized && !settings_file_unreadable {
                 persist_settings(&state);
             }
             let _ = state.cache_dir.set(cache_dir.clone());
             let _ = state.discovery_cache_dir.set(cache_root.join("discovery"));
             let _ = state.thumbnail_dir.set(thumbnail_dir);
-
-            let app_data_dir = app
-                .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| cache_root.clone());
-            if let Err(error) = fs::create_dir_all(&app_data_dir) {
-                eprintln!(
-                    "history data dir unavailable: {}",
-                    truncate_error_detail(&error.to_string(), ERROR_DETAIL_MAX_CHARS)
-                );
-            }
             update::configure_state_dir(&app_data_dir);
             update::reconcile_on_startup();
             let analysis_store_dir = app_data_dir.join("analysis");
@@ -20084,6 +20233,31 @@ mod tests {
     }
 
     #[test]
+    fn atomic_settings_write_replaces_file_and_cleans_temp_files() {
+        let dir = temp_dir("settings-atomic");
+        let path = dir.join("settings.json");
+        write_text_atomic(&path, r#"{"version":1}"#).expect("first atomic write");
+        write_text_atomic(&path, r#"{"version":2}"#).expect("second atomic write");
+        assert_eq!(
+            fs::read_to_string(&path).expect("settings file"),
+            r#"{"version":2}"#
+        );
+        let temp_leftovers = fs::read_dir(&dir)
+            .expect("read temp dir")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("settings.json")
+                    && entry.file_name().to_string_lossy().ends_with(".tmp")
+            })
+            .count();
+        assert_eq!(temp_leftovers, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn followed_artist_refresh_due_is_daily_with_clock_rollback_handling() {
         let day = FOLLOWED_ARTIST_REFRESH_INTERVAL_SECS;
         let now = 10 * day;
@@ -20120,6 +20294,7 @@ mod tests {
                 last_attempt_secs: Some(21),
                 last_error: None,
                 tracks: Vec::new(),
+                refresh_generation: 0,
             }],
             ..AppSettings::default()
         };

@@ -1015,8 +1015,10 @@ export interface CollectionActivityState {
 	folderTrackCount: number;
 	pendingCount: number;
 	analyzingCount: number;
-	/** Analysis percentage `0..100`, clamped to a valid range. */
+	/** Legacy library-wide analysis percentage `0..100` (not used for on-demand progress UI). */
 	analysisPercent: number;
+	/** Active foreground analysis stage progress `0..100`, or `null` when unknown/idle. */
+	analysisProgress: number | null;
 	paused: boolean;
 	pauseReason: string | null;
 	pauseSource: CollectionActivityPauseSource;
@@ -1161,6 +1163,20 @@ export function collectionActivityState(
 		folderTrackCount > 0
 			? Math.min(100, Math.max(0, Math.round((analyzedCount / folderTrackCount) * 100)))
 			: 0;
+	const analyzingProgressValues = tracks
+		.filter(
+			(track) =>
+				track.provider === 'local' &&
+				track.origin === 'folder' &&
+				track.analysis_state === 'analyzing' &&
+				typeof track.analysis_progress === 'number' &&
+				Number.isFinite(track.analysis_progress)
+		)
+		.map((track) => Math.min(1, Math.max(0, track.analysis_progress ?? 0)));
+	const analysisProgress =
+		analyzingProgressValues.length > 0
+			? Math.round(Math.max(...analyzingProgressValues) * 100)
+			: null;
 	const scanProgress =
 		knownScanPercents.length > 0
 			? Math.round(
@@ -1182,7 +1198,8 @@ export function collectionActivityState(
 		powerStatus?.backgroundPaused === true ||
 		(powerStatus?.backgroundPaused == null && powerReason.length > 0);
 	const pausedByPlayback = !pausedByPower && playbackActive === true;
-	const paused = phase === 'analyzing' && (pausedByPower || pausedByPlayback);
+	const paused =
+		phase === 'analyzing' && analysisProgress == null && (pausedByPower || pausedByPlayback);
 	const pauseSource: CollectionActivityPauseSource = paused
 		? pausedByPower
 			? 'power'
@@ -1206,6 +1223,7 @@ export function collectionActivityState(
 		pendingCount,
 		analyzingCount,
 		analysisPercent,
+		analysisProgress,
 		paused,
 		pauseReason: paused && pausedByPower ? powerReason || null : null,
 		pauseSource

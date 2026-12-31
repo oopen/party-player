@@ -50,9 +50,11 @@ The **Search** workspace is the home screen.
   row showing every available provider, and the list expands to fit the viewport without
   unnecessary clipping.
 - Follow an artist from an artist filter/results header with **Follow**. **Followed
-  artists** keeps a persisted list with cached latest tracks, refreshes automatically at
-  startup at most once per day, and offers a **Refresh** button for manual updates; follow
-  toggles and cards let you reopen an artist or unfollow it.
+  artists** stays visible in Search (with a compact hint when empty), keeps a persisted list
+  with cached latest tracks, refreshes automatically at startup at most once per day, and
+  offers a **Refresh** button for manual updates; follow toggles and cards let you reopen an
+  artist or unfollow it. Subscriptions are saved in app data immediately so folder changes,
+  restarts or cache cleanup do not remove them.
 - Paste a YouTube or SoundCloud track link into the search field (or share it to Party
   Player on Android / pass it to the desktop binary) to resolve the track and add it to
   the queue. Only allowlisted YouTube/SoundCloud hosts are accepted; the resolved row has
@@ -115,7 +117,8 @@ folders on the host device in one library.
   analysis state, so importing a huge library does not start hours of automatic CPU work.
   Already analyzed tracks stay cached; failed tracks can be retried by queueing them again
   or with an explicit reanalyze action. The activity bar shows analysis only for tracks
-  actually being analyzed, plus pause reasons (playback or battery policy). Analysis runs
+  actually being analyzed, tracks the stage progress of the active job rather than a
+  library-wide percentage, plus pause reasons (playback or battery policy). Analysis runs
   below playback/UI priority with bounded CPU threads; interrupted tracks are retried
   instead of being saved as partial results.
 - The native multi-folder picker is available on desktop (path entry remains available)

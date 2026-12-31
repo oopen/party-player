@@ -58,6 +58,7 @@
 	size="sm"
 	ariaLabel={title}
 	showClose={false}
+	layerClass="z-[78]"
 	class="rounded-[28px] border-white/10 bg-[#14101f] shadow-[0_40px_90px_-30px_rgba(0,0,0,0.95)]"
 	onClose={cancel}
 	{footer}

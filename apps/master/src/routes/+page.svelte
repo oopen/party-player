@@ -1521,13 +1521,6 @@
 		}
 		return items;
 	});
-	const searchHasActiveContext = $derived(
-		query.trim().length > 0 ||
-			submittedQuery.trim().length > 0 ||
-			Boolean(artistFilter) ||
-			searching ||
-			results.length > 0
-	);
 	const showArtistResultsHeader = $derived(
 		Boolean(submittedArtist && (searching || searched || results.length > 0))
 	);
@@ -1538,12 +1531,14 @@
 		let tracks = 0;
 		let analyzed = 0;
 		let failed = 0;
+		let unanalyzed = 0;
 		for (const folder of collectionFolders) {
 			tracks += folder.track_count ?? 0;
 			analyzed += folder.analyzed_count ?? 0;
 			failed += folder.failed_count ?? 0;
+			unanalyzed += folder.unanalyzed_count ?? 0;
 		}
-		return { tracks, analyzed, failed };
+		return { tracks, analyzed, failed, unanalyzed };
 	});
 	const collectionCacheCount = $derived(
 		typeof collection?.cache_track_count === 'number'
@@ -1570,6 +1565,13 @@
 			: collectionTracks.length > 0
 				? collectionTracks.filter((track) => track.analysis_state === 'failed').length
 				: collectionFolderStatsFromFolders.failed
+	);
+	const collectionUnanalyzedCount = $derived(
+		typeof collection?.unanalyzed_count === 'number'
+			? collection.unanalyzed_count
+			: collectionTracks.length > 0
+				? collectionTracks.filter((track) => track.analysis_state === 'unanalyzed').length
+				: collectionFolderStatsFromFolders.unanalyzed
 	);
 	const collectionTotalTracks = $derived(
 		typeof collection?.total_tracks === 'number' && collection.total_tracks > 0
@@ -6811,6 +6813,9 @@
 			applyCollectionSnapshot(next);
 			if (collectionServerSupported !== false) scheduleCollectionRefresh();
 			confirmRemoveFolder = null;
+			void tick().then(() => {
+				if (collectionFoldersOpen) collectionFoldersCloseEl?.focus();
+			});
 			toasts.info('Folder removed', `${folder.name} and its files stay on disk.`);
 		} catch (err) {
 			if (!disposed) toasts.error("Couldn't remove that folder", err);
@@ -8167,183 +8172,176 @@
 											{qualityLiveMessage}
 										</p>
 
-										{#if followedArtists.length > 0 || !searchHasActiveContext}
-											<section
-												aria-labelledby={followedArtists.length > 0
-													? 'followed-artists-title'
-													: 'followed-artists-empty-title'}
-												aria-busy={followedArtistsLoading || followedArtistsRefreshing}
-												class="mt-2.5 rounded-2xl border border-white/[0.07] bg-white/[0.025] {followedArtists.length >
-												0
-													? 'px-3 py-2'
-													: 'px-3 py-1.5'}"
-											>
-												{#if followedArtists.length > 0}
-													<div class="flex flex-wrap items-center justify-between gap-2">
-														<div class="flex min-w-0 items-center gap-2">
-															<span
-																class="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-amber-300/20 bg-amber-400/10 text-amber-200"
-															>
-																<Star class="h-3 w-3" aria-hidden="true" />
-															</span>
-															<h3
-																id="followed-artists-title"
-																class="flex items-center gap-1.5 text-[12px] font-extrabold tracking-tight text-white"
-															>
-																{t('artists.followedTitle')}
-																<span
-																	class="inline-flex h-5 min-w-5 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] px-1.5 font-mono text-[10px] font-semibold text-white/60 tabular-nums"
-																>
-																	{followedArtists.length}
-																</span>
-															</h3>
-														</div>
-														<button
-															type="button"
-															class={buttonClass('secondary', 'xs')}
-															onclick={() => void refreshFollowedArtistsAction()}
-															disabled={followedArtistsRefreshing || followedArtistsLoading}
-															aria-label={t('artists.refreshAria')}
-															title={t('artists.refreshTitle')}
+										<section
+											aria-labelledby={followedArtists.length > 0
+												? 'followed-artists-title'
+												: 'followed-artists-empty-title'}
+											aria-busy={followedArtistsLoading || followedArtistsRefreshing}
+											class="mt-2.5 rounded-2xl border border-white/[0.07] bg-white/[0.025] {followedArtists.length >
+											0
+												? 'px-3 py-2'
+												: 'px-3 py-1.5'}"
+										>
+											{#if followedArtists.length > 0}
+												<div class="flex flex-wrap items-center justify-between gap-2">
+													<div class="flex min-w-0 items-center gap-2">
+														<span
+															class="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-amber-300/20 bg-amber-400/10 text-amber-200"
 														>
-															{#if followedArtistsRefreshing}
-																<LoaderCircle class="h-3 w-3 animate-spin" aria-hidden="true" />
-															{:else}
-																<RefreshCw class="h-3 w-3" aria-hidden="true" />
-															{/if}
-															{followedArtistsRefreshing
-																? t('artists.refreshing')
-																: t('artists.refresh')}
-														</button>
-													</div>
-
-													{#if followedArtistsError}
-														<p
-															role="alert"
-															class="mt-1.5 rounded-xl border border-rose-400/20 bg-rose-500/10 px-2.5 py-1 text-[10.5px] leading-relaxed text-rose-100/80"
+															<Star class="h-3 w-3" aria-hidden="true" />
+														</span>
+														<h3
+															id="followed-artists-title"
+															class="flex items-center gap-1.5 text-[12px] font-extrabold tracking-tight text-white"
 														>
-															{t('artists.errorStatus', { error: followedArtistsError })}
-														</p>
-													{/if}
-
-													<ul
-														class="mt-1.5 max-h-36 space-y-1 overflow-y-auto overscroll-contain pr-0.5"
-													>
-														{#each followedArtists as artist (artist.name.toLowerCase())}
-															{const busy = $derived(
-																followedArtistBusy === artist.name.trim().toLowerCase()
-															)}
-															{const refreshedDate = $derived(
-																formatSupportDate(artist.last_refreshed_secs)
-															)}
-															<li
-																class="flex items-center gap-2 rounded-xl border border-white/[0.05] bg-black/20 p-1.5"
-															>
-																<button
-																	type="button"
-																	class="flex min-w-0 flex-1 items-center gap-2 rounded-lg text-left focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
-																	onclick={() => openArtist(artist.name)}
-																	aria-label={t('artists.openArtist', {
-																		artist: artist.name
-																	})}
-																	title={t('artists.openArtistTitle', {
-																		artist: artist.name
-																	})}
-																>
-																	<ArtistIcon
-																		name={artist.name}
-																		provider={artist.provider}
-																		baseUrl={localBaseUrl}
-																		size="sm"
-																	/>
-																	<span class="min-w-0 flex-1">
-																		<span
-																			class="block truncate text-xs font-semibold text-white/90"
-																		>
-																			{artist.name}
-																		</span>
-																		<span
-																			class="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] text-white/45"
-																		>
-																			<span>
-																				{artist.tracks.length === 1
-																					? t('artists.trackCountOne')
-																					: t('artists.trackCount', {
-																							count: artist.tracks.length
-																						})}
-																			</span>
-																			<span aria-hidden="true">·</span>
-																			<span>
-																				{#if refreshedDate}
-																					{t('artists.lastRefreshed', {
-																						date: refreshedDate
-																					})}
-																				{:else}
-																					{t('artists.neverRefreshed')}
-																				{/if}
-																			</span>
-																		</span>
-																		{#if artist.last_error}
-																			<span
-																				class="mt-0.5 block truncate text-[10px] text-rose-200/80"
-																				title={artist.last_error}
-																			>
-																				{t('artists.lastError', {
-																					error: artist.last_error
-																				})}
-																			</span>
-																		{/if}
-																	</span>
-																</button>
-																<button
-																	type="button"
-																	class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.03] text-amber-200/80 transition hover:border-rose-400/30 hover:bg-rose-500/10 hover:text-rose-100 focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50"
-																	onclick={() => toggleArtistFollow(artist.name, artist.provider)}
-																	disabled={followedArtistBusy !== null}
-																	aria-label={t('artists.unfollowAria', {
-																		artist: artist.name
-																	})}
-																	title={t('artists.unfollow')}
-																>
-																	{#if busy}
-																		<LoaderCircle
-																			class="h-3.5 w-3.5 animate-spin"
-																			aria-hidden="true"
-																		/>
-																	{:else}
-																		<Star class="h-3.5 w-3.5 fill-current" aria-hidden="true" />
-																	{/if}
-																</button>
-															</li>
-														{/each}
-													</ul>
-												{:else}
-													<div class="flex items-center gap-2">
-														<Star
-															class="h-3.5 w-3.5 shrink-0 text-amber-200/80"
-															aria-hidden="true"
-														/>
-														<h3 id="followed-artists-empty-title" class="sr-only">
 															{t('artists.followedTitle')}
+															<span
+																class="inline-flex h-5 min-w-5 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] px-1.5 font-mono text-[10px] font-semibold text-white/60 tabular-nums"
+															>
+																{followedArtists.length}
+															</span>
 														</h3>
-														<p class="min-w-0 flex-1 text-[11px] leading-snug text-white/45">
-															{#if followedArtistsLoading}
-																<span class="inline-flex items-center gap-1.5">
-																	<LoaderCircle class="h-3 w-3 animate-spin" aria-hidden="true" />
-																	{t('artists.loading')}
-																</span>
-															{:else if followedArtistsError}
-																<span role="alert" class="text-rose-100/80">
-																	{t('artists.errorStatus', { error: followedArtistsError })}
-																</span>
-															{:else}
-																{t('artists.emptyHintCompact')}
-															{/if}
-														</p>
 													</div>
+													<button
+														type="button"
+														class={buttonClass('secondary', 'xs')}
+														onclick={() => void refreshFollowedArtistsAction()}
+														disabled={followedArtistsRefreshing || followedArtistsLoading}
+														aria-label={t('artists.refreshAria')}
+														title={t('artists.refreshTitle')}
+													>
+														{#if followedArtistsRefreshing}
+															<LoaderCircle class="h-3 w-3 animate-spin" aria-hidden="true" />
+														{:else}
+															<RefreshCw class="h-3 w-3" aria-hidden="true" />
+														{/if}
+														{followedArtistsRefreshing
+															? t('artists.refreshing')
+															: t('artists.refresh')}
+													</button>
+												</div>
+
+												{#if followedArtistsError}
+													<p
+														role="alert"
+														class="mt-1.5 rounded-xl border border-rose-400/20 bg-rose-500/10 px-2.5 py-1 text-[10.5px] leading-relaxed text-rose-100/80"
+													>
+														{t('artists.errorStatus', { error: followedArtistsError })}
+													</p>
 												{/if}
-											</section>
-										{/if}
+
+												<ul
+													class="mt-1.5 max-h-36 space-y-1 overflow-y-auto overscroll-contain pr-0.5"
+												>
+													{#each followedArtists as artist (artist.name.toLowerCase())}
+														{const busy = $derived(
+															followedArtistBusy === artist.name.trim().toLowerCase()
+														)}
+														{const refreshedDate = $derived(
+															formatSupportDate(artist.last_refreshed_secs)
+														)}
+														<li
+															class="flex items-center gap-2 rounded-xl border border-white/[0.05] bg-black/20 p-1.5"
+														>
+															<button
+																type="button"
+																class="flex min-w-0 flex-1 items-center gap-2 rounded-lg text-left focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
+																onclick={() => openArtist(artist.name)}
+																aria-label={t('artists.openArtist', {
+																	artist: artist.name
+																})}
+																title={t('artists.openArtistTitle', {
+																	artist: artist.name
+																})}
+															>
+																<ArtistIcon
+																	name={artist.name}
+																	provider={artist.provider}
+																	baseUrl={localBaseUrl}
+																	size="sm"
+																/>
+																<span class="min-w-0 flex-1">
+																	<span class="block truncate text-xs font-semibold text-white/90">
+																		{artist.name}
+																	</span>
+																	<span
+																		class="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] text-white/45"
+																	>
+																		<span>
+																			{artist.tracks.length === 1
+																				? t('artists.trackCountOne')
+																				: t('artists.trackCount', {
+																						count: artist.tracks.length
+																					})}
+																		</span>
+																		<span aria-hidden="true">·</span>
+																		<span>
+																			{#if refreshedDate}
+																				{t('artists.lastRefreshed', {
+																					date: refreshedDate
+																				})}
+																			{:else}
+																				{t('artists.neverRefreshed')}
+																			{/if}
+																		</span>
+																	</span>
+																	{#if artist.last_error}
+																		<span
+																			class="mt-0.5 block truncate text-[10px] text-rose-200/80"
+																			title={artist.last_error}
+																		>
+																			{t('artists.lastError', {
+																				error: artist.last_error
+																			})}
+																		</span>
+																	{/if}
+																</span>
+															</button>
+															<button
+																type="button"
+																class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.03] text-amber-200/80 transition hover:border-rose-400/30 hover:bg-rose-500/10 hover:text-rose-100 focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50"
+																onclick={() => toggleArtistFollow(artist.name, artist.provider)}
+																disabled={followedArtistBusy !== null}
+																aria-label={t('artists.unfollowAria', {
+																	artist: artist.name
+																})}
+																title={t('artists.unfollow')}
+															>
+																{#if busy}
+																	<LoaderCircle
+																		class="h-3.5 w-3.5 animate-spin"
+																		aria-hidden="true"
+																	/>
+																{:else}
+																	<Star class="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+																{/if}
+															</button>
+														</li>
+													{/each}
+												</ul>
+											{:else}
+												<div class="flex items-center gap-2">
+													<Star class="h-3.5 w-3.5 shrink-0 text-amber-200/80" aria-hidden="true" />
+													<h3 id="followed-artists-empty-title" class="sr-only">
+														{t('artists.followedTitle')}
+													</h3>
+													<p class="min-w-0 flex-1 text-[11px] leading-snug text-white/45">
+														{#if followedArtistsLoading}
+															<span class="inline-flex items-center gap-1.5">
+																<LoaderCircle class="h-3 w-3 animate-spin" aria-hidden="true" />
+																{t('artists.loading')}
+															</span>
+														{:else if followedArtistsError}
+															<span role="alert" class="text-rose-100/80">
+																{t('artists.errorStatus', { error: followedArtistsError })}
+															</span>
+														{:else}
+															{t('artists.emptyHintCompact')}
+														{/if}
+													</p>
+												</div>
+											{/if}
+										</section>
 
 										{#if artistFilter}
 											<div
@@ -8714,6 +8712,7 @@
 														class={buttonClass('secondary', 'sm')}
 														disabled={loadingMore || searching}
 														onclick={() => void loadMore()}
+														aria-busy={loadingMore}
 														aria-label={loadMoreError ? t('search.tryAgain') : t('search.loadMore')}
 													>
 														{#if loadingMore}
@@ -8725,15 +8724,9 @@
 																? t('search.tryAgain')
 																: t('search.loadMore')}
 													</button>
-													{#if loadingMore}
-														<p class="sr-only" role="status" aria-live="polite">
-															{t('search.loadingMoreStatus')}
-														</p>
-													{:else}
-														<p class="sr-only" role="status" aria-live="polite">
-															{t('search.autoScrollHint')}
-														</p>
-													{/if}
+													<span class="sr-only" role="status" aria-live="polite">
+														{loadingMore ? t('search.loadingMoreStatus') : ''}
+													</span>
 													<div
 														bind:this={searchSentinelEl}
 														class="h-px w-full"
@@ -8954,6 +8947,10 @@
 															{collectionAnalyzingCount + collectionPendingCount} in progress
 														{:else if collectionFailedCount > 0}
 															{collectionFailedCount} failed
+														{:else if collectionUnanalyzedCount > 0}
+															{t('collection.folder.unanalyzed', {
+																count: collectionUnanalyzedCount
+															})}
 														{:else}
 															BPM, style &amp; key
 														{/if}
@@ -9043,8 +9040,8 @@
 														/>
 														{t('sounds.likedOnly')}
 													</button>
-													<span class="text-[11px] text-white/40">
-														{#if collectionServerLoading || collectionServerLoadingMore}
+													<span class="text-[11px] text-white/40" aria-live="polite">
+														{#if collectionServerLoading}
 															<span class="inline-flex items-center gap-1.5">
 																<LoaderCircle class="h-3 w-3 animate-spin" />
 																{t('sounds.updating')}
@@ -9657,6 +9654,12 @@
 														class={buttonClass('secondary', 'sm', 'h-11 sm:h-9')}
 														onclick={() => void loadMoreCollectionAction()}
 														disabled={collectionServerLoading || collectionServerLoadingMore}
+														aria-busy={collectionServerLoadingMore}
+														aria-label={collectionRemainingCount > 0
+															? t('sounds.loadMoreRemaining', {
+																	remaining: collectionRemainingCount
+																})
+															: t('sounds.loadMore')}
 													>
 														{#if collectionServerLoadingMore}
 															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
@@ -9670,11 +9673,9 @@
 																: t('sounds.loadMore')}
 														{/if}
 													</button>
-													{#if collectionServerLoadingMore}
-														<span class="sr-only" role="status" aria-live="polite">
-															{t('sounds.loadingMoreStatus')}
-														</span>
-													{/if}
+													<span class="sr-only" role="status" aria-live="polite">
+														{collectionServerLoadingMore ? t('sounds.loadingMoreStatus') : ''}
+													</span>
 												</div>
 											{/if}
 										</section>
@@ -12639,13 +12640,58 @@
 								{t('queue.autoFillPendingChip')}
 							</span>
 						{/if}
-						<p
-							class="cursor-help text-[11.5px] leading-relaxed text-white/55"
-							title={fairnessTooltip}
+						<button
+							type="button"
+							role="switch"
+							aria-checked={appSettings ? autoFillEnabled : false}
+							aria-busy={!appSettings || autoFillBusy}
+							aria-label={t('queue.autoFillToggleAria')}
+							class="ml-auto inline-flex h-11 shrink-0 items-center gap-1.5 rounded-full border border-white/[0.07] bg-white/[0.03] px-3 text-left transition hover:border-white/15 hover:bg-white/[0.06] focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 sm:h-8 sm:px-2.5"
+							disabled={autoFillBusy || !appSettings}
+							onclick={() => void toggleAutoFillEnabledAction()}
+							title={!appSettings
+								? t('queue.autoFillToggleLabel')
+								: autoFillEnabled
+									? t('queue.autoFillDisableTitle')
+									: t('queue.autoFillEnableTitle')}
 						>
-							{fairQueueHint}
-						</p>
+							<span class="text-[10.5px] font-semibold text-white/65">
+								{t('queue.autoFillToggleLabel')}
+							</span>
+							<span
+								class="text-[9.5px] font-bold tracking-wide uppercase {appSettings &&
+								autoFillEnabled
+									? 'text-sky-200'
+									: 'text-white/40'}"
+							>
+								{!appSettings
+									? '…'
+									: autoFillEnabled
+										? t('queue.autoFillStateOn')
+										: t('queue.autoFillStateOff')}
+							</span>
+							<span
+								class="relative inline-flex h-5 w-9 shrink-0 rounded-full border transition {appSettings &&
+								autoFillEnabled
+									? 'border-emerald-300/30 bg-emerald-400/30'
+									: 'border-white/10 bg-white/[0.06]'}"
+								aria-hidden="true"
+							>
+								<span
+									class="absolute top-1/2 h-3.5 w-3.5 -translate-y-1/2 rounded-full bg-white shadow transition-all {appSettings &&
+									autoFillEnabled
+										? 'left-[18px]'
+										: 'left-0.5'} {autoFillBusy ? 'animate-pulse' : ''}"
+								></span>
+							</span>
+						</button>
 					</div>
+					<p
+						class="cursor-help text-[11.5px] leading-relaxed text-white/55"
+						title={fairnessTooltip}
+					>
+						{fairQueueHint}
+					</p>
 				</header>
 
 				<div
@@ -12690,40 +12736,6 @@
 							>
 								{autoFillEnabled ? t('queue.emptyAutoFillOn') : t('queue.emptyAutoFillOff')}
 							</p>
-							<div
-								class="mt-3 flex items-center gap-2 rounded-full border border-white/[0.07] bg-white/[0.03] px-3 py-1"
-							>
-								<span class="text-[11px] font-semibold text-white/70">
-									{t('queue.autoFillToggleLabel')}
-								</span>
-								<span
-									class="text-[10px] font-bold tracking-wide uppercase {autoFillEnabled
-										? 'text-sky-200'
-										: 'text-white/40'}"
-								>
-									{autoFillEnabled ? t('queue.autoFillStateOn') : t('queue.autoFillStateOff')}
-								</span>
-								<button
-									type="button"
-									role="switch"
-									aria-checked={autoFillEnabled}
-									aria-label={t('queue.autoFillToggleAria')}
-									class="relative h-6 w-11 shrink-0 rounded-full border transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 {autoFillEnabled
-										? 'border-emerald-300/30 bg-emerald-400/30'
-										: 'border-white/10 bg-white/[0.06]'}"
-									disabled={autoFillBusy || !appSettings}
-									onclick={() => void toggleAutoFillEnabledAction()}
-									title={autoFillEnabled
-										? t('queue.autoFillDisableTitle')
-										: t('queue.autoFillEnableTitle')}
-								>
-									<span
-										class="absolute top-1/2 h-4 w-4 -translate-y-1/2 rounded-full bg-white shadow transition-all {autoFillEnabled
-											? 'left-6'
-											: 'left-1'} {autoFillBusy ? 'animate-pulse' : ''}"
-									></span>
-								</button>
-							</div>
 							<div class="mt-4 flex flex-wrap items-center justify-center gap-2">
 								<button
 									type="button"
@@ -12953,7 +12965,10 @@
 
 <!-- Music folders management dialog -->
 {#if collectionFoldersOpen}
-	<div class="fixed inset-0 z-[65] flex items-center justify-center p-3 sm:p-4">
+	<div
+		class="fixed inset-0 z-[65] flex items-center justify-center p-3 sm:p-4"
+		inert={confirmRemoveFolder !== null}
+	>
 		<button
 			type="button"
 			class="absolute inset-0 cursor-default bg-black/75"
@@ -13211,17 +13226,23 @@
 													)}
 												</span>
 											{/if}
-											<span aria-hidden="true" class="text-white/25">·</span>
-											<span>
-												{t('collection.folder.analyzed', { count: folder.analyzed_count })}
-											</span>
-											{#if (folder.unanalyzed_count ?? 0) > 0}
+											{#if folder.analyzed_count > 0 || (folder.unanalyzed_count ?? 0) === 0}
 												<span aria-hidden="true" class="text-white/25">·</span>
-												<span class="text-white/55">
-													{t('collection.folder.unanalyzed', {
-														count: folder.unanalyzed_count ?? 0
-													})}
+												<span>
+													{t('collection.folder.analyzed', { count: folder.analyzed_count })}
 												</span>
+											{/if}
+											{#if (folder.unanalyzed_count ?? 0) > 0}
+												<div class="inline-flex items-center gap-1.5">
+													{#if folder.analyzed_count > 0}
+														<span aria-hidden="true" class="text-white/25">·</span>
+													{/if}
+													<span class="text-white/55">
+														{t('collection.folder.unanalyzed', {
+															count: folder.unanalyzed_count ?? 0
+														})}
+													</span>
+												</div>
 											{/if}
 											{#if (folder.metadata_probed_count ?? 0) > 0}
 												<span aria-hidden="true" class="text-white/25">·</span>
@@ -13326,7 +13347,10 @@
 
 <!-- Expanded Now Playing modal: full-screen sheet on mobile, centered dialog on desktop -->
 {#if expandedOpen && current}
-	<div class="fixed inset-0 z-[60] flex items-end justify-center sm:items-center sm:p-4">
+	<div
+		class="fixed inset-0 z-[60] flex items-end justify-center sm:items-center sm:p-4"
+		inert={confirmModerateSkip}
+	>
 		<button
 			type="button"
 			class="absolute inset-0 cursor-default bg-black/75"
