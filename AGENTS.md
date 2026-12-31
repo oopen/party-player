@@ -34,8 +34,9 @@ web app served by the Master. See `docs/developer/architecture.md`.
 - Keep `.specify/memory/constitution.md` as the source of truth; update it only with a
   documented amendment.
 - Update `specs/` and active documentation when behavior changes.
-- Small bug fixes or documentation-only changes may use a lighter spec/decision note
-  when appropriate, but must remain traceable.
+- Small bug fixes or documentation-only changes may use a lighter decision note recorded
+  under `specs/` or an existing spec/decision note when appropriate, but must remain
+  traceable.
 - Do not silently change merged/historical specs; record new behavior in a new spec or
   decision note.
 - Automated dependency-maintenance PRs from Dependabot do not need a new spec unless
@@ -46,8 +47,8 @@ web app served by the Master. See `docs/developer/architecture.md`.
 - Follow git-flow: `main` holds releases, `develop` integrates features, work happens
   on `feature/<id>-<slug>`, `bugfix/*`, `release/*` or `hotfix/*`.
 - Use Conventional Commits in English, small and focused.
-- Merge with `--no-ff` after CI is green; keep the working tree clean and preserve
-  unrelated local changes.
+- Merge with `--no-ff` after CI is green; avoid unintended staged/committed changes and
+  preserve unrelated local work.
 - Never rewrite Git history, force-push, delete branches/worktrees, create tags or
   publish releases without an explicit human request.
 - Preserve unrelated local changes, especially untracked website work.
@@ -109,16 +110,15 @@ web app served by the Master. See `docs/developer/architecture.md`.
 
 - Use parallel subagents for independent work (exploration, audits, reviews and edits on
   disjoint files) and maximize safe parallelism without overlapping file ownership.
-- Subagents do not run builds, tests, clippy, cargo, pnpm or raw build scripts unless
-  explicitly asked; they implement/review only their assigned files and report back.
-- The lead agent owns integration and runs all local checks/builds/tests sequentially, one
-  command at a time, through the `justfile` (`just`), under a shared lock file with
-  lowered process priority and bounded parallelism where supported (`nice -n 19` and
-  bounded Rust jobs/threads as documented in `docs/developer/testing.md`). Never run
-  concurrent cargo builds/tests or concurrent test/build commands.
-- Local checks/builds/tests are strictly single-flight and low priority: use a shared lock
-  file and lower the process priority. Bound compiler/test parallelism where the toolchain
-  supports it. Remote CI may run jobs in parallel.
+- Subagents do not run builds, tests, clippy, cargo, pnpm, `just` validation/build/test
+  recipes or raw build scripts unless explicitly asked; they implement/review only their
+  assigned files and report back.
+- The lead agent owns integration and runs all local checks/builds/tests sequentially,
+  one command at a time, through the `justfile` (`just`), under the shared lock file
+  `${TMPDIR:-/tmp}/party-player-validation.lock` with lowered process priority and bounded
+  parallelism where supported (`nice -n 19` and bounded Rust jobs/threads as documented in
+  `docs/developer/testing.md`). Never run concurrent cargo builds/tests or concurrent
+  test/build commands. Remote CI may run jobs in parallel.
 - Run the full check recipe (`just check-all`) first, then the full test recipe
   (`just test-all`), sequentially through `just`, before declaring work complete.
 

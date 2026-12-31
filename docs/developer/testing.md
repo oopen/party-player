@@ -6,8 +6,9 @@ Use [`just`](../../justfile) for all checks. Run local test/build commands seque
 
 - Independent exploration, audits, reviews and edits on disjoint files may run in parallel
   through subagents. Keep file ownership non-overlapping and maximize safe parallelism.
-- Subagents do not run builds, tests, clippy, cargo, pnpm or raw build scripts; the lead
-  agent integrates their work and owns local validation.
+- Subagents do not run builds, tests, clippy, cargo, pnpm, `just` validation/build/test
+  recipes or raw build scripts; the lead agent integrates their work and owns local
+  validation.
 - Local checks/builds/tests are strictly single-flight and low priority: use a shared lock
   file and `nice -n 19`, with bounded Rust parallelism. Never run concurrent cargo
   builds/tests or concurrent test/build commands. Remote CI may run jobs in parallel.
@@ -20,8 +21,9 @@ nice -n 19 env CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=2 \
   flock "$LOCK_FILE" just test-all
 ```
 
-Run `just check-all` first, then `just test-all`, once the relevant implementation and
-documentation changes are complete.
+On a fresh checkout, run `just build-web` first because `just check-all` validates the
+built web outputs. Run `just check-all` first, then `just test-all`, once the relevant
+implementation and documentation changes are complete.
 
 ## Core commands
 
@@ -54,6 +56,9 @@ when `alsa.pc` is not installed system-wide.
 - URL parser allowlists, quality metadata bounds/ranking, auto-fill arming/removal and
   SAF URI normalization/matching are covered by offline Rust tests; Android folder
   permission persistence still needs a device check on internal storage and SD card.
+- Collection metadata performance (spec 032) has Rust coverage for cursor batch claims,
+  batched metadata apply/persistence, stale-claim ignoring and lightweight summary/delta
+  DTOs; frontend helper coverage includes summary shallow merge and delta track merge.
 
 ### Live/network probes
 
@@ -83,7 +88,8 @@ Prettier and type checking across `packages/shared`, `packages/ui`, `apps/master
 `apps/guest`; `just test-js` runs Node `node:test` funding tests plus Vitest suites
 (shared search/filter/quality-colour/URL-parser/i18n/protocol/helpers, UI primitives/
 overlays/axe accessibility/toasts/virtual list/SearchWorkspace/QualityBadge, Guest/TV PWA
-helpers, Master funding/library/quality/shared helpers). `just build-web`
+helpers, collection summary/delta merge helpers, Master funding/library/quality/shared
+helpers). `just build-web`
 builds Master + Guest/TV and `just check-web-build` enforces strict CSP/no-inline rules
 for Guest/TV, PWA/service-worker integrity and gzip budgets; `just check-all` requires
 built outputs, so run `just build-web` before it on a fresh checkout. There is no committed
