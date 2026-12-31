@@ -43,6 +43,16 @@ The **Search** workspace is the home screen.
 - Type a song, artist or mood, choose a provider filter if needed and select a result
   to add it to the queue. Click an artist name or an artist suggestion to filter the
   results to that artist; remove the artist chip to return to the full result set.
+- Use **ArrowDown/ArrowUp** in the search field to preview suggestions in place; ArrowUp
+  past the first suggestion (or Escape/blur) restores the term you typed. Enter selects
+  the highlighted suggestion without submitting a previewed query early. Suggestions
+  merge the same artist across local library, history, SoundCloud and YouTube into one
+  row showing every available provider, and the list expands to fit the viewport without
+  unnecessary clipping.
+- Follow an artist from an artist filter/results header with **Follow**. **Followed
+  artists** keeps a persisted list with cached latest tracks, refreshes automatically at
+  startup at most once per day, and offers a **Refresh** button for manual updates; follow
+  toggles and cards let you reopen an artist or unfollow it.
 - Paste a YouTube or SoundCloud track link into the search field (or share it to Party
   Player on Android / pass it to the desktop binary) to resolve the track and add it to
   the queue. Only allowlisted YouTube/SoundCloud hosts are accepted; the resolved row has
@@ -86,27 +96,36 @@ folders on the host device in one library.
   genre, year, track/disc, format) are read, with filename `Artist - Title` fallback.
 - Adding or rescanning folders runs in a low-priority background queue: the folder
   manager closes immediately after selection, folders show queued/scanning status, and
-  you can reopen it to add more folders while earlier scans and analyses continue.
+  you can reopen it to add more folders while earlier scans continue. Large folders
+  (including thousands of tracks on an Android SD card) are enumerated in batches with
+  no 10 000-track cap; the folder card shows how many tracks have been discovered while
+  scanning.
 - On Android, the folder picker uses the system Storage Access Framework (SAF) on
   internal storage and SD cards, keeping persistent read access without copying files.
-  Library rows show the detected container/codec, bitrate, bit depth and sample rate in
-  the coloured quality badge. SAF tracks use the same background analysis and waveform
-  pipeline as desktop folders by reading documents directly through their system
-  descriptors; no audio is copied into app storage.
-- New files are analyzed in the background for BPM, key, style tags, energy, vocal
-  score and loudness. A global progress bar below the top header on every tab shows
-  active scans, queued folders, analyzed/total tracks, percentage and pause reasons
-  (playback or battery policy), then hides automatically when work finishes. Per-row
-  progress and folder counts remain available in Sounds. Results persist in app data
-  across restarts. Analysis runs below playback/UI priority with bounded CPU threads;
-  interrupted tracks are retried instead of being saved as partial results.
+  Folder cards label the storage medium (Internal storage or SD card) so two folders
+  named `Music` stay distinguishable. Library rows show the detected container/codec,
+  bitrate, bit depth and sample rate in the coloured quality badge. SAF tracks are read
+  directly through their system descriptors; no audio is copied into app storage.
+- After import, lightweight metadata (title, artist, album, duration and other tags) is
+  read progressively in the background for all tracks; a global progress bar below the
+  header shows tag reading progress. A folder or track can be used immediately.
+- Full DJ analysis (BPM, key, style tags, energy, vocal score, loudness and waveform) is
+  **on demand**: a track is analyzed only when it enters the playback queue or becomes
+  the current track. Imported tracks show an "on demand" state rather than a queued
+  analysis state, so importing a huge library does not start hours of automatic CPU work.
+  Already analyzed tracks stay cached; failed tracks can be retried by queueing them again
+  or with an explicit reanalyze action. The activity bar shows analysis only for tracks
+  actually being analyzed, plus pause reasons (playback or battery policy). Analysis runs
+  below playback/UI priority with bounded CPU threads; interrupted tracks are retried
+  instead of being saved as partial results.
 - The native multi-folder picker is available on desktop (path entry remains available)
   and on Android via the system folder picker (internal storage or SD card). If a
   provider cannot grant persistent folder access, Party Player asks you to choose a
   folder from device storage instead of claiming access was revoked.
 - Use **Reanalyze all** or a folder's reanalyze button in the folder manager, or a row's
-  reanalyze button, to force fresh analysis. **Rescan** refreshes a folder after files
-  were added or removed.
+  reanalyze button, to explicitly force analysis of all selected tracks (this is the only
+  way to analyze unqueued tracks in bulk). **Rescan** refreshes a folder after files were
+  added or removed.
 - Search by title, artist, filename or folder, filter by source (all/cached/folders),
   style and artist, and sort by title, artist, duration, BPM or recent additions.
 - **Queue** adds a row to the normal fair queue. Local files use an opaque library ID;

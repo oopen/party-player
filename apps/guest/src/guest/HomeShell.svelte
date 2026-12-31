@@ -99,7 +99,7 @@
 
 <svelte:window onpopstate={handlePopState} />
 
-<div class="pp-dvh flex flex-col bg-ink-950">
+<div class="fixed inset-0 flex flex-col overflow-hidden bg-ink-950">
 	<AppHeader partyName={controller.partyName} connection={controller.connection} />
 	<SkipNotice {controller} />
 	<main id="main" class="min-h-0 flex-1 overflow-y-auto px-3 pt-3 pb-4">

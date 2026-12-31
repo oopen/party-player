@@ -1178,12 +1178,8 @@ export class GuestController {
 		const key = skipNoticeKey(openSkip.playback_id, this.myParticipantId, openSkip.requested_by);
 		if (!this.skipNotice || this.skipNotice.key !== key) {
 			const stored = loadStoredSkipNotice();
-			const ownRequest = Boolean(
-				openSkip.requested_by && openSkip.requested_by === this.myParticipantId
-			);
-			const eligible = this.skipEligibleForMe;
 			storeSkipNoticeValue(key);
-			if (!shouldShowSkipNotice(stored, key) || ownRequest || !eligible || this.currentMyVote) {
+			if (!shouldShowSkipNotice(stored, key)) {
 				this.hideSkipNotice();
 				return;
 			}
@@ -1608,7 +1604,7 @@ export class GuestController {
 			const raw = await this.enqueueSearch(() => suggestGuest(query));
 			if (seq !== this.suggestSeq || !this.sessionReady) return;
 			if (this.searchInput.trim() !== query.trim()) return;
-			const parsed = parseSuggestions({ suggestions: raw });
+			const parsed = parseSuggestions(raw);
 			this.suggestions = parsed;
 			this.suggestActive = -1;
 			this.suggestionsOpen = parsed.length > 0;

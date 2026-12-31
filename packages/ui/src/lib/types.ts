@@ -79,6 +79,7 @@ export interface SearchFieldSuggestion {
 	kind?: 'artist' | 'query';
 	artist?: string | null;
 	provider?: string | null;
+	providers?: string[];
 	iconUrl?: string | null;
 	cached?: boolean;
 	local?: boolean;
@@ -117,6 +118,15 @@ export interface QualityLabelOptions {
 		bit_depth?: number | null;
 		channels?: number | null;
 	} | null;
+}
+
+export interface WaveformMixMarkers {
+	startSecs: number;
+	endSecs: number;
+	incomingPlayAtSecs: number;
+	overlapSecs: number;
+	style: string;
+	failed?: boolean;
 }
 
 export interface SearchWorkspaceProps {
