@@ -1,6 +1,6 @@
 # Tasks: Tag-Versioned Release Builds
 
-**Spec**: [spec.md](spec.md) | **Plan**: [plan.md](plan.md) | **Status**: In progress
+**Spec**: [spec.md](spec.md) | **Plan**: [plan.md](plan.md) | **Status**: Complete (rehearsal validated)
 
 ## Implementation
 - [x] T001 Add `scripts/release-version.mjs` with strict `vX.Y.Z` tag parsing, dev fallback, versionCode and Tauri config helpers.
@@ -13,4 +13,17 @@
 
 ## Validation
 - [x] T008 Run bounded sequential `just check-all`, `just test-all` and `just check-docs`; verify `just check-workflows`.
-- [ ] T009 Validate a manual Release rehearsal dispatch and confirm release version injection/filename behavior; device validation can follow on the next real tag.
+- [x] T009 Validate a manual Release rehearsal dispatch and confirm release version injection/filename behavior; device validation can follow on the next real tag.
+
+Validation notes (2026-12-31):
+- Local bounded `just check-all`, `just test-all`, `just check-docs` and
+  `just check-workflows` passed.
+- PR #43 CI passed. Release rehearsal `53047065332` on branch
+  `feature/039-tag-versioned-release` (`b75a817`) built all matrix artifacts with
+  suffix `gb75a817`; rehearsal APK reported `versionName=0.2.3`,
+  `versionCode=2003`, SBOM recorded `0.2.3`, and the embedded dev metadata contained
+  `feature/039-tag-versioned-release` and `b75a817`.
+- Promotion to `main` (`dadcde3`) ran CI only and produced zero Release matrix runs
+  for that SHA. A real `vX.Y.Z` tag remains to be exercised on the next release; the
+  tag-version resolution and injection path is covered by
+  `scripts/release-version.test.mjs`.
