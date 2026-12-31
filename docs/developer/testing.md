@@ -2,6 +2,27 @@
 
 Use [`just`](../../justfile) for all checks. Run local test/build commands sequentially.
 
+## Local execution model for agents
+
+- Independent exploration, audits, reviews and edits on disjoint files may run in parallel
+  through subagents. Keep file ownership non-overlapping and maximize safe parallelism.
+- Subagents do not run builds, tests, clippy, cargo, pnpm or raw build scripts; the lead
+  agent integrates their work and owns local validation.
+- Local checks/builds/tests are strictly single-flight and low priority: use a shared lock
+  file and `nice -n 19`, with bounded Rust parallelism. Never run concurrent cargo
+  builds/tests or concurrent test/build commands. Remote CI may run jobs in parallel.
+
+```bash
+LOCK_FILE="${TMPDIR:-/tmp}/party-player-validation.lock"
+nice -n 19 env CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=2 \
+  flock "$LOCK_FILE" just check-all
+nice -n 19 env CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=2 \
+  flock "$LOCK_FILE" just test-all
+```
+
+Run `just check-all` first, then `just test-all`, once the relevant implementation and
+documentation changes are complete.
+
 ## Core commands
 
 ```bash
