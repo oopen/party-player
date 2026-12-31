@@ -76,6 +76,7 @@ updates it locally. Do not commit it.
 | `specs/033-metadata-throughput` | Persistent low-priority metadata worker pool with larger DB batches restoring tag-reading throughput while keeping progress/delta UI responsiveness (implemented locally, device validation pending) |
 | `specs/034-analysis-model-and-controls` | Unified File scan / Tag reading / DJ analysis / DJ-ready terminology, strict on-demand bounded DJ window, playback pause/stop resume fix, removal of manual full DJ analysis with residual purge/Stop, activity bar click to Music folders and tag reading controls (implemented locally, device validation pending) |
 | `specs/035-ci-profile-artifact` | Decision note: upload a single canonical Cargo timing HTML report from the Profile workflow instead of duplicating `cargo-timing.html` and its timestamped copy (implemented locally) |
+| `specs/037-saf-scan-background` | Decision note: run Android SAF tree scan batches on a dedicated background executor so folder rescans do not block the UI thread or cause ANRs (implemented locally; device validation pending) |
 
 Historical specs are retained as the feature record. Do not rewrite merged specs to match
 later behavior; add a new spec or an architecture/decision note instead.
