@@ -175,7 +175,7 @@ export interface AppSettings {
 	host_label?: string;
 	/** Queue auto-fill toggle; defaults to enabled. */
 	auto_fill_enabled?: boolean;
-	/** Pause background collection analysis on battery/low power; defaults to enabled. */
+	/** Pause automatic tag reading on battery/low power; defaults to enabled. */
 	pause_analysis_on_battery?: boolean;
 	/** Optional live power/scheduler snapshot when the backend includes it. */
 	power_state?: PowerState | Record<string, unknown> | null;
@@ -1017,8 +1017,11 @@ export const rescanCollectionFolder = (folderId: string) =>
 	invoke<CollectionSnapshot>('rescan_collection_folder', { folderId });
 export const removeCollectionFolder = (folderId: string) =>
 	invoke<CollectionSnapshot>('remove_collection_folder', { folderId });
-export const reanalyzeCollection = (sourceIds: string[] | null = null) =>
-	invoke<CollectionSnapshot>('reanalyze_collection', { sourceIds });
+export const setTagReadingPaused = (paused: boolean) =>
+	invoke<CollectionSummary>('set_tag_reading_paused', { paused });
+export const stopTagReading = () => invoke<CollectionSummary>('stop_tag_reading');
+export const stopCollectionBackgroundAnalysis = () =>
+	invoke<CollectionSnapshot>('stop_collection_background_analysis');
 export const getProviderHealth = () => invoke<ProviderHealth>('get_provider_health');
 export const checkProviderHealth = () => invoke<ProviderHealth>('check_provider_health');
 export const setAutoDjProfile = (profile: AutoDjProfile) =>

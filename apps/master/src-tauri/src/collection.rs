@@ -2516,6 +2516,11 @@ impl CollectionManager {
         Ok(())
     }
 
+    /// Internal migration/test helper for legacy manual reanalysis jobs.
+    ///
+    /// The public Tauri command and UI entry points were removed in spec 034: heavy DJ
+    /// analysis is strictly on-demand, so production code must not queue library-wide jobs.
+    #[allow(dead_code)]
     pub fn reanalyze(&self, source_ids: Option<Vec<String>>) -> Result<(), String> {
         let mut inner = self
             .inner
@@ -2589,6 +2594,9 @@ impl CollectionManager {
         Ok(())
     }
 
+    /// Legacy/test helper retained for migration and collection job tests. Production
+    /// analysis no longer claims library-wide background jobs (spec 034).
+    #[allow(dead_code)]
     pub fn claim_next_job(&self) -> Option<CollectionJob> {
         let mut inner = self.inner.lock().ok()?;
         let mut changed = false;
@@ -2894,6 +2902,38 @@ impl CollectionManager {
         }
         drop(inner);
         self.bump_revision();
+    }
+
+    /// Stops residual legacy/manual background DJ analysis: clears the persisted job queue,
+    /// cancels non-done/non-failed states back to on-demand and preserves completed results.
+    /// Returns the number of queued jobs that were discarded.
+    pub fn stop_background_analysis(&self) -> Result<usize, String> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "Collection lock is poisoned.".to_owned())?;
+        let queued = inner.jobs.len();
+        inner.jobs.clear();
+        let inflight: HashSet<String> = inner.progress.keys().cloned().collect();
+        for track in &mut inner.index.tracks {
+            if matches!(
+                track.analysis_state.as_str(),
+                "pending" | "analyzing" | "failed"
+            ) && !inflight.contains(&track.source_id)
+            {
+                track.analysis_state = "unanalyzed".to_owned();
+                track.analysis_error = None;
+            }
+        }
+        let db = inner.db.clone();
+        if let Some(db) = db {
+            db.reset_collection_analysis_to_on_demand(false)?;
+        } else {
+            self.persist_locked(&inner)?;
+        }
+        drop(inner);
+        self.bump_revision();
+        Ok(queued)
     }
 
     pub fn analysis_done(&self, source_id: &str) -> bool {
@@ -5737,6 +5777,105 @@ mod tests {
         assert!(manager.promote_job_to_foreground(&source_id));
         assert_eq!(manager.snapshot().tracks[0].analysis_state, "analyzing");
         assert!(manager.claim_next_job().is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stop_background_analysis_clears_residual_jobs_and_preserves_done() {
+        let root = temp_root("stop-background");
+        let manager = CollectionManager::new();
+        manager
+            .configure(root.join("collection.json"), root.join("analysis"))
+            .expect("configure");
+        let tree_uri = "content://com.android.externalstorage.documents/tree/primary%3AMusic";
+        let entry = |document_id: &str| TreeDocumentEntry {
+            document_id: document_id.to_owned(),
+            display_name: format!("Artist - {document_id}.mp3"),
+            mime_type: "audio/mpeg".to_owned(),
+            file_size: 1024,
+            modified_secs: 1,
+            title: None,
+            artist: None,
+            duration_secs: None,
+        };
+        manager
+            .add_tree_folder(tree_uri, "Music", vec![entry("a"), entry("b")])
+            .expect("add tree");
+        let ids: Vec<String> = manager
+            .snapshot()
+            .tracks
+            .iter()
+            .map(|track| track.source_id.clone())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        manager.reanalyze(None).expect("legacy reanalyze");
+        assert_eq!(manager.snapshot().pending_count, 2);
+        manager
+            .finish_job(
+                &ids[0],
+                Ok(TrackAnalysisData {
+                    duration_secs: 60.0,
+                    bpm: Some(120.0),
+                    source: "local".to_owned(),
+                    ..TrackAnalysisData::default()
+                }),
+            )
+            .expect("finish one");
+        let stopped = manager.stop_background_analysis().expect("stop");
+        assert_eq!(stopped, 1);
+        let snapshot = manager.snapshot();
+        assert_eq!(snapshot.pending_count, 0);
+        assert_eq!(snapshot.analyzing_count, 0);
+        assert!(manager.claim_next_job().is_none());
+        let done = snapshot
+            .tracks
+            .iter()
+            .find(|track| track.source_id == ids[0])
+            .expect("done track");
+        assert_eq!(done.analysis_state, "done");
+        let reset = snapshot
+            .tracks
+            .iter()
+            .find(|track| track.source_id == ids[1])
+            .expect("reset track");
+        assert_eq!(reset.analysis_state, "unanalyzed");
+        assert_eq!(reset.analysis_error, None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn metadata_timeout_fallback_marks_probed_without_overwriting_filename_title() {
+        let root = temp_root("metadata-fallback");
+        let manager = CollectionManager::new();
+        manager
+            .configure(root.join("collection.json"), root.join("analysis"))
+            .expect("configure");
+        let tree_uri = "content://com.android.externalstorage.documents/tree/primary%3AMusic";
+        manager
+            .add_tree_folder(
+                tree_uri,
+                "Music",
+                vec![TreeDocumentEntry {
+                    document_id: "primary:Music/Artist - Song.mp3".to_owned(),
+                    display_name: "Artist - Song.mp3".to_owned(),
+                    mime_type: "audio/mpeg".to_owned(),
+                    file_size: 1024,
+                    modified_secs: 1,
+                    title: None,
+                    artist: None,
+                    duration_secs: None,
+                }],
+            )
+            .expect("add tree");
+        let before = manager.snapshot();
+        let source_id = before.tracks[0].source_id.clone();
+        assert!(!before.tracks[0].metadata_probed);
+        let title_before = before.tracks[0].title.clone();
+        assert!(manager.apply_metadata_update(&source_id, MetadataUpdate::default()));
+        let after = manager.snapshot();
+        assert!(after.tracks[0].metadata_probed);
+        assert_eq!(after.tracks[0].title, title_before);
+        assert_eq!(after.metadata_pending_count, 0);
         let _ = fs::remove_dir_all(&root);
     }
 }

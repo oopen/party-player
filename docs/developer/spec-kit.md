@@ -73,6 +73,9 @@ updates it locally. Do not commit it.
 | `specs/030-large-library-saf-import` | Streaming SAF scan without 10 000 cap or scan-time file probing, official `tauri-plugin-fs` SAF reader, lightweight metadata worker, on-demand queue-only heavy DJ analysis, legacy migration and large-library Master UI (implemented locally, device validation pending) |
 | `specs/031-post-release-ux-fixes` | Confirm-dialog stacking, honest on-demand analysis progress/snapshots, durable always-visible Followed artists, app-data settings migration and single load-more indicators (implemented locally) |
 | `specs/032-collection-metadata-performance` | Lightweight collection progress/delta events, batched low-priority metadata worker, no full-snapshot metadata flood, and frontend lazy delta merging for 12k-track responsiveness (implemented locally, device validation pending) |
+| `specs/033-metadata-throughput` | Persistent low-priority metadata worker pool with larger DB batches restoring tag-reading throughput while keeping progress/delta UI responsiveness (implemented locally, device validation pending) |
+| `specs/034-analysis-model-and-controls` | Unified File scan / Tag reading / DJ analysis / DJ-ready terminology, strict on-demand bounded DJ window, playback pause/stop resume fix, removal of manual full DJ analysis with residual purge/Stop, activity bar click to Music folders and tag reading controls (implemented locally, device validation pending) |
+| `specs/035-ci-profile-artifact` | Decision note: upload a single canonical Cargo timing HTML report from the Profile workflow instead of duplicating `cargo-timing.html` and its timestamped copy (implemented locally) |
 
 Historical specs are retained as the feature record. Do not rewrite merged specs to match
 later behavior; add a new spec or an architecture/decision note instead.

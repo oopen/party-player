@@ -112,7 +112,7 @@
 		}
 		if (insight.analysis_state === 'failed') return 'Analysis failed';
 		if (insight.analysis_state === 'pending') {
-			return insight.cache_state === 'cached' ? 'Analysis queued' : 'Waiting for audio';
+			return insight.cache_state === 'cached' ? 'DJ queued' : 'Waiting for audio';
 		}
 		const source = insight.analysis_source.toLowerCase();
 		if (source.includes('local') && source.includes('reccobeats')) return 'Local + Recco';

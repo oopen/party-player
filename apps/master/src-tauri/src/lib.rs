@@ -124,6 +124,8 @@ struct AppState {
     analysis_store_dir: Arc<OnceLock<PathBuf>>,
     analysis_notify: Arc<tokio::sync::Notify>,
     metadata_notify: Arc<tokio::sync::Notify>,
+    metadata_paused: Arc<AtomicBool>,
+    metadata_stopped: Arc<AtomicBool>,
     heavy_cpu: Arc<tokio::sync::Semaphore>,
     collection: Arc<CollectionManager>,
     collection_scan_queue: Arc<CollectionScanQueue>,
@@ -874,6 +876,32 @@ const ANALYSIS_JOB_TIMEOUT: Duration = Duration::from_secs(240);
 const ANALYSIS_TIMEOUT_RETRY_DELAY: Duration = Duration::from_secs(10);
 const MAX_ANALYSIS_TIMEOUT_RETRIES: u8 = 1;
 const ANALYSIS_TIMED_OUT_ERROR: &str = "Analysis timed out";
+/// Heavy DJ analysis only looks ahead at the current track plus this many queued tracks.
+const ANALYSIS_LOOKAHEAD: usize = 2;
+const METADATA_BATCH_SIZE: usize = 16;
+const METADATA_WORKER_COUNT: usize = 4;
+const METADATA_PROBE_TIMEOUT: Duration = Duration::from_secs(9);
+type MetadataProbeJob = (
+    collection::LocalSource,
+    tokio::sync::oneshot::Sender<collection::MetadataUpdate>,
+);
+
+fn spawn_metadata_worker(
+    index: usize,
+) -> Result<std::sync::mpsc::Sender<MetadataProbeJob>, String> {
+    let (sender, receiver) = std::sync::mpsc::channel::<MetadataProbeJob>();
+    std::thread::Builder::new()
+        .name(format!("party-metadata-{index}"))
+        .spawn(move || {
+            let _ = party_analysis::lower_current_thread_priority();
+            while let Ok((source, reply)) = receiver.recv() {
+                let update = collection::probe_metadata_for_source(&source);
+                let _ = reply.send(update);
+            }
+        })
+        .map(|_| sender)
+        .map_err(|error| format!("metadata worker {index} start failed: {error}"))
+}
 const ATTACH_LEAD_SECS: f64 = 8.0;
 const MIX_ATTACH_START_MARGIN_SECS: f64 = 0.05;
 const MIX_ATTACH_END_MARGIN_SECS: f64 = 0.05;
@@ -1423,6 +1451,8 @@ impl AppState {
             analysis_store_dir: Arc::new(OnceLock::new()),
             analysis_notify: Arc::new(tokio::sync::Notify::new()),
             metadata_notify: Arc::new(tokio::sync::Notify::new()),
+            metadata_paused: Arc::new(AtomicBool::new(false)),
+            metadata_stopped: Arc::new(AtomicBool::new(false)),
             heavy_cpu: Arc::new(tokio::sync::Semaphore::new(ANALYSIS_LANE_COUNT)),
             collection,
             collection_scan_queue: Arc::new(CollectionScanQueue::default()),
@@ -5102,6 +5132,7 @@ async fn stop_party_inner(state: &AppState) -> Result<RuntimeStatusDto, String> 
         controller.active_playback_id = None;
         controller.handled_playback_id = None;
     }
+    wake_analysis_after_playback_change(state);
     let tunnel = Arc::clone(&state.tunnel);
     let _ = tauri::async_runtime::spawn_blocking(move || tunnel.stop()).await;
     let handle = {
@@ -6436,6 +6467,10 @@ fn enqueue_collection_scan(state: &AppState, request: CollectionScanRequest) -> 
             false
         }
     };
+    if state.metadata_stopped.swap(false, Ordering::SeqCst) {
+        state.metadata_paused.store(false, Ordering::SeqCst);
+    }
+    state.metadata_notify.notify_one();
     state.collection_scan_notify.notify_one();
     if should_spawn {
         tauri::async_runtime::spawn(collection_scan_loop(state.clone()));
@@ -8913,6 +8948,7 @@ fn advance_party_locked(state: &AppState) -> Result<PartySnapshot, String> {
         party.auto_advance().map_err(|error| error.to_string())?;
         party.snapshot()
     };
+    wake_analysis_after_playback_change(state);
     state.publish_snapshot(&snapshot);
     Ok(snapshot)
 }
@@ -8933,6 +8969,7 @@ fn complete_and_advance_party(
         party.auto_advance().map_err(|error| error.to_string())?;
         party.snapshot()
     };
+    wake_analysis_after_playback_change(state);
     state.publish_snapshot(&snapshot);
     observe_auto_fill_state(state, &snapshot);
     handle_queue_state(state, &snapshot);
@@ -8966,6 +9003,7 @@ fn fail_and_advance_party(
         party.auto_advance().map_err(|error| error.to_string())?;
         party.snapshot()
     };
+    wake_analysis_after_playback_change(state);
     state.publish_snapshot(&snapshot);
     observe_auto_fill_state(state, &snapshot);
     handle_queue_state(state, &snapshot);
@@ -8993,6 +9031,7 @@ fn skip_and_advance(state: &AppState, from_host: bool) -> Result<PartySnapshot, 
     clear_auto_dj_plans(state);
     clear_transition_override(state);
     state.audio.stop_with_fade(0.8);
+    wake_analysis_after_playback_change(state);
     state.publish_snapshot(&snapshot);
     observe_auto_fill_state(state, &snapshot);
     handle_queue_state(state, &snapshot);
@@ -9203,6 +9242,20 @@ fn store_analysis_record(state: &AppState, key: &str, data: &TrackAnalysisData) 
     }
 }
 
+/// `PlaybackStatus.playing` means "a track is loaded and not finished", so it stays true
+/// while paused. Only an actively running (not paused) or transiently preparing/seeking/
+/// transitioning playback must pause background work.
+fn active_playback_state(
+    playing: bool,
+    paused: bool,
+    preparing: bool,
+    loading: bool,
+    seeking: bool,
+    transitioning: bool,
+) -> bool {
+    (playing && !paused) || preparing || loading || seeking || transitioning
+}
+
 fn playback_is_active(state: &AppState) -> bool {
     let status = playback_status(state);
     let loading = state
@@ -9215,7 +9268,23 @@ fn playback_is_active(state: &AppState) -> bool {
         .audio
         .transition_status()
         .is_some_and(|status| status.active && status.phase != TransitionPhase::Finished);
-    status.playing || status.preparing || loading || seeking || transitioning
+    active_playback_state(
+        status.playing,
+        status.paused,
+        status.preparing,
+        loading,
+        seeking,
+        transitioning,
+    )
+}
+
+/// Clears residual cooldowns and wakes the analysis loop after a playback stop/skip/removal
+/// so pending on-demand work can resume immediately instead of waiting for a timer.
+fn wake_analysis_after_playback_change(state: &AppState) {
+    if let Ok(mut monitor) = state.monitor.lock() {
+        monitor.background_cooldown_until = None;
+    }
+    state.analysis_notify.notify_one();
 }
 
 const MAX_ANALYSIS_STORE_COMPONENT_CHARS: usize = 96;
@@ -9487,11 +9556,14 @@ fn push_analysis_candidate(
     }
 }
 
-/// Builds the analysis scheduling order from a snapshot:
+/// Builds the bounded on-demand DJ analysis window from a snapshot:
 /// 1. current playback;
 /// 2. pending proposals in the active round, in ranked order;
 /// 3. new additions in other rounds (newest submission first);
 /// 4. remaining pending proposals in round/ranked order.
+///
+/// Only the current playback plus the next [`ANALYSIS_LOOKAHEAD`] queued tracks are
+/// candidates; everything else stays `On demand` until it enters this window.
 fn analysis_candidate_order(snapshot: &PartySnapshot) -> Vec<AnalysisCandidate> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
@@ -9566,6 +9638,12 @@ fn analysis_candidate_order(snapshot: &PartySnapshot) -> Vec<AnalysisCandidate> 
             &proposal.title,
         );
     }
+    let window = if snapshot.current_playback.is_some() {
+        1 + ANALYSIS_LOOKAHEAD
+    } else {
+        ANALYSIS_LOOKAHEAD
+    };
+    candidates.truncate(window);
     candidates
 }
 
@@ -10358,6 +10436,7 @@ fn is_saf_access_error(error: &str) -> bool {
         || lower.contains("lost access")
 }
 
+#[allow(dead_code)]
 fn start_collection_analysis_lane(state: &AppState, lane_index: usize, job: CollectionJob) -> bool {
     let Ok(heavy_permit) = state.heavy_cpu.clone().try_acquire_owned() else {
         state.collection.requeue_job(job);
@@ -10780,37 +10859,52 @@ async fn analysis_loop(state: AppState) {
                     continue;
                 }
             }
-            let cooldown_active = state
-                .monitor
-                .lock()
-                .ok()
-                .and_then(|monitor| monitor.background_cooldown_until)
-                .is_some_and(|until| std::time::Instant::now() < until);
-            let background_context = party_analysis::BackgroundAnalysisContext {
-                playback_active,
-                foreground_pending,
-                cooldown_active,
-                power: analysis_power,
-                pause_on_battery,
-            };
-            if !party_analysis::can_start_background_analysis(&background_context) {
-                break;
-            }
-            if let Some(job) = state.collection.claim_next_job()
-                && start_collection_analysis_lane(&state, lane_index, job)
-            {
-                continue;
-            }
+            // Spec 034: no library-wide background DJ analysis. Residual legacy jobs are
+            // surfaced in the activity bar and cleared via the explicit Stop action; only
+            // the bounded current + lookahead window above may start heavy analysis.
             break;
         }
     }
 }
 
 async fn metadata_loop(state: AppState) {
-    const METADATA_BATCH_SIZE: usize = 8;
+    let mut workers: Vec<std::sync::mpsc::Sender<MetadataProbeJob>> =
+        Vec::with_capacity(METADATA_WORKER_COUNT);
+    for index in 0..METADATA_WORKER_COUNT {
+        match spawn_metadata_worker(index) {
+            Ok(sender) => workers.push(sender),
+            Err(error) => eprintln!("{error}"),
+        }
+    }
+    if workers.is_empty() {
+        eprintln!("no metadata workers available; tag probing disabled");
+        return;
+    }
     let mut last_progress: Option<Instant> = None;
     let mut dirty = false;
     loop {
+        let manual_paused = state.metadata_paused.load(Ordering::SeqCst);
+        let power_state = state.power.refresh_if_due();
+        let pause_on_battery = state
+            .settings
+            .lock()
+            .map(|settings| settings.pause_analysis_on_battery)
+            .unwrap_or(true);
+        let power_paused = power::should_pause_background_analysis(&power_state, pause_on_battery);
+        if manual_paused || power_paused {
+            if dirty {
+                let _ = publish_collection_summary(&state);
+                dirty = false;
+                last_progress = None;
+            }
+            let wait = if manual_paused {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(1)
+            };
+            let _ = tokio::time::timeout(wait, state.metadata_notify.notified()).await;
+            continue;
+        }
         let jobs = state.collection.claim_metadata_batch(METADATA_BATCH_SIZE);
         if jobs.is_empty() {
             if dirty {
@@ -10829,16 +10923,44 @@ async fn metadata_loop(state: AppState) {
         }
         let mut updates = Vec::with_capacity(METADATA_BATCH_SIZE);
         let mut release_ids = Vec::new();
-        for (source_id, source) in jobs {
-            match run_low_priority_task("party-collection-metadata", move || {
-                collection::probe_metadata_for_source(&source)
-            })
-            .await
-            {
-                Ok(update) => updates.push((source_id, update)),
-                Err(error) => {
-                    eprintln!("metadata probe task failed for {source_id}: {error}");
-                    release_ids.push(source_id);
+        // Only one probe per worker is in flight per wave. If a file hangs, its worker
+        // times out, is replaced, and the track receives the filename fallback so the
+        // queue never stalls behind a single pathological file.
+        for wave in jobs.chunks(workers.len()) {
+            let mut replies = Vec::with_capacity(wave.len());
+            for (offset, (source_id, source)) in wave.iter().enumerate() {
+                let worker_index = offset % workers.len();
+                let (reply_sender, reply_receiver) = tokio::sync::oneshot::channel();
+                match workers[worker_index].send((source.clone(), reply_sender)) {
+                    Ok(()) => replies.push((source_id.clone(), worker_index, reply_receiver)),
+                    Err(_) => {
+                        eprintln!("metadata worker unavailable for {source_id}");
+                        release_ids.push(source_id.clone());
+                        if let Ok(replacement) = spawn_metadata_worker(worker_index) {
+                            workers[worker_index] = replacement;
+                        }
+                    }
+                }
+            }
+            for (source_id, worker_index, reply_receiver) in replies {
+                match tokio::time::timeout(METADATA_PROBE_TIMEOUT, reply_receiver).await {
+                    Ok(Ok(update)) => updates.push((source_id, update)),
+                    Ok(Err(error)) => {
+                        eprintln!("metadata probe task failed for {source_id}: {error}");
+                        release_ids.push(source_id);
+                        if let Ok(replacement) = spawn_metadata_worker(worker_index) {
+                            workers[worker_index] = replacement;
+                        }
+                    }
+                    Err(_) => {
+                        eprintln!(
+                            "metadata probe timed out for {source_id}; keeping filename fallback"
+                        );
+                        updates.push((source_id, collection::MetadataUpdate::default()));
+                        if let Ok(replacement) = spawn_metadata_worker(worker_index) {
+                            workers[worker_index] = replacement;
+                        }
+                    }
                 }
             }
         }
@@ -10855,9 +10977,6 @@ async fn metadata_loop(state: AppState) {
                 let _ = publish_collection_summary(&state);
                 last_progress = Some(Instant::now());
             }
-        }
-        if cfg!(target_os = "android") {
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 }
@@ -12347,11 +12466,41 @@ async fn remove_collection_folder(
 }
 
 #[tauri::command]
-fn reanalyze_collection(
+fn set_tag_reading_paused(state: State<'_, AppState>, paused: bool) -> CollectionSummaryDto {
+    state.metadata_paused.store(paused, Ordering::SeqCst);
+    if !paused {
+        state.metadata_stopped.store(false, Ordering::SeqCst);
+    }
+    state.metadata_notify.notify_one();
+    publish_collection_summary(&state)
+}
+
+#[tauri::command]
+fn stop_tag_reading(state: State<'_, AppState>) -> CollectionSummaryDto {
+    state.metadata_paused.store(true, Ordering::SeqCst);
+    state.metadata_stopped.store(true, Ordering::SeqCst);
+    state.metadata_notify.notify_one();
+    publish_collection_summary(&state)
+}
+
+fn cancel_background_analysis_lanes(state: &AppState) {
+    let lanes = lock_analysis_lanes(state);
+    for lane in lanes.iter() {
+        if lane.worker.busy
+            && lane.worker.key.is_none()
+            && let Some(cancel) = lane.worker.cancel.as_ref()
+        {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+#[tauri::command]
+fn stop_collection_background_analysis(
     state: State<'_, AppState>,
-    source_ids: Option<Vec<String>>,
 ) -> Result<CollectionSnapshotDto, String> {
-    state.collection.reanalyze(source_ids)?;
+    cancel_background_analysis_lanes(&state);
+    state.collection.stop_background_analysis()?;
     state.analysis_notify.notify_one();
     Ok(publish_collection_snapshot(&state))
 }
@@ -12758,8 +12907,11 @@ fn analyze_track_now(
         return Err("invalid track identifier".to_owned());
     }
     if provider == "local" {
-        state.collection.reanalyze(Some(vec![source_id.clone()]))?;
-        publish_collection_snapshot(&state);
+        // Retrying a track only clears its failed/on-demand state; no manual bulk job is
+        // queued. If the track is inside the current analysis window it starts immediately,
+        // otherwise it stays On demand until it re-enters the window.
+        state.collection.reset_cancelled_foreground(&source_id);
+        publish_collection_track_delta(&state, std::slice::from_ref(&source_id));
     }
     let key = track_key(&provider, &source_id);
     if let Ok(mut done) = state.analysis_local_done.lock() {
@@ -12873,12 +13025,14 @@ async fn stop_party(state: State<'_, AppState>) -> Result<RuntimeStatusDto, Stri
 #[tauri::command]
 fn pause_playback(state: State<'_, AppState>) -> PlaybackStatusDto {
     state.audio.pause();
+    wake_analysis_after_playback_change(state.inner());
     playback_status(&state)
 }
 
 #[tauri::command]
 fn resume_playback(state: State<'_, AppState>) -> PlaybackStatusDto {
     state.audio.resume();
+    state.analysis_notify.notify_one();
     playback_status(&state)
 }
 
@@ -13259,6 +13413,7 @@ fn remove_pending_proposal_inner(
     }
     handle_queue_state(state, &snapshot);
     sync_transition_override(state, &snapshot);
+    state.analysis_notify.notify_one();
     Ok(snapshot)
 }
 
@@ -14186,6 +14341,7 @@ fn set_pause_analysis_on_battery(
     };
     persist_settings(state);
     state.analysis_notify.notify_one();
+    state.metadata_notify.notify_one();
     Ok(updated)
 }
 
@@ -14198,19 +14354,17 @@ fn get_power_status(state: State<'_, AppState>) -> Option<PowerStatusDto> {
         .lock()
         .map(|settings| settings.pause_analysis_on_battery)
         .unwrap_or(true);
-    let playback_active = playback_is_active(state);
-    if !power_state.available && !playback_active {
+    if !power_state.available {
         return None;
     }
-    let background_paused =
-        playback_active || power::should_pause_background_analysis(&power_state, pause_on_battery);
-    let reason = if playback_active {
-        Some("Playback is active; background analysis is paused.".to_owned())
-    } else if background_paused {
+    // Pause-on-battery applies to automatic tag reading only. Playback never pauses tag
+    // reading or on-demand current/next DJ analysis; paused playback is never "active".
+    let background_paused = power::should_pause_background_analysis(&power_state, pause_on_battery);
+    let reason = if background_paused {
         if power_state.power_saver {
-            Some("Power saver is active; background analysis is paused.".to_owned())
+            Some("Power saver is active; tag reading is paused.".to_owned())
         } else {
-            Some("Running on battery; background analysis is paused.".to_owned())
+            Some("Running on battery; tag reading is paused.".to_owned())
         }
     } else {
         None
@@ -15521,7 +15675,9 @@ pub fn run() {
             pick_collection_folders,
             rescan_collection_folder,
             remove_collection_folder,
-            reanalyze_collection,
+            set_tag_reading_paused,
+            stop_tag_reading,
+            stop_collection_background_analysis,
             toggle_current_like,
             toggle_track_like,
             get_storage_stats,
@@ -16583,17 +16739,79 @@ mod tests {
             .into_iter()
             .map(|candidate| track_key(&candidate.provider, &candidate.source_id))
             .collect();
+        // Bounded window: current playback + the next two queued tracks only.
         assert_eq!(
             order,
-            vec![
-                "youtube:currentid",
-                "youtube:activea",
-                "youtube:activeb",
-                "youtube:futurenew",
-                "youtube:futureold",
-                "youtube:earlier",
-            ]
+            vec!["youtube:currentid", "youtube:activea", "youtube:activeb"]
         );
+        let mut queued_only = snapshot.clone();
+        queued_only.current_playback = None;
+        let queued_order: Vec<String> = analysis_candidate_order(&queued_only)
+            .into_iter()
+            .map(|candidate| track_key(&candidate.provider, &candidate.source_id))
+            .collect();
+        assert_eq!(queued_order, vec!["youtube:activea", "youtube:activeb"]);
+    }
+
+    #[test]
+    fn metadata_worker_pool_processes_probe_jobs_and_replies() {
+        let sender = spawn_metadata_worker(0).expect("spawn metadata worker");
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        sender
+            .send((
+                LocalSource::Path(PathBuf::from(
+                    "/nonexistent/party-player-metadata-worker-test.mp3",
+                )),
+                reply_tx,
+            ))
+            .expect("send probe job");
+        let update = reply_rx.blocking_recv().expect("worker reply");
+        assert_eq!(update.title, None);
+        assert_eq!(update.artist, None);
+    }
+
+    #[test]
+    fn wake_analysis_clears_background_cooldown() {
+        let state = AppState::new();
+        state
+            .monitor
+            .lock()
+            .expect("monitor")
+            .background_cooldown_until = Some(std::time::Instant::now() + Duration::from_secs(30));
+        wake_analysis_after_playback_change(&state);
+        assert!(
+            state
+                .monitor
+                .lock()
+                .expect("monitor")
+                .background_cooldown_until
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn active_playback_predicate_ignores_paused_loaded_tracks() {
+        assert!(active_playback_state(
+            true, false, false, false, false, false
+        ));
+        assert!(!active_playback_state(
+            true, true, false, false, false, false
+        ));
+        assert!(!active_playback_state(
+            false, false, false, false, false, false
+        ));
+        assert!(!active_playback_state(
+            false, true, false, false, false, false
+        ));
+        assert!(active_playback_state(
+            false, false, true, false, false, false
+        ));
+        assert!(active_playback_state(
+            false, true, true, false, false, false
+        ));
+        assert!(active_playback_state(true, true, false, true, false, false));
+        assert!(active_playback_state(true, true, false, false, true, false));
+        assert!(active_playback_state(true, true, false, false, false, true));
     }
 
     #[test]

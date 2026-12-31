@@ -1121,6 +1121,7 @@ impl PartyDb {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn bump_analysis_job_attempts(&self, source_id: &str) -> Result<u32, String> {
         let conn = self.lock_writer();
         conn.execute(
