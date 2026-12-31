@@ -69,7 +69,7 @@
 		if (state === 'done') {
 			return {
 				percent: 100,
-				label: 'Analysis complete',
+				label: 'DJ-ready',
 				tone: 'text-emerald-200',
 				bar: 'bg-emerald-400',
 				currentIndex: STEPS.length - 1,
@@ -77,9 +77,7 @@
 				failed: false,
 				busy: false,
 				fetching: false,
-				title: insight.analysis_source
-					? `Analysis complete · ${insight.analysis_source}`
-					: 'Analysis complete'
+				title: insight.analysis_source ? `DJ-ready · ${insight.analysis_source}` : 'DJ-ready'
 			};
 		}
 		if (state === 'failed') {
@@ -151,7 +149,7 @@
 		if (insight.cache_state === 'cached') {
 			return {
 				percent: 0,
-				label: 'Queued for analysis',
+				label: 'DJ queued',
 				tone: 'text-white/55',
 				bar: 'bg-white/25',
 				currentIndex: -1,
@@ -159,7 +157,7 @@
 				failed: false,
 				busy: false,
 				fetching: false,
-				title: 'Audio cached; waiting for an analysis worker'
+				title: 'Audio cached; waiting for the on-demand DJ analysis window'
 			};
 		}
 		return {
@@ -213,7 +211,7 @@
 			title={view.title}
 		>
 			<Check class="h-3 w-3 shrink-0" />
-			<span class="truncate">Analyzed</span>
+			<span class="truncate">DJ-ready</span>
 		</div>
 	{:else}
 		<div class="rounded-xl border border-white/[0.06] bg-black/15 px-2.5 py-2 {className}">

@@ -119,7 +119,6 @@
 		pickCollectionFolders,
 		publicInviteUrl,
 		queryCollection,
-		reanalyzeCollection,
 		rejectJoin,
 		recordSupportPromptShown,
 		refreshFollowedArtists,
@@ -146,6 +145,7 @@
 		setJoinPolicy,
 		setNotificationPreferences,
 		setPauseAnalysisOnBattery,
+		setTagReadingPaused,
 		requestAutoFill,
 		setPlaybackVolume,
 		setReccobeatsEnabled,
@@ -155,7 +155,9 @@
 		setUpdateBannerDismissed,
 		snoozeSupportPrompt,
 		startParty,
+		stopCollectionBackgroundAnalysis,
 		stopParty,
+		stopTagReading,
 		subscribePartyEvents,
 		takeUpdateInstalledNotification,
 		toggleCurrentLike,
@@ -223,6 +225,7 @@
 		artistSuggestionProviders,
 		autoFillPendingProposal,
 		localTrackQuality,
+		isCollectionPlaybackActive,
 		collectionActivityState,
 		collectionFolderScanPercent,
 		collectionFolderScanState,
@@ -643,9 +646,10 @@
 	let collectionPickBusy = $state(false);
 	let collectionPickError = $state<string | null>(null);
 	let collectionAddPathBusy = $state(false);
-	let collectionReanalyzeAllBusy = $state(false);
+	let tagReadingState = $state<'running' | 'paused' | 'stopped'>('running');
+	let tagReadingBusy = $state(false);
+	let backgroundAnalysisStopBusy = $state(false);
 	let collectionFolderBusyId = $state<string | null>(null);
-	let collectionTrackBusyId = $state<string | null>(null);
 	let confirmRemoveFolder = $state<CollectionFolder | null>(null);
 	let removeFolderBusy = $state(false);
 	let collectionFoldersOpen = $state(false);
@@ -1269,7 +1273,7 @@
 			: null
 	);
 	const collectionPlaybackActive = $derived(
-		Boolean(playback && (playback.playing || playback.preparing)) || audioBusy || awaitingAudio
+		isCollectionPlaybackActive(playback, { audioBusy, awaitingAudio })
 	);
 
 	const autoFillStatusText = $derived.by(() => {
@@ -1599,7 +1603,11 @@
 					folders: collectionFolders,
 					pending_count: collectionPendingCount,
 					analyzing_count: collectionAnalyzingCount,
-					unanalyzed_count: collectionUnanalyzedCount
+					unanalyzed_count: collectionUnanalyzedCount,
+					metadata_probed_count:
+						collectionProgress?.metadata_probed_count ?? collection.metadata_probed_count,
+					metadata_pending_count:
+						collectionProgress?.metadata_pending_count ?? collection.metadata_pending_count
 				}
 			: collection
 	);
@@ -2182,10 +2190,13 @@
 		try {
 			await analyzeTrackNow(provider, sourceId);
 			if (disposed) return;
-			toasts.success('Analysis queued', 'This track will be analyzed again shortly.');
+			toasts.success(
+				'DJ analysis retry',
+				'This track will be analyzed again when it is current or queued.'
+			);
 			void refreshTrackInsights();
 		} catch (err) {
-			if (!disposed) toasts.error("Couldn't queue analysis", err);
+			if (!disposed) toasts.error("Couldn't retry DJ analysis", err);
 		} finally {
 			const next = new Set(analysisRetryKeys);
 			next.delete(key);
@@ -6846,6 +6857,7 @@
 			applyCollectionSnapshot(next);
 			if (collectionServerSupported !== false) scheduleCollectionRefresh();
 			if (changed) {
+				if (tagReadingState === 'stopped') tagReadingState = 'running';
 				collectionManualPath = '';
 				collectionPathOpen = false;
 				collectionPickError = null;
@@ -6871,6 +6883,7 @@
 			if (disposed) return;
 			applyCollectionSnapshot(next);
 			if (collectionServerSupported !== false) scheduleCollectionRefresh();
+			if (tagReadingState === 'stopped') tagReadingState = 'running';
 			collectionManualPath = '';
 			collectionPathOpen = false;
 			collectionPickError = null;
@@ -6891,79 +6904,12 @@
 			if (disposed) return;
 			applyCollectionSnapshot(next);
 			if (collectionServerSupported !== false) scheduleCollectionRefresh();
+			if (tagReadingState === 'stopped') tagReadingState = 'running';
 			toasts.success('Folder rescanned', folder.name);
 		} catch (err) {
 			if (!disposed) toasts.error("Couldn't rescan that folder", err);
 		} finally {
 			if (!disposed) collectionFolderBusyId = null;
-		}
-	}
-
-	async function reanalyzeCollectionFolderAction(folder: CollectionFolder) {
-		if (collectionFolderBusyId) return;
-		const sourceIds = collectionKnownTracks
-			.filter((track) => track.folder_id === folder.id && track.cached)
-			.map((track) => track.source_id);
-		if (sourceIds.length === 0) {
-			toasts.info('No tracks to reanalyze', `${folder.name} has no available audio files.`);
-			return;
-		}
-		collectionFolderBusyId = folder.id;
-		try {
-			const next = await reanalyzeCollection(sourceIds);
-			if (disposed) return;
-			applyCollectionSnapshot(next);
-			if (collectionServerSupported !== false) scheduleCollectionRefresh();
-			toasts.success(
-				'Reanalysis queued',
-				`${sourceIds.length} ${sourceIds.length === 1 ? 'track' : 'tracks'} in ${folder.name}.`
-			);
-		} catch (err) {
-			if (!disposed) toasts.error("Couldn't reanalyze that folder", err);
-		} finally {
-			if (!disposed) collectionFolderBusyId = null;
-		}
-	}
-
-	async function reanalyzeAllCollectionAction() {
-		if (collectionReanalyzeAllBusy) return;
-		const sourceIds = collectionKnownTracks
-			.filter((track) => track.origin === 'folder' && track.cached)
-			.map((track) => track.source_id);
-		if (sourceIds.length === 0) {
-			toasts.info('No local tracks to analyze', 'Add a folder with audio files first.');
-			return;
-		}
-		collectionReanalyzeAllBusy = true;
-		try {
-			const next = await reanalyzeCollection(sourceIds);
-			if (disposed) return;
-			applyCollectionSnapshot(next);
-			if (collectionServerSupported !== false) scheduleCollectionRefresh();
-			toasts.success(
-				'Reanalysis queued',
-				`${sourceIds.length} ${sourceIds.length === 1 ? 'track' : 'tracks'} will be analyzed again.`
-			);
-		} catch (err) {
-			if (!disposed) toasts.error("Couldn't queue reanalysis", err);
-		} finally {
-			if (!disposed) collectionReanalyzeAllBusy = false;
-		}
-	}
-
-	async function reanalyzeCollectionTrackAction(track: CollectionTrack) {
-		if (collectionTrackBusyId || !track.cached || track.origin !== 'folder') return;
-		collectionTrackBusyId = track.key;
-		try {
-			const next = await reanalyzeCollection([track.source_id]);
-			if (disposed) return;
-			applyCollectionSnapshot(next);
-			if (collectionServerSupported !== false) scheduleCollectionRefresh();
-			toasts.success('Analysis queued', track.title);
-		} catch (err) {
-			if (!disposed) toasts.error("Couldn't reanalyze that track", err);
-		} finally {
-			if (!disposed) collectionTrackBusyId = null;
 		}
 	}
 
@@ -6985,6 +6931,66 @@
 			if (!disposed) toasts.error("Couldn't remove that folder", err);
 		} finally {
 			if (!disposed) removeFolderBusy = false;
+		}
+	}
+
+	async function pauseTagReadingAction() {
+		if (tagReadingBusy) return;
+		tagReadingBusy = true;
+		try {
+			const summary = await setTagReadingPaused(true);
+			if (disposed) return;
+			tagReadingState = 'paused';
+			if (summary) applyCollectionProgress(summary);
+		} catch (err) {
+			if (!disposed) toasts.error("Couldn't pause tag reading", err);
+		} finally {
+			if (!disposed) tagReadingBusy = false;
+		}
+	}
+
+	async function resumeTagReadingAction() {
+		if (tagReadingBusy) return;
+		tagReadingBusy = true;
+		try {
+			const summary = await setTagReadingPaused(false);
+			if (disposed) return;
+			tagReadingState = 'running';
+			if (summary) applyCollectionProgress(summary);
+		} catch (err) {
+			if (!disposed) toasts.error("Couldn't resume tag reading", err);
+		} finally {
+			if (!disposed) tagReadingBusy = false;
+		}
+	}
+
+	async function stopTagReadingAction() {
+		if (tagReadingBusy) return;
+		tagReadingBusy = true;
+		try {
+			const summary = await stopTagReading();
+			if (disposed) return;
+			tagReadingState = 'stopped';
+			if (summary) applyCollectionProgress(summary);
+		} catch (err) {
+			if (!disposed) toasts.error("Couldn't stop tag reading", err);
+		} finally {
+			if (!disposed) tagReadingBusy = false;
+		}
+	}
+
+	async function stopBackgroundAnalysisAction() {
+		if (backgroundAnalysisStopBusy) return;
+		backgroundAnalysisStopBusy = true;
+		try {
+			const next = await stopCollectionBackgroundAnalysis();
+			if (disposed) return;
+			applyCollectionSnapshot(next);
+			toasts.success('Background DJ analysis stopped', 'Non-finished tracks are back on demand.');
+		} catch (err) {
+			if (!disposed) toasts.error("Couldn't stop background DJ analysis", err);
+		} finally {
+			if (!disposed) backgroundAnalysisStopBusy = false;
 		}
 	}
 
@@ -8080,7 +8086,18 @@
 			</div>
 		</header>
 
-		<CollectionActivityBar activity={collectionActivity} />
+		<CollectionActivityBar
+			activity={collectionActivity}
+			onopen={() => openCollectionFoldersDialog()}
+			onpause={() => void pauseTagReadingAction()}
+			onresume={() => void resumeTagReadingAction()}
+			onstop={() => void stopTagReadingAction()}
+			onstopbackground={() => void stopBackgroundAnalysisAction()}
+			tagReadingPaused={tagReadingState === 'paused'}
+			tagReadingStopped={tagReadingState === 'stopped'}
+			{tagReadingBusy}
+			backgroundBusy={backgroundAnalysisStopBusy}
+		/>
 
 		{#if updateBannerVisible && updateStatus}
 			<UpdateBanner
@@ -9104,7 +9121,7 @@
 													<p
 														class="text-[10.5px] font-semibold tracking-[0.12em] text-white/40 uppercase"
 													>
-														Analyzed
+														{t('collection.analysis.readyBadge')}
 													</p>
 													<p class="mt-0.5 truncate text-[10px] text-white/35">
 														{#if collectionAnalyzingCount + collectionPendingCount > 0}
@@ -9485,7 +9502,6 @@
 													{#each displayedCollectionTracks as track (track.key)}
 														{const qState = $derived(queueState(track.provider, track.source_id))}
 														{const queueBusy = $derived(qState === 'submitting')}
-														{const reanalyzing = $derived(collectionTrackBusyId === track.key)}
 														{const likeBusy = $derived(collectionLikeBusyKey === track.key)}
 														{const likedNow = $derived(trackLiked(track))}
 														{const likeCount = $derived(trackLikeCount(track))}
@@ -9625,7 +9641,8 @@
 																			class="inline-flex items-center gap-1 text-[10.5px] font-semibold text-fuchsia-200"
 																		>
 																			<LoaderCircle class="h-3 w-3 animate-spin" />
-																			Analyzing {collectionStageLabel(track.analysis_stage)}
+																			{t('collection.analysis.analyzingBadge')}
+																			{collectionStageLabel(track.analysis_stage)}
 																			{#if track.analysis_progress != null}
 																				{Math.round(clamp01(track.analysis_progress) * 100)}%
 																			{/if}
@@ -9637,7 +9654,7 @@
 																			<Clock3 class="h-3 w-3" />
 																			{track.origin === 'cache'
 																				? 'Not analyzed yet'
-																				: 'Queued for analysis'}
+																				: t('collection.analysis.queuedBadge')}
 																		</span>
 																	{:else if track.analysis_state === 'unanalyzed'}
 																		<span
@@ -9653,7 +9670,7 @@
 																			title={track.analysis_error ?? undefined}
 																		>
 																			<TriangleExclamationPoint class="h-3 w-3" />
-																			Analysis failed
+																			{t('collection.analysis.failedBadge')}
 																		</span>
 																	{:else}
 																		<span
@@ -9663,7 +9680,7 @@
 																				: undefined}
 																		>
 																			<CircleCheck class="h-3 w-3" />
-																			Analyzed
+																			{t('collection.analysis.readyBadge')}
 																		</span>
 																	{/if}
 																	{#if track.bpm != null}
@@ -9736,30 +9753,6 @@
 																		{likeCount}
 																	</span>
 																</button>
-																{#if track.origin === 'folder'}
-																	<button
-																		type="button"
-																		class={buttonClass(
-																			'ghost',
-																			'iconSm',
-																			'h-11 w-11 sm:h-9 sm:w-9'
-																		)}
-																		onclick={() => void reanalyzeCollectionTrackAction(track)}
-																		disabled={!track.cached ||
-																			reanalyzing ||
-																			track.analysis_state === 'analyzing'}
-																		title={!track.cached
-																			? 'File missing from disk'
-																			: 'Reanalyze this track'}
-																		aria-label="Reanalyze {track.title}"
-																	>
-																		{#if reanalyzing}
-																			<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-																		{:else}
-																			<RotateCw class="h-3.5 w-3.5" />
-																		{/if}
-																	</button>
-																{/if}
 																<button
 																	type="button"
 																	class={buttonClass(
@@ -12474,7 +12467,7 @@
 																<span
 																	class="hidden shrink-0 text-[10px] font-medium text-white/40 xl:inline"
 																>
-																	Analyzing…
+																	Preparing waveform…
 																</span>
 															{:else if waveformUnavailable}
 																<span
@@ -13166,7 +13159,7 @@
 							</span>
 						</h3>
 						<p class="mt-0.5 text-[11px] leading-snug text-white/45">
-							Add, rescan, reanalyze or remove local music folders. Files stay on disk.
+							Add, rescan or remove local music folders. Files stay on disk.
 						</p>
 					</div>
 				</div>
@@ -13207,20 +13200,6 @@
 					>
 						<FolderOpen class="h-4 w-4" />
 						Path
-					</button>
-					<button
-						type="button"
-						class={buttonClass('secondary', 'md', 'ml-auto h-10')}
-						onclick={() => void reanalyzeAllCollectionAction()}
-						disabled={collectionReanalyzeAllBusy || collectionFolderTrackCount === 0}
-						title="Reanalyze every available local track"
-					>
-						{#if collectionReanalyzeAllBusy}
-							<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-						{:else}
-							<RotateCw class="h-3.5 w-3.5" />
-						{/if}
-						Reanalyze all
 					</button>
 				</div>
 
@@ -13463,20 +13442,6 @@
 												<LoaderCircle class="h-4 w-4 animate-spin" />
 											{:else}
 												<FolderSearch class="h-4 w-4" />
-											{/if}
-										</button>
-										<button
-											type="button"
-											class={buttonClass('ghost', 'iconSm', 'h-11 w-11 sm:h-9 sm:w-9')}
-											onclick={() => void reanalyzeCollectionFolderAction(folder)}
-											disabled={folderBusy || folder.track_count === 0}
-											title="Reanalyze this folder"
-											aria-label="Reanalyze {folder.name}"
-										>
-											{#if folderBusy}
-												<LoaderCircle class="h-4 w-4 animate-spin" />
-											{:else}
-												<RotateCw class="h-4 w-4" />
 											{/if}
 										</button>
 										<button

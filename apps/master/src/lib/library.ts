@@ -1162,6 +1162,23 @@ export function collectionFolderStorageLabel(
  * header. Scan progress takes priority, then lightweight tag probing, then
  * on-demand track analysis. Tracks that are only `unanalyzed` stay idle.
  */
+/**
+ * True only while playback is actively running or transiently preparing/loading.
+ * `PlaybackStatus.playing` stays true for a loaded paused track, so pausing must not
+ * count as active playback for background activity or analysis gating.
+ */
+export function isCollectionPlaybackActive(
+	playback: { playing?: boolean; paused?: boolean; preparing?: boolean } | null | undefined,
+	extras: { audioBusy?: boolean; awaitingAudio?: boolean } = {}
+): boolean {
+	return Boolean(
+		(playback?.playing === true && playback?.paused !== true) ||
+		playback?.preparing === true ||
+		extras.audioBusy === true ||
+		extras.awaitingAudio === true
+	);
+}
+
 export function collectionActivityState(
 	collection: CollectionSnapshot | null | undefined,
 	powerStatus?: NormalizedPowerState | null,
@@ -1284,7 +1301,8 @@ export function collectionActivityState(
 		(powerStatus?.backgroundPaused == null && powerReason.length > 0);
 	const pausedByPlayback = !pausedByPower && playbackActive === true;
 	const paused =
-		phase === 'analyzing' && analysisProgress == null && (pausedByPower || pausedByPlayback);
+		(phase === 'metadata' && pausedByPower) ||
+		(phase === 'analyzing' && analysisProgress == null && (pausedByPower || pausedByPlayback));
 	const pauseSource: CollectionActivityPauseSource = paused
 		? pausedByPower
 			? 'power'
