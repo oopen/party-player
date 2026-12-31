@@ -866,8 +866,40 @@ impl PartyDb {
         let mut conn = self.lock_writer();
         let tx = conn.transaction().map_err(|error| error.to_string())?;
         for row in rows {
-            upsert_track_tx(&tx, row)?;
-            sync_collection_fts_for_source_tx(&tx, &row.source_id)?;
+            // Metadata probes only update existing collection rows. Avoid re-inserting a track
+            // that may have been removed concurrently while the batch was being persisted.
+            let updated = tx
+                .execute(
+                    "UPDATE tracks
+                     SET title = ?2, artist = ?3, album = ?4, album_artist = ?5, genre = ?6,
+                         year = ?7, track_number = ?8, disc_number = ?9,
+                         duration_secs = CASE WHEN analysis_state = 'done' THEN duration_secs ELSE ?10 END,
+                         container_format = ?11, bitrate_kbps = ?12, sample_rate_hz = ?13,
+                         bit_depth = ?14, channels = ?15, metadata_probed = ?16
+                     WHERE source_id = ?1",
+                    params![
+                        row.source_id,
+                        row.title,
+                        row.artist,
+                        row.album,
+                        row.album_artist,
+                        row.genre,
+                        row.year.map(i64::from),
+                        row.track_number.map(i64::from),
+                        row.disc_number.map(i64::from),
+                        row.duration_secs,
+                        row.container_format,
+                        row.bitrate_kbps.map(i64::from),
+                        row.sample_rate_hz.map(i64::from),
+                        row.bit_depth.map(i64::from),
+                        row.channels.map(i64::from),
+                        int_bool(row.metadata_probed),
+                    ],
+                )
+                .map_err(|error| format!("update track metadata {}: {error}", row.source_id))?;
+            if updated > 0 {
+                sync_collection_fts_for_source_tx(&tx, &row.source_id)?;
+            }
         }
         tx.commit().map_err(|error| error.to_string())
     }

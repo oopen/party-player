@@ -24,7 +24,11 @@ import {
 	localTrackQuality,
 	mergeArtistSuggestions,
 	mergeCollectionSnapshot,
+	mergeCollectionSummary,
+	mergeCollectionTrackUpdates,
 	normalizeCollectionTrack,
+	isStaleCollectionRevision,
+	advanceCollectionRevision,
 	resolveHostLabel,
 	searchSuggestionPreview,
 	trackLikeCount,
@@ -1072,5 +1076,63 @@ describe('collection library normalization helpers', () => {
 			metadata_probed_count: 2,
 			metadata_pending_count: 0
 		});
+	});
+
+	it('applies lightweight summary progress without replacing the tracks array', () => {
+		const tracks = [makeTrack({ key: 'local:1', source_id: '1', metadata_probed: false })];
+		const previous = makeSnapshot({
+			folders: [makeFolder({ id: 'f1', track_count: 1, metadata_probed_count: 0 })],
+			tracks,
+			metadata_pending_count: 1
+		});
+		const merged = mergeCollectionSummary(previous, {
+			folders: [makeFolder({ id: 'f1', track_count: 1, metadata_probed_count: 1 })],
+			pending_count: 0,
+			analyzing_count: 0,
+			revision: 7,
+			metadata_probed_count: 1,
+			metadata_pending_count: 0
+		});
+		expect(merged?.tracks).toBe(tracks);
+		expect(merged).toMatchObject({
+			revision: 7,
+			metadata_probed_count: 1,
+			metadata_pending_count: 0
+		});
+		expect(merged?.folders?.[0]?.metadata_probed_count).toBe(1);
+	});
+
+	it('merges metadata deltas by key in place and appends new tracks once', () => {
+		const first = makeTrack({ key: 'local:1', source_id: '1', title: 'Old' });
+		const second = makeTrack({ key: 'local:2', source_id: '2', title: 'Keep' });
+		const updatedFirst = makeTrack({
+			key: 'local:1',
+			source_id: '1',
+			title: 'New',
+			artist: 'Artist',
+			metadata_probed: true
+		});
+		const added = makeTrack({ key: 'local:3', source_id: '3', title: 'Added' });
+		const merged = mergeCollectionTrackUpdates(
+			[first, second],
+			[updatedFirst, updatedFirst, added]
+		);
+		expect(merged.map((track) => track.key)).toEqual(['local:1', 'local:2', 'local:3']);
+		expect(merged[0]).toMatchObject({ title: 'New', artist: 'Artist', metadata_probed: true });
+		expect(merged[1]).toBe(second);
+		const existing = [first, second];
+		const unchanged = mergeCollectionTrackUpdates(existing, [added], {
+			appendMissing: false
+		});
+		expect(unchanged).toBe(existing);
+	});
+
+	it('guards collection events against stale revisions', () => {
+		expect(isStaleCollectionRevision(4, 5)).toBe(true);
+		expect(isStaleCollectionRevision(5, 5)).toBe(false);
+		expect(isStaleCollectionRevision(undefined, 5)).toBe(false);
+		expect(advanceCollectionRevision(7, 5)).toBe(7);
+		expect(advanceCollectionRevision(4, 5)).toBe(5);
+		expect(advanceCollectionRevision(undefined, 5)).toBe(5);
 	});
 });
