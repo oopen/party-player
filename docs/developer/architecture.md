@@ -144,21 +144,32 @@ the session exchange.
   container (Opus/WebM, fragmented MP4/AAC, MP3) with fallback to complete-file
   playback. Prefetch runs independently in queue order. Orphaned `.part` files are
   cleaned at startup and audio cache is pruned to 2 GiB.
-- Analysis runs off the UI thread in bounded low-priority lanes with persistent job
-  priority (foreground current/queue > manual reanalysis). Imported library tracks start
-  in `unanalyzed` state: heavy DJ analysis is **on demand** and runs only for tracks in
-  the current playback/queue candidate order; manual "Reanalyze" jobs remain explicit
-  opt-in. Cooperative cancellation/requeue, inter-job cooldown and retry caps apply.
-  Background work pauses during playback and, when `pause_analysis_on_battery` is
-  enabled, on battery / low power / power-saver (Android `PowerManager`/`BatteryManager`,
-  Linux sysfs; unknown state is normal). Models are loaded lazily once per
-  directory/version and shared across lanes; ONNX inference is serialized on a bounded
-  Rayon pool. One streaming decode per track produces analysis, loudness/DSP, duration,
-  waveform peaks and an audio fingerprint, enabling a deterministic per-stage inference
-  cache. Waveform peaks are stored as a compact versioned BLOB. Cached provider audio may
-  keep sidecars next to its cache file and mirrored in app data; user-folder local tracks
-  are **never** modified, and their analysis is written only to the app
-  database/sidecars.
+- Analysis terminology and behavior are unified (spec 034): **File scan** enumerates
+  folders without opening audio, **Tag reading** reads lightweight tags/duration
+  automatically in the background, **DJ analysis** computes BPM/beatgrid/key/style/
+  energy/vocal/loudness/waveform, **DJ-ready** marks completed heavy analysis, and
+  **On demand** marks tracks not yet DJ-analyzed. Heavy DJ analysis is strictly
+  on-demand and bounded to the current playback plus the next `ANALYSIS_LOOKAHEAD = 2`
+  queued tracks; there is no full-library background analysis and no manual full-library
+  reanalysis UI or public command. Tracks leaving the window are cancelled back to `On demand`;
+  completed results stay cached and failed tracks retry when they re-enter the window.
+  Legacy manual/pending jobs are purged on startup/migration (done analyses preserved),
+  and any residual background job is surfaced in the activity bar with an explicit Stop
+  action that clears the queue and resets non-done tracks. Cooperative
+  cancellation/requeue, retry caps and the bounded low-priority lane still apply.
+  Playback activity uses `playing && !paused` (plus transient preparing/loading/seeking/
+  transitioning), so paused loaded playback never blocks analysis or shows "Paused
+  during playback"; stop/skip/remove clear cooldowns and wake the loop immediately.
+  `pause_analysis_on_battery` applies to automatic tag reading only (battery/low power/
+  power-saver via Android `PowerManager`/BatteryManager, Linux sysfs; unknown state is
+  normal); playback and current/next DJ analysis are never paused by it. Models are
+  loaded lazily once per directory/version and shared across lanes; ONNX inference is
+  serialized on a bounded Rayon pool. One streaming decode per track produces analysis,
+  loudness/DSP, duration, waveform peaks and an audio fingerprint, enabling a deterministic
+  per-stage inference cache. Waveform peaks are stored as a compact versioned BLOB. Cached
+  provider audio may keep sidecars next to its cache file and mirrored in app data;
+  user-folder local tracks are **never** modified, and their analysis is written only to
+  the app database/sidecars.
 - **Sounds / collection and storage:** the host can register multiple music folders
   (native paths, plus Android SAF trees without copying), incrementally scan supported
   audio formats (MP3, M4A/M4B/MP4 AAC/ALAC, AAC, FLAC, WAV PCM/ADPCM, CAF, OGG/OGA
@@ -173,16 +184,21 @@ the session exchange.
   track count on Android SAF, without a track array), preserving checkpoints and
   cancellation on removal so users can keep adding folders. On Android, SAF tree
   enumeration streams batches without a 10 000-entry cap and does not open audio files
-  during scan; a low-priority background metadata worker later reads tags/duration with
-  `lofty` through the official `tauri-plugin-fs` Android bridge in bounded batches,
-  emitting small `party://collection-metadata` track deltas and a final full
-  `party://collection` snapshot. Full snapshots are reserved for structural changes and
-  final completion; progress ticks never resend the full 12 000-track library. Heavy DJ
-  analysis stays on demand for queued/current tracks and uses the same delta/summary
-  events for local progress. Existing pending/analyzing/failed library
+  during scan; a persistent pool of 4 low-priority metadata worker threads later reads
+  tags/duration with `lofty` through the official `tauri-plugin-fs` Android bridge in
+  batches of 16, emitting small `party://collection-metadata` track deltas and a final
+  full `party://collection` snapshot. Each probe has a 9-second timeout; a stuck worker
+  is abandoned/replaced and the track keeps its filename fallback so one pathological
+  file cannot stall the queue. Tag reading continues while playback is playing or paused
+  and can be paused/resumed/stopped from the activity bar without affecting DJ-ready
+  data or playback. Full snapshots are reserved for structural changes and final
+  completion; progress ticks never resend the full 12 000-track library. Heavy DJ
+  analysis stays bounded to the current + next two queued tracks and uses the same
+  delta/summary events for local progress. Existing pending/analyzing/failed library
   tracks migrate to `unanalyzed` without automatic jobs; done analyses are preserved and
   SAF metadata is refreshed once. The Master shows a global activity bar below the header
-  for scan -> metadata -> analysis phases and pause states. Local tracks use
+  for File scan -> Tag reading -> DJ analysis phases, pause/stop states and a direct
+  click target that opens the Music folders dialog. Local tracks use
   `provider = "local"` with an opaque stable `source_id` and never expose paths to
   guests. The audio cache is also listed as
   cached YouTube/SoundCloud rows. Automatic queue fill never triggers on a cold start:

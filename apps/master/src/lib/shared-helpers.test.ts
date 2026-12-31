@@ -17,6 +17,7 @@ import {
 import {
 	artistSuggestionProviders,
 	collectionActivityState,
+	isCollectionPlaybackActive,
 	collectionFolderScanPercent,
 	collectionFolderScanState,
 	collectionFolderStorageLabel,
@@ -871,6 +872,20 @@ describe('collection background activity helpers', () => {
 			metadataTotalCount: 5,
 			pendingCount: 2,
 			analyzingCount: 1,
+			paused: true,
+			pauseSource: 'power'
+		});
+		const metadataActive = collectionActivityState(
+			makeSnapshot({
+				folder_track_count: 5,
+				metadata_pending_count: 3,
+				metadata_probed_count: 2
+			}),
+			makePower({ backgroundPaused: false, reason: null }),
+			true
+		);
+		expect(metadataActive).toMatchObject({
+			phase: 'metadata',
 			paused: false,
 			pauseSource: null
 		});
@@ -892,6 +907,21 @@ describe('collection background activity helpers', () => {
 			metadataProbedCount: 5,
 			metadataTotalCount: 5
 		});
+	});
+
+	it('treats paused loaded playback as inactive for collection activity', () => {
+		expect(isCollectionPlaybackActive({ playing: true, paused: false, preparing: false })).toBe(
+			true
+		);
+		expect(isCollectionPlaybackActive({ playing: true, paused: true, preparing: false })).toBe(
+			false
+		);
+		expect(isCollectionPlaybackActive({ playing: false, paused: true, preparing: true })).toBe(
+			true
+		);
+		expect(isCollectionPlaybackActive(null)).toBe(false);
+		expect(isCollectionPlaybackActive(null, { audioBusy: true })).toBe(true);
+		expect(isCollectionPlaybackActive(null, { awaitingAudio: true })).toBe(true);
 	});
 
 	it('aggregates metadata counts from folders or tracks when snapshot summary is absent', () => {
