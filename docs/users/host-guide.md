@@ -109,8 +109,12 @@ folders on the host device in one library.
   bitrate, bit depth and sample rate in the coloured quality badge. SAF tracks are read
   directly through their system descriptors; no audio is copied into app storage.
 - After import, lightweight metadata (title, artist, album, duration and other tags) is
-  read progressively in the background for all tracks; a global progress bar below the
-  header shows tag reading progress. A folder or track can be used immediately.
+  read progressively in the background by the low-priority collection/metadata workers; a
+  global progress bar below the header shows tag reading progress without blocking
+  navigation or audio. On large libraries tag updates are delivered as small incremental
+  batches and the UI keeps already-loaded track data instead of resending the whole
+  library. Reads that fail keep the filename fallback, and a folder or track can be used
+  immediately.
 - Full DJ analysis (BPM, key, style tags, energy, vocal score, loudness and waveform) is
   **on demand**: a track is analyzed only when it enters the playback queue or becomes
   the current track. Imported tracks show an "on demand" state rather than a queued

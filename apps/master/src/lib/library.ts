@@ -4,8 +4,10 @@ import type {
 	QualityInfo,
 	CacheClearScope,
 	CollectionFolder,
+	CollectionMetadataDelta,
 	CollectionPage,
 	CollectionSnapshot,
+	CollectionSummary,
 	CollectionTrack,
 	NotificationPreferences,
 	PartySnapshot,
@@ -288,6 +290,86 @@ export function mergeCollectionSnapshot(
 		}
 	}
 	return merged;
+}
+
+/** Merges lightweight collection progress without replacing the heavy tracks array. */
+export function mergeCollectionSummary(
+	previous: CollectionSnapshot | null | undefined,
+	summary: CollectionSummary | null | undefined
+): CollectionSnapshot | null {
+	if (!summary) return previous ?? null;
+	if (!previous) {
+		return {
+			folders: Array.isArray(summary.folders) ? summary.folders : [],
+			tracks: [],
+			pending_count: summary.pending_count,
+			analyzing_count: summary.analyzing_count,
+			revision: summary.revision,
+			unanalyzed_count: summary.unanalyzed_count,
+			metadata_probed_count: summary.metadata_probed_count,
+			metadata_pending_count: summary.metadata_pending_count
+		};
+	}
+	const merged: CollectionSnapshot = {
+		...previous,
+		folders: Array.isArray(summary.folders) ? summary.folders : previous.folders,
+		pending_count: summary.pending_count,
+		analyzing_count: summary.analyzing_count,
+		revision: summary.revision ?? previous.revision
+	};
+	for (const key of [
+		'unanalyzed_count',
+		'metadata_probed_count',
+		'metadata_pending_count'
+	] as const) {
+		const incomingCount = nonNegativeCount(summary[key]);
+		if (incomingCount != null) merged[key] = incomingCount;
+	}
+	return merged;
+}
+
+/** Merges changed track rows by key, keeping existing order and appending new rows. */
+export function mergeCollectionTrackUpdates(
+	existing: readonly CollectionTrack[],
+	updates: readonly CollectionTrack[],
+	options: { appendMissing?: boolean } = {}
+): CollectionTrack[] {
+	if (updates.length === 0) return existing as CollectionTrack[];
+	const byKey = new Map<string, CollectionTrack>();
+	for (const track of updates) byKey.set(track.key, track);
+	if (byKey.size === 0) return existing as CollectionTrack[];
+	const seen = new Set<string>();
+	let matched = false;
+	const merged = existing.map((track) => {
+		const update = byKey.get(track.key);
+		if (!update) return track;
+		matched = true;
+		seen.add(track.key);
+		return update;
+	});
+	if (options.appendMissing === false) {
+		return matched ? merged : (existing as CollectionTrack[]);
+	}
+	for (const [key, track] of byKey) {
+		if (!seen.has(key)) merged.push(track);
+	}
+	return merged;
+}
+
+export function isStaleCollectionRevision(revision: unknown, currentRevision: number): boolean {
+	return typeof revision === 'number' && Number.isFinite(revision) && revision < currentRevision;
+}
+
+export function advanceCollectionRevision(revision: unknown, currentRevision: number): number {
+	return typeof revision === 'number' && Number.isFinite(revision) && revision > currentRevision
+		? revision
+		: currentRevision;
+}
+
+export function collectionMetadataDeltaTracks(
+	delta: CollectionMetadataDelta | null | undefined
+): CollectionTrack[] {
+	return delta && Array.isArray(delta.tracks) ? delta.tracks : [];
 }
 
 export function mergeSortedFilterOptions(
@@ -1163,16 +1245,19 @@ export function collectionActivityState(
 		folderTrackCount > 0
 			? Math.min(100, Math.max(0, Math.round((analyzedCount / folderTrackCount) * 100)))
 			: 0;
-	const analyzingProgressValues = tracks
-		.filter(
-			(track) =>
-				track.provider === 'local' &&
-				track.origin === 'folder' &&
-				track.analysis_state === 'analyzing' &&
-				typeof track.analysis_progress === 'number' &&
-				Number.isFinite(track.analysis_progress)
-		)
-		.map((track) => Math.min(1, Math.max(0, track.analysis_progress ?? 0)));
+	const analyzingProgressValues =
+		analyzingCount > 0
+			? tracks
+					.filter(
+						(track) =>
+							track.provider === 'local' &&
+							track.origin === 'folder' &&
+							track.analysis_state === 'analyzing' &&
+							typeof track.analysis_progress === 'number' &&
+							Number.isFinite(track.analysis_progress)
+					)
+					.map((track) => Math.min(1, Math.max(0, track.analysis_progress ?? 0)))
+			: [];
 	const analysisProgress =
 		analyzingProgressValues.length > 0
 			? Math.round(Math.max(...analyzingProgressValues) * 100)

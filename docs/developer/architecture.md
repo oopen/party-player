@@ -168,13 +168,18 @@ the session exchange.
   legacy JSON import, batched writes, storage stats, scoped cache clearing, validated
   merge/replace JSON export/import). Folder add/rescan commands register the folder as
   queued and return immediately; a serialized low-priority scan queue enumerates folders
-  and persists tracks in batches while publishing throttled scan progress snapshots
-  (including discovered track count on Android SAF), preserving checkpoints and
+  and persists tracks in batches while publishing throttled lightweight
+  `party://collection-progress` summaries (folder counts/scan state, including discovered
+  track count on Android SAF, without a track array), preserving checkpoints and
   cancellation on removal so users can keep adding folders. On Android, SAF tree
   enumeration streams batches without a 10 000-entry cap and does not open audio files
-  during scan; a bounded background metadata worker later reads tags/duration with
-  `lofty` through the official `tauri-plugin-fs` Android bridge, while heavy DJ analysis
-  stays on demand for queued/current tracks. Existing pending/analyzing/failed library
+  during scan; a low-priority background metadata worker later reads tags/duration with
+  `lofty` through the official `tauri-plugin-fs` Android bridge in bounded batches,
+  emitting small `party://collection-metadata` track deltas and a final full
+  `party://collection` snapshot. Full snapshots are reserved for structural changes and
+  final completion; progress ticks never resend the full 12 000-track library. Heavy DJ
+  analysis stays on demand for queued/current tracks and uses the same delta/summary
+  events for local progress. Existing pending/analyzing/failed library
   tracks migrate to `unanalyzed` without automatic jobs; done analyses are preserved and
   SAF metadata is refreshed once. The Master shows a global activity bar below the header
   for scan -> metadata -> analysis phases and pause states. Local tracks use

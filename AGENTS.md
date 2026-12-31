@@ -34,6 +34,11 @@ web app served by the Master. See `docs/developer/architecture.md`.
 - Keep `.specify/memory/constitution.md` as the source of truth; update it only with a
   documented amendment.
 - Update `specs/` and active documentation when behavior changes.
+- Small bug fixes or documentation-only changes may use a lighter decision note recorded
+  under `specs/` or an existing spec/decision note when appropriate, but must remain
+  traceable.
+- Do not silently change merged/historical specs; record new behavior in a new spec or
+  decision note.
 - Automated dependency-maintenance PRs from Dependabot do not need a new spec unless
   they require functional or code adaptation.
 
@@ -42,23 +47,41 @@ web app served by the Master. See `docs/developer/architecture.md`.
 - Follow git-flow: `main` holds releases, `develop` integrates features, work happens
   on `feature/<id>-<slug>`, `bugfix/*`, `release/*` or `hotfix/*`.
 - Use Conventional Commits in English, small and focused.
-- Merge with `--no-ff` after CI is green; delete finished branches.
+- Merge with `--no-ff` after CI is green; avoid unintended staged/committed changes and
+  preserve unrelated local work.
 - Never rewrite Git history, force-push, delete branches/worktrees, create tags or
   publish releases without an explicit human request.
 - Preserve unrelated local changes, especially untracked website work.
+- Never commit secrets, passwords, private keys, keystores, local paths or generated
+  local files.
 
-## Single entry point: `just`
+## Workdir and worktree isolation
 
-All project actions go through the root `justfile`. Do not bypass it with direct
-`cargo`, `pnpm`, `node` build/test commands or raw build scripts.
+- For parallel agents, use isolated Git worktrees/workdirs or strictly disjoint file
+  ownership. Never let multiple agents edit the same files or share an uncoordinated
+  working directory.
+- Prefer a dedicated worktree outside the primary working directory for isolated tasks;
+  keep all changes scoped to the assigned branch/workdir and preserve unrelated untracked
+  files.
+- Do not clean, delete or reset a worktree/branch unless explicitly requested. The lead
+  agent owns integration and resolves conflicts.
+- Keep temporary artifacts in the project's approved temporary location, not in tracked
+  files or source directories.
 
-- Discover recipes with `just --list`; recipes are grouped and prefixed by theme:
-  `env-*`, `dev-*`, `check-*`, `test-*`, `build-*`, `assets-*`, `release-*`,
-  `gh-*`, `git-*`, `clean-*`, `docs-*`.
-- Run `just check-all` and `just test-all` before declaring work complete.
+## Single entry point: justfile
+
+- Every project action goes through the root `justfile`; discover recipes with
+  `just --list` (recipes are grouped and prefixed by theme: `env-*`, `dev-*`,
+  `check-*`, `test-*`, `build-*`, `assets-*`, `release-*`, `gh-*`, `git-*`,
+  `clean-*`, `docs-*`).
+- Do not bypass it with direct compiler, package-manager, test, build, lint or raw
+  script commands (for example direct `cargo`, `pnpm`, `node` build/test commands).
+  Use an existing recipe or add one so local validation and CI share the same commands.
 - Workflows orchestrate GitHub-specific setup (checkout, toolchains, caches, secrets,
   artifact upload/download) but call `just` for every project command.
 - Recipes that need Rust/Tauri load `scripts/host-env.sh` automatically.
+- Run full check/test recipes (`just check-all` then `just test-all`) sequentially
+  through `just` before declaring work complete.
 - Destructive `clean-*` and `git-branch-prune` actions require explicit intent.
 
 ## Documentation
@@ -83,9 +106,26 @@ All project actions go through the root `justfile`. Do not bypass it with direct
 - Do not create releases, tags or force-push from an agent session unless explicitly
   requested by a maintainer.
 
+## Parallel work and validation
+
+- Use parallel subagents for independent work (exploration, audits, reviews and edits on
+  disjoint files) and maximize safe parallelism without overlapping file ownership.
+- Subagents do not run builds, tests, clippy, cargo, pnpm, `just` validation/build/test
+  recipes or raw build scripts unless explicitly asked; they implement/review only their
+  assigned files and report back.
+- The lead agent owns integration and runs all local checks/builds/tests sequentially,
+  one command at a time, through the `justfile` (`just`), under the shared lock file
+  `${TMPDIR:-/tmp}/party-player-validation.lock` with lowered process priority and bounded
+  parallelism where supported (`nice -n 19` and bounded Rust jobs/threads as documented in
+  `docs/developer/testing.md`). Never run concurrent cargo builds/tests or concurrent
+  test/build commands. Remote CI may run jobs in parallel.
+- Run the full check recipe (`just check-all`) first, then the full test recipe
+  (`just test-all`), sequentially through `just`, before declaring work complete.
+
 ## Definition of done
 
-- Relevant `just` checks and tests pass sequentially.
+- Relevant `just` checks and tests pass sequentially (lead-owned local validation; see
+  `docs/developer/testing.md`).
 - Spec Kit artifacts and docs are updated.
-- No secrets, local paths or obsolete references were introduced.
+- No secrets, local paths, obsolete references or unrelated changes were introduced.
 - Report what changed, what was validated and any known limitations.

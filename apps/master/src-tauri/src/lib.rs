@@ -28,8 +28,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(target_os = "android")]
 use collection::TreeDocumentEntry;
 use collection::{
-    CollectionAnalysisSummary, CollectionJob, CollectionManager, CollectionPageDto,
-    CollectionQueryDto, CollectionSnapshotDto, CollectionTrackDto, LocalSource,
+    CollectionAnalysisSummary, CollectionJob, CollectionManager, CollectionMetadataDeltaDto,
+    CollectionPageDto, CollectionQueryDto, CollectionSnapshotDto, CollectionSummaryDto,
+    CollectionTrackDto, LocalSource,
 };
 use db::{HistoryDto, NotificationDto, PartyDb};
 use party_analysis::{AnalysisEngine, AnalysisOptions, AnalysisStage, TrackAnalysisData};
@@ -935,6 +936,7 @@ struct MonitorState {
     last_playback_emit: Option<std::time::Instant>,
     last_analysis_candidates: Option<(Option<String>, Vec<String>)>,
     last_collection: Option<CollectionSnapshotDto>,
+    last_collection_revision: Option<u64>,
     last_collection_scan: Option<std::time::Instant>,
     was_queue_empty: bool,
     queue_empty_generation: u64,
@@ -6326,11 +6328,11 @@ fn build_collection_snapshot(state: &AppState) -> CollectionSnapshotDto {
     snapshot
 }
 
-fn sync_collection_track_metadata(state: &AppState, snapshot: &CollectionSnapshotDto) {
+fn sync_collection_tracks_to_party(state: &AppState, tracks: &[CollectionTrackDto]) {
     let Ok(mut party) = state.party.lock() else {
         return;
     };
-    for track in &snapshot.tracks {
+    for track in tracks {
         if track.provider == "local" && track.cached {
             if let Some(artist) = sanitize_artist_metadata(track.artist.clone()) {
                 party.set_track_artist("local", &track.source_id, &artist);
@@ -6347,15 +6349,68 @@ fn sync_collection_track_metadata(state: &AppState, snapshot: &CollectionSnapsho
     }
 }
 
+fn sync_collection_track_metadata(state: &AppState, snapshot: &CollectionSnapshotDto) {
+    sync_collection_tracks_to_party(state, &snapshot.tracks);
+}
+
 fn publish_collection_snapshot(state: &AppState) -> CollectionSnapshotDto {
     let snapshot = build_collection_snapshot(state);
     sync_collection_track_metadata(state, &snapshot);
     if let Ok(mut monitor) = state.monitor.lock() {
+        monitor.last_collection_revision = Some(snapshot.revision);
         monitor.last_collection = Some(snapshot.clone());
         monitor.last_collection_scan = Some(std::time::Instant::now());
     }
     state.emit_event("party://collection", &snapshot);
     snapshot
+}
+
+fn publish_collection_summary(state: &AppState) -> CollectionSummaryDto {
+    let summary = state.collection.summary();
+    if let Ok(mut monitor) = state.monitor.lock() {
+        monitor.last_collection_revision = Some(summary.revision);
+    }
+    state.emit_event("party://collection-progress", &summary);
+    summary
+}
+
+fn publish_collection_metadata_delta(
+    state: &AppState,
+    updated_ids: &[String],
+) -> CollectionMetadataDeltaDto {
+    let (revision, tracks) = state.collection.track_dtos_for_ids(updated_ids);
+    let delta = CollectionMetadataDeltaDto { revision, tracks };
+    if !delta.tracks.is_empty() {
+        sync_collection_tracks_to_party(state, &delta.tracks);
+        if let Ok(mut monitor) = state.monitor.lock() {
+            monitor.last_collection_revision = Some(delta.revision);
+        }
+        state.emit_event("party://collection-metadata", &delta);
+    }
+    delta
+}
+
+fn publish_cached_track_delta(state: &AppState, provider: &str, source_id: &str) {
+    let mut wanted = HashSet::new();
+    wanted.insert((provider.to_owned(), source_id.to_owned()));
+    let tracks = cached_collection_tracks_filtered(state, Some(&wanted));
+    if tracks.is_empty() {
+        return;
+    }
+    sync_collection_tracks_to_party(state, &tracks);
+    let delta = CollectionMetadataDeltaDto {
+        revision: state.collection.revision(),
+        tracks,
+    };
+    if let Ok(mut monitor) = state.monitor.lock() {
+        monitor.last_collection_revision = Some(delta.revision);
+    }
+    state.emit_event("party://collection-metadata", &delta);
+}
+
+fn publish_collection_track_delta(state: &AppState, source_ids: &[String]) {
+    let _ = publish_collection_metadata_delta(state, source_ids);
+    let _ = publish_collection_summary(state);
 }
 
 fn enqueue_collection_scan(state: &AppState, request: CollectionScanRequest) -> bool {
@@ -6448,18 +6503,24 @@ async fn process_collection_scan_request(
                     eprintln!("collection folder scan state failed: {error}");
                 }
             }
-            publish_collection_snapshot(state);
+            let _ = publish_collection_summary(state);
             let manager = Arc::clone(&state.collection);
             let progress_state = state.clone();
             let progress_folder = folder_id.clone();
             let scan_cancel = Arc::clone(&cancel);
             let result = run_low_priority_task("party-collection-scan", move || {
+                let mut last_publish: Option<Instant> = None;
                 let mut progress = |value: Option<f32>| {
                     if progress_state
                         .collection
                         .set_scan_progress(&progress_folder, value)
                     {
-                        publish_collection_snapshot(&progress_state);
+                        let due = last_publish
+                            .is_none_or(|at| at.elapsed() >= Duration::from_millis(1500));
+                        if due {
+                            last_publish = Some(Instant::now());
+                            let _ = publish_collection_summary(&progress_state);
+                        }
                     }
                 };
                 manager.scan_folder_with_progress(&path, &mut progress, Some(scan_cancel.as_ref()))
@@ -6501,7 +6562,7 @@ async fn process_collection_scan_request(
                     eprintln!("collection SAF folder scan state failed: {error}");
                 }
             }
-            publish_collection_snapshot(state);
+            let _ = publish_collection_summary(state);
             #[cfg(target_os = "android")]
             {
                 let scan_tree = tree_uri.clone();
@@ -6524,7 +6585,7 @@ async fn process_collection_scan_request(
                                 .is_none_or(|at| at.elapsed() >= Duration::from_millis(1500))
                             {
                                 last_publish = Some(Instant::now());
-                                publish_collection_snapshot(&progress_state);
+                                let _ = publish_collection_summary(&progress_state);
                             }
                             Ok(())
                         },
@@ -6644,6 +6705,13 @@ fn enqueue_resumed_collection_scans(state: &AppState) {
 ///
 /// File names in the cache are provider-scoped identifiers; no filesystem path is exposed.
 fn cached_collection_tracks(state: &AppState) -> Vec<CollectionTrackDto> {
+    cached_collection_tracks_filtered(state, None)
+}
+
+fn cached_collection_tracks_filtered(
+    state: &AppState,
+    only: Option<&HashSet<(String, String)>>,
+) -> Vec<CollectionTrackDto> {
     let cache_dir = audio_cache_dir(state);
     let Ok(entries) = fs::read_dir(&cache_dir) else {
         return Vec::new();
@@ -6677,14 +6745,20 @@ fn cached_collection_tracks(state: &AppState) -> Vec<CollectionTrackDto> {
                 && raw_id.len() <= 20
                 && raw_id.bytes().all(|byte| byte.is_ascii_digit())
             {
-                keys.insert(("soundcloud".to_owned(), raw_id.to_owned()));
+                let key = ("soundcloud".to_owned(), raw_id.to_owned());
+                if only.is_none_or(|set| set.contains(&key)) {
+                    keys.insert(key);
+                }
             }
             continue;
         }
         if matches!(extension.as_str(), "webm" | "m4a")
             && let Ok(video_id) = normalize_video_id(stem)
         {
-            keys.insert(("youtube".to_owned(), video_id));
+            let key = ("youtube".to_owned(), video_id);
+            if only.is_none_or(|set| set.contains(&key)) {
+                keys.insert(key);
+            }
         }
     }
     if keys.is_empty() {
@@ -9634,7 +9708,7 @@ fn check_analysis_lanes(
         if let Some(source_id) = key.strip_prefix("local:")
             && state.collection.clear_progress(source_id)
         {
-            let _ = publish_collection_snapshot(state);
+            publish_collection_track_delta(state, &[source_id.to_owned()]);
         }
         if let Ok(mut errors) = state.analysis_errors.lock() {
             errors.insert(key.clone(), ANALYSIS_TIMED_OUT_ERROR.to_owned());
@@ -9774,7 +9848,7 @@ fn start_local_analysis_lane(
             Some("decoding".to_owned()),
             Some(AnalysisStage::Decoding.progress().clamp(0.0, 1.0)),
         ) {
-            let _ = publish_collection_snapshot(state);
+            publish_collection_track_delta(state, std::slice::from_ref(&source_id));
         }
     }
     let task_state = state.clone();
@@ -9837,7 +9911,10 @@ fn start_local_analysis_lane(
                             let publish_due = last_collection_publish
                                 .is_none_or(|at| at.elapsed() >= Duration::from_millis(750));
                             if collection_changed && publish_due {
-                                let _ = publish_collection_snapshot(&progress_state);
+                                publish_collection_track_delta(
+                                    &progress_state,
+                                    std::slice::from_ref(&progress_source),
+                                );
                                 last_collection_publish = Some(Instant::now());
                             }
                         }
@@ -10093,8 +10170,10 @@ fn finish_local_analysis(
             ensure_analysis_store_mirror(state, provider, source_id, &data);
             if provider == "local" {
                 let _ = state.collection.finish_job(source_id, Ok(data.clone()));
+                publish_collection_track_delta(state, &[source_id.to_owned()]);
+            } else {
+                publish_cached_track_delta(state, provider, source_id);
             }
-            let _ = publish_collection_snapshot(state);
             apply_analysis_features(state, provider, source_id, &data);
             notify_auto_fill_analysis_updated(state, provider, source_id);
         }
@@ -10116,8 +10195,10 @@ fn finish_local_analysis(
                 }
                 if provider == "local" {
                     state.collection.reset_cancelled_foreground(source_id);
+                    publish_collection_track_delta(state, &[source_id.to_owned()]);
+                } else {
+                    publish_cached_track_delta(state, provider, source_id);
                 }
-                let _ = publish_collection_snapshot(state);
             } else {
                 eprintln!("local analysis failed for {key}: {error}");
                 let clean = clean_analysis_error(&error);
@@ -10140,7 +10221,11 @@ fn finish_local_analysis(
                 {
                     retry.remove(key);
                 }
-                let _ = publish_collection_snapshot(state);
+                if provider == "local" {
+                    publish_collection_track_delta(state, &[source_id.to_owned()]);
+                } else {
+                    publish_cached_track_delta(state, provider, source_id);
+                }
             }
         }
     }
@@ -10347,7 +10432,10 @@ fn start_collection_analysis_lane(state: &AppState, lane_index: usize, job: Coll
                         Some(stage_name),
                         Some(progress),
                     ) {
-                        publish_collection_snapshot(&progress_state);
+                        publish_collection_track_delta(
+                            &progress_state,
+                            std::slice::from_ref(&progress_source),
+                        );
                     }
                 };
                 let progress_callback: &mut dyn FnMut(AnalysisStage) = &mut on_progress;
@@ -10412,7 +10500,10 @@ fn start_collection_analysis_lane(state: &AppState, lane_index: usize, job: Coll
                 }
                 if cancelled {
                     task_state.collection.requeue_job(requeue_template.clone());
-                    publish_collection_snapshot(&task_state);
+                    publish_collection_track_delta(
+                        &task_state,
+                        std::slice::from_ref(&finish_source),
+                    );
                     task_state.analysis_notify.notify_one();
                     return;
                 }
@@ -10420,7 +10511,10 @@ fn start_collection_analysis_lane(state: &AppState, lane_index: usize, job: Coll
                     let mut retry_job = requeue_template;
                     retry_job.attempts = attempts;
                     task_state.collection.requeue_job(retry_job);
-                    publish_collection_snapshot(&task_state);
+                    publish_collection_track_delta(
+                        &task_state,
+                        std::slice::from_ref(&finish_source),
+                    );
                     task_state.analysis_notify.notify_one();
                     return;
                 }
@@ -10473,7 +10567,7 @@ fn start_collection_analysis_lane(state: &AppState, lane_index: usize, job: Coll
             monitor.background_cooldown_until =
                 Some(std::time::Instant::now() + party_analysis::background_analysis_cooldown());
         }
-        publish_collection_snapshot(&task_state);
+        publish_collection_track_delta(&task_state, std::slice::from_ref(&finish_source));
         task_state.analysis_notify.notify_one();
     });
     true
@@ -10713,39 +10807,35 @@ async fn analysis_loop(state: AppState) {
 }
 
 async fn metadata_loop(state: AppState) {
-    let mut last_publish: Option<Instant> = None;
+    const METADATA_BATCH_SIZE: usize = 8;
+    let mut last_progress: Option<Instant> = None;
     let mut dirty = false;
     loop {
-        let jobs = state.collection.claim_metadata_batch(4);
+        let jobs = state.collection.claim_metadata_batch(METADATA_BATCH_SIZE);
         if jobs.is_empty() {
             if dirty {
+                // Final authoritative snapshot once the whole queue is drained.
                 let _ = publish_collection_snapshot(&state);
-                last_publish = Some(Instant::now());
                 dirty = false;
+                last_progress = None;
             }
-            let _ =
-                tokio::time::timeout(Duration::from_millis(750), state.metadata_notify.notified())
-                    .await;
+            let wait = if state.collection.has_metadata_work() {
+                Duration::from_millis(750)
+            } else {
+                Duration::from_secs(5)
+            };
+            let _ = tokio::time::timeout(wait, state.metadata_notify.notified()).await;
             continue;
         }
-        let mut handles = Vec::with_capacity(jobs.len());
-        for (source_id, source) in jobs {
-            let handle = tauri::async_runtime::spawn_blocking(move || {
-                collection::probe_metadata_for_source(&source)
-            });
-            handles.push((source_id, handle));
-        }
-        let mut changed = false;
+        let mut updates = Vec::with_capacity(METADATA_BATCH_SIZE);
         let mut release_ids = Vec::new();
-        for (source_id, handle) in handles {
-            match handle.await {
-                Ok(update) => {
-                    if state.collection.apply_metadata_update(&source_id, update) {
-                        changed = true;
-                    } else {
-                        release_ids.push(source_id);
-                    }
-                }
+        for (source_id, source) in jobs {
+            match run_low_priority_task("party-collection-metadata", move || {
+                collection::probe_metadata_for_source(&source)
+            })
+            .await
+            {
+                Ok(update) => updates.push((source_id, update)),
                 Err(error) => {
                     eprintln!("metadata probe task failed for {source_id}: {error}");
                     release_ids.push(source_id);
@@ -10755,14 +10845,19 @@ async fn metadata_loop(state: AppState) {
         if !release_ids.is_empty() {
             state.collection.release_metadata_inflight(&release_ids);
         }
-        if changed {
+        let updated_ids = state.collection.apply_metadata_batch(updates);
+        if !updated_ids.is_empty() {
             dirty = true;
+            let _ = publish_collection_metadata_delta(&state, &updated_ids);
+            let progress_due =
+                last_progress.is_none_or(|at| at.elapsed() >= Duration::from_millis(300));
+            if progress_due {
+                let _ = publish_collection_summary(&state);
+                last_progress = Some(Instant::now());
+            }
         }
-        let due = last_publish.is_none_or(|at| at.elapsed() >= Duration::from_millis(1500));
-        if dirty && (due || !state.collection.has_pending_metadata()) {
-            let _ = publish_collection_snapshot(&state);
-            last_publish = Some(Instant::now());
-            dirty = false;
+        if cfg!(target_os = "android") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 }
@@ -11714,16 +11809,23 @@ async fn monitor_loop(state: AppState) {
             }
         }
 
-        let scan_collection = state.monitor.lock().ok().is_none_or(|monitor| {
-            monitor
-                .last_collection_scan
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(4))
-        });
+        let metadata_pending = state.collection.has_metadata_work();
+        let scan_active = state.collection.has_active_scan();
+        let collection_revision = state.collection.revision();
+        let scan_collection = !metadata_pending
+            && !scan_active
+            && state.monitor.lock().ok().is_none_or(|monitor| {
+                monitor.last_collection_revision != Some(collection_revision)
+                    || monitor
+                        .last_collection_scan
+                        .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+            });
         if scan_collection {
             let snapshot = build_collection_snapshot(&state);
             let changed_collection = match state.monitor.lock() {
                 Ok(mut monitor) => {
                     monitor.last_collection_scan = Some(std::time::Instant::now());
+                    monitor.last_collection_revision = Some(snapshot.revision);
                     if monitor.last_collection.as_ref() != Some(&snapshot) {
                         monitor.last_collection = Some(snapshot.clone());
                         true
