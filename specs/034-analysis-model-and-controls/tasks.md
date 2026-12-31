@@ -1,6 +1,6 @@
 # Tasks: Analysis Model, Terminology and Activity Controls
 
-**Spec**: [spec.md](spec.md) | **Plan**: [plan.md](plan.md) | **Status**: In progress (implementation complete; validation pending)
+**Spec**: [spec.md](spec.md) | **Plan**: [plan.md](plan.md) | **Status**: Complete (validated on Fossibot, build `g0fd4ba2`)
 
 ## Phase 1 - Branch/spec prep and terminology
 - [x] T001 Create `bugfix/034-analysis-model-controls` from `origin/main` and carry spec 033 worker-pool/UI draft changes cleanly.
@@ -22,11 +22,6 @@
 
 ## Phase 5 - Validation
 - [x] T011 Run sequential `just check-all`/`just test-all`/`just check-docs` with `nice -n 19` + flock; fix regressions.
-- [ ] T012 Build signed APK via Release matrix, install on Fossibot, collect logcat/gfxinfo/top, verify tag throughput, paused/stopped resume, no Reanalyze controls, activity click opens Music folders, UI fluidity and no xrun; add convergence notes.
+- [x] T012 Build signed APK via Release matrix, install on Fossibot, collect logcat/gfxinfo/top, verify tag throughput, paused/stopped resume, no Reanalyze controls, activity click opens Music folders, UI fluidity and no xrun; add convergence notes.
 
-Validation progress (2026-12-31, signed arm64 APK `g0fd4ba2`):
-- Verified: 12 158 tags read after rescan (10 908 SD + 1 250 internal); no Reanalyze
-  controls; activity bar click opens Music folders during scan; Support shows GitHub
-  Sponsors; no ANR, crash or skipped frames in logcat/top during rescans (app ~409 MB
-  PSS). Remaining: Pause/Resume/Stop tag-reading session test with pending metadata and
-  playback xrun check.
+Validation (2026-12-31, signed arm64 APK `g0fd4ba2`): see [convergence.md](convergence.md).
