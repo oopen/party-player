@@ -3,7 +3,7 @@
 # Keep this file in sync with apps/master/src/lib/funding/config.json.
 #
 # Primary channels:
-# github: <github-username>        # https://github.com/sponsors/<github-username>
+github: oopen                     # https://github.com/sponsors/oopen
 # ko_fi: <kofi-username>           # https://ko-fi.com/<kofi-username>
 # liberapay: <liberapay-username>  # https://liberapay.com/<liberapay-username>
 #

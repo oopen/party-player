@@ -18,6 +18,7 @@ import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.util.UUID
+import java.util.concurrent.Executors
 
 @Keep
 @TauriPlugin
@@ -33,6 +34,11 @@ class SafPlugin(private val hostActivity: Activity) : Plugin(hostActivity) {
   )
 
   private val scanSessions = HashMap<String, ScanSession>()
+  // SAF ContentResolver queries can be slow on large SD-card trees. Run scan batches on a
+  // dedicated daemon thread so the Android main thread stays responsive and never ANRs.
+  private val scanExecutor = Executors.newSingleThreadExecutor { runnable ->
+    Thread(runnable, "party-saf-scan").apply { isDaemon = true }
+  }
   // Tree identity -> tree URI granted by the picker during this app session. This bridges
   // providers whose persisted-permission list lags behind a successful takePersistableUriPermission.
   private val sessionGrantedTrees = HashMap<String, Uri>()
@@ -253,22 +259,52 @@ class SafPlugin(private val hostActivity: Activity) : Plugin(hostActivity) {
 
   @Command
   fun scanTree(invoke: Invoke) {
-    val args = invoke.parseArgs(ScanTreeArgs::class.java)
+    val args = try {
+      invoke.parseArgs(ScanTreeArgs::class.java)
+    } catch (_: Throwable) {
+      invoke.reject("Invalid folder scan arguments.")
+      return
+    }
     val treeUri = parseUri(args.treeUri)
     if (treeUri == null) {
       invoke.reject("Invalid document tree URI.")
       return
     }
     val providedCursor = args.cursor?.takeIf { it.isNotBlank() }
+    if (providedCursor == null && rawTreeDocumentId(treeUri) == null) {
+      invoke.reject("Invalid document tree URI.")
+      return
+    }
+    try {
+      scanExecutor.execute {
+        val result = try {
+          scanTreeBatch(treeUri, providedCursor)
+        } catch (error: Throwable) {
+          Log.w(TAG, "SAF scan batch failed: ${error.message ?: "unknown error"}")
+          val failed = JSObject()
+          failed.put("entries", JSArray())
+          failed.put("done", true)
+          failed.put("error", PROVIDER_SCAN_MESSAGE)
+          failed.put("errorCode", ERROR_PROVIDER)
+          failed
+        }
+        hostActivity.runOnUiThread { invoke.resolve(result) }
+      }
+    } catch (error: Throwable) {
+      Log.w(TAG, "Could not schedule SAF scan: ${error.message ?: "unknown error"}")
+      invoke.reject(
+        "Could not start folder scan: ${error.message ?: "unknown error"}",
+        "SCAN_FAILED"
+      )
+    }
+  }
+
+  private fun scanTreeBatch(treeUri: Uri, providedCursor: String?): JSObject {
     val session: Pair<String, ScanSession>? = synchronized(scanSessions) {
       if (providedCursor != null) {
         scanSessions[providedCursor]?.let { existing -> providedCursor to existing }
       } else {
-        val rootDocumentId = rawTreeDocumentId(treeUri)
-        if (rootDocumentId == null) {
-          invoke.reject("Invalid document tree URI.")
-          return
-        }
+        val rootDocumentId = rawTreeDocumentId(treeUri) ?: return@synchronized null
         val effectiveTreeUri = findPersistedReadPermissionUri(treeUri) ?: sessionGrantUri(treeUri) ?: treeUri
         val hasPersisted = hasPersistedReadPermission(treeUri)
         val hasSession = hasSessionGrant(treeUri)
@@ -292,12 +328,10 @@ class SafPlugin(private val hostActivity: Activity) : Plugin(hostActivity) {
       expired.put("done", true)
       expired.put("error", "The folder scan session expired. Try again.")
       expired.put("errorCode", ERROR_SCAN_EXPIRED)
-      invoke.resolve(expired)
-      return
+      return expired
     }
     val (scanId, active) = session
-    val result = buildScanBatch(scanId, active)
-    invoke.resolve(result)
+    return buildScanBatch(scanId, active)
   }
 
   private fun buildScanBatch(scanId: String, session: ScanSession): JSObject {
