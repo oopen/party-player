@@ -1,6 +1,6 @@
 # Feature Specification: Tag-Versioned Release Builds
 
-**Status**: Implemented
+**Status**: Complete (rehearsal validated)
 **Date**: 2026-12-31
 
 ## Problem
