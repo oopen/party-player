@@ -277,6 +277,11 @@ assets-icons:
 release-suffix:
     bash scripts/release-suffix.sh
 
+# Resolve the build version (release version from a vX.Y.Z tag, or base dev version).
+[group('release')]
+release-version:
+    node scripts/release-version.mjs version
+
 # Build one signed desktop release target (appimage or nsis).
 [group('release')]
 release-build-desktop name target bundle:
@@ -302,11 +307,6 @@ release-stage-android name suffix:
 release-sbom suffix:
     bash scripts/release-sbom.sh "{{suffix}}"
 
-# Rename downloaded main-matrix artifacts from the commit suffix to the tag suffix.
-[group('release')]
-release-restage-artifacts source_suffix target_suffix source_sha="":
-    bash scripts/release-restage-artifacts.sh "{{source_suffix}}" "{{target_suffix}}" "{{source_sha}}"
-
 # Assemble downloaded matrix artifacts, manifests, updater signatures and checksums.
 [group('release')]
 release-assemble suffix commit:
@@ -316,13 +316,6 @@ release-assemble suffix commit:
 [group('release')]
 release-size-report dir="release-assets" report_dir="build/size-report":
     bash scripts/release-size-report.sh "{{dir}}" "{{report_dir}}"
-
-# Dry-run tag assembly from downloaded main artifacts in dist/ (no publish, no tags).
-[group('release')]
-release-reuse-dry-run source_suffix target_suffix commit:
-    bash scripts/release-restage-artifacts.sh "{{source_suffix}}" "{{target_suffix}}" "{{commit}}"
-    bash scripts/release-assemble.sh "{{target_suffix}}" "{{commit}}"
-    node scripts/verify-release.mjs "{{target_suffix}}" release-assets
 
 # Verify assembled release assets, signatures, manifests and SHA-256 checksums.
 [group('release')]
@@ -339,7 +332,8 @@ release-publish tag:
 release-dispatch-site tag:
     bash scripts/release-dispatch-site.sh "{{tag}}"
 
-# Update every app version manifest to a new x.y.z version.
+# Update the optional base development version in every version manifest.
+# Release builds take their version from the vX.Y.Z tag instead of these manifests.
 [group('release')]
 release-bump version:
     node scripts/bump-version.mjs "{{version}}"

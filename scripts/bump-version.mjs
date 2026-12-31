@@ -21,5 +21,5 @@ if (errors.length > 0) {
 	for (const error of errors) console.error(error);
 	process.exit(1);
 }
-console.log(`Updated application version to ${result.version} (Android versionCode ${result.versionCode}).`);
-console.log('Review and commit the updated manifests before tagging a release.');
+console.log(`Updated base development version to ${result.version} (Android versionCode ${result.versionCode}).`);
+console.log('Release builds take their version from the pushed vX.Y.Z tag; this bump is optional.');

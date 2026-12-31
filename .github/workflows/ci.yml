@@ -32,9 +32,9 @@ env:
   CACHE_SCHEMA: "v1"
 
 jobs:
-  # Conservative docs-only filter for pull requests and develop->main reuse
-  # detection. Any code, workflow, script, manifest, lockfile, .specify or
-  # docs/website change keeps full CI.
+  # Conservative docs-only filter for pull requests and branch pushes, plus
+  # develop->main reuse detection. Any code, workflow, script, manifest, lockfile,
+  # .specify or docs/website change keeps full CI.
   changes:
     name: Classify changes
     runs-on: ubuntu-24.04
@@ -45,10 +45,10 @@ jobs:
       run_heavy: ${{ steps.classify.outputs.run_heavy }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
         with:
           fetch-depth: 0
-      - name: Classify pull request changed paths and reuse eligibility
+      - name: Classify changed paths and reuse eligibility
         id: classify
         shell: bash
         env:
@@ -56,6 +56,8 @@ jobs:
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          EVENT_SHA: ${{ github.sha }}
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -78,6 +80,17 @@ jobs:
                 echo "::warning::Could not query develop push CI runs; running full CI."
               fi
               rm -f "${runs_file}"
+            fi
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            # Compare the pushed commit against the previous branch tip. A missing or
+            # zero before-SHA (new branch, force-push) falls back to full CI.
+            if [[ "${EVENT_BEFORE}" =~ ^[0-9a-f]{40}$ && "${EVENT_BEFORE}" != "0000000000000000000000000000000000000000" && "${EVENT_SHA}" =~ ^[0-9a-f]{40}$ ]] \
+              && git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null \
+              && git cat-file -e "${EVENT_SHA}^{commit}" 2>/dev/null; then
+              mapfile -t changed_files < <(git diff --name-only "${EVENT_BEFORE}" "${EVENT_SHA}")
+              if [[ ${#changed_files[@]} -gt 0 ]]; then
+                docs_only="$(scripts/ci-classify-changes.sh "${changed_files[@]}")"
+              fi
             fi
           fi
           run_heavy=true
@@ -125,9 +138,9 @@ jobs:
           path: build/guest
           if-no-files-found: error
           retention-days: 7
-      - name: Skip frontend build on docs-only PR
+      - name: Skip frontend build on docs-only change
         if: needs.changes.outputs.docs_only == 'true'
-        run: echo "Docs/spec-only PR; skipping frontend build."
+        run: echo "Docs/spec-only change; skipping frontend build."
       - name: Reuse develop push validation for promotion PR
         if: needs.changes.outputs.reuse_ci == 'true'
         run: echo "Successful develop push CI already validated this commit; skipping duplicate frontend build."
@@ -169,9 +182,9 @@ jobs:
       - name: Rust tests
         if: needs.changes.outputs.run_heavy == 'true'
         run: just test-rust
-      - name: Skip Rust checks on docs-only PR
+      - name: Skip Rust checks on docs-only change
         if: needs.changes.outputs.docs_only == 'true'
-        run: echo "Docs/spec-only PR; skipping Rust checks."
+        run: echo "Docs/spec-only change; skipping Rust checks."
       - name: Reuse develop push validation for promotion PR
         if: needs.changes.outputs.reuse_ci == 'true'
         run: echo "Successful develop push CI already validated this commit; skipping duplicate Rust checks."
@@ -213,7 +226,7 @@ jobs:
           just check-web-build
           just check-docs
           just check-workflows
-      - name: Fast repository checks for docs-only PR
+      - name: Fast repository checks for docs-only change
         if: needs.changes.outputs.docs_only == 'true'
         shell: bash
         run: |
@@ -258,9 +271,9 @@ jobs:
         env:
           PARTY_PREBUILT_WEB: "1"
         run: just build-tauri-debug
-      - name: Skip Tauri build on docs-only PR
+      - name: Skip Tauri build on docs-only change
         if: needs.changes.outputs.docs_only == 'true'
-        run: echo "Docs/spec-only PR; skipping Tauri debug build."
+        run: echo "Docs/spec-only change; skipping Tauri debug build."
       - name: Reuse develop push validation for promotion PR
         if: needs.changes.outputs.reuse_ci == 'true'
         run: echo "Successful develop push CI already validated this commit; skipping duplicate Tauri build."

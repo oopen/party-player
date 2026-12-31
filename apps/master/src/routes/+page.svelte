@@ -799,7 +799,13 @@
 	// -----------------------------------------------------------------------
 
 	const partyName = $derived(snapshot?.party_name?.trim() || 'Party Player');
-	const devBranchLabel = $derived(sanitizeDevBranch(appInfo?.git_branch));
+	const devBranchLabel = $derived.by(() => {
+		const branch = sanitizeDevBranch(appInfo?.git_branch);
+		const commit = sanitizeDevCommit(appInfo?.git_commit);
+		if (!branch && !commit) return null;
+		if (branch && commit) return `${branch} @ ${commit}`;
+		return branch ?? `dev · ${commit}`;
+	});
 	const updateBannerVisible = $derived.by(() => {
 		if (
 			!booted ||
@@ -2875,6 +2881,13 @@
 		if (clean.includes('..') && /[\\/]/.test(clean)) return null;
 		const short = clean.length > 40 ? `${clean.slice(0, 39).trimEnd()}…` : clean;
 		return `dev · ${short}`;
+	}
+
+	function sanitizeDevCommit(value: string | null | undefined): string | null {
+		if (typeof value !== 'string') return null;
+		const clean = value.trim().toLowerCase();
+		if (!/^[0-9a-f]{7,40}$/.test(clean)) return null;
+		return clean.slice(0, 7);
 	}
 
 	function noticeToastTitle(message: string, fallback: string): string {
@@ -12177,7 +12190,7 @@
 											{#if appInfo}
 												<span aria-hidden="true">·</span>
 												<span class="font-mono text-white/40">
-													{formatVersionLabel(appInfo.version)} · {appInfo.target}
+													{formatVersionLabel(appInfo.version)}{devBranchLabel ? '-dev' : ''} · {appInfo.target}
 												</span>
 											{:else}
 												<span class="skeleton h-4 w-24 rounded-full"></span>

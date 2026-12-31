@@ -79,6 +79,7 @@ updates it locally. Do not commit it.
 | `specs/036-github-sponsors` | Decision note: enable GitHub Sponsors `oopen` in `.github/FUNDING.yml` and the embedded app funding config; public supporter snapshot remains empty until the optional `FUNDING_SPONSORS_TOKEN` Actions secret is configured |
 | `specs/037-saf-scan-background` | Decision note: run Android SAF tree scan batches on a dedicated background executor so folder rescans do not block the UI thread or cause ANRs (validated on Fossibot, `g0fd4ba2`) |
 | `specs/038-scan-rescan-race` | Decision note: ignore a folder rescan while that folder is already queued/running so rescanning during the post-scan import phase cannot leave it orphaned as `Queued` (validated on Fossibot, `g0fd4ba2`) |
+| `specs/039-tag-versioned-release` | Tag-driven release version injection, tag-only Release matrix + publish, dev branch/commit display, optional version bump and docs-only push classification (implemented; validation pending) |
 
 Historical specs are retained as the feature record. Do not rewrite merged specs to match
 later behavior; add a new spec or an architecture/decision note instead.
