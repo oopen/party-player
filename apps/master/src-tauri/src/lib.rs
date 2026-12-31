@@ -6478,6 +6478,21 @@ fn enqueue_collection_scan(state: &AppState, request: CollectionScanRequest) -> 
     true
 }
 
+fn collection_scan_is_active(state: &AppState, folder_id: &str) -> bool {
+    state
+        .collection_scan_queue
+        .state
+        .lock()
+        .map(|queue| {
+            queue.queued_keys.contains(folder_id)
+                || queue
+                    .running
+                    .as_ref()
+                    .is_some_and(|(running_key, _)| running_key == folder_id)
+        })
+        .unwrap_or(false)
+}
+
 fn cancel_collection_scan(state: &AppState, folder_id: &str) {
     let Ok(mut queue) = state.collection_scan_queue.state.lock() else {
         return;
@@ -12408,6 +12423,12 @@ async fn rescan_collection_folder(
         .collection
         .folder_location(&folder_id)
         .ok_or_else(|| "Folder is not in the collection.".to_owned())?;
+    // A rescan requested while this folder is already queued or running is a no-op.
+    // Otherwise register_* would rewrite the folder state to `queued` while enqueue
+    // rejects the duplicate request, leaving the folder orphaned as `Queued`.
+    if collection_scan_is_active(&state, &folder_id) {
+        return Ok(publish_collection_snapshot(&state));
+    }
     if kind == "tree" {
         #[cfg(target_os = "android")]
         {
@@ -16768,6 +16789,33 @@ mod tests {
         let update = reply_rx.blocking_recv().expect("worker reply");
         assert_eq!(update.title, None);
         assert_eq!(update.artist, None);
+    }
+
+    #[test]
+    fn collection_scan_activity_detects_queued_and_running_folders() {
+        let state = AppState::new();
+        assert!(!collection_scan_is_active(&state, "folder-a"));
+        {
+            let mut queue = state
+                .collection_scan_queue
+                .state
+                .lock()
+                .expect("scan queue");
+            queue.queued_keys.insert("folder-a".to_owned());
+        }
+        assert!(collection_scan_is_active(&state, "folder-a"));
+        assert!(!collection_scan_is_active(&state, "folder-b"));
+        {
+            let mut queue = state
+                .collection_scan_queue
+                .state
+                .lock()
+                .expect("scan queue");
+            queue.queued_keys.remove("folder-a");
+            queue.running = Some(("folder-b".to_owned(), Arc::new(AtomicBool::new(false))));
+        }
+        assert!(!collection_scan_is_active(&state, "folder-a"));
+        assert!(collection_scan_is_active(&state, "folder-b"));
     }
 
     #[test]
