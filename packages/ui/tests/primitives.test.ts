@@ -91,6 +91,38 @@ describe('UI primitives', () => {
 		expect(onSubmit).toHaveBeenCalled();
 	});
 
+	it('SearchField previews suggestions with arrows and restores the typed term at the top', async () => {
+		const user = userEvent.setup();
+		const onInput = vi.fn();
+		render(SearchField, {
+			props: {
+				label: 'Search preview',
+				value: '',
+				suggestions: [
+					{ id: '1', label: 'Daft Punk', kind: 'artist', artist: 'Daft Punk' },
+					{ id: '2', label: 'daft punk discovery', kind: 'query' }
+				],
+				onInput
+			}
+		});
+		const input = screen.getByRole('combobox', { name: 'Search preview' });
+		await user.type(input, 'daft');
+		expect(onInput).toHaveBeenCalledTimes(4);
+		onInput.mockClear();
+		await user.keyboard('{ArrowDown}');
+		expect(input).toHaveValue('Daft Punk');
+		expect(screen.getAllByRole('option')[0]).toHaveAttribute('aria-selected', 'true');
+		await user.keyboard('{ArrowDown}');
+		expect(input).toHaveValue('daft punk discovery');
+		await user.keyboard('{ArrowUp}');
+		expect(input).toHaveValue('Daft Punk');
+		await user.keyboard('{ArrowUp}');
+		expect(input).toHaveValue('daft');
+		expect(onInput).not.toHaveBeenCalled();
+		await user.keyboard('{Escape}');
+		expect(input).toHaveValue('daft');
+	});
+
 	it('Tabs support roving tabindex and arrow-key navigation', async () => {
 		const user = userEvent.setup();
 		const onChange = vi.fn();

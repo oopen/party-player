@@ -15,16 +15,28 @@ import {
 	trackKey
 } from './discovery';
 import {
+	artistSuggestionProviders,
 	collectionActivityState,
 	collectionFolderScanPercent,
 	collectionFolderScanState,
+	collectionFolderStorageLabel,
 	formatByteSize,
 	localTrackQuality,
+	mergeArtistSuggestions,
+	mergeCollectionSnapshot,
+	normalizeCollectionTrack,
 	resolveHostLabel,
+	searchSuggestionPreview,
 	trackLikeCount,
 	type NormalizedPowerState
 } from './library';
-import type { CollectionFolder, CollectionSnapshot, MusicSearchResult } from './api';
+import type {
+	CollectionFolder,
+	CollectionSnapshot,
+	CollectionTrack,
+	MusicSearchResult,
+	SearchSuggestion
+} from './api';
 
 function makeResult(overrides: Partial<MusicSearchResult> = {}): MusicSearchResult {
 	return {
@@ -166,6 +178,228 @@ describe('shared search/format helper migrations', () => {
 	});
 });
 
+describe('search suggestion keyboard preview', () => {
+	const options = ['Artist One', 'Artist Two', 'Artist Three'];
+
+	it('previews suggestions on ArrowDown without wrapping', () => {
+		const first = searchSuggestionPreview({
+			key: 'ArrowDown',
+			open: false,
+			activeIndex: -1,
+			currentValue: 'art',
+			baseValue: null,
+			optionTexts: options
+		});
+		expect(first).toEqual({
+			handled: true,
+			activeIndex: 0,
+			value: 'Artist One',
+			baseValue: 'art'
+		});
+		const second = searchSuggestionPreview({
+			key: 'ArrowDown',
+			open: true,
+			activeIndex: first.activeIndex,
+			currentValue: first.value,
+			baseValue: first.baseValue,
+			optionTexts: options
+		});
+		expect(second).toEqual({
+			handled: true,
+			activeIndex: 1,
+			value: 'Artist Two',
+			baseValue: 'art'
+		});
+		const last = searchSuggestionPreview({
+			key: 'ArrowDown',
+			open: true,
+			activeIndex: 2,
+			currentValue: 'Artist Three',
+			baseValue: 'art',
+			optionTexts: options
+		});
+		expect(last).toEqual({
+			handled: true,
+			activeIndex: 2,
+			value: 'Artist Three',
+			baseValue: 'art'
+		});
+	});
+
+	it('previews previous suggestions on ArrowUp and restores the base at index 0', () => {
+		const previous = searchSuggestionPreview({
+			key: 'ArrowUp',
+			open: true,
+			activeIndex: 2,
+			currentValue: 'Artist Three',
+			baseValue: 'art',
+			optionTexts: options
+		});
+		expect(previous).toEqual({
+			handled: true,
+			activeIndex: 1,
+			value: 'Artist Two',
+			baseValue: 'art'
+		});
+		const restored = searchSuggestionPreview({
+			key: 'ArrowUp',
+			open: true,
+			activeIndex: 0,
+			currentValue: 'Artist One',
+			baseValue: 'art',
+			optionTexts: options
+		});
+		expect(restored).toEqual({
+			handled: true,
+			activeIndex: -1,
+			value: 'art',
+			baseValue: null
+		});
+	});
+
+	it('ignores navigation without options or when closed for ArrowUp', () => {
+		const noOptions = searchSuggestionPreview({
+			key: 'ArrowDown',
+			open: true,
+			activeIndex: -1,
+			currentValue: 'art',
+			baseValue: null,
+			optionTexts: []
+		});
+		expect(noOptions).toEqual({
+			handled: false,
+			activeIndex: -1,
+			value: 'art',
+			baseValue: null
+		});
+		const closedUp = searchSuggestionPreview({
+			key: 'ArrowUp',
+			open: false,
+			activeIndex: 1,
+			currentValue: 'art',
+			baseValue: null,
+			optionTexts: options
+		});
+		expect(closedUp).toEqual({
+			handled: false,
+			activeIndex: 1,
+			value: 'art',
+			baseValue: null
+		});
+		const topWithoutBase = searchSuggestionPreview({
+			key: 'ArrowUp',
+			open: true,
+			activeIndex: -1,
+			currentValue: 'art',
+			baseValue: null,
+			optionTexts: options
+		});
+		expect(topWithoutBase).toEqual({
+			handled: false,
+			activeIndex: -1,
+			value: 'art',
+			baseValue: null
+		});
+	});
+});
+
+describe('artist suggestion merging', () => {
+	it('merges duplicate artists across providers while preserving order and flags', () => {
+		const suggestions: SearchSuggestion[] = [
+			{
+				kind: 'artist',
+				text: 'Daft Punk',
+				artist: 'Daft Punk',
+				provider: 'soundcloud',
+				providers: ['soundcloud'],
+				icon_url: null,
+				cached: false,
+				local: false
+			},
+			{
+				kind: 'query',
+				text: 'daft punk',
+				provider: 'youtube',
+				icon_url: null,
+				cached: false,
+				local: false
+			},
+			{
+				kind: 'artist',
+				text: ' Daft Punk ',
+				artist: ' daft punk ',
+				provider: 'youtube',
+				providers: ['soundcloud', ' YouTube '],
+				icon_url: '/api/artists/daft-punk/icon',
+				cached: true,
+				local: false
+			},
+			{
+				kind: 'artist',
+				text: 'Daft Punk',
+				artist: 'Daft Punk',
+				provider: 'local',
+				providers: ['local', 'soundcloud'],
+				icon_url: '/api/artists/ignored/icon',
+				cached: false,
+				local: true
+			}
+		];
+		const merged = mergeArtistSuggestions(suggestions);
+		expect(merged).toHaveLength(2);
+		expect(merged[0]).toMatchObject({
+			kind: 'artist',
+			text: 'Daft Punk',
+			artist: 'Daft Punk',
+			provider: 'soundcloud',
+			providers: ['soundcloud', 'youtube', 'local'],
+			icon_url: '/api/artists/daft-punk/icon',
+			cached: true,
+			local: true
+		});
+		expect(merged[1]).toBe(suggestions[1]);
+	});
+
+	it('keeps a primary provider first and deduplicates provider labels', () => {
+		expect(
+			artistSuggestionProviders({
+				provider: 'youtube',
+				providers: ['SoundCloud', ' youtube ', '', 'local', 'LOCAL']
+			})
+		).toEqual(['youtube', 'soundcloud', 'local']);
+		expect(artistSuggestionProviders({ provider: null, providers: [] })).toEqual([]);
+
+		const merged = mergeArtistSuggestions([
+			{
+				kind: 'artist',
+				text: 'Artist',
+				artist: 'Artist',
+				provider: null,
+				providers: ['YouTube'],
+				icon_url: null,
+				cached: false,
+				local: false
+			},
+			{
+				kind: 'artist',
+				text: 'artist',
+				artist: 'artist',
+				provider: 'soundcloud',
+				icon_url: '/icon.png',
+				cached: false,
+				local: true
+			}
+		]);
+		expect(merged).toHaveLength(1);
+		expect(merged[0]).toMatchObject({
+			provider: 'youtube',
+			providers: ['youtube', 'soundcloud'],
+			icon_url: '/icon.png',
+			local: true
+		});
+	});
+});
+
 describe('host label and local quality helpers', () => {
 	it('keeps the Host badge label permanently fixed', () => {
 		expect(resolveHostLabel(null, null)).toBe('Host');
@@ -244,6 +478,43 @@ function makeFolder(overrides: Partial<CollectionFolder> = {}): CollectionFolder
 	};
 }
 
+function makeTrack(overrides: Partial<CollectionTrack> = {}): CollectionTrack {
+	return {
+		key: 'local:1',
+		provider: 'local',
+		source_id: '1',
+		title: 'Track',
+		artist: null,
+		duration_secs: 180,
+		cached: true,
+		origin: 'folder',
+		folder_id: 'folder-1',
+		folder_name: 'Music',
+		file_name: 'track.mp3',
+		added_at_secs: 1,
+		file_size: 100,
+		analysis_state: 'unanalyzed',
+		analysis_stage: null,
+		analysis_progress: null,
+		analysis_error: null,
+		analysis_source: '',
+		bpm: null,
+		bpm_raw: null,
+		bpm_confidence: null,
+		musical_key: null,
+		key_camelot: null,
+		intro_energy: null,
+		outro_energy: null,
+		vocal_score: null,
+		rms_dbfs: null,
+		peak_dbfs: null,
+		style_tags: [],
+		confidence: 0,
+		analyzed_at_secs: null,
+		...overrides
+	};
+}
+
 function makeSnapshot(overrides: Partial<CollectionSnapshot> = {}): CollectionSnapshot {
 	return {
 		folders: [],
@@ -293,6 +564,10 @@ describe('collection background activity helpers', () => {
 			scanningFolderCount: 0,
 			queuedFolderCount: 0,
 			scanProgress: null,
+			metadataPendingCount: 0,
+			metadataProbedCount: 0,
+			metadataTotalCount: 0,
+			unanalyzedCount: 0,
 			analyzedCount: 0,
 			folderTrackCount: 0,
 			pendingCount: 0,
@@ -495,6 +770,252 @@ describe('collection background activity helpers', () => {
 			paused: false,
 			pauseSource: null,
 			pauseReason: null
+		});
+	});
+
+	it('prefers scanning, then metadata, then analyzing phases', () => {
+		const scanning = collectionActivityState(
+			makeSnapshot({
+				folders: [makeFolder({ scan_state: 'scanning', scan_progress: 0.5 })],
+				folder_track_count: 5,
+				metadata_pending_count: 3,
+				metadata_probed_count: 2,
+				pending_count: 2,
+				analyzing_count: 1
+			}),
+			null,
+			false
+		);
+		expect(scanning).toMatchObject({
+			phase: 'scanning',
+			metadataPendingCount: 3,
+			pendingCount: 2,
+			analyzingCount: 1
+		});
+		const metadata = collectionActivityState(
+			makeSnapshot({
+				folder_track_count: 5,
+				metadata_pending_count: 3,
+				metadata_probed_count: 2,
+				pending_count: 2,
+				analyzing_count: 1
+			}),
+			makePower({ backgroundPaused: true, reason: 'Running on battery' }),
+			true
+		);
+		expect(metadata).toMatchObject({
+			idle: false,
+			phase: 'metadata',
+			activePhase: 'metadata',
+			metadataPendingCount: 3,
+			metadataProbedCount: 2,
+			metadataTotalCount: 5,
+			pendingCount: 2,
+			analyzingCount: 1,
+			paused: false,
+			pauseSource: null
+		});
+		const analyzing = collectionActivityState(
+			makeSnapshot({
+				folder_track_count: 5,
+				metadata_pending_count: 0,
+				metadata_probed_count: 5,
+				pending_count: 2,
+				analyzing_count: 1
+			}),
+			null,
+			false
+		);
+		expect(analyzing).toMatchObject({
+			phase: 'analyzing',
+			activePhase: 'analyzing',
+			metadataPendingCount: 0,
+			metadataProbedCount: 5,
+			metadataTotalCount: 5
+		});
+	});
+
+	it('aggregates metadata counts from folders or tracks when snapshot summary is absent', () => {
+		const fromFolders = collectionActivityState(
+			makeSnapshot({
+				folders: [
+					makeFolder({
+						id: 'a',
+						track_count: 8,
+						metadata_probed_count: 5,
+						metadata_pending_count: 3
+					}),
+					makeFolder({
+						id: 'b',
+						track_count: 2,
+						metadata_probed_count: 2,
+						metadata_pending_count: 0
+					})
+				]
+			}),
+			null,
+			false
+		);
+		expect(fromFolders).toMatchObject({
+			phase: 'metadata',
+			metadataPendingCount: 3,
+			metadataProbedCount: 7,
+			metadataTotalCount: 10,
+			folderTrackCount: 10
+		});
+		const snapshotWins = collectionActivityState(
+			makeSnapshot({
+				folders: [
+					makeFolder({
+						track_count: 8,
+						metadata_probed_count: 1,
+						metadata_pending_count: 7
+					})
+				],
+				metadata_probed_count: 6,
+				metadata_pending_count: 2
+			}),
+			null,
+			false
+		);
+		expect(snapshotWins).toMatchObject({
+			phase: 'metadata',
+			metadataPendingCount: 2,
+			metadataProbedCount: 6,
+			metadataTotalCount: 8
+		});
+		const fromTracks = collectionActivityState(
+			makeSnapshot({
+				tracks: [
+					makeTrack({ key: 'local:1', source_id: '1', metadata_probed: false }),
+					makeTrack({ key: 'local:2', source_id: '2', metadata_probed: true })
+				]
+			}),
+			null,
+			false
+		);
+		expect(fromTracks).toMatchObject({
+			phase: 'metadata',
+			metadataPendingCount: 1,
+			metadataProbedCount: 1,
+			metadataTotalCount: 2
+		});
+	});
+
+	it('stays idle when only unanalyzed tracks remain', () => {
+		const activity = collectionActivityState(
+			makeSnapshot({
+				folders: [
+					makeFolder({
+						track_count: 3,
+						analyzed_count: 0,
+						unanalyzed_count: 3
+					})
+				],
+				tracks: [
+					makeTrack({ key: 'local:1', source_id: '1' }),
+					makeTrack({ key: 'local:2', source_id: '2' }),
+					makeTrack({ key: 'local:3', source_id: '3' })
+				],
+				unanalyzed_count: 3,
+				pending_count: 0,
+				analyzing_count: 0
+			}),
+			makePower({ backgroundPaused: true, reason: 'Running on battery' }),
+			true
+		);
+		expect(activity).toMatchObject({
+			idle: true,
+			phase: 'idle',
+			activePhase: null,
+			unanalyzedCount: 3,
+			metadataPendingCount: 0,
+			metadataProbedCount: 0,
+			metadataTotalCount: 3,
+			pendingCount: 0,
+			analyzingCount: 0,
+			paused: false,
+			pauseSource: null
+		});
+	});
+});
+
+describe('collection library normalization helpers', () => {
+	it('labels SAF storage volumes from tree URIs', () => {
+		const tree = (id: string) => `content://com.android.externalstorage.documents/tree/${id}`;
+		expect(collectionFolderStorageLabel({ path: tree('primary%3AMusic') })).toBe('internal');
+		expect(collectionFolderStorageLabel({ path: tree('primary:Music') })).toBe('internal');
+		expect(collectionFolderStorageLabel({ path: tree('1A2B-3C4D%3AMusic') })).toBe('sd');
+		expect(collectionFolderStorageLabel({ path: tree('1a2b-3c4d:Music') })).toBe('sd');
+		expect(collectionFolderStorageLabel({ path: '/library/music' })).toBeNull();
+		expect(collectionFolderStorageLabel({ path: tree('cloud%3AMusic') })).toBeNull();
+		expect(collectionFolderStorageLabel({ path: '' })).toBeNull();
+		expect(collectionFolderStorageLabel(null)).toBeNull();
+	});
+
+	it('defaults normalized tracks with missing or unknown analysis state to unanalyzed', () => {
+		expect(
+			normalizeCollectionTrack({
+				key: 'local:1',
+				provider: 'local',
+				source_id: '1',
+				title: 'On demand',
+				analysis_state: 'unanalyzed',
+				metadata_probed: false
+			})
+		).toMatchObject({ analysis_state: 'unanalyzed', metadata_probed: false });
+		expect(
+			normalizeCollectionTrack({
+				key: 'local:2',
+				provider: 'local',
+				source_id: '2',
+				title: 'Legacy'
+			})
+		).toMatchObject({ analysis_state: 'unanalyzed' });
+		expect(
+			normalizeCollectionTrack({
+				key: 'local:3',
+				provider: 'local',
+				source_id: '3',
+				title: 'Unknown',
+				analysis_state: 'mystery'
+			})?.analysis_state
+		).toBe('unanalyzed');
+		expect(
+			normalizeCollectionTrack({
+				key: 'local:4',
+				provider: 'local',
+				source_id: '4',
+				title: 'Pending',
+				analysis_state: 'pending'
+			})?.analysis_state
+		).toBe('pending');
+		expect(
+			normalizeCollectionTrack({
+				key: 'local:5',
+				provider: 'local',
+				source_id: '5',
+				title: 'Done',
+				analysis_state: 'done',
+				metadata_probed: true
+			})
+		).toMatchObject({ analysis_state: 'done', metadata_probed: true });
+	});
+
+	it('merges new snapshot counts defensively when incoming fields are omitted', () => {
+		const merged = mergeCollectionSnapshot(
+			makeSnapshot({
+				unanalyzed_count: 5,
+				metadata_probed_count: 2,
+				metadata_pending_count: 3
+			}),
+			makeSnapshot({ pending_count: 1, metadata_pending_count: 0 })
+		);
+		expect(merged).toMatchObject({
+			pending_count: 1,
+			unanalyzed_count: 5,
+			metadata_probed_count: 2,
+			metadata_pending_count: 0
 		});
 	});
 });

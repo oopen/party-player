@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Search, X } from '@lucide/svelte';
+	import { Search, UserRound, X } from '@lucide/svelte';
 	import Badge from './Badge.svelte';
 	import { cn } from '../utils';
 	import { useI18n } from '../i18n/svelte.svelte';
@@ -63,13 +63,56 @@
 
 	let wrapperEl: HTMLDivElement | undefined = $state();
 	let inputEl: HTMLInputElement | undefined = $state();
+	let previewBase: string | null = $state(null);
 
 	function optionId(index: number): string {
 		return `${inputId}-option-${index}`;
 	}
 
+	function suggestionPreviewValue(suggestion: SearchFieldSuggestion): string {
+		return suggestion.kind === 'artist'
+			? (suggestion.artist ?? suggestion.label).trim()
+			: suggestion.label;
+	}
+
+	function suggestionProviders(suggestion: SearchFieldSuggestion): string[] {
+		const result: string[] = [];
+		const seen = new Set<string>();
+		const add = (value: unknown) => {
+			if (typeof value !== 'string') return;
+			const clean = value.trim();
+			const key = clean.toLowerCase();
+			if (!clean || seen.has(key)) return;
+			seen.add(key);
+			result.push(clean);
+		};
+		add(suggestion.provider);
+		if (Array.isArray(suggestion.providers)) {
+			for (const provider of suggestion.providers) add(provider);
+		}
+		return result;
+	}
+
+	function restorePreview() {
+		if (previewBase !== null) {
+			value = previewBase;
+			previewBase = null;
+		}
+		activeIndex = -1;
+	}
+
+	function previewSuggestion(index: number) {
+		const suggestion = suggestions[index];
+		if (!suggestion) return;
+		if (previewBase === null) previewBase = value;
+		value = suggestionPreviewValue(suggestion);
+		activeIndex = index;
+		open = true;
+	}
+
 	function handleInput(event: Event) {
 		const next = (event.currentTarget as HTMLInputElement).value;
+		previewBase = null;
 		value = next;
 		activeIndex = -1;
 		open = true;
@@ -78,6 +121,7 @@
 
 	function submit() {
 		if (disabled || loading) return;
+		previewBase = null;
 		open = false;
 		activeIndex = -1;
 		onSubmit?.(value);
@@ -86,12 +130,14 @@
 	function select(index: number) {
 		const suggestion = suggestions[index];
 		if (!suggestion) return;
+		previewBase = null;
 		open = false;
 		activeIndex = -1;
 		onSelect?.(suggestion, index);
 	}
 
 	function clear() {
+		previewBase = null;
 		value = '';
 		open = false;
 		activeIndex = -1;
@@ -107,12 +153,16 @@
 			if (suggestions.length === 0) return;
 			event.preventDefault();
 			open = true;
-			activeIndex = activeIndex < 0 || activeIndex >= suggestions.length - 1 ? 0 : activeIndex + 1;
+			const nextIndex = activeIndex < 0 ? 0 : Math.min(suggestions.length - 1, activeIndex + 1);
+			previewSuggestion(nextIndex);
 		} else if (event.key === 'ArrowUp') {
-			if (suggestions.length === 0) return;
+			if (suggestions.length === 0 || !open) return;
 			event.preventDefault();
-			open = true;
-			activeIndex = activeIndex <= 0 ? suggestions.length - 1 : activeIndex - 1;
+			if (activeIndex <= 0) {
+				restorePreview();
+			} else {
+				previewSuggestion(activeIndex - 1);
+			}
 		} else if (event.key === 'Enter') {
 			if (showList && activeIndex >= 0 && activeIndex < suggestions.length) {
 				event.preventDefault();
@@ -122,10 +172,10 @@
 				submit();
 			}
 		} else if (event.key === 'Escape') {
-			if (showList) {
+			if (showList || previewBase !== null) {
 				event.preventDefault();
+				restorePreview();
 				open = false;
-				activeIndex = -1;
 			}
 		}
 	}
@@ -133,8 +183,8 @@
 	function handleFocusOut(event: FocusEvent) {
 		const next = event.relatedTarget;
 		if (!wrapperEl || !(next instanceof Node) || !wrapperEl.contains(next)) {
+			restorePreview();
 			open = false;
-			activeIndex = -1;
 		}
 	}
 </script>
@@ -194,7 +244,7 @@
 				id={listboxId}
 				role="listbox"
 				aria-label={resolvedSuggestionsLabel}
-				class="absolute top-full right-0 left-0 z-40 mt-2 max-h-72 overflow-y-auto rounded-2xl border border-white/10 bg-ink-900 p-1 shadow-panel"
+				class="absolute top-full right-0 left-0 z-50 mt-2 max-h-[calc(100dvh-8rem)] overflow-y-auto overscroll-contain rounded-2xl border border-white/10 bg-[#15111f] p-1 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.9)]"
 			>
 				{#each suggestions as suggestion, index (suggestion.id)}
 					<li
@@ -202,9 +252,9 @@
 						role="option"
 						aria-selected={index === activeIndex ? 'true' : 'false'}
 						class={cn(
-							'flex min-h-11 cursor-pointer items-center gap-2 rounded-xl px-3 py-2 text-sm',
+							'flex min-h-10 cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-sm transition-colors',
 							index === activeIndex
-								? 'bg-fuchsia-500/20 text-white'
+								? 'bg-white/[0.09] text-white'
 								: 'text-white/80 hover:bg-white/[0.06]'
 						)}
 						onpointerdown={(event) => {
@@ -212,9 +262,43 @@
 						}}
 						onclick={() => select(index)}
 					>
-						<span class="min-w-0 flex-1 truncate">{suggestion.label}</span>
 						{#if suggestion.kind === 'artist'}
-							<span class="text-[11px] tracking-wide text-white/40 uppercase">
+							<span
+								class="flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-fuchsia-300/20 bg-fuchsia-500/10 text-fuchsia-100"
+								aria-hidden="true"
+							>
+								{#if suggestion.iconUrl}
+									<img src={suggestion.iconUrl} alt="" class="h-full w-full object-cover" />
+								{:else}
+									<UserRound class="h-4 w-4" />
+								{/if}
+							</span>
+						{:else}
+							<span
+								class="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl border border-white/[0.07] bg-white/[0.04] text-white/45"
+								aria-hidden="true"
+							>
+								<Search class="h-3.5 w-3.5" />
+							</span>
+						{/if}
+						<span class="min-w-0 flex-1">
+							<span class="block truncate font-medium">{suggestion.label}</span>
+							{#if suggestion.kind === 'artist'}
+								<span
+									class="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0 text-[10.5px] text-white/45"
+								>
+									<span>{i18n.t('ui.suggestionArtist')}</span>
+									{#each suggestionProviders(suggestion) as provider (provider.toLowerCase())}
+										<span aria-hidden="true">·</span>
+										<span class="capitalize">{provider}</span>
+									{/each}
+								</span>
+							{/if}
+						</span>
+						{#if suggestion.kind === 'artist'}
+							<span
+								class="shrink-0 rounded-full border border-fuchsia-300/20 bg-fuchsia-500/10 px-2 py-0.5 text-[9.5px] font-bold tracking-wider text-fuchsia-100 uppercase"
+							>
 								{i18n.t('ui.suggestionArtist')}
 							</span>
 						{/if}

@@ -7,7 +7,7 @@
 export const en = {
 	common: {
 		appName: 'Party Player',
-		tagline: 'Fair play. Loud.',
+		tagline: 'Good music, fair turns',
 		close: 'Close',
 		cancel: 'Cancel',
 		confirm: 'Confirm',
@@ -377,7 +377,7 @@ export const en = {
 			sessionEndedRejoin: 'Rejoin'
 		},
 		header: {
-			brand: 'Party Player',
+			brand: 'Good music, fair turns',
 			connectionLive: 'Live',
 			connectionConnecting: 'Connecting…',
 			connectionReconnecting: 'Reconnecting…',
@@ -490,20 +490,11 @@ export const en = {
 		appTitle: '{party} · Party screen',
 		defaultPartyName: 'Party Player',
 		header: {
-			brand: 'Party Player',
+			brand: 'Party screen',
 			live: 'Live',
 			reconnecting: 'Reconnecting…',
 			fullscreen: 'Fullscreen',
 			exitFullscreen: 'Exit fullscreen',
-			clockLabel: 'Local time',
-			dateLabel: 'Local date',
-			networkRemote: 'Remote ready',
-			networkRemoteTitle:
-				'Remote access is ready: guests can join from anywhere over the internet tunnel',
-			networkLan: 'LAN only',
-			networkLanTitle:
-				'LAN only: guests must be on the same Wi-Fi network; no internet tunnel is active',
-			readOnly: 'Read-only party screen',
 			reconnectingFooter: 'Reconnecting to the party host…'
 		},
 		hero: {
@@ -515,6 +506,16 @@ export const en = {
 			emptyTitle: 'Scan the QR to drop the first song',
 			emptyText: 'Guests join from their phone and queue a track. Playback starts all by itself.',
 			smartMixEyebrow: 'Smart mix',
+			playingEyebrow: 'Playing',
+			proposedByLabel: 'Proposed by',
+			autoFilledByLabel: 'Auto-filled by',
+			queued: '{count} queued',
+			skipOpen: 'Skip vote open',
+			skipPassed: 'Skip vote passed',
+			skipRejected: 'Skip vote rejected',
+			skipAria: '{label}, {yes} of {needed} yes votes, {cast} of {eligible} voted',
+			skipYes: '{yes}/{needed} yes',
+			skipVoted: '{cast}/{eligible} voted',
 			stateIdle: 'Idle',
 			statePlaying: 'Playing',
 			statePaused: 'Paused',
@@ -532,11 +533,17 @@ export const en = {
 			startingSoon: 'Starting soon',
 			waiting: 'Waiting for the first track',
 			empty: 'Nothing queued yet.',
+			emptyTitle: 'The queue is empty',
+			emptyText: 'Scan the QR code to add the next song.',
 			more: '+ {count} more in the queue',
 			listLabel: 'Up next queue'
 		},
+		footer: {
+			tagline: 'Party Player · Good music, fair turns'
+		},
 		lyrics: {
 			title: 'Lyrics',
+			heading: 'Sing along',
 			idle: 'Lyrics appear here when a track plays.',
 			loading: 'Loading lyrics…',
 			error: 'Lyrics are unavailable right now — retrying automatically.',
@@ -548,6 +555,8 @@ export const en = {
 		},
 		invite: {
 			title: 'Scan to join',
+			eyebrow: 'Invite',
+			caption: 'Search YouTube or SoundCloud from your phone and queue a song — no app needed.',
 			opening: 'Opening…',
 			loadingQr: 'Loading QR…',
 			unavailable: 'QR unavailable',

@@ -145,17 +145,20 @@ the session exchange.
   playback. Prefetch runs independently in queue order. Orphaned `.part` files are
   cleaned at startup and audio cache is pruned to 2 GiB.
 - Analysis runs off the UI thread in bounded low-priority lanes with persistent job
-  priority (foreground current/queue > manual reanalysis > background discovery),
-  cooperative cancellation/requeue, inter-job cooldown and retry caps. Background work
-  pauses during playback and, when `pause_analysis_on_battery` is enabled, on battery /
-  low power / power-saver (Android `PowerManager`/`BatteryManager`, Linux sysfs; unknown
-  state is normal). Models are loaded lazily once per directory/version and shared across
-  lanes; ONNX inference is serialized on a bounded Rayon pool. One streaming decode per
-  track produces analysis, loudness/DSP, duration, waveform peaks and an audio
-  fingerprint, enabling a deterministic per-stage inference cache. Waveform peaks are
-  stored as a compact versioned BLOB. Cached provider audio may keep sidecars next to its
-  cache file and mirrored in app data; user-folder local tracks are **never** modified,
-  and their analysis is written only to the app database/sidecars.
+  priority (foreground current/queue > manual reanalysis). Imported library tracks start
+  in `unanalyzed` state: heavy DJ analysis is **on demand** and runs only for tracks in
+  the current playback/queue candidate order; manual "Reanalyze" jobs remain explicit
+  opt-in. Cooperative cancellation/requeue, inter-job cooldown and retry caps apply.
+  Background work pauses during playback and, when `pause_analysis_on_battery` is
+  enabled, on battery / low power / power-saver (Android `PowerManager`/`BatteryManager`,
+  Linux sysfs; unknown state is normal). Models are loaded lazily once per
+  directory/version and shared across lanes; ONNX inference is serialized on a bounded
+  Rayon pool. One streaming decode per track produces analysis, loudness/DSP, duration,
+  waveform peaks and an audio fingerprint, enabling a deterministic per-stage inference
+  cache. Waveform peaks are stored as a compact versioned BLOB. Cached provider audio may
+  keep sidecars next to its cache file and mirrored in app data; user-folder local tracks
+  are **never** modified, and their analysis is written only to the app
+  database/sidecars.
 - **Sounds / collection and storage:** the host can register multiple music folders
   (native paths, plus Android SAF trees without copying), incrementally scan supported
   audio formats (MP3, M4A/M4B/MP4 AAC/ALAC, AAC, FLAC, WAV PCM/ADPCM, CAF, OGG/OGA
@@ -164,12 +167,19 @@ the session exchange.
   query with search/filter/sort/pagination through SQLite WAL + FTS5 (schema migrations,
   legacy JSON import, batched writes, storage stats, scoped cache clearing, validated
   merge/replace JSON export/import). Folder add/rescan commands register the folder as
-  queued and return immediately; a serialized low-priority scan queue performs walking,
-  metadata probing and batched persistence while publishing throttled scan progress
-  snapshots, preserving checkpoints and cancellation on removal so users can keep adding
-  folders. The Master shows a global activity bar below the header for scans/analysis and
-  pause states. Local tracks use `provider = "local"` with an opaque stable `source_id`
-  and never expose paths to guests. The audio cache is also listed as
+  queued and return immediately; a serialized low-priority scan queue enumerates folders
+  and persists tracks in batches while publishing throttled scan progress snapshots
+  (including discovered track count on Android SAF), preserving checkpoints and
+  cancellation on removal so users can keep adding folders. On Android, SAF tree
+  enumeration streams batches without a 10 000-entry cap and does not open audio files
+  during scan; a bounded background metadata worker later reads tags/duration with
+  `lofty` through the official `tauri-plugin-fs` Android bridge, while heavy DJ analysis
+  stays on demand for queued/current tracks. Existing pending/analyzing/failed library
+  tracks migrate to `unanalyzed` without automatic jobs; done analyses are preserved and
+  SAF metadata is refreshed once. The Master shows a global activity bar below the header
+  for scan -> metadata -> analysis phases and pause states. Local tracks use
+  `provider = "local"` with an opaque stable `source_id` and never expose paths to
+  guests. The audio cache is also listed as
   cached YouTube/SoundCloud rows. Automatic queue fill never triggers on a cold start:
   it arms when the user first starts playback of a user-provided queue and then proposes
   exactly one track from the host's most-liked artists (history fallback, excluding
@@ -178,13 +188,13 @@ the session exchange.
   automatically"). User submissions remove/suppress auto-fill before playback and guests
   see an `auto_filled` flag. Only the host display name is configurable; the `host_label`
   wire field is permanently `Host` and legacy custom labels normalize to it without
-  trusting guest input. On Android, SAF tracks are analyzed and waveforms stored through
-  reopenable document descriptors feeding `party-analysis` reader-backed input (no copy
-  into app storage; results stay in the app database/app data). Legacy SAF tracks failed
-  with the old unsupported-analysis message are healed to pending automatically. Folder
-  permission persistence uses granted result flags and authority/tree-id matching;
-  per-file metadata probing is non-fatal so unreadable files do not abort the whole
-  folder, and revocation during scan/analysis marks the folder unavailable with clear
+  trusting guest input. On Android, SAF documents are resolved to validated document
+  URIs and opened through `tauri-plugin-fs`'s Android file-descriptor bridge (no
+  `/proc/self/fd`, no copy into app storage); analysis/waveforms use reopenable
+  reader-backed input and results stay in the app database/app data. Folder permission
+  persistence uses granted result flags and authority/tree-id matching; per-file or
+  per-track failures are non-fatal so unreadable files do not abort the whole folder,
+  and revocation during scan/analysis marks the folder unavailable with clear
   re-authorization guidance.
 - **URL support and OS sharing:** `party-media::parse_music_url` validates YouTube and
   SoundCloud track URLs strictly (no arbitrary hosts/credentials/ports). The Master

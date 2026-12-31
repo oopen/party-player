@@ -261,7 +261,11 @@ pub(crate) fn pick_tree() -> Result<Option<PickedTree>, String> {
 }
 
 #[cfg(not(target_os = "android"))]
-pub(crate) fn scan_tree(_tree_uri: &str) -> Result<Vec<TreeDocumentEntry>, String> {
+pub(crate) fn scan_tree_streaming(
+    _tree_uri: &str,
+    _cancel: Option<&std::sync::atomic::AtomicBool>,
+    _on_batch: &mut dyn FnMut(Vec<TreeDocumentEntry>) -> Result<(), String>,
+) -> Result<usize, String> {
     Err("Android document trees are only available on Android.".to_owned())
 }
 
@@ -273,6 +277,14 @@ pub(crate) fn has_tree_permission(_tree_uri: &str) -> Result<bool, String> {
 #[cfg(not(target_os = "android"))]
 pub(crate) fn release_tree(_tree_uri: &str) -> Result<(), String> {
     Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn open_document_fd(
+    _tree_uri: &str,
+    _document_id: &str,
+) -> Result<std::fs::File, String> {
+    Err("Android SAF playback is only available on Android.".to_owned())
 }
 
 #[cfg(not(target_os = "android"))]
@@ -297,7 +309,8 @@ pub(crate) fn analysis_input(
 
 #[cfg(target_os = "android")]
 pub(crate) use imp::{
-    analysis_input, has_tree_permission, pick_tree, release_tree, scan_tree, streaming_input,
+    analysis_input, has_tree_permission, open_document_fd, pick_tree, release_tree,
+    scan_tree_streaming, streaming_input,
 };
 
 #[cfg(target_os = "android")]
@@ -305,21 +318,20 @@ mod imp {
     use std::fs::File;
     use std::io::{Cursor, Seek, SeekFrom};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
 
     use serde::Deserialize;
     use serde_json::{Value, json};
-    use tauri::Wry;
     use tauri::plugin::{Builder, PluginHandle, TauriPlugin};
+    use tauri::{AppHandle, Wry};
+    use tauri_plugin_fs::{FilePath, FsExt, OpenOptions};
 
-    use super::{
-        PROVIDER_OPEN_MESSAGE, PickedTree, map_open_error, map_pick_error, map_scan_error,
-    };
+    use super::{PickedTree, map_open_error, map_pick_error, map_scan_error};
     use crate::collection::TreeDocumentEntry;
 
     static HANDLE: OnceLock<Mutex<Option<PluginHandle<Wry>>>> = OnceLock::new();
-    const MAX_SCAN_BATCHES: usize = 512;
-    const MAX_SCAN_ENTRIES: usize = 10_000;
+    static APP_HANDLE: OnceLock<AppHandle<Wry>> = OnceLock::new();
 
     fn handle_slot() -> &'static Mutex<Option<PluginHandle<Wry>>> {
         HANDLE.get_or_init(|| Mutex::new(None))
@@ -327,7 +339,8 @@ mod imp {
 
     pub(super) fn plugin() -> TauriPlugin<Wry> {
         Builder::new("android-saf")
-            .setup(|_app, api| {
+            .setup(|app, api| {
+                let _ = APP_HANDLE.set((*app).clone());
                 let handle = api.register_android_plugin("app.partyplayer.master", "SafPlugin")?;
                 let mut guard = handle_slot()
                     .lock()
@@ -385,9 +398,8 @@ mod imp {
     }
 
     #[derive(Debug, Deserialize)]
-    struct OpenFdResponse {
-        token: String,
-        path: String,
+    struct ResolveDocumentResponse {
+        uri: String,
     }
 
     #[derive(Debug, Deserialize)]
@@ -424,11 +436,18 @@ mod imp {
         }))
     }
 
-    pub(crate) fn scan_tree(tree_uri: &str) -> Result<Vec<TreeDocumentEntry>, String> {
+    pub(crate) fn scan_tree_streaming(
+        tree_uri: &str,
+        cancel: Option<&AtomicBool>,
+        on_batch: &mut dyn FnMut(Vec<TreeDocumentEntry>) -> Result<(), String>,
+    ) -> Result<usize, String> {
         let handle = handle()?;
         let mut cursor: Option<String> = None;
-        let mut entries = Vec::new();
-        for _ in 0..MAX_SCAN_BATCHES {
+        let mut total = 0usize;
+        loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err("scan cancelled".to_owned());
+            }
             let payload = match cursor.as_deref() {
                 Some(cursor) => json!({ "treeUri": tree_uri, "cursor": cursor }),
                 None => json!({ "treeUri": tree_uri }),
@@ -440,6 +459,9 @@ mod imp {
                     eprintln!("SAF scanTree transport failed: {message}");
                     map_scan_error(None, &message)
                 })?;
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err("scan cancelled".to_owned());
+            }
             if let Some(error) = response.error {
                 eprintln!(
                     "SAF scanTree failed (code={}): {error}",
@@ -447,35 +469,30 @@ mod imp {
                 );
                 return Err(map_scan_error(response.error_code.as_deref(), &error));
             }
+            let mut batch = Vec::new();
             for entry in response.entries {
-                if entries.len() >= MAX_SCAN_ENTRIES {
-                    break;
-                }
                 let display_name = entry.display_name.trim().to_owned();
                 if display_name.is_empty() {
                     continue;
                 }
-                let (title, artist, duration_secs) =
-                    match read_document_metadata(tree_uri, &entry.document_id) {
-                        Ok(metadata) => metadata,
-                        Err(error) => {
-                            eprintln!("SAF metadata probe failed for {display_name}: {error}");
-                            (None, None, None)
-                        }
-                    };
-                entries.push(TreeDocumentEntry {
+                batch.push(TreeDocumentEntry {
                     document_id: entry.document_id,
                     display_name,
                     mime_type: entry.mime_type,
                     file_size: entry.size,
                     modified_secs: entry.last_modified_secs,
-                    title,
-                    artist,
-                    duration_secs,
+                    title: None,
+                    artist: None,
+                    duration_secs: None,
                 });
             }
+            let batch_len = batch.len();
+            total = total.saturating_add(batch_len);
+            if batch_len > 0 {
+                on_batch(batch)?;
+            }
             if response.done {
-                return Ok(entries);
+                return Ok(total);
             }
             match response.cursor {
                 Some(next) if !next.is_empty() => cursor = Some(next),
@@ -483,11 +500,7 @@ mod imp {
                     return Err("The folder scan ended without a continuation cursor.".to_owned());
                 }
             }
-            if entries.len() >= MAX_SCAN_ENTRIES {
-                break;
-            }
         }
-        Err("The selected folder contains too many entries to scan safely.".to_owned())
     }
 
     pub(crate) fn has_tree_permission(tree_uri: &str) -> Result<bool, String> {
@@ -506,29 +519,35 @@ mod imp {
         Ok(())
     }
 
-    fn open_document_fd(tree_uri: &str, document_id: &str) -> Result<File, String> {
+    pub(crate) fn open_document_fd(tree_uri: &str, document_id: &str) -> Result<File, String> {
         let handle = handle()?;
-        let response: OpenFdResponse = handle
+        let response: ResolveDocumentResponse = handle
             .run_mobile_plugin(
-                "openDocumentFd",
+                "resolveDocument",
                 json!({ "treeUri": tree_uri, "documentId": document_id }),
             )
             .map_err(|error| {
                 let message = error.to_string();
-                eprintln!("SAF openDocumentFd failed: {message}");
+                eprintln!("SAF resolveDocument failed: {message}");
                 map_open_error(&message)
             })?;
-        // The workspace forbids `unsafe`, so the Kotlin plugin keeps the detached
-        // ParcelFileDescriptor alive and returns its `/proc/self/fd/<n>` path. Opening that
-        // procfs entry yields an independent owned std::fs::File; the Kotlin descriptor is then
-        // released immediately while Rust keeps reading the same inode directly (no copy).
-        let open_result = File::open(&response.path);
-        let _ = handle
-            .run_mobile_plugin::<Value>("releaseDocumentFd", json!({ "token": response.token }));
-        let mut file = open_result.map_err(|error| {
-            eprintln!("SAF procfs descriptor open failed: {error}");
-            PROVIDER_OPEN_MESSAGE.to_owned()
+        let uri = url::Url::parse(response.uri.trim()).map_err(|error| {
+            eprintln!("SAF document URI parse failed: {error}");
+            map_open_error(&error.to_string())
         })?;
+        let app = APP_HANDLE
+            .get()
+            .ok_or_else(|| "Android SAF plugin is not initialized.".to_owned())?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        let mut file = app
+            .fs()
+            .open(FilePath::Url(uri), options)
+            .map_err(|error| {
+                let message = error.to_string();
+                eprintln!("SAF document open failed: {message}");
+                map_open_error(&message)
+            })?;
         if let Err(error) = file.seek(SeekFrom::Current(0)) {
             eprintln!("SAF document seek check failed: {error}");
             return Err(format!(
@@ -536,36 +555,6 @@ mod imp {
             ));
         }
         Ok(file)
-    }
-
-    fn read_document_metadata(
-        tree_uri: &str,
-        document_id: &str,
-    ) -> Result<(Option<String>, Option<String>, Option<f64>), String> {
-        let mut file = open_document_fd(tree_uri, document_id)?;
-        let parsed =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lofty::read_from(&mut file)));
-        let Ok(Ok(tagged)) = parsed else {
-            return Ok((None, None, None));
-        };
-        use lofty::file::{AudioFile, TaggedFileExt};
-        use lofty::tag::Accessor as _;
-        let mut duration = None;
-        let seconds = tagged.properties().duration().as_secs_f64();
-        if seconds.is_finite() && seconds > 0.0 {
-            duration = Some(seconds);
-        }
-        let mut title = None;
-        let mut artist = None;
-        if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
-            title = tag.title().map(|value| value.trim().to_owned());
-            artist = tag.artist().map(|value| value.trim().to_owned());
-        }
-        Ok((
-            title.filter(|value| !value.is_empty()),
-            artist.filter(|value| !value.is_empty()),
-            duration,
-        ))
     }
 
     pub(crate) fn streaming_input(

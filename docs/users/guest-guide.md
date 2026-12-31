@@ -28,10 +28,13 @@ Use the **Search** tab:
 
 - Type a song, artist or mood, pick a provider filter if you want, and choose a result
   to add it to the queue.
-- Search uses the same shared workspace, logic and controls as the Master: suggestions,
-  provider filter chips with counts, duration filter, clickable artists and a removable
-  artist filter chip, album grouping, Cached/Local badges, infinite scroll/Load more,
-  and the same colour-coded quality badges.
+- Search uses the same shared workspace, logic and controls as the Master: suggestions
+  scroll fully within the viewport and show artist icons, provider and Cached/Local
+  badges; ArrowDown/Up previews suggestions in the input and restores the typed term
+  when returning to the top; provider filter chips with counts, duration filter,
+  clickable artists with a removable artist chip, album grouping, infinite
+  scroll/Load more and the same colour-coded quality badges are included. The waveform
+  in the player bar/sheet and TV screen is the same shared component used by Master.
 - Paste a YouTube or SoundCloud track link to resolve and add it. The resolved row can
   open the provider link externally.
 - The host can enable a **search duration filter**; results above the limit and live
@@ -102,9 +105,12 @@ installation is skipped by browsers.
 
 ## Party screen (TV)
 
-If a TV or second screen is available, the host can open the party screen. It shows the
-current song, queue, lyrics, presence, clock and QR code for new guests. The screen is
-read-only.
+If a TV or second screen is available, the host can open the party screen. It restores
+the classic read-only presentation: now-playing hero card with track facts and presence
+footer, lyrics panel, invite panel with a scannable LAN/tunnel QR code and copy/share
+controls, up-next queue on the right (stacked and scrollable on small screens), header
+Live/Reconnecting status, fullscreen control and footer (reconnection warning only when
+needed). The screen is read-only.
 
 ## Privacy and tips
 

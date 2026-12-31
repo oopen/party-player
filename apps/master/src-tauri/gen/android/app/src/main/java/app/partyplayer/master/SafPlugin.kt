@@ -28,13 +28,11 @@ class SafPlugin(private val hostActivity: Activity) : Plugin(hostActivity) {
     val queue: ArrayDeque<Pair<String, Int>> = ArrayDeque(),
     val pendingEntries: ArrayDeque<JSObject> = ArrayDeque(),
     val visited: MutableSet<String> = HashSet(),
-    var entriesScanned: Int = 0,
     var error: String? = null,
     var errorCode: String? = null
   )
 
   private val scanSessions = HashMap<String, ScanSession>()
-  private val openDescriptors = HashMap<String, android.os.ParcelFileDescriptor>()
   // Tree identity -> tree URI granted by the picker during this app session. This bridges
   // providers whose persisted-permission list lags behind a successful takePersistableUriPermission.
   private val sessionGrantedTrees = HashMap<String, Uri>()
@@ -57,12 +55,6 @@ class SafPlugin(private val hostActivity: Activity) : Plugin(hostActivity) {
   class OpenDocumentArgs {
     lateinit var treeUri: String
     lateinit var documentId: String
-  }
-
-  @Keep
-  @InvokeArg
-  class ReleaseDocumentFdArgs {
-    lateinit var token: String
   }
 
   @Command
@@ -365,10 +357,6 @@ class SafPlugin(private val hostActivity: Activity) : Plugin(hostActivity) {
         val modifiedIndex = queryCursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
         val flagsIndex = queryCursor.getColumnIndex(DocumentsContract.Document.COLUMN_FLAGS)
         while (queryCursor.moveToNext()) {
-          if (session.entriesScanned >= MAX_SCAN_ENTRIES) {
-            session.queue.clear()
-            break
-          }
           val documentId = if (idIndex >= 0) queryCursor.getString(idIndex) else null
           if (documentId.isNullOrBlank()) {
             continue
@@ -408,7 +396,6 @@ class SafPlugin(private val hostActivity: Activity) : Plugin(hostActivity) {
           } else {
             0L
           }
-          session.entriesScanned += 1
           val entry = JSObject()
           entry.put("documentId", documentId)
           entry.put("displayName", displayName)
@@ -497,7 +484,7 @@ class SafPlugin(private val hostActivity: Activity) : Plugin(hostActivity) {
   }
 
   @Command
-  fun openDocumentFd(invoke: Invoke) {
+  fun resolveDocument(invoke: Invoke) {
     val args = invoke.parseArgs(OpenDocumentArgs::class.java)
     val treeUri = parseUri(args.treeUri)
     if (treeUri == null || rawTreeDocumentId(treeUri) == null) {
@@ -508,7 +495,7 @@ class SafPlugin(private val hostActivity: Activity) : Plugin(hostActivity) {
     if (!hasReadAccess(treeUri)) {
       Log.w(
         TAG,
-        "openDocumentFd denied authority=${safeAuthority(treeUri)} " +
+        "resolveDocument denied authority=${safeAuthority(treeUri)} " +
           "treeId=${treeDocumentId(treeUri) ?: "unknown"} reason=no-read-grant"
       )
       invoke.reject(REVOKED_MESSAGE, ERROR_PERMISSION_REVOKED)
@@ -544,57 +531,9 @@ class SafPlugin(private val hostActivity: Activity) : Plugin(hostActivity) {
       invoke.reject("The document is not part of the selected folder.", "INVALID_DOCUMENT")
       return
     }
-    try {
-      val descriptor = hostActivity.contentResolver.openFileDescriptor(documentUri, "r")
-      if (descriptor == null) {
-        Log.w(TAG, "Storage provider returned no descriptor for document")
-        invoke.reject("The storage provider could not open this document.", "PROVIDER_ERROR")
-        return
-      }
-      val token = UUID.randomUUID().toString()
-      synchronized(openDescriptors) {
-        openDescriptors[token] = descriptor
-      }
-      val result = JSObject()
-      result.put("token", token)
-      result.put("path", "/proc/self/fd/${descriptor.fd}")
-      result.put("size", descriptor.statSize)
-      invoke.resolve(result)
-    } catch (error: SecurityException) {
-      Log.w(
-        TAG,
-        "SecurityException opening document authority=${safeAuthority(effectiveTreeUri)} " +
-          "treeId=${treeDocumentId(effectiveTreeUri) ?: "unknown"}: ${error.message ?: "unknown error"}"
-      )
-      invoke.reject(REVOKED_MESSAGE, ERROR_PERMISSION_REVOKED)
-    } catch (error: UnsupportedOperationException) {
-      Log.w(TAG, "Provider does not support opening documents: ${error.message ?: "unsupported operation"}")
-      invoke.reject(UNSUPPORTED_OPEN_MESSAGE, "UNSUPPORTED_OPERATION")
-    } catch (error: java.io.FileNotFoundException) {
-      Log.w(TAG, "Document file not found: ${error.message ?: "unknown error"}")
-      invoke.reject(
-        "This document is no longer available in the selected folder.",
-        "DOCUMENT_MISSING"
-      )
-    } catch (error: Throwable) {
-      Log.w(TAG, "Provider failed to open document: ${error.message ?: "unknown error"}")
-      invoke.reject("The storage provider could not open this document.", "PROVIDER_ERROR")
-    }
-  }
-
-  @Command
-  fun releaseDocumentFd(invoke: Invoke) {
-    val args = invoke.parseArgs(ReleaseDocumentFdArgs::class.java)
-    val descriptor = synchronized(openDescriptors) {
-      openDescriptors.remove(args.token)
-    }
-    if (descriptor != null) {
-      try {
-        descriptor.close()
-      } catch (_: Throwable) {
-      }
-    }
-    invoke.resolve()
+    val result = JSObject()
+    result.put("uri", documentUri.toString())
+    invoke.resolve(result)
   }
 
   private fun parseUri(raw: String): Uri? {
@@ -788,7 +727,6 @@ class SafPlugin(private val hostActivity: Activity) : Plugin(hostActivity) {
     private const val UNSUPPORTED_OPEN_MESSAGE =
       "This storage provider does not support opening this document. Pick a local folder instead."
     private const val MAX_BATCH_ENTRIES = 256
-    private const val MAX_SCAN_ENTRIES = 10_000
     private const val MAX_DEPTH = 32
     private const val MAX_FILE_BYTES = 1L shl 30
     private val MULTIPLE_SLASHES = Regex("/{2,}")

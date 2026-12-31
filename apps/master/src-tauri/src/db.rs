@@ -195,6 +195,7 @@ pub struct CollectionTrackRow {
     pub tree_uri: Option<String>,
     pub document_id: Option<String>,
     pub available: bool,
+    pub metadata_probed: bool,
     pub analysis_state: String,
     pub analysis_error: Option<String>,
     pub analyzed_at_secs: Option<u64>,
@@ -858,6 +859,19 @@ impl PartyDb {
         tx.commit().map_err(|error| error.to_string())
     }
 
+    pub fn update_track_metadata_batch(&self, rows: &[TrackRow]) -> Result<(), String> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_writer();
+        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        for row in rows {
+            upsert_track_tx(&tx, row)?;
+            sync_collection_fts_for_source_tx(&tx, &row.source_id)?;
+        }
+        tx.commit().map_err(|error| error.to_string())
+    }
+
     pub fn update_track_analysis_state(
         &self,
         source_id: &str,
@@ -997,8 +1011,66 @@ impl PartyDb {
     }
 
     // ------------------------------------------------------------------------------------
-    // Analysis jobs / scans
+    // Metadata / analysis jobs / scans
     // ------------------------------------------------------------------------------------
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>, String> {
+        let conn = self.lock_reader();
+        conn.query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())
+    }
+
+    #[allow(dead_code)]
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<(), String> {
+        let conn = self.lock_writer();
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    /// Switches the collection to on-demand analysis: clears queued jobs, resets non-done
+    /// states to `unanalyzed`, and optionally performs the one-time SAF metadata reset.
+    pub fn reset_collection_analysis_to_on_demand(
+        &self,
+        reset_saf_metadata: bool,
+    ) -> Result<(), String> {
+        let mut conn = self.lock_writer();
+        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        tx.execute("DELETE FROM analysis_jobs", [])
+            .map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE tracks
+             SET analysis_state = 'unanalyzed', analysis_error = NULL
+             WHERE analysis_state IN ('pending', 'analyzing', 'failed')",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        if reset_saf_metadata {
+            tx.execute(
+                "UPDATE tracks
+                 SET metadata_probed = 0
+                 WHERE location_kind = 'tree' AND analysis_state <> 'done'",
+                [],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.execute(
+                "INSERT INTO meta(key, value) VALUES ('saf_metadata_reset_v1', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())
+    }
 
     pub fn upsert_analysis_job(&self, job: &AnalysisJobRow) -> Result<(), String> {
         let mut conn = self.lock_writer();
@@ -1037,6 +1109,7 @@ impl PartyDb {
             .unwrap_or(0))
     }
 
+    #[allow(dead_code)]
     pub fn load_analysis_jobs(&self) -> Result<Vec<AnalysisJobRow>, String> {
         let conn = self.lock_reader();
         let mut statement = conn
@@ -1486,22 +1559,12 @@ impl PartyDb {
                 .map_err(|error| error.to_string())?;
             tx.execute(
                 "UPDATE tracks
-                 SET analysis_state = 'pending', analysis_error = NULL, analyzed_at_secs = NULL",
+                 SET analysis_state = 'unanalyzed', analysis_error = NULL, analyzed_at_secs = NULL",
                 [],
             )
             .map_err(|error| error.to_string())?;
-            tx.execute(
-                "DELETE FROM analysis_jobs WHERE source_id IN (SELECT source_id FROM tracks)",
-                [],
-            )
-            .map_err(|error| error.to_string())?;
-            tx.execute(
-                "INSERT INTO analysis_jobs(source_id, priority, force, attempts, enqueued_at_secs)
-                 SELECT source_id, 0, 0, 0, ?1 FROM tracks
-                 WHERE location_kind = 'path' AND analysis_state = 'pending'",
-                params![now_secs() as i64],
-            )
-            .map_err(|error| error.to_string())?;
+            tx.execute("DELETE FROM analysis_jobs", [])
+                .map_err(|error| error.to_string())?;
             reindex_collection_fts_tx(&tx)?;
             tx.commit().map_err(|error| error.to_string())?;
             let _ =
@@ -3434,7 +3497,7 @@ fn collection_filter_sql(
                                  WHERE w.provider = 'local' AND w.source_id = t.source_id
                                    AND w.file_size = t.file_size AND w.waveform_version = 1),
                          t.path,
-                         t.bitrate_kbps, t.sample_rate_hz, t.bit_depth, t.channels";
+                         t.bitrate_kbps, t.sample_rate_hz, t.bit_depth, t.channels, t.metadata_probed";
     let order = match filter.sort.trim().to_ascii_lowercase().as_str() {
         "artist" => "LOWER(COALESCE(t.artist, '')) ASC, LOWER(t.title) ASC, t.source_id ASC",
         "album" => {
@@ -3575,6 +3638,7 @@ fn collection_query_with_conn(
                     .get::<_, Option<i64>>(38)?
                     .and_then(|value| u8::try_from(value).ok())
                     .filter(|value| *value > 0),
+                metadata_probed: row.get::<_, i64>(39)? != 0,
             })
         })
         .map_err(|error| error.to_string())?;
@@ -4673,6 +4737,15 @@ mod tests {
                 .expect("load")
                 .is_none()
         );
+        let after_clear = db
+            .load_tracks()
+            .expect("tracks")
+            .into_iter()
+            .find(|row| row.source_id == "s1")
+            .expect("s1");
+        assert_eq!(after_clear.analysis_state, "unanalyzed");
+        assert_eq!(after_clear.analysis_error, None);
+        assert!(db.load_analysis_jobs().expect("jobs").is_empty());
         db.clear_cache("waveforms", &paths)
             .expect("clear waveforms");
         assert!(!db.waveform_available("local", "s1", 1000));
@@ -4696,6 +4769,138 @@ mod tests {
                 .expect("miss")
                 .is_none()
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn on_demand_reset_clears_jobs_resets_states_and_resets_saf_metadata_once() {
+        let (db, dir) = open_temp("on-demand-reset");
+        let tree_folder = FolderRow {
+            id: "tree-folder".to_owned(),
+            path: "content://example/tree/music".to_owned(),
+            name: "Music".to_owned(),
+            added_at_secs: 1,
+            last_scanned_secs: None,
+            scan_state: "idle".to_owned(),
+            scan_checkpoint: None,
+            location_kind: "tree".to_owned(),
+            tree_uri: Some("content://example/tree/music".to_owned()),
+            available: true,
+        };
+        let path_folder = sample_folder("path-folder");
+        db.upsert_folder(&tree_folder).expect("tree folder");
+        db.upsert_folder(&path_folder).expect("path folder");
+
+        let pending_path = sample_track("path-folder", "p1", "Pending", "Artist");
+        let mut failed_tree = sample_track("tree-folder", "t1", "Failed", "Artist");
+        failed_tree.path.clear();
+        failed_tree.location_kind = "tree".to_owned();
+        failed_tree.tree_uri = tree_folder.tree_uri.clone();
+        failed_tree.document_id = Some("doc-1".to_owned());
+        failed_tree.analysis_state = "failed".to_owned();
+        failed_tree.analysis_error = Some("old failure".to_owned());
+        let mut done_tree = sample_track("tree-folder", "t2", "Done", "Artist");
+        done_tree.path.clear();
+        done_tree.location_kind = "tree".to_owned();
+        done_tree.tree_uri = tree_folder.tree_uri.clone();
+        done_tree.document_id = Some("doc-2".to_owned());
+        done_tree.analysis_state = "done".to_owned();
+        done_tree.analyzed_at_secs = Some(5);
+        let mut unanalyzed_tree = sample_track("tree-folder", "t3", "Unanalyzed", "Artist");
+        unanalyzed_tree.path.clear();
+        unanalyzed_tree.location_kind = "tree".to_owned();
+        unanalyzed_tree.tree_uri = tree_folder.tree_uri.clone();
+        unanalyzed_tree.document_id = Some("doc-3".to_owned());
+        unanalyzed_tree.analysis_state = "unanalyzed".to_owned();
+        db.apply_scan_batch(
+            &tree_folder,
+            &[pending_path, failed_tree, done_tree, unanalyzed_tree],
+            &[],
+            &[],
+            &[],
+            &[],
+            "idle",
+            None,
+            Some(10),
+        )
+        .expect("seed tracks");
+        for source_id in ["p1", "t1"] {
+            db.upsert_analysis_job(&AnalysisJobRow {
+                source_id: source_id.to_owned(),
+                priority: 1,
+                force: true,
+                attempts: 0,
+                enqueued_at_secs: 1,
+            })
+            .expect("seed job");
+        }
+        assert_eq!(db.get_meta("saf_metadata_reset_v1").expect("meta"), None);
+        db.reset_collection_analysis_to_on_demand(true)
+            .expect("reset");
+        assert_eq!(
+            db.get_meta("saf_metadata_reset_v1")
+                .expect("meta")
+                .as_deref(),
+            Some("1")
+        );
+        assert!(db.load_analysis_jobs().expect("jobs").is_empty());
+        let tracks = db.load_tracks().expect("tracks");
+        let p1 = tracks.iter().find(|row| row.source_id == "p1").expect("p1");
+        assert_eq!(p1.analysis_state, "unanalyzed");
+        assert_eq!(p1.analysis_error, None);
+        assert!(p1.metadata_probed);
+        let t1 = tracks.iter().find(|row| row.source_id == "t1").expect("t1");
+        assert_eq!(t1.analysis_state, "unanalyzed");
+        assert_eq!(t1.analysis_error, None);
+        assert!(!t1.metadata_probed);
+        let t2 = tracks.iter().find(|row| row.source_id == "t2").expect("t2");
+        assert_eq!(t2.analysis_state, "done");
+        assert!(t2.metadata_probed);
+        let t3 = tracks.iter().find(|row| row.source_id == "t3").expect("t3");
+        assert_eq!(t3.analysis_state, "unanalyzed");
+        assert!(!t3.metadata_probed);
+
+        // A second reset without the one-time flag leaves metadata_probed intact.
+        db.update_track_analysis_state("t1", "failed", Some("again"), None)
+            .expect("fail again");
+        db.upsert_analysis_job(&AnalysisJobRow {
+            source_id: "t1".to_owned(),
+            priority: 0,
+            force: false,
+            attempts: 0,
+            enqueued_at_secs: 1,
+        })
+        .expect("job again");
+        let mut t1 = db
+            .load_tracks()
+            .expect("tracks")
+            .into_iter()
+            .find(|row| row.source_id == "t1")
+            .expect("t1");
+        t1.metadata_probed = true;
+        t1.title = "Updated Metadata Title".to_owned();
+        t1.artist = Some("Updated Artist".to_owned());
+        db.update_track_metadata_batch(&[t1])
+            .expect("persist metadata batch");
+        let queried = db
+            .query_collection(&CollectionFilter {
+                query: "Updated".to_owned(),
+                limit: 10,
+                ..CollectionFilter::default()
+            })
+            .expect("query");
+        assert_eq!(queried.total, 1);
+        assert_eq!(queried.items[0].title, "Updated Metadata Title");
+        assert!(queried.items[0].metadata_probed);
+        db.reset_collection_analysis_to_on_demand(false)
+            .expect("second reset");
+        assert!(db.load_analysis_jobs().expect("jobs").is_empty());
+        let tracks = db.load_tracks().expect("tracks");
+        let t1 = tracks.iter().find(|row| row.source_id == "t1").expect("t1");
+        assert_eq!(t1.analysis_state, "unanalyzed");
+        assert_eq!(t1.analysis_error, None);
+        assert!(t1.metadata_probed);
+        assert_eq!(t1.title, "Updated Metadata Title");
         let _ = fs::remove_dir_all(&dir);
     }
 }
