@@ -25,10 +25,18 @@
 			: 0
 	);
 	const indeterminate = $derived(
-		scanning ? activity.scanProgress == null : metadata ? activity.metadataTotalCount <= 0 : false
+		scanning
+			? activity.scanProgress == null
+			: metadata
+				? activity.metadataTotalCount <= 0
+				: activity.analysisProgress == null
 	);
 	const progressValue = $derived(
-		scanning ? (activity.scanProgress ?? 0) : metadata ? metadataPercent : activity.analysisPercent
+		scanning
+			? (activity.scanProgress ?? 0)
+			: metadata
+				? metadataPercent
+				: (activity.analysisProgress ?? 0)
 	);
 	const progressLabel = $derived(
 		scanning
@@ -85,21 +93,12 @@
 			return null;
 		}
 		if (metadata) return null;
-		const parts = [
-			t('collection.activity.analysisProgress', {
-				analyzed: activity.analyzedCount,
-				total: activity.folderTrackCount,
-				percent: activity.analysisPercent
-			})
-		];
 		if (activity.analyzingCount > 0 && activity.pendingCount > 0) {
-			parts.push(
-				activity.pendingCount === 1
-					? t('collection.activity.analysisQueuedOne')
-					: t('collection.activity.analysisQueued', { count: activity.pendingCount })
-			);
+			return activity.pendingCount === 1
+				? t('collection.activity.analysisQueuedOne')
+				: t('collection.activity.analysisQueued', { count: activity.pendingCount });
 		}
-		return parts.join(' · ');
+		return null;
 	});
 
 	const folderNamesText = $derived.by(() => {

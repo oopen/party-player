@@ -227,9 +227,10 @@ launches the system package installer after explicit user confirmation.
 Party state is held in memory by the Master and synchronized to guests via WebSocket.
 Local persistence uses per-user application directories:
 
-- **Application cache directory:** `audio/`, `thumbnails/`, `models/`,
-  `settings.json`, lyrics cache and related derived files.
-- **Application data directory:** `history.json`, `likes.json`, `collection.json`
+- **Application cache directory:** `audio/`, `thumbnails/`, `models/`, lyrics cache and
+  related derived files.
+- **Application data directory:** `settings.json` (including followed artists, migrated
+  once from the legacy cache location), `history.json`, `likes.json`, `collection.json`
   (folders, scanned tracks, persisted analysis summaries/status), `notifications.json`
   (bounded Master notification history/read state), `guest-server-state.json` (versioned,
   atomically written, HMAC-verified server instance id, preferred port, invite token,

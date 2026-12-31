@@ -25,6 +25,8 @@
 		closeLabel?: string;
 		initialFocusSelector?: string;
 		class?: string;
+		/** Stacking layer for the overlay wrapper (defaults to the standard modal layer). */
+		layerClass?: string;
 		children?: Snippet;
 		footer?: Snippet;
 		onClose?: () => void;
@@ -41,6 +43,7 @@
 		closeLabel,
 		initialFocusSelector,
 		class: className = '',
+		layerClass = 'z-[60]',
 		children,
 		footer,
 		onClose
@@ -84,7 +87,8 @@
 {#if open}
 	<div
 		class={cn(
-			'fixed inset-0 z-[60] flex',
+			'fixed inset-0 flex',
+			layerClass,
 			variant === 'sheet' ? 'items-end justify-center' : 'items-center justify-center p-4'
 		)}
 	>

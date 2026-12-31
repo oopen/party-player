@@ -2685,6 +2685,18 @@ impl CollectionManager {
         stage_changed || progress_changed
     }
 
+    pub fn clear_progress(&self, source_id: &str) -> bool {
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        let removed = inner.progress.remove(source_id).is_some();
+        if removed {
+            drop(inner);
+            self.bump_revision();
+        }
+        removed
+    }
+
     pub fn finish_job(
         &self,
         source_id: &str,
@@ -5208,10 +5220,23 @@ mod tests {
         assert_eq!(analyzing.tracks[0].analysis_state, "analyzing");
         assert_eq!(analyzing.tracks[0].analysis_error, None);
         assert!(!analyzing.tracks[0].metadata_probed);
+        assert!(manager.set_progress(&source_id, Some("decoding".to_owned()), Some(0.42)));
+        let progressing = manager.snapshot();
+        assert_eq!(progressing.tracks[0].analysis_state, "analyzing");
+        assert_eq!(
+            progressing.tracks[0].analysis_stage.as_deref(),
+            Some("decoding")
+        );
+        assert_eq!(progressing.tracks[0].analysis_progress, Some(0.42));
+        assert!(manager.clear_progress(&source_id));
+        assert_eq!(manager.snapshot().tracks[0].analysis_progress, None);
+        assert!(manager.set_progress(&source_id, Some("decoding".to_owned()), Some(0.42)));
         manager.reset_cancelled_foreground(&source_id);
         let reset = manager.snapshot();
         assert_eq!(reset.tracks[0].analysis_state, "unanalyzed");
         assert_eq!(reset.tracks[0].analysis_error, None);
+        assert_eq!(reset.tracks[0].analysis_stage, None);
+        assert_eq!(reset.tracks[0].analysis_progress, None);
         assert!(manager.claim_next_job().is_none());
 
         manager

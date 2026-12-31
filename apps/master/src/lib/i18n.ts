@@ -23,7 +23,6 @@ export const messages = {
 	'search.loadMore': 'Load more',
 	'search.loadingMoreButton': 'Loading…',
 	'search.loadingMoreStatus': 'Loading more results…',
-	'search.autoScrollHint': 'More results load automatically as you scroll.',
 	'search.moreAvailable': 'More results are available.',
 	'search.loadMoreError': "Couldn't load more results: {error}",
 	'search.resultsRefreshed': 'Results refreshed',

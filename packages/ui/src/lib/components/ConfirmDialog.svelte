@@ -32,7 +32,11 @@
 	const resolvedCancel = $derived(cancelLabel ?? i18n.t('ui.cancel'));
 
 	function cancel() {
-		if (busy) return;
+		if (busy) {
+			// Dialog already toggled open before calling onClose; keep it open while busy.
+			open = true;
+			return;
+		}
 		open = false;
 		onCancel?.();
 	}
@@ -54,6 +58,6 @@
 	</Button>
 {/snippet}
 
-<Dialog bind:open {title} size="sm" showClose={false} onClose={cancel} {footer}>
+<Dialog bind:open {title} size="sm" showClose={false} layerClass="z-[78]" onClose={cancel} {footer}>
 	<p class="text-sm text-white/70">{message}</p>
 </Dialog>
