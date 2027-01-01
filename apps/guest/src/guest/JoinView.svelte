@@ -1,10 +1,12 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
 	import { Disc3 } from '@lucide/svelte';
 	import { AppHeader, Button, Input, Surface, useI18n } from '@party-player/ui';
 	import type { GuestController } from '../lib/guest-state.svelte';
 
 	let { controller }: { controller: GuestController } = $props();
 	const i18n = useI18n();
+	let formEl = $state<HTMLFormElement | null>(null);
 
 	const approval = $derived(controller.joinPolicy === 'approval_required');
 	const closed = $derived(controller.isJoinClosed);
@@ -24,6 +26,18 @@
 		if (closed) return i18n.t('guest.join.buttonClosed');
 		if (approval) return i18n.t('guest.join.buttonApproval');
 		return i18n.t('guest.join.button');
+	});
+
+	onMount(() => {
+		// Opening the invite/QR link lands directly on the name step; focus it for immediate typing.
+		const focusName = () => {
+			if (closed || joining) return;
+			const input = formEl?.querySelector<HTMLInputElement>('input');
+			input?.focus({ preventScroll: true });
+		};
+		focusName();
+		const timer = setTimeout(focusName, 0);
+		return () => clearTimeout(timer);
 	});
 
 	function submit(event: SubmitEvent) {
@@ -47,13 +61,15 @@
 					<h1 class="text-xl font-bold text-white">{i18n.t('guest.join.title')}</h1>
 				</div>
 			</div>
-			<form class="mt-5 flex flex-col gap-4" onsubmit={submit}>
+			<form class="mt-5 flex flex-col gap-4" onsubmit={submit} bind:this={formEl}>
 				<Input
 					label={i18n.t('guest.join.nameLabel')}
 					placeholder={i18n.t('guest.join.namePlaceholder')}
 					bind:value={controller.nickname}
 					maxlength={32}
 					autocomplete="nickname"
+					autocapitalize="words"
+					enterkeyhint="go"
 					disabled={closed || joining}
 					{hint}
 				/>

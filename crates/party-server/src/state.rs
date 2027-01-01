@@ -155,14 +155,13 @@ struct PresenceState {
 /// Only native WebSocket Pong frames refresh `last_pong_at`; text/binary messages and HTTP
 /// requests never grant online status. A participant is online only while at least one bound
 /// connection is live (within the stale timeout). When the last connection ends, the participant
-/// becomes visibly offline for the configured grace period; reconnect cancels pending offline
-/// notifications and grace expiry.
+/// becomes visibly offline indefinitely; reconnect cancels pending offline notifications.
+/// Offline guests are never automatically removed.
 #[derive(Clone, Debug)]
 pub(crate) struct PresenceTracker {
     inner: Arc<Mutex<PresenceState>>,
     stale_timeout: Duration,
     offline_debounce: Duration,
-    offline_grace: Duration,
 }
 
 impl PresenceTracker {
@@ -176,7 +175,6 @@ impl PresenceTracker {
             inner: Arc::new(Mutex::new(PresenceState::default())),
             stale_timeout: timings.stale_timeout,
             offline_debounce: timings.offline_debounce,
-            offline_grace: timings.offline_grace,
         }
     }
 
@@ -328,9 +326,6 @@ impl PresenceTracker {
             .copied()
             .unwrap_or(last_seen);
         let age = now.saturating_duration_since(disconnected_at);
-        if age >= self.offline_grace {
-            return None;
-        }
         Some((false, Some(age.as_secs())))
     }
 
@@ -384,47 +379,6 @@ impl PresenceTracker {
             }
         }
         ready
-    }
-
-    /// Returns participants whose offline grace period expired. Their presence markers are
-    /// cleared so removal only happens once.
-    pub(crate) fn take_expired_offline(&self, now: Instant) -> Vec<String> {
-        let mut guard = self.lock();
-        let expired: Vec<String> = guard
-            .disconnected_at
-            .iter()
-            .filter(|(participant, disconnected)| {
-                let age = now.saturating_duration_since(**disconnected);
-                if age < self.offline_grace {
-                    return false;
-                }
-                !guard
-                    .participant_connections
-                    .get(*participant)
-                    .is_some_and(|ids| {
-                        ids.iter().any(|id| {
-                            guard
-                                .connections
-                                .get(id)
-                                .is_some_and(|record| self.connection_live(record, now))
-                        })
-                    })
-            })
-            .map(|(participant, _)| participant.clone())
-            .collect();
-        for participant in &expired {
-            guard.disconnected_at.remove(participant);
-            guard.offline_pending.remove(participant);
-            guard.last_seen.remove(participant);
-            if let Some(ids) = guard.participant_connections.remove(participant) {
-                for id in ids {
-                    if let Some(record) = guard.connections.get_mut(&id) {
-                        record.participant = None;
-                    }
-                }
-            }
-        }
-        expired
     }
 
     /// Forgets every presence marker for a participant that left or was removed.
@@ -695,7 +649,7 @@ impl AppState {
     }
 
     /// Clears the recorded approved-member set for a participant that left through an explicit
-    /// action or grace expiry.
+    /// action or was removed by host moderation.
     pub(crate) fn forget_known_member(&self, participant: &str) {
         if let Ok(mut known) = self.known_approved.lock() {
             known.remove(participant);
@@ -874,7 +828,7 @@ mod tests {
                 .map(|status| status.0),
             Some(false)
         );
-        // Reconnecting within grace restores online immediately and cancels pending timers.
+        // Reconnecting restores online immediately and cancels pending timers.
         tracker.connect(3, start + Duration::from_secs(10));
         tracker.bind_participant(3, Some("p-1"), start + Duration::from_secs(10));
         assert_eq!(
@@ -883,13 +837,8 @@ mod tests {
                 .map(|status| status.0),
             Some(true)
         );
-        assert!(
-            tracker
-                .take_expired_offline(start + Duration::from_secs(100))
-                .is_empty()
-        );
 
-        // Disconnect again: visible offline until grace expires.
+        // Disconnect again: remains visibly offline indefinitely (never auto-removed).
         assert!(tracker.disconnect(3, start + Duration::from_secs(20)));
         assert_eq!(
             tracker
@@ -899,11 +848,13 @@ mod tests {
         );
         assert_eq!(
             tracker.status_at("p-1", start + Duration::from_secs(80)),
-            None
+            Some((false, Some(60)))
         );
         assert_eq!(
-            tracker.take_expired_offline(start + Duration::from_secs(80)),
-            vec!["p-1".to_owned()]
+            tracker
+                .status_at("p-1", start + Duration::from_secs(100_000))
+                .map(|status| status.0),
+            Some(false)
         );
     }
 
@@ -1033,13 +984,16 @@ mod tests {
         assert!(entries[..first_offline].iter().all(|entry| entry.online));
         assert!(entries[first_offline..].iter().all(|entry| !entry.online));
 
-        // Once past the offline grace period, disconnected guests disappear entirely; the host
-        // remains listed so the room is never empty.
+        // Offline guests stay in the room/presence list indefinitely; they are never auto-removed.
         let future = now + Duration::from_secs(120);
-        let hidden = collect_presence_at(&party, &tracker, future);
-        assert_eq!(hidden.len(), 1);
-        assert_eq!(hidden[0].participant, "host");
-        assert!(hidden[0].online);
+        let later = collect_presence_at(&party, &tracker, future);
+        assert_eq!(later.len(), 3);
+        let bob_later = later
+            .iter()
+            .find(|entry| entry.participant == bob.as_str())
+            .expect("offline guest remains listed");
+        assert!(!bob_later.online);
+        assert_eq!(bob_later.last_seen_secs, Some(120));
     }
 
     #[test]

@@ -269,13 +269,13 @@ joins, guests going offline, quitting or being removed, skip votes and track lik
 - **Room** consolidates join requests, join policy and moderation.
 - Choose who can join: open, approval required or closed.
 - Online presence requires a live heartbeat-verified WebSocket connection. A guest whose
-  phone sleeps, browser is closed or Wi-Fi drops is shown offline immediately and has a
-  15-minute grace period to reconnect without joining again.
-- If the grace period expires, the guest is removed from Room and their active queue turn
-  slot is released, while their session cookie stays valid so they can return under the
-  current join policy without scanning a new QR code.
-- Guests can use **Leave party** in Room to leave deliberately and release their queue slot.
-  Leaving does not stop the music currently playing, even if that guest proposed the track.
+  phone sleeps, browser is closed or Wi-Fi drops is shown offline immediately and remains
+  in Room indefinitely, with their session cookie and Up next tracks preserved so they can
+  return at any time without scanning a new QR code.
+- Guests can use **Leave party** in Room to leave the guest list deliberately. Their pending
+  queue entries stay in Up next and their session cookie remains valid so they can rejoin
+  under the current join policy later. Leaving does not stop the music currently playing,
+  even if that guest proposed the track.
 - Remove a guest from the Room panel; host overrides are attributed in history. Removed
   guests and revoked sessions are disconnected immediately.
 - **Host access controls** in the Share workspace let you **Rotate invite link** (old links
