@@ -252,8 +252,14 @@ launches the system package installer after explicit user confirmation.
 
 ## Storage and data
 
-Party state is held in memory by the Master and synchronized to guests via WebSocket.
-Local persistence uses per-user application directories:
+Party state is authoritative in the Master and synchronized to guests via WebSocket. The
+durable room/queue session (lobby members and pending joins, sliding-round scheduler and
+Up next order, current playback, skip/auto-fill state, host-verified track metadata and
+monotonic identifiers) is versioned as JSON in the canonical SQLite `meta` table
+(`party_session_v1`), restored before the guest server starts and written when the party
+snapshot changes / on graceful exit. Runtime history and likes keep their dedicated SQLite
+tables and are seeded after restore; live reachability is rebuilt from presence. Local
+persistence uses per-user application directories:
 
 - **Application cache directory:** `audio/`, `thumbnails/`, `models/`, lyrics cache and
   related derived files.

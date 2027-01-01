@@ -84,6 +84,7 @@ updates it locally. Do not commit it.
 | `specs/041-preserve-offline-guest-queue` | Decision note: never auto-remove offline guests, preserve guests' pending Up-next tracks and session cookies across offline/leave, allow rejoin with the same identity, and focus the guest name field when a QR/invite opens |
 | `specs/042-analysis-local-preload` | Decision note: rehydrate persisted local DJ analysis records into the Up-next window and self-heal when the collection says done but the full record is missing (implemented locally; validation pending) |
 | `specs/043-guest-local-queue` | Decision note: allow guests to queue host-verified available local library tracks from search while still rejecting unknown local ids and guest-spoofed availability flags |
+| `specs/044-party-session-resume` | Resume Room and Up next across Master restarts from versioned SQLite party state, keep guest sessions bound, and add a confirmation-guarded Start new room action clearing guests and queue |
 
 Historical specs are retained as the feature record. Do not rewrite merged specs to match
 later behavior; add a new spec or an architecture/decision note instead.

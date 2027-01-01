@@ -154,6 +154,7 @@
 		setTransitionOverride,
 		setUpdateBannerDismissed,
 		snoozeSupportPrompt,
+		startNewRoom,
 		startParty,
 		stopCollectionBackgroundAnalysis,
 		stopParty,
@@ -331,8 +332,8 @@
 		| { kind: 'query'; key: string; suggestion: SearchSuggestion };
 	type QualityUiStatus = 'loading' | 'resolved' | 'unavailable' | 'unsupported';
 	type ShareMobileTab = 'invite' | 'tv';
-	type RuntimeAction = 'start' | 'stop' | 'restart';
-	type ConfirmRuntimeAction = 'stop' | 'restart';
+	type RuntimeAction = 'start' | 'stop' | 'restart' | 'new-room';
+	type ConfirmRuntimeAction = 'stop' | 'restart' | 'new-room';
 	type HostAccessAction = 'rotate' | 'revoke';
 	type NotificationCategoryKey = 'guest_presence' | 'skip_votes' | 'likes' | 'queue';
 
@@ -1335,6 +1336,29 @@
 	const supportOptOut = $derived(
 		supportPromptState?.opt_out ?? appSettings?.support_prompts?.opt_out ?? false
 	);
+	const runtimeConfirmCopy = $derived.by(() => {
+		if (confirmRuntimeAction === 'stop') {
+			return {
+				title: 'Stop the party?',
+				message:
+					'Guests will be disconnected and the invite links will stop working until you start the party again.',
+				confirmLabel: 'Stop party'
+			};
+		}
+		if (confirmRuntimeAction === 'restart') {
+			return {
+				title: 'Restart the party?',
+				message:
+					'The guest server, invite links and OpenTunnel route will briefly go offline while the party restarts.',
+				confirmLabel: 'Restart party'
+			};
+		}
+		return {
+			title: t('settings.runtime.newRoomTitle'),
+			message: t('settings.runtime.newRoomMessage'),
+			confirmLabel: t('settings.runtime.newRoomConfirm')
+		};
+	});
 	const supportRemindersAvailable = $derived(
 		supportPromptState !== null || Boolean(appSettings?.support_prompts)
 	);
@@ -4248,6 +4272,21 @@
 		}
 	}
 
+	async function newRoomAction() {
+		if (runtimeBusy) return;
+		runtimeBusy = 'new-room';
+		try {
+			snapshot = await startNewRoom();
+			toasts.success(t('settings.runtime.newRoomToast'), t('settings.runtime.newRoomDetail'));
+			void refreshTrackInsights();
+			void refreshPlaybackState();
+		} catch (err) {
+			toasts.error(t('settings.runtime.newRoomError'), errorMessage(err));
+		} finally {
+			runtimeBusy = null;
+		}
+	}
+
 	async function stopPartyAction() {
 		if (runtimeBusy) return;
 		runtimeBusy = 'stop';
@@ -4293,7 +4332,8 @@
 		if (!action || runtimeBusy) return;
 		confirmRuntimeAction = null;
 		if (action === 'stop') await stopPartyAction();
-		else await restartPartyAction();
+		else if (action === 'restart') await restartPartyAction();
+		else await newRoomAction();
 	}
 
 	// -----------------------------------------------------------------------
@@ -7205,6 +7245,20 @@
 				Start party
 			</button>
 		{/if}
+		<button
+			type="button"
+			class={buttonClass('secondary', 'md')}
+			onclick={() => (confirmRuntimeAction = 'new-room')}
+			disabled={runtimeBusy !== null || !booted}
+			title={t('settings.runtime.newRoomButtonTitle')}
+		>
+			{#if runtimeBusy === 'new-room'}
+				<LoaderCircle class="h-4 w-4 animate-spin" />
+			{:else}
+				<Users class="h-4 w-4" />
+			{/if}
+			{t('settings.runtime.newRoom')}
+		</button>
 	</div>
 
 	<div class="mt-3 grid gap-2 sm:mt-4 sm:grid-cols-2 sm:gap-2.5">
@@ -14198,11 +14252,9 @@
 
 {#if confirmRuntimeAction}
 	<ConfirmDialog
-		title={confirmRuntimeAction === 'stop' ? 'Stop the party?' : 'Restart the party?'}
-		message={confirmRuntimeAction === 'stop'
-			? 'Guests will be disconnected and the invite links will stop working until you start the party again.'
-			: 'The guest server, invite links and OpenTunnel route will briefly go offline while the party restarts.'}
-		confirmLabel={confirmRuntimeAction === 'stop' ? 'Stop party' : 'Restart party'}
+		title={runtimeConfirmCopy.title}
+		message={runtimeConfirmCopy.message}
+		confirmLabel={runtimeConfirmCopy.confirmLabel}
 		busy={runtimeBusy !== null}
 		onconfirm={() => void confirmRuntimeActionNow()}
 		oncancel={() => {
