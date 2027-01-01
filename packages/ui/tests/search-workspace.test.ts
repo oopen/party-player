@@ -98,6 +98,30 @@ describe('SearchResultRow', () => {
 		expect(screen.queryByRole('button', { name: /queue/i })).not.toBeInTheDocument();
 		expect(screen.getByText('FLAC')).toBeInTheDocument();
 	});
+
+	it('allows queuing host local library results', async () => {
+		const user = userEvent.setup();
+		const onAdd = vi.fn();
+		render(SearchResultRow, {
+			props: {
+				item: track({
+					provider: 'local',
+					source_id: 'local-track-1',
+					title: 'Host Local Song',
+					local: true,
+					origin: 'folder',
+					cached: false
+				}),
+				onAdd
+			}
+		});
+		const button = screen.getByRole('button', { name: /Add Host Local Song to the queue/i });
+		expect(button).toBeEnabled();
+		await user.click(button);
+		expect(onAdd).toHaveBeenCalledWith(
+			expect.objectContaining({ provider: 'local', source_id: 'local-track-1' })
+		);
+	});
 });
 
 describe('SearchWorkspace', () => {

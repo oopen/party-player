@@ -11,12 +11,14 @@ download required.
 3. If the host requires approval, wait until your join request is accepted. Otherwise
    you join immediately.
 
-Your nickname is remembered for the next time you join. If the connection drops or the
-host restarts the party, the guest page keeps what it was showing, shows
-**Reconnecting…**, and rejoins automatically with exponential backoff. Your session and
-queued tracks are preserved. Only an explicit **Leave party**, a revoked session or the
-host stopping the party ends your session; a phone waking from sleep or a brief Wi-Fi drop
-reconnects on its own.
+Your nickname is remembered for the next time you join. If the connection drops, the
+host restarts the party or the host reopens the app, the room and Up next queue resume:
+the guest page keeps what it was showing, shows **Reconnecting…**, and rejoins
+automatically with exponential backoff. Your session and queued tracks are preserved. Only
+an explicit **Leave party**, a revoked session, the host starting a new room or the host
+stopping the party ends your active guest view; after an explicit leave your queued tracks
+stay in Up next and your session cookie remains valid for rejoining under the current join
+policy. A phone waking from sleep or a brief Wi-Fi drop reconnects on its own.
 
 If the host restarts the party on a different port or tunnel URL, old links may stop
 working. Reopen the code or link the host shares again; your existing session usually
@@ -41,8 +43,9 @@ Use the **Search** tab:
   results with unknown duration are hidden and apply to everyone.
 - Long titles are shortened to fit the queue.
 - Scrolling to the bottom of search results loads more results automatically. Results
-  already cached on the host show a **Cached** badge; local-folder tracks show **Local**,
-  and quality/format badges use a red→orange→yellow→green scale based on codec, bitrate
+  already cached on the host show a **Cached** badge; local-folder tracks show **Local**
+  and can also be added to the queue when the host's collection still has the file.
+  Quality/format badges use a red→orange→yellow→green scale based on codec, bitrate
   and bit depth/sample rate (grey when unknown) with readable text labels.
 - When someone opens a skip vote, other guests receive a small notification naming them
   with quick **Skip** / **Keep** actions.
@@ -98,10 +101,11 @@ installation is skipped by browsers.
 - The host is shown with their chosen display name and the permanent **Host** badge.
 - Open the **Room** tab to see who is online, the join policy and the TV screen link.
 - If a join is pending, the host sees it in the Room panel and can approve or reject it.
-- Use **Leave party** in Room to leave deliberately and release your queue slot. If you
-  only lose connection, you stay visible as offline for 15 minutes; after that your place
-  in the current round is released, but your session remains valid so you can rejoin
-  according to the host's join policy without scanning a new code.
+- If you only lose connection, you stay visible as offline indefinitely and your queued
+  tracks stay in Up next; reconnect or reopen the link to resume with the same session.
+- Use **Leave party** in Room to leave the guest list deliberately. Your queued tracks stay
+  in Up next and your session cookie remains valid so you can rejoin later according to the
+  host's join policy. The host can still remove a guest and their queue explicitly.
 
 ## Party screen (TV)
 

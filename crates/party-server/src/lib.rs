@@ -123,7 +123,8 @@ pub struct GuestServerTimings {
     pub stale_timeout: Duration,
     /// Stable offline debounce before a `GuestOffline` domain event is published.
     pub offline_debounce: Duration,
-    /// Offline grace period before a disconnected participant is removed from the room.
+    /// Legacy offline-grace timing retained for API compatibility. Disconnected guests are no
+    /// longer automatically removed from the room.
     pub offline_grace: Duration,
     /// Server-runtime housekeeping tick period.
     pub housekeeping_tick: Duration,
@@ -278,8 +279,9 @@ pub struct GuestSyncView {
 /// Returned by [`GuestServerHandle::presence`] and `GET /api/presence`. The host participant
 /// (`"host"`) is always reported online with `last_seen_secs = None`; guests report whether they
 /// had recent authenticated activity or an open WebSocket (`online`) and, when known, how many
-/// whole seconds elapsed since their last activity (`last_seen_secs`). Guests who stay offline
-/// beyond the presence grace period are omitted from the list until they reconnect.
+/// whole seconds elapsed since their last activity (`last_seen_secs`). Offline guests remain in
+/// the room/presence list with `online = false`; they are never automatically removed and can
+/// return with their session cookie at any time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestPresence {
     /// Party-scoped participant identifier.
@@ -524,9 +526,9 @@ impl GuestServerHandle {
 
     /// Returns the presence of every visible member in the current party snapshot.
     ///
-    /// Online participants are sorted first, then by display name. Recently disconnected guests
-    /// remain visible for the grace period; stale guests are omitted after grace expiry. The
-    /// reserved host participant is always reported online with `last_seen_secs = None`.
+    /// Online participants are sorted first, then by display name. Disconnected guests remain
+    /// visible offline indefinitely; they are never automatically removed. The reserved host
+    /// participant is always reported online with `last_seen_secs = None`.
     #[must_use]
     pub fn presence(&self) -> Vec<GuestPresence> {
         state::collect_presence(&self.party, &self.presence)
