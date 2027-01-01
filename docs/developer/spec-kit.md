@@ -56,7 +56,7 @@ updates it locally. Do not commit it.
 | `specs/013-history-workspace` | History workspace, deduplicated plays, Up next layout and analysis progress |
 | `specs/014-soundcloud-preview-seek` | Reject SoundCloud preview snippets, heal preview caches and clamp hardened seeks |
 | `specs/015-room-reliability` | Domain-event notifications, heartbeat presence, offline grace, stable server endpoint/restart reconnects (implemented locally) |
-| `specs/016-guest-relay` | Automatic salted-hash IPv4/IPv6 + throughput detection, consent-based browser Audio Fetch Relay, IPv4/IPv6 relay lanes, optional native helper and Master fallback (pure relay core + shared JS primitives implemented; server/Master/guest integration pending) |
+| `specs/016-guest-relay` | Automatic salted-hash IPv4/IPv6 + throughput detection, consent-based browser Audio Fetch Relay, IPv4/IPv6 relay lanes, optional native helper and Master fallback (pure core + detection/consent/privacy UI and host panel implemented, feature OFF; provider probe/offload and helper pending) |
 | `specs/017-smart-transition-cuts` | Smart Auto-DJ early intro/outro cuts, outro-aware handoffs, Echo out timing and long-cue analysis (implemented locally) |
 | `specs/018-party-ux-fixes` | Automatic search pagination, cached/local result badges, leave-party playback preservation, skip-vote guest notifications, guest search concurrency, party-screen HUD and Android folder-picker build fix (implemented locally) |
 | `specs/019-ci-flow` | CI/release deduplication, dependency caching, shared frontend build and main-artifact reuse for tag publishing implemented locally (CI/release matrix pending) |

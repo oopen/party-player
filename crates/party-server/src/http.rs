@@ -24,6 +24,7 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::GUEST_PROTOCOL_VERSION;
 use crate::GuestServerTimings;
 use crate::actions::{ActionOutcome, ServerMessage, encode_server_message, handle_guest_message};
+use crate::relay::{GuestRelayStatusRequest, GuestRelayStatusResponse, validate_lanes};
 use crate::search::{
     ERROR_CODE_CURSOR_EXPIRED, ERROR_CODE_INVALID_ARTIST, ERROR_CODE_INVALID_QUALITY_BATCH,
     GuestQualityRequest, GuestQualityResponse, GuestQualityResult, GuestSearchDurationFilter,
@@ -49,7 +50,7 @@ const SEARCH_GATE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Strict self-only Content Security Policy for the built Guest/Screen, API and error responses.
 ///
 /// No inline script/style execution is allowed; all assets are same-origin generated files.
-const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ws: wss:; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ws: wss: https://api.ipify.org https://api64.ipify.org https://api6.ipify.org https://ipv4.icanhazip.com https://ipv6.icanhazip.com https://ipv4.seeip.org https://ipv6.seeip.org; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 #[derive(Debug, Serialize)]
 struct OkResponse {
@@ -170,6 +171,7 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .route("/api/search", post(api_search))
         .route("/api/suggest", post(api_suggest))
         .route("/api/quality", post(api_quality))
+        .route("/api/relay/status", post(api_relay_status))
         .route("/api/resolve-url", post(api_resolve_url))
         .route("/ws", get(ws_handler))
         .route_layer(middleware::from_fn_with_state(
@@ -745,6 +747,47 @@ async fn api_quality(
         Ok(Err(message)) => provider_failure_response(&message, ""),
         Err(_) => error_response(StatusCode::BAD_GATEWAY, "quality provider failed"),
     }
+}
+
+/// Receives validated per-family relay lane reports (hashes only) from an authenticated guest.
+///
+/// Request bodies, hashes and raw values are never logged or echoed. When relay is disabled or
+/// no provider is configured the shape is still validated and an empty prompt list is returned.
+async fn api_relay_status(
+    Extension(session_id): Extension<SessionId>,
+    State(state): State<AppState>,
+    payload: Result<Json<GuestRelayStatusRequest>, JsonRejection>,
+) -> Response {
+    let Json(request) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => {
+            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+            }
+            return error_response(StatusCode::BAD_REQUEST, "invalid request body");
+        }
+    };
+    if let Err(message) = validate_lanes(&request.lanes) {
+        return error_response(StatusCode::BAD_REQUEST, message);
+    }
+    let config = state.relay_config();
+    let Some(provider) = state.relay.clone() else {
+        return Json(GuestRelayStatusResponse {
+            prompt_families: Vec::new(),
+        })
+        .into_response();
+    };
+    if !config.enabled {
+        return Json(GuestRelayStatusResponse {
+            prompt_families: Vec::new(),
+        })
+        .into_response();
+    }
+    let Some(participant) = state.sessions.participant(&session_id.0) else {
+        return unauthorized();
+    };
+    let prompt_families = provider.report_status(participant.as_str(), &request.lanes);
+    Json(GuestRelayStatusResponse { prompt_families }).into_response()
 }
 
 /// Proxies and caches a provider thumbnail against an allowlisted media host.
@@ -1371,19 +1414,40 @@ mod tests {
 
     #[test]
     fn content_security_policy_is_strict_and_self_only() {
-        let expected = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ws: wss:; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+        let expected = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ws: wss: https://api.ipify.org https://api64.ipify.org https://api6.ipify.org https://ipv4.icanhazip.com https://ipv6.icanhazip.com https://ipv4.seeip.org https://ipv6.seeip.org; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
         assert_eq!(CONTENT_SECURITY_POLICY, expected);
         assert!(!CONTENT_SECURITY_POLICY.contains("unsafe-inline"));
         assert!(!CONTENT_SECURITY_POLICY.contains("unsafe-eval"));
-        assert!(!CONTENT_SECURITY_POLICY.contains("http:"));
-        assert!(!CONTENT_SECURITY_POLICY.contains("https:"));
+        let connect_src = CONTENT_SECURITY_POLICY
+            .split(';')
+            .map(str::trim)
+            .find_map(|directive| directive.strip_prefix("connect-src "))
+            .expect("connect-src directive");
+        let connect_sources: Vec<&str> = connect_src.split_whitespace().collect();
+        assert_eq!(
+            connect_sources,
+            vec![
+                "'self'",
+                "ws:",
+                "wss:",
+                "https://api.ipify.org",
+                "https://api64.ipify.org",
+                "https://api6.ipify.org",
+                "https://ipv4.icanhazip.com",
+                "https://ipv6.icanhazip.com",
+                "https://ipv4.seeip.org",
+                "https://ipv6.seeip.org",
+            ]
+        );
+        assert!(!connect_sources.contains(&"http:"));
+        assert!(!connect_sources.contains(&"https:"));
         for directive in [
             "default-src 'none'",
             "script-src 'self'",
             "style-src 'self'",
             "img-src 'self' data: blob:",
             "font-src 'self'",
-            "connect-src 'self' ws: wss:",
+            "connect-src 'self' ws: wss: https://api.ipify.org https://api64.ipify.org https://api6.ipify.org https://ipv4.icanhazip.com https://ipv6.icanhazip.com https://ipv4.seeip.org https://ipv6.seeip.org",
             "manifest-src 'self'",
             "worker-src 'self'",
             "object-src 'none'",

@@ -3632,6 +3632,7 @@ dependencies = [
  "party-core",
  "party-media",
  "party-node",
+ "party-relay",
  "party-server",
  "party-tunnel",
  "rquickjs",
@@ -3653,6 +3654,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "party-relay"
+version = "0.2.3"
+dependencies = [
+ "getrandom 0.4.4",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "party-server"
 version = "0.2.3"
 dependencies = [
@@ -3663,6 +3675,7 @@ dependencies = [
  "party-core",
  "party-media",
  "party-node",
+ "party-relay",
  "qrcode",
  "serde",
  "serde_json",

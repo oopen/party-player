@@ -14,11 +14,14 @@ import {
 	type GuestPlaybackView,
 	type GuestPresence,
 	type GuestQualityResponse,
+	type GuestRelayStatusRequest,
+	type GuestRelayStatusResponse,
 	type GuestSearchItem,
 	type GuestSearchResponse,
 	type GuestSuggestion,
 	type GuestSyncView,
-	type PartySnapshot
+	type PartySnapshot,
+	type RelayFamily
 } from '@party-player/shared';
 
 export class GuestApiError extends Error {
@@ -256,4 +259,36 @@ export async function qualityGuest(
 
 export function parseSessionOk(raw: unknown): boolean {
 	return parseSessionResponse(raw).ok;
+}
+
+function parsePromptFamilies(raw: unknown): RelayFamily[] | null {
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+	const prompt = (raw as Record<string, unknown>).prompt_families;
+	if (!Array.isArray(prompt)) return null;
+	const families: RelayFamily[] = [];
+	for (const value of prompt) {
+		if (value !== 'ipv4' && value !== 'ipv6') continue;
+		if (!families.includes(value)) families.push(value);
+	}
+	return families;
+}
+
+export async function reportRelayStatus(
+	payload: GuestRelayStatusRequest
+): Promise<GuestRelayStatusResponse | null> {
+	try {
+		const response = await fetch('/api/relay/status', {
+			method: 'POST',
+			credentials: 'same-origin',
+			headers: { ...JSON_HEADERS, 'Content-Type': 'application/json' },
+			cache: 'no-store',
+			body: JSON.stringify({ lanes: payload.lanes })
+		});
+		if (!response.ok) return null;
+		const promptFamilies = parsePromptFamilies(await readJson(response));
+		if (!promptFamilies) return null;
+		return { prompt_families: promptFamilies };
+	} catch {
+		return null;
+	}
 }

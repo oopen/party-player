@@ -1780,3 +1780,58 @@ export function auditSummary(event: AuditEntry['event']): string {
 			return type ? humanize(type) : 'Event';
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Spec 016 guest audio fetch relay (host-only commands and privacy DTOs)
+// ---------------------------------------------------------------------------
+
+export type RelayFamily = 'ipv4' | 'ipv6';
+export type RelayConsentState = 'none' | 'prompted' | 'accepted' | 'declined' | 'revoked';
+export type RelayCapabilityMode = 'unknown' | 'browser' | 'native_helper' | 'unavailable';
+
+export interface RelayMasterDetection {
+	ipv4: boolean;
+	ipv6: boolean;
+	last_error: string | null;
+}
+
+export interface RelayQueueStats {
+	active_jobs: number;
+	bytes_relayed: number;
+	failures: number;
+}
+
+export interface RelayLaneView {
+	participant: string;
+	display_name: string;
+	family: RelayFamily;
+	consent: RelayConsentState;
+	throughput_kbps: number;
+	rtt_ms: number;
+	probe_ok: boolean;
+	eligible: boolean;
+	prompt_eligible: boolean;
+	capability_mode: RelayCapabilityMode;
+	active_jobs: number;
+	bytes_relayed: number;
+	failures: number;
+	paused: boolean;
+	hidden: boolean;
+	metered: boolean;
+	low_battery: boolean;
+	last_heartbeat_secs: number;
+}
+
+export interface RelayStateDto {
+	enabled: boolean;
+	phase0_approved: boolean;
+	party_instance_id: string;
+	min_throughput_kbps: number;
+	master_detection: RelayMasterDetection;
+	devices: RelayLaneView[];
+	queue_stats: RelayQueueStats;
+}
+
+export const getRelayState = () => invoke<RelayStateDto>('get_relay_state');
+export const setRelayEnabled = (enabled: boolean) =>
+	invoke<RelayStateDto>('set_relay_enabled', { enabled });

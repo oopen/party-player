@@ -484,6 +484,43 @@ export const en = {
 			updatePromptLater: 'Later',
 			skipNoticeYes: 'Skip',
 			skipNoticeNo: 'Keep'
+		},
+		relay: {
+			title: 'Audio relay',
+			privacy:
+				'This device automatically checks its IPv4/IPv6 connection through ipify, icanhazip and SeeIP, which see the request IP only to answer the check. Your raw IP address stays on this device; only a salted hash is sent to the host. Music providers see your IP only if you share your connection.',
+			detecting: 'Checking connection…',
+			ipv4: 'IPv4',
+			ipv6: 'IPv6',
+			laneChecking: 'Checking…',
+			laneUnavailable: 'Unavailable',
+			laneThroughput: '{speed}',
+			laneSpeedUnknown: 'Speed unknown',
+			consentNone: 'Not shared',
+			consentPrompted: 'Asked',
+			consentAccepted: 'Sharing',
+			consentDeclined: 'Declined',
+			consentRevoked: 'Revoked',
+			promptTitle: 'Share your connection?',
+			promptBody:
+				"Your connection can fetch audio for the party faster. Music providers will see this device's IP address and audio uses your bandwidth.",
+			promptIpv4: 'Share IPv4',
+			promptIpv6: 'Share IPv6',
+			share: 'Share',
+			decline: 'Decline',
+			promptNote: 'You can pause or revoke sharing at any time.',
+			pause: 'Pause',
+			resume: 'Resume',
+			revoke: 'Revoke',
+			acceptedNotice: 'Sharing your connection for party audio.',
+			pausedNotice: 'Sharing is paused.',
+			revokedNotice: 'Sharing has been revoked.',
+			usageTitle: 'Relay usage',
+			usageJobs: '0 jobs',
+			usageBytes: '0 bytes',
+			noticeDetectionFailed: 'Connection check failed. Party features are unaffected.',
+			noticeProbePending: 'Throughput probe is not enabled yet — connection speed is unknown.',
+			noticeProbeFailed: 'Throughput probe failed — sharing is unavailable right now.'
 		}
 	},
 	screen: {

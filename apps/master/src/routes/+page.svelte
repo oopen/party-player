@@ -286,6 +286,7 @@
 	import ConfirmDialog from '../lib/components/ConfirmDialog.svelte';
 	import InviteCard from '../lib/components/InviteCard.svelte';
 	import NowPlayingBackdrop from '../lib/components/NowPlayingBackdrop.svelte';
+	import RelayPanel from '../lib/components/RelayPanel.svelte';
 	import SearchAlbumHeading from '../lib/components/SearchAlbumHeading.svelte';
 	import SearchArtistChip from '../lib/components/SearchArtistChip.svelte';
 	import SearchQualityBadge from '../lib/components/SearchQualityBadge.svelte';
@@ -10850,6 +10851,9 @@
 											{/if}
 										</form>
 									</section>
+
+									<!-- Experimental guest relay (spec 016) -->
+									<RelayPanel />
 
 									<!-- Analysis & power policy (spec 022) -->
 									<section
