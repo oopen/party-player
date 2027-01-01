@@ -611,11 +611,6 @@ export function createScreenController(i18n: GuestTranslator): ScreenController 
 	return new ScreenController(i18n);
 }
 
-export function formatQrDataUri(svg: string | null | undefined): string {
-	if (!svg || typeof svg !== 'string' || !svg.trim().startsWith('<svg')) return '';
-	return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
-}
-
 export function parseRetryHeader(response: Response | null): number {
 	return response ? parseRetryAfterMs(response) : 0;
 }

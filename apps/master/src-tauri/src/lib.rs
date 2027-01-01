@@ -25,9 +25,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "android")]
+use collection::TreeDocumentEntry;
 use collection::{
-    CollectionAnalysisSummary, CollectionJob, CollectionManager, CollectionPageDto,
-    CollectionQueryDto, CollectionSnapshotDto, CollectionTrackDto, LocalSource,
+    CollectionAnalysisSummary, CollectionJob, CollectionManager, CollectionMetadataDeltaDto,
+    CollectionPageDto, CollectionQueryDto, CollectionSnapshotDto, CollectionSummaryDto,
+    CollectionTrackDto, LocalSource,
 };
 use db::{HistoryDto, NotificationDto, PartyDb};
 use party_analysis::{AnalysisEngine, AnalysisOptions, AnalysisStage, TrackAnalysisData};
@@ -120,6 +123,9 @@ struct AppState {
     analysis_retry: Arc<Mutex<HashMap<String, AnalysisRetryState>>>,
     analysis_store_dir: Arc<OnceLock<PathBuf>>,
     analysis_notify: Arc<tokio::sync::Notify>,
+    metadata_notify: Arc<tokio::sync::Notify>,
+    metadata_paused: Arc<AtomicBool>,
+    metadata_stopped: Arc<AtomicBool>,
     heavy_cpu: Arc<tokio::sync::Semaphore>,
     collection: Arc<CollectionManager>,
     collection_scan_queue: Arc<CollectionScanQueue>,
@@ -370,6 +376,30 @@ struct AppSettings {
     notifications: NotificationPreferences,
     #[serde(default)]
     support_prompts: support::SupportPromptSettings,
+    #[serde(default)]
+    followed_artists: Vec<FollowedArtist>,
+}
+
+const FOLLOWED_ARTIST_REFRESH_INTERVAL_SECS: u64 = 24 * 60 * 60;
+const FOLLOWED_ARTIST_TRACK_LIMIT: usize = 12;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct FollowedArtist {
+    name: String,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    followed_at_secs: u64,
+    #[serde(default)]
+    last_refreshed_secs: Option<u64>,
+    #[serde(default)]
+    last_attempt_secs: Option<u64>,
+    #[serde(default)]
+    last_error: Option<String>,
+    #[serde(default)]
+    tracks: Vec<MusicSearchItemDto>,
+    #[serde(skip)]
+    refresh_generation: u64,
 }
 
 impl Default for AppSettings {
@@ -387,6 +417,7 @@ impl Default for AppSettings {
             pause_analysis_on_battery: true,
             notifications: NotificationPreferences::default(),
             support_prompts: support::SupportPromptSettings::default(),
+            followed_artists: Vec::new(),
         }
     }
 }
@@ -845,6 +876,32 @@ const ANALYSIS_JOB_TIMEOUT: Duration = Duration::from_secs(240);
 const ANALYSIS_TIMEOUT_RETRY_DELAY: Duration = Duration::from_secs(10);
 const MAX_ANALYSIS_TIMEOUT_RETRIES: u8 = 1;
 const ANALYSIS_TIMED_OUT_ERROR: &str = "Analysis timed out";
+/// Heavy DJ analysis only looks ahead at the current track plus this many queued tracks.
+const ANALYSIS_LOOKAHEAD: usize = 2;
+const METADATA_BATCH_SIZE: usize = 16;
+const METADATA_WORKER_COUNT: usize = 4;
+const METADATA_PROBE_TIMEOUT: Duration = Duration::from_secs(9);
+type MetadataProbeJob = (
+    collection::LocalSource,
+    tokio::sync::oneshot::Sender<collection::MetadataUpdate>,
+);
+
+fn spawn_metadata_worker(
+    index: usize,
+) -> Result<std::sync::mpsc::Sender<MetadataProbeJob>, String> {
+    let (sender, receiver) = std::sync::mpsc::channel::<MetadataProbeJob>();
+    std::thread::Builder::new()
+        .name(format!("party-metadata-{index}"))
+        .spawn(move || {
+            let _ = party_analysis::lower_current_thread_priority();
+            while let Ok((source, reply)) = receiver.recv() {
+                let update = collection::probe_metadata_for_source(&source);
+                let _ = reply.send(update);
+            }
+        })
+        .map(|_| sender)
+        .map_err(|error| format!("metadata worker {index} start failed: {error}"))
+}
 const ATTACH_LEAD_SECS: f64 = 8.0;
 const MIX_ATTACH_START_MARGIN_SECS: f64 = 0.05;
 const MIX_ATTACH_END_MARGIN_SECS: f64 = 0.05;
@@ -907,6 +964,7 @@ struct MonitorState {
     last_playback_emit: Option<std::time::Instant>,
     last_analysis_candidates: Option<(Option<String>, Vec<String>)>,
     last_collection: Option<CollectionSnapshotDto>,
+    last_collection_revision: Option<u64>,
     last_collection_scan: Option<std::time::Instant>,
     was_queue_empty: bool,
     queue_empty_generation: u64,
@@ -1098,6 +1156,7 @@ struct AppInfoDto {
     version: String,
     target: String,
     git_branch: Option<String>,
+    git_commit: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1211,6 +1270,8 @@ struct MusicSuggestionDto {
     artist: Option<String>,
     #[serde(default)]
     provider: Option<String>,
+    #[serde(default)]
+    providers: Vec<String>,
     #[serde(default)]
     icon_url: Option<String>,
     #[serde(default)]
@@ -1390,6 +1451,9 @@ impl AppState {
             analysis_retry: Arc::new(Mutex::new(HashMap::new())),
             analysis_store_dir: Arc::new(OnceLock::new()),
             analysis_notify: Arc::new(tokio::sync::Notify::new()),
+            metadata_notify: Arc::new(tokio::sync::Notify::new()),
+            metadata_paused: Arc::new(AtomicBool::new(false)),
+            metadata_stopped: Arc::new(AtomicBool::new(false)),
             heavy_cpu: Arc::new(tokio::sync::Semaphore::new(ANALYSIS_LANE_COUNT)),
             collection,
             collection_scan_queue: Arc::new(CollectionScanQueue::default()),
@@ -3718,6 +3782,13 @@ impl DiscoveryService {
             || key.split_whitespace().any(|word| word.starts_with(prefix))
     }
 
+    fn normalize_suggestion_provider(provider: Option<&str>) -> Option<String> {
+        provider
+            .map(str::trim)
+            .filter(|provider| !provider.is_empty())
+            .map(str::to_ascii_lowercase)
+    }
+
     fn build_suggestions(
         &self,
         query: &str,
@@ -3730,17 +3801,26 @@ impl DiscoveryService {
             prefix.clone()
         };
         let max_items = limit.min(DISCOVERY_MAX_SUGGESTIONS);
+
+        struct ArtistCandidate {
+            key: String,
+            display: String,
+            provider: Option<String>,
+            cached: bool,
+            local: bool,
+        }
+
         let mut suggestions: Vec<MusicSuggestionDto> = Vec::new();
-        let mut seen_artists: HashSet<String> = HashSet::new();
-        let mut seen_texts: HashSet<String> = HashSet::new();
+        let mut artist_index: HashMap<String, usize> = HashMap::new();
+        let mut seen_queries: HashSet<String> = HashSet::new();
 
         let push_artist = |suggestions: &mut Vec<MusicSuggestionDto>,
-                           seen_artists: &mut HashSet<String>,
-                           seen_texts: &mut HashSet<String>,
+                           artist_index: &mut HashMap<String, usize>,
                            display: &str,
                            provider: Option<&str>,
                            cached: bool,
-                           local: bool| {
+                           local: bool,
+                           icon_url: Option<&str>| {
             let Some(display) = sanitize_artist_metadata(Some(display.to_owned())) else {
                 return;
             };
@@ -3748,36 +3828,100 @@ impl DiscoveryService {
                 return;
             }
             let key = normalize_artist_key(&display);
-            if key.is_empty()
-                || !seen_artists.insert(key)
-                || !seen_texts.insert(display.to_lowercase())
-            {
+            if key.is_empty() {
                 return;
             }
+            let provider = Self::normalize_suggestion_provider(provider);
+            let icon_url = icon_url
+                .map(str::trim)
+                .filter(|icon_url| !icon_url.is_empty())
+                .map(str::to_owned);
+            if let Some(&index) = artist_index.get(&key) {
+                let existing = &mut suggestions[index];
+                if existing.provider.is_none() {
+                    existing.provider = provider.clone();
+                }
+                if let Some(primary) = existing.provider.clone()
+                    && !existing.providers.contains(&primary)
+                {
+                    existing.providers.push(primary);
+                }
+                if let Some(provider) = provider
+                    && !existing.providers.contains(&provider)
+                {
+                    existing.providers.push(provider);
+                }
+                existing.cached |= cached;
+                existing.local |= local;
+                if existing.icon_url.is_none() && icon_url.is_some() {
+                    existing.icon_url = icon_url;
+                }
+                return;
+            }
+            if suggestions.len() >= max_items {
+                return;
+            }
+            let providers = provider.iter().cloned().collect::<Vec<_>>();
+            let index = suggestions.len();
             suggestions.push(MusicSuggestionDto {
                 kind: "artist".to_owned(),
                 text: display.clone(),
                 artist: Some(display),
-                provider: provider.map(str::to_owned),
-                icon_url: None,
+                provider,
+                providers,
+                icon_url,
+                cached,
+                local,
+            });
+            artist_index.insert(key, index);
+        };
+
+        let collect_candidate = |candidates: &mut Vec<ArtistCandidate>,
+                                 candidate_index: &mut HashMap<(String, Option<String>), usize>,
+                                 display: &str,
+                                 provider: Option<&str>,
+                                 cached: bool,
+                                 local: bool| {
+            let Some(display) = sanitize_artist_metadata(Some(display.to_owned())) else {
+                return;
+            };
+            if !Self::prefix_matches_artist(&prefix_key, &display) {
+                return;
+            }
+            let key = normalize_artist_key(&display);
+            if key.is_empty() {
+                return;
+            }
+            let provider = Self::normalize_suggestion_provider(provider);
+            let dedupe_key = (key.clone(), provider.clone());
+            if let Some(&index) = candidate_index.get(&dedupe_key) {
+                candidates[index].cached |= cached;
+                candidates[index].local |= local;
+                return;
+            }
+            let index = candidates.len();
+            candidate_index.insert(dedupe_key, index);
+            candidates.push(ArtistCandidate {
+                key,
+                display,
+                provider,
                 cached,
                 local,
             });
         };
 
+        let mut candidates: Vec<ArtistCandidate> = Vec::new();
+        let mut candidate_index: HashMap<(String, Option<String>), usize> = HashMap::new();
+
         let collection_snapshot = self.collection.snapshot();
         for track in &collection_snapshot.tracks {
-            if suggestions.len() >= max_items {
-                break;
-            }
             if track.provider != "local" {
                 continue;
             }
             if let Some(artist) = track.artist.as_deref() {
-                push_artist(
-                    &mut suggestions,
-                    &mut seen_artists,
-                    &mut seen_texts,
+                collect_candidate(
+                    &mut candidates,
+                    &mut candidate_index,
                     artist,
                     Some("local"),
                     false,
@@ -3788,14 +3932,10 @@ impl DiscoveryService {
 
         if let Ok(history) = self.history.lock() {
             for entry in history.iter() {
-                if suggestions.len() >= max_items {
-                    break;
-                }
                 if let Some(artist) = entry.artist.as_deref() {
-                    push_artist(
-                        &mut suggestions,
-                        &mut seen_artists,
-                        &mut seen_texts,
+                    collect_candidate(
+                        &mut candidates,
+                        &mut candidate_index,
                         artist,
                         Some(entry.provider.as_str()),
                         entry.cached,
@@ -3806,18 +3946,32 @@ impl DiscoveryService {
         }
 
         for author in lock_unpoison(&self.recent_authors).values() {
-            if suggestions.len() >= max_items {
-                break;
-            }
-            push_artist(
-                &mut suggestions,
-                &mut seen_artists,
-                &mut seen_texts,
+            collect_candidate(
+                &mut candidates,
+                &mut candidate_index,
                 &author.display_name,
                 Some(author.provider.as_str()),
                 author.cached,
                 author.local,
             );
+        }
+
+        // Limit the initial local/history/recent-author fill so provider-backed suggestions
+        // always get a chance to appear and merge before remaining local candidates fill the list.
+        let initial_artist_cap = max_items.min(3);
+        let mut processed = 0;
+        while processed < candidates.len() && suggestions.len() < initial_artist_cap {
+            let candidate = &candidates[processed];
+            push_artist(
+                &mut suggestions,
+                &mut artist_index,
+                &candidate.display,
+                candidate.provider.as_deref(),
+                candidate.cached,
+                candidate.local,
+                None,
+            );
+            processed += 1;
         }
 
         let mut had_provider_error = false;
@@ -3828,40 +3982,123 @@ impl DiscoveryService {
                     .map_err(|_| DiscoveryError::provider_failed())
             }) {
                 Ok(items) => {
+                    let mut youtube_items: Vec<(String, bool)> = Vec::new();
                     for item in items {
-                        if suggestions.len() >= max_items {
-                            break;
+                        if let Some(text) = sanitize_artist_metadata(Some(item.text)) {
+                            youtube_items.push((text, item.is_artist));
                         }
-                        let Some(text) = sanitize_artist_metadata(Some(item.text)) else {
-                            continue;
-                        };
-                        if item.is_artist {
+                    }
+                    for (text, is_artist) in &youtube_items {
+                        if *is_artist {
                             push_artist(
                                 &mut suggestions,
-                                &mut seen_artists,
-                                &mut seen_texts,
-                                &text,
+                                &mut artist_index,
+                                text,
                                 Some("youtube"),
                                 false,
                                 false,
+                                None,
                             );
-                        } else if seen_texts.insert(text.to_lowercase()) {
-                            suggestions.push(MusicSuggestionDto {
-                                kind: "query".to_owned(),
-                                text,
-                                artist: None,
-                                provider: Some("youtube".to_owned()),
-                                icon_url: None,
-                                cached: false,
-                                local: false,
-                            });
                         }
+                    }
+                    for (text, is_artist) in &youtube_items {
+                        if *is_artist {
+                            continue;
+                        }
+                        let text_key = normalize_artist_key(text);
+                        let existing_index = artist_index.get(&text_key).copied().or_else(|| {
+                            suggestions.iter().position(|suggestion| {
+                                suggestion.kind == "artist"
+                                    && (suggestion.text.eq_ignore_ascii_case(text)
+                                        || suggestion.artist.as_deref().is_some_and(|artist| {
+                                            artist.eq_ignore_ascii_case(text)
+                                        }))
+                            })
+                        });
+                        if let Some(index) = existing_index {
+                            let display = suggestions[index]
+                                .artist
+                                .clone()
+                                .unwrap_or_else(|| suggestions[index].text.clone());
+                            push_artist(
+                                &mut suggestions,
+                                &mut artist_index,
+                                &display,
+                                Some("youtube"),
+                                false,
+                                false,
+                                None,
+                            );
+                            continue;
+                        }
+                        if !text_key.is_empty()
+                            && let Some(candidate) = candidates[processed..]
+                                .iter()
+                                .find(|candidate| candidate.key == text_key)
+                        {
+                            let candidate_display = candidate.display.clone();
+                            let candidate_provider = candidate.provider.clone();
+                            let candidate_cached = candidate.cached;
+                            let candidate_local = candidate.local;
+                            push_artist(
+                                &mut suggestions,
+                                &mut artist_index,
+                                &candidate_display,
+                                candidate_provider.as_deref(),
+                                candidate_cached,
+                                candidate_local,
+                                None,
+                            );
+                            if artist_index.contains_key(&text_key) {
+                                push_artist(
+                                    &mut suggestions,
+                                    &mut artist_index,
+                                    &candidate_display,
+                                    Some("youtube"),
+                                    false,
+                                    false,
+                                    None,
+                                );
+                            }
+                            continue;
+                        }
+                        if !seen_queries.insert(text.to_lowercase()) {
+                            continue;
+                        }
+                        if suggestions.len() >= max_items {
+                            continue;
+                        }
+                        suggestions.push(MusicSuggestionDto {
+                            kind: "query".to_owned(),
+                            text: text.clone(),
+                            artist: None,
+                            provider: Some("youtube".to_owned()),
+                            providers: vec!["youtube".to_owned()],
+                            icon_url: None,
+                            cached: false,
+                            local: false,
+                        });
                     }
                 }
                 Err(_) => {
                     had_provider_error = true;
                 }
             }
+        }
+
+        for candidate in &candidates[processed..] {
+            if suggestions.len() >= max_items && !artist_index.contains_key(&candidate.key) {
+                continue;
+            }
+            push_artist(
+                &mut suggestions,
+                &mut artist_index,
+                &candidate.display,
+                candidate.provider.as_deref(),
+                candidate.cached,
+                candidate.local,
+                None,
+            );
         }
 
         suggestions.truncate(max_items);
@@ -3919,6 +4156,17 @@ impl DiscoveryService {
                             suggestion.cached,
                             suggestion.local,
                         );
+                        for provider in &suggestion.providers {
+                            if suggestion.provider.as_deref() == Some(provider.as_str()) {
+                                continue;
+                            }
+                            self.observe_artist(
+                                display,
+                                Some(provider.as_str()),
+                                suggestion.cached,
+                                suggestion.local,
+                            );
+                        }
                     }
                 }
                 if !had_provider_error {
@@ -4885,6 +5133,7 @@ async fn stop_party_inner(state: &AppState) -> Result<RuntimeStatusDto, String> 
         controller.active_playback_id = None;
         controller.handled_playback_id = None;
     }
+    wake_analysis_after_playback_change(state);
     let tunnel = Arc::clone(&state.tunnel);
     let _ = tauri::async_runtime::spawn_blocking(move || tunnel.stop()).await;
     let handle = {
@@ -6111,11 +6360,11 @@ fn build_collection_snapshot(state: &AppState) -> CollectionSnapshotDto {
     snapshot
 }
 
-fn sync_collection_track_metadata(state: &AppState, snapshot: &CollectionSnapshotDto) {
+fn sync_collection_tracks_to_party(state: &AppState, tracks: &[CollectionTrackDto]) {
     let Ok(mut party) = state.party.lock() else {
         return;
     };
-    for track in &snapshot.tracks {
+    for track in tracks {
         if track.provider == "local" && track.cached {
             if let Some(artist) = sanitize_artist_metadata(track.artist.clone()) {
                 party.set_track_artist("local", &track.source_id, &artist);
@@ -6132,15 +6381,68 @@ fn sync_collection_track_metadata(state: &AppState, snapshot: &CollectionSnapsho
     }
 }
 
+fn sync_collection_track_metadata(state: &AppState, snapshot: &CollectionSnapshotDto) {
+    sync_collection_tracks_to_party(state, &snapshot.tracks);
+}
+
 fn publish_collection_snapshot(state: &AppState) -> CollectionSnapshotDto {
     let snapshot = build_collection_snapshot(state);
     sync_collection_track_metadata(state, &snapshot);
     if let Ok(mut monitor) = state.monitor.lock() {
+        monitor.last_collection_revision = Some(snapshot.revision);
         monitor.last_collection = Some(snapshot.clone());
         monitor.last_collection_scan = Some(std::time::Instant::now());
     }
     state.emit_event("party://collection", &snapshot);
     snapshot
+}
+
+fn publish_collection_summary(state: &AppState) -> CollectionSummaryDto {
+    let summary = state.collection.summary();
+    if let Ok(mut monitor) = state.monitor.lock() {
+        monitor.last_collection_revision = Some(summary.revision);
+    }
+    state.emit_event("party://collection-progress", &summary);
+    summary
+}
+
+fn publish_collection_metadata_delta(
+    state: &AppState,
+    updated_ids: &[String],
+) -> CollectionMetadataDeltaDto {
+    let (revision, tracks) = state.collection.track_dtos_for_ids(updated_ids);
+    let delta = CollectionMetadataDeltaDto { revision, tracks };
+    if !delta.tracks.is_empty() {
+        sync_collection_tracks_to_party(state, &delta.tracks);
+        if let Ok(mut monitor) = state.monitor.lock() {
+            monitor.last_collection_revision = Some(delta.revision);
+        }
+        state.emit_event("party://collection-metadata", &delta);
+    }
+    delta
+}
+
+fn publish_cached_track_delta(state: &AppState, provider: &str, source_id: &str) {
+    let mut wanted = HashSet::new();
+    wanted.insert((provider.to_owned(), source_id.to_owned()));
+    let tracks = cached_collection_tracks_filtered(state, Some(&wanted));
+    if tracks.is_empty() {
+        return;
+    }
+    sync_collection_tracks_to_party(state, &tracks);
+    let delta = CollectionMetadataDeltaDto {
+        revision: state.collection.revision(),
+        tracks,
+    };
+    if let Ok(mut monitor) = state.monitor.lock() {
+        monitor.last_collection_revision = Some(delta.revision);
+    }
+    state.emit_event("party://collection-metadata", &delta);
+}
+
+fn publish_collection_track_delta(state: &AppState, source_ids: &[String]) {
+    let _ = publish_collection_metadata_delta(state, source_ids);
+    let _ = publish_collection_summary(state);
 }
 
 fn enqueue_collection_scan(state: &AppState, request: CollectionScanRequest) -> bool {
@@ -6166,11 +6468,30 @@ fn enqueue_collection_scan(state: &AppState, request: CollectionScanRequest) -> 
             false
         }
     };
+    if state.metadata_stopped.swap(false, Ordering::SeqCst) {
+        state.metadata_paused.store(false, Ordering::SeqCst);
+    }
+    state.metadata_notify.notify_one();
     state.collection_scan_notify.notify_one();
     if should_spawn {
         tauri::async_runtime::spawn(collection_scan_loop(state.clone()));
     }
     true
+}
+
+fn collection_scan_is_active(state: &AppState, folder_id: &str) -> bool {
+    state
+        .collection_scan_queue
+        .state
+        .lock()
+        .map(|queue| {
+            queue.queued_keys.contains(folder_id)
+                || queue
+                    .running
+                    .as_ref()
+                    .is_some_and(|(running_key, _)| running_key == folder_id)
+        })
+        .unwrap_or(false)
 }
 
 fn cancel_collection_scan(state: &AppState, folder_id: &str) {
@@ -6233,18 +6554,24 @@ async fn process_collection_scan_request(
                     eprintln!("collection folder scan state failed: {error}");
                 }
             }
-            publish_collection_snapshot(state);
+            let _ = publish_collection_summary(state);
             let manager = Arc::clone(&state.collection);
             let progress_state = state.clone();
             let progress_folder = folder_id.clone();
             let scan_cancel = Arc::clone(&cancel);
             let result = run_low_priority_task("party-collection-scan", move || {
+                let mut last_publish: Option<Instant> = None;
                 let mut progress = |value: Option<f32>| {
                     if progress_state
                         .collection
                         .set_scan_progress(&progress_folder, value)
                     {
-                        publish_collection_snapshot(&progress_state);
+                        let due = last_publish
+                            .is_none_or(|at| at.elapsed() >= Duration::from_millis(1500));
+                        if due {
+                            last_publish = Some(Instant::now());
+                            let _ = publish_collection_summary(&progress_state);
+                        }
                     }
                 };
                 manager.scan_folder_with_progress(&path, &mut progress, Some(scan_cancel.as_ref()))
@@ -6254,6 +6581,7 @@ async fn process_collection_scan_request(
                 Ok(Ok(())) => {
                     state.collection.set_scan_progress(&folder_id, None);
                     publish_collection_snapshot(state);
+                    state.metadata_notify.notify_one();
                 }
                 Ok(Err(error)) if error == "scan cancelled" => {
                     let _ = state.collection.finish_folder_scan_state(&folder_id, None);
@@ -6285,16 +6613,39 @@ async fn process_collection_scan_request(
                     eprintln!("collection SAF folder scan state failed: {error}");
                 }
             }
-            publish_collection_snapshot(state);
+            let _ = publish_collection_summary(state);
             #[cfg(target_os = "android")]
             {
                 let scan_tree = tree_uri.clone();
+                let scan_cancel = Arc::clone(&cancel);
+                let progress_state = state.clone();
+                let progress_folder = folder_id.clone();
                 let scanned = run_low_priority_task("party-collection-scan", move || {
-                    android_saf::scan_tree(&scan_tree)
+                    let mut entries: Vec<TreeDocumentEntry> = Vec::new();
+                    let mut last_publish: Option<Instant> = Some(Instant::now());
+                    let total = android_saf::scan_tree_streaming(
+                        &scan_tree,
+                        Some(scan_cancel.as_ref()),
+                        &mut |batch| {
+                            entries.extend(batch);
+                            let count = entries.len() as u64;
+                            progress_state
+                                .collection
+                                .set_scan_found(&progress_folder, count);
+                            if last_publish
+                                .is_none_or(|at| at.elapsed() >= Duration::from_millis(1500))
+                            {
+                                last_publish = Some(Instant::now());
+                                let _ = publish_collection_summary(&progress_state);
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    Ok::<(usize, Vec<TreeDocumentEntry>), String>((total, entries))
                 })
                 .await;
                 let entries = match scanned {
-                    Ok(Ok(entries)) => entries,
+                    Ok(Ok((_, entries))) => entries,
                     Ok(Err(error)) => {
                         if cancel.load(Ordering::SeqCst) || error == "scan cancelled" {
                             let _ = state.collection.finish_folder_scan_state(&folder_id, None);
@@ -6340,7 +6691,10 @@ async fn process_collection_scan_request(
                 match added {
                     Ok(Ok(())) => {
                         state.collection.set_scan_progress(&folder_id, None);
+                        state.collection.set_scan_found(&folder_id, 0);
                         publish_collection_snapshot(state);
+                        state.metadata_notify.notify_one();
+                        state.analysis_notify.notify_one();
                     }
                     Ok(Err(error)) => {
                         if is_saf_access_error(&error) {
@@ -6402,6 +6756,13 @@ fn enqueue_resumed_collection_scans(state: &AppState) {
 ///
 /// File names in the cache are provider-scoped identifiers; no filesystem path is exposed.
 fn cached_collection_tracks(state: &AppState) -> Vec<CollectionTrackDto> {
+    cached_collection_tracks_filtered(state, None)
+}
+
+fn cached_collection_tracks_filtered(
+    state: &AppState,
+    only: Option<&HashSet<(String, String)>>,
+) -> Vec<CollectionTrackDto> {
     let cache_dir = audio_cache_dir(state);
     let Ok(entries) = fs::read_dir(&cache_dir) else {
         return Vec::new();
@@ -6435,14 +6796,20 @@ fn cached_collection_tracks(state: &AppState) -> Vec<CollectionTrackDto> {
                 && raw_id.len() <= 20
                 && raw_id.bytes().all(|byte| byte.is_ascii_digit())
             {
-                keys.insert(("soundcloud".to_owned(), raw_id.to_owned()));
+                let key = ("soundcloud".to_owned(), raw_id.to_owned());
+                if only.is_none_or(|set| set.contains(&key)) {
+                    keys.insert(key);
+                }
             }
             continue;
         }
         if matches!(extension.as_str(), "webm" | "m4a")
             && let Ok(video_id) = normalize_video_id(stem)
         {
-            keys.insert(("youtube".to_owned(), video_id));
+            let key = ("youtube".to_owned(), video_id);
+            if only.is_none_or(|set| set.contains(&key)) {
+                keys.insert(key);
+            }
         }
     }
     if keys.is_empty() {
@@ -6605,6 +6972,7 @@ fn cached_collection_tracks(state: &AppState) -> Vec<CollectionTrackDto> {
             analysis_progress: progress.map(|value| value.progress),
             analysis_error: (analysis_state == "failed")
                 .then(|| "Analysis failed. Try reanalyzing this track.".to_owned()),
+            metadata_probed: true,
             analysis_source: summary
                 .map(|value| value.source.clone())
                 .unwrap_or_default(),
@@ -8596,6 +8964,7 @@ fn advance_party_locked(state: &AppState) -> Result<PartySnapshot, String> {
         party.auto_advance().map_err(|error| error.to_string())?;
         party.snapshot()
     };
+    wake_analysis_after_playback_change(state);
     state.publish_snapshot(&snapshot);
     Ok(snapshot)
 }
@@ -8616,6 +8985,7 @@ fn complete_and_advance_party(
         party.auto_advance().map_err(|error| error.to_string())?;
         party.snapshot()
     };
+    wake_analysis_after_playback_change(state);
     state.publish_snapshot(&snapshot);
     observe_auto_fill_state(state, &snapshot);
     handle_queue_state(state, &snapshot);
@@ -8649,6 +9019,7 @@ fn fail_and_advance_party(
         party.auto_advance().map_err(|error| error.to_string())?;
         party.snapshot()
     };
+    wake_analysis_after_playback_change(state);
     state.publish_snapshot(&snapshot);
     observe_auto_fill_state(state, &snapshot);
     handle_queue_state(state, &snapshot);
@@ -8676,6 +9047,7 @@ fn skip_and_advance(state: &AppState, from_host: bool) -> Result<PartySnapshot, 
     clear_auto_dj_plans(state);
     clear_transition_override(state);
     state.audio.stop_with_fade(0.8);
+    wake_analysis_after_playback_change(state);
     state.publish_snapshot(&snapshot);
     observe_auto_fill_state(state, &snapshot);
     handle_queue_state(state, &snapshot);
@@ -8886,6 +9258,20 @@ fn store_analysis_record(state: &AppState, key: &str, data: &TrackAnalysisData) 
     }
 }
 
+/// `PlaybackStatus.playing` means "a track is loaded and not finished", so it stays true
+/// while paused. Only an actively running (not paused) or transiently preparing/seeking/
+/// transitioning playback must pause background work.
+fn active_playback_state(
+    playing: bool,
+    paused: bool,
+    preparing: bool,
+    loading: bool,
+    seeking: bool,
+    transitioning: bool,
+) -> bool {
+    (playing && !paused) || preparing || loading || seeking || transitioning
+}
+
 fn playback_is_active(state: &AppState) -> bool {
     let status = playback_status(state);
     let loading = state
@@ -8898,7 +9284,23 @@ fn playback_is_active(state: &AppState) -> bool {
         .audio
         .transition_status()
         .is_some_and(|status| status.active && status.phase != TransitionPhase::Finished);
-    status.playing || status.preparing || loading || seeking || transitioning
+    active_playback_state(
+        status.playing,
+        status.paused,
+        status.preparing,
+        loading,
+        seeking,
+        transitioning,
+    )
+}
+
+/// Clears residual cooldowns and wakes the analysis loop after a playback stop/skip/removal
+/// so pending on-demand work can resume immediately instead of waiting for a timer.
+fn wake_analysis_after_playback_change(state: &AppState) {
+    if let Ok(mut monitor) = state.monitor.lock() {
+        monitor.background_cooldown_until = None;
+    }
+    state.analysis_notify.notify_one();
 }
 
 const MAX_ANALYSIS_STORE_COMPONENT_CHARS: usize = 96;
@@ -9170,11 +9572,14 @@ fn push_analysis_candidate(
     }
 }
 
-/// Builds the analysis scheduling order from a snapshot:
+/// Builds the bounded on-demand DJ analysis window from a snapshot:
 /// 1. current playback;
 /// 2. pending proposals in the active round, in ranked order;
 /// 3. new additions in other rounds (newest submission first);
 /// 4. remaining pending proposals in round/ranked order.
+///
+/// Only the current playback plus the next [`ANALYSIS_LOOKAHEAD`] queued tracks are
+/// candidates; everything else stays `On demand` until it enters this window.
 fn analysis_candidate_order(snapshot: &PartySnapshot) -> Vec<AnalysisCandidate> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
@@ -9249,6 +9654,12 @@ fn analysis_candidate_order(snapshot: &PartySnapshot) -> Vec<AnalysisCandidate> 
             &proposal.title,
         );
     }
+    let window = if snapshot.current_playback.is_some() {
+        1 + ANALYSIS_LOOKAHEAD
+    } else {
+        ANALYSIS_LOOKAHEAD
+    };
+    candidates.truncate(window);
     candidates
 }
 
@@ -9275,6 +9686,9 @@ fn read_valid_analysis_sidecar(
 
 /// Applies a persisted analysis sidecar for a cached candidate without taking a worker lane.
 fn try_preload_cached_analysis(state: &AppState, provider: &str, source_id: &str) -> bool {
+    if provider == "local" {
+        return false;
+    }
     let key = track_key(provider, source_id);
     let done = state
         .analysis_local_done
@@ -9384,6 +9798,11 @@ fn check_analysis_lanes(
     for key in timed_out_keys {
         if let Ok(mut inflight) = state.analysis_inflight.lock() {
             inflight.remove(&key);
+        }
+        if let Some(source_id) = key.strip_prefix("local:")
+            && state.collection.clear_progress(source_id)
+        {
+            publish_collection_track_delta(state, &[source_id.to_owned()]);
         }
         if let Ok(mut errors) = state.analysis_errors.lock() {
             errors.insert(key.clone(), ANALYSIS_TIMED_OUT_ERROR.to_owned());
@@ -9515,7 +9934,17 @@ fn start_local_analysis_lane(
         let _ = finish_analysis_lane(state, lane_index, &cancel);
         return false;
     };
-    state.collection.promote_job_to_foreground(&source_id);
+    let is_local_collection = provider == "local";
+    if is_local_collection {
+        state.collection.promote_job_to_foreground(&source_id);
+        if state.collection.set_progress(
+            &source_id,
+            Some("decoding".to_owned()),
+            Some(AnalysisStage::Decoding.progress().clamp(0.0, 1.0)),
+        ) {
+            publish_collection_track_delta(state, std::slice::from_ref(&source_id));
+        }
+    }
     let task_state = state.clone();
     let worker_cancel = Arc::clone(&cancel);
     let task_title = title;
@@ -9546,25 +9975,47 @@ fn start_local_analysis_lane(
                     .unwrap_or(true);
                 let progress_state = block_state.clone();
                 let progress_key = task_key.clone();
-                let mut on_progress = move |stage: AnalysisStage| {
-                    let stage_name = stage.as_str().to_owned();
-                    let progress = stage.progress().clamp(0.0, 1.0);
-                    let stage_changed = progress_state
-                        .analysis_inflight
-                        .lock()
-                        .ok()
-                        .and_then(|mut inflight| {
-                            let entry = inflight.get_mut(&progress_key)?;
-                            let changed = entry.stage != stage_name;
-                            entry.stage = stage_name.clone();
-                            entry.progress = progress;
-                            Some(changed)
-                        })
-                        .unwrap_or(false);
-                    if stage_changed {
-                        emit_track_insights(&progress_state);
-                    }
-                };
+                let progress_source = task_source.clone();
+                let progress_is_local = task_provider.as_str() == "local";
+                let mut last_collection_publish: Option<Instant> = None;
+                let mut on_progress =
+                    move |stage: AnalysisStage| {
+                        let stage_name = stage.as_str().to_owned();
+                        let progress = stage.progress().clamp(0.0, 1.0);
+                        let stage_changed = progress_state.analysis_inflight.lock().ok().and_then(
+                            |mut inflight| {
+                                let entry = inflight.get_mut(&progress_key)?;
+                                let changed = entry.stage != stage_name;
+                                entry.stage = stage_name.clone();
+                                entry.progress = progress;
+                                Some(changed)
+                            },
+                        );
+                        let Some(stage_changed) = stage_changed else {
+                            // The lane was cancelled/timed out and its inflight entry removed;
+                            // ignore late callbacks so progress cannot resurrect.
+                            return;
+                        };
+                        if progress_is_local {
+                            let collection_changed = progress_state.collection.set_progress(
+                                &progress_source,
+                                Some(stage_name),
+                                Some(progress),
+                            );
+                            let publish_due = last_collection_publish
+                                .is_none_or(|at| at.elapsed() >= Duration::from_millis(750));
+                            if collection_changed && publish_due {
+                                publish_collection_track_delta(
+                                    &progress_state,
+                                    std::slice::from_ref(&progress_source),
+                                );
+                                last_collection_publish = Some(Instant::now());
+                            }
+                        }
+                        if stage_changed {
+                            emit_track_insights(&progress_state);
+                        }
+                    };
                 let partial_state = block_state.clone();
                 let partial_key = task_key;
                 let partial_provider = task_provider;
@@ -9813,7 +10264,9 @@ fn finish_local_analysis(
             ensure_analysis_store_mirror(state, provider, source_id, &data);
             if provider == "local" {
                 let _ = state.collection.finish_job(source_id, Ok(data.clone()));
-                let _ = publish_collection_snapshot(state);
+                publish_collection_track_delta(state, &[source_id.to_owned()]);
+            } else {
+                publish_cached_track_delta(state, provider, source_id);
             }
             apply_analysis_features(state, provider, source_id, &data);
             notify_auto_fill_analysis_updated(state, provider, source_id);
@@ -9836,14 +10289,24 @@ fn finish_local_analysis(
                 }
                 if provider == "local" {
                     state.collection.reset_cancelled_foreground(source_id);
-                    let _ = publish_collection_snapshot(state);
+                    publish_collection_track_delta(state, &[source_id.to_owned()]);
+                } else {
+                    publish_cached_track_delta(state, provider, source_id);
                 }
             } else {
                 eprintln!("local analysis failed for {key}: {error}");
-                if let Ok(mut done) = state.analysis_local_done.lock() {
+                let clean = clean_analysis_error(&error);
+                if provider == "local" {
+                    if let Err(finish_error) =
+                        state.collection.finish_job(source_id, Err(clean.clone()))
+                    {
+                        eprintln!(
+                            "collection analysis failure persist failed for {key}: {finish_error}"
+                        );
+                    }
+                } else if let Ok(mut done) = state.analysis_local_done.lock() {
                     done.insert(key.to_owned());
                 }
-                let clean = clean_analysis_error(&error);
                 if let Ok(mut errors) = state.analysis_errors.lock() {
                     errors.insert(key.to_owned(), clean.clone());
                 }
@@ -9851,6 +10314,11 @@ fn finish_local_analysis(
                     && let Ok(mut retry) = state.analysis_retry.lock()
                 {
                     retry.remove(key);
+                }
+                if provider == "local" {
+                    publish_collection_track_delta(state, &[source_id.to_owned()]);
+                } else {
+                    publish_cached_track_delta(state, provider, source_id);
                 }
             }
         }
@@ -9984,6 +10452,7 @@ fn is_saf_access_error(error: &str) -> bool {
         || lower.contains("lost access")
 }
 
+#[allow(dead_code)]
 fn start_collection_analysis_lane(state: &AppState, lane_index: usize, job: CollectionJob) -> bool {
     let Ok(heavy_permit) = state.heavy_cpu.clone().try_acquire_owned() else {
         state.collection.requeue_job(job);
@@ -10058,7 +10527,10 @@ fn start_collection_analysis_lane(state: &AppState, lane_index: usize, job: Coll
                         Some(stage_name),
                         Some(progress),
                     ) {
-                        publish_collection_snapshot(&progress_state);
+                        publish_collection_track_delta(
+                            &progress_state,
+                            std::slice::from_ref(&progress_source),
+                        );
                     }
                 };
                 let progress_callback: &mut dyn FnMut(AnalysisStage) = &mut on_progress;
@@ -10123,7 +10595,10 @@ fn start_collection_analysis_lane(state: &AppState, lane_index: usize, job: Coll
                 }
                 if cancelled {
                     task_state.collection.requeue_job(requeue_template.clone());
-                    publish_collection_snapshot(&task_state);
+                    publish_collection_track_delta(
+                        &task_state,
+                        std::slice::from_ref(&finish_source),
+                    );
                     task_state.analysis_notify.notify_one();
                     return;
                 }
@@ -10131,7 +10606,10 @@ fn start_collection_analysis_lane(state: &AppState, lane_index: usize, job: Coll
                     let mut retry_job = requeue_template;
                     retry_job.attempts = attempts;
                     task_state.collection.requeue_job(retry_job);
-                    publish_collection_snapshot(&task_state);
+                    publish_collection_track_delta(
+                        &task_state,
+                        std::slice::from_ref(&finish_source),
+                    );
                     task_state.analysis_notify.notify_one();
                     return;
                 }
@@ -10184,7 +10662,7 @@ fn start_collection_analysis_lane(state: &AppState, lane_index: usize, job: Coll
             monitor.background_cooldown_until =
                 Some(std::time::Instant::now() + party_analysis::background_analysis_cooldown());
         }
-        publish_collection_snapshot(&task_state);
+        publish_collection_track_delta(&task_state, std::slice::from_ref(&finish_source));
         task_state.analysis_notify.notify_one();
     });
     true
@@ -10221,7 +10699,12 @@ fn foreground_analysis_pending(state: &AppState, candidates: &[AnalysisCandidate
             continue;
         }
         if foreground_local_source(state, &candidate.provider, &candidate.source_id).is_some() {
-            if !local_done.contains(&key) {
+            let done = if candidate.provider == "local" {
+                state.collection.analysis_done(&candidate.source_id)
+            } else {
+                local_done.contains(&key)
+            };
+            if !done {
                 return true;
             }
         } else if !meta_attempted.contains(&key) {
@@ -10263,6 +10746,12 @@ async fn analysis_loop(state: AppState) {
             .iter()
             .map(|candidate| track_key(&candidate.provider, &candidate.source_id))
             .collect();
+        if let Ok(mut errors) = state.analysis_errors.lock() {
+            errors.retain(|key, _| !key.starts_with("local:") || candidate_keys.contains(key));
+        }
+        if let Ok(mut retry) = state.analysis_retry.lock() {
+            retry.retain(|key, _| !key.starts_with("local:") || candidate_keys.contains(key));
+        }
         let mut changed = false;
         if runtime_is_active {
             let now = std::time::Instant::now();
@@ -10337,9 +10826,15 @@ async fn analysis_loop(state: AppState) {
                     let key = track_key(&candidate.provider, &candidate.source_id);
                     if running.contains(&key)
                         || inflight_keys.contains(&key)
-                        || local_done.contains(&key)
                         || errors.contains_key(&key)
                     {
+                        continue;
+                    }
+                    if candidate.provider == "local" {
+                        if state.collection.analysis_done(&candidate.source_id) {
+                            continue;
+                        }
+                    } else if local_done.contains(&key) {
                         continue;
                     }
                     if let Some(source) =
@@ -10380,28 +10875,124 @@ async fn analysis_loop(state: AppState) {
                     continue;
                 }
             }
-            let cooldown_active = state
-                .monitor
-                .lock()
-                .ok()
-                .and_then(|monitor| monitor.background_cooldown_until)
-                .is_some_and(|until| std::time::Instant::now() < until);
-            let background_context = party_analysis::BackgroundAnalysisContext {
-                playback_active,
-                foreground_pending,
-                cooldown_active,
-                power: analysis_power,
-                pause_on_battery,
-            };
-            if !party_analysis::can_start_background_analysis(&background_context) {
-                break;
-            }
-            if let Some(job) = state.collection.claim_next_job()
-                && start_collection_analysis_lane(&state, lane_index, job)
-            {
-                continue;
-            }
+            // Spec 034: no library-wide background DJ analysis. Residual legacy jobs are
+            // surfaced in the activity bar and cleared via the explicit Stop action; only
+            // the bounded current + lookahead window above may start heavy analysis.
             break;
+        }
+    }
+}
+
+async fn metadata_loop(state: AppState) {
+    let mut workers: Vec<std::sync::mpsc::Sender<MetadataProbeJob>> =
+        Vec::with_capacity(METADATA_WORKER_COUNT);
+    for index in 0..METADATA_WORKER_COUNT {
+        match spawn_metadata_worker(index) {
+            Ok(sender) => workers.push(sender),
+            Err(error) => eprintln!("{error}"),
+        }
+    }
+    if workers.is_empty() {
+        eprintln!("no metadata workers available; tag probing disabled");
+        return;
+    }
+    let mut last_progress: Option<Instant> = None;
+    let mut dirty = false;
+    loop {
+        let manual_paused = state.metadata_paused.load(Ordering::SeqCst);
+        let power_state = state.power.refresh_if_due();
+        let pause_on_battery = state
+            .settings
+            .lock()
+            .map(|settings| settings.pause_analysis_on_battery)
+            .unwrap_or(true);
+        let power_paused = power::should_pause_background_analysis(&power_state, pause_on_battery);
+        if manual_paused || power_paused {
+            if dirty {
+                let _ = publish_collection_summary(&state);
+                dirty = false;
+                last_progress = None;
+            }
+            let wait = if manual_paused {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(1)
+            };
+            let _ = tokio::time::timeout(wait, state.metadata_notify.notified()).await;
+            continue;
+        }
+        let jobs = state.collection.claim_metadata_batch(METADATA_BATCH_SIZE);
+        if jobs.is_empty() {
+            if dirty {
+                // Final authoritative snapshot once the whole queue is drained.
+                let _ = publish_collection_snapshot(&state);
+                dirty = false;
+                last_progress = None;
+            }
+            let wait = if state.collection.has_metadata_work() {
+                Duration::from_millis(750)
+            } else {
+                Duration::from_secs(5)
+            };
+            let _ = tokio::time::timeout(wait, state.metadata_notify.notified()).await;
+            continue;
+        }
+        let mut updates = Vec::with_capacity(METADATA_BATCH_SIZE);
+        let mut release_ids = Vec::new();
+        // Only one probe per worker is in flight per wave. If a file hangs, its worker
+        // times out, is replaced, and the track receives the filename fallback so the
+        // queue never stalls behind a single pathological file.
+        for wave in jobs.chunks(workers.len()) {
+            let mut replies = Vec::with_capacity(wave.len());
+            for (offset, (source_id, source)) in wave.iter().enumerate() {
+                let worker_index = offset % workers.len();
+                let (reply_sender, reply_receiver) = tokio::sync::oneshot::channel();
+                match workers[worker_index].send((source.clone(), reply_sender)) {
+                    Ok(()) => replies.push((source_id.clone(), worker_index, reply_receiver)),
+                    Err(_) => {
+                        eprintln!("metadata worker unavailable for {source_id}");
+                        release_ids.push(source_id.clone());
+                        if let Ok(replacement) = spawn_metadata_worker(worker_index) {
+                            workers[worker_index] = replacement;
+                        }
+                    }
+                }
+            }
+            for (source_id, worker_index, reply_receiver) in replies {
+                match tokio::time::timeout(METADATA_PROBE_TIMEOUT, reply_receiver).await {
+                    Ok(Ok(update)) => updates.push((source_id, update)),
+                    Ok(Err(error)) => {
+                        eprintln!("metadata probe task failed for {source_id}: {error}");
+                        release_ids.push(source_id);
+                        if let Ok(replacement) = spawn_metadata_worker(worker_index) {
+                            workers[worker_index] = replacement;
+                        }
+                    }
+                    Err(_) => {
+                        eprintln!(
+                            "metadata probe timed out for {source_id}; keeping filename fallback"
+                        );
+                        updates.push((source_id, collection::MetadataUpdate::default()));
+                        if let Ok(replacement) = spawn_metadata_worker(worker_index) {
+                            workers[worker_index] = replacement;
+                        }
+                    }
+                }
+            }
+        }
+        if !release_ids.is_empty() {
+            state.collection.release_metadata_inflight(&release_ids);
+        }
+        let updated_ids = state.collection.apply_metadata_batch(updates);
+        if !updated_ids.is_empty() {
+            dirty = true;
+            let _ = publish_collection_metadata_delta(&state, &updated_ids);
+            let progress_due =
+                last_progress.is_none_or(|at| at.elapsed() >= Duration::from_millis(300));
+            if progress_due {
+                let _ = publish_collection_summary(&state);
+                last_progress = Some(Instant::now());
+            }
         }
     }
 }
@@ -11353,16 +11944,23 @@ async fn monitor_loop(state: AppState) {
             }
         }
 
-        let scan_collection = state.monitor.lock().ok().is_none_or(|monitor| {
-            monitor
-                .last_collection_scan
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(4))
-        });
+        let metadata_pending = state.collection.has_metadata_work();
+        let scan_active = state.collection.has_active_scan();
+        let collection_revision = state.collection.revision();
+        let scan_collection = !metadata_pending
+            && !scan_active
+            && state.monitor.lock().ok().is_none_or(|monitor| {
+                monitor.last_collection_revision != Some(collection_revision)
+                    || monitor
+                        .last_collection_scan
+                        .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+            });
         if scan_collection {
             let snapshot = build_collection_snapshot(&state);
             let changed_collection = match state.monitor.lock() {
                 Ok(mut monitor) => {
                     monitor.last_collection_scan = Some(std::time::Instant::now());
+                    monitor.last_collection_revision = Some(snapshot.revision);
                     if monitor.last_collection.as_ref() != Some(&snapshot) {
                         monitor.last_collection = Some(snapshot.clone());
                         true
@@ -11826,6 +12424,12 @@ async fn rescan_collection_folder(
         .collection
         .folder_location(&folder_id)
         .ok_or_else(|| "Folder is not in the collection.".to_owned())?;
+    // A rescan requested while this folder is already queued or running is a no-op.
+    // Otherwise register_* would rewrite the folder state to `queued` while enqueue
+    // rejects the duplicate request, leaving the folder orphaned as `Queued`.
+    if collection_scan_is_active(&state, &folder_id) {
+        return Ok(publish_collection_snapshot(&state));
+    }
     if kind == "tree" {
         #[cfg(target_os = "android")]
         {
@@ -11884,11 +12488,41 @@ async fn remove_collection_folder(
 }
 
 #[tauri::command]
-fn reanalyze_collection(
+fn set_tag_reading_paused(state: State<'_, AppState>, paused: bool) -> CollectionSummaryDto {
+    state.metadata_paused.store(paused, Ordering::SeqCst);
+    if !paused {
+        state.metadata_stopped.store(false, Ordering::SeqCst);
+    }
+    state.metadata_notify.notify_one();
+    publish_collection_summary(&state)
+}
+
+#[tauri::command]
+fn stop_tag_reading(state: State<'_, AppState>) -> CollectionSummaryDto {
+    state.metadata_paused.store(true, Ordering::SeqCst);
+    state.metadata_stopped.store(true, Ordering::SeqCst);
+    state.metadata_notify.notify_one();
+    publish_collection_summary(&state)
+}
+
+fn cancel_background_analysis_lanes(state: &AppState) {
+    let lanes = lock_analysis_lanes(state);
+    for lane in lanes.iter() {
+        if lane.worker.busy
+            && lane.worker.key.is_none()
+            && let Some(cancel) = lane.worker.cancel.as_ref()
+        {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+#[tauri::command]
+fn stop_collection_background_analysis(
     state: State<'_, AppState>,
-    source_ids: Option<Vec<String>>,
 ) -> Result<CollectionSnapshotDto, String> {
-    state.collection.reanalyze(source_ids)?;
+    cancel_background_analysis_lanes(&state);
+    state.collection.stop_background_analysis()?;
     state.analysis_notify.notify_one();
     Ok(publish_collection_snapshot(&state))
 }
@@ -11984,6 +12618,7 @@ async fn clear_cache(
     publish_history_if_changed(&state, &history);
     let _ = publish_collection_snapshot(&state);
     state.analysis_notify.notify_one();
+    state.metadata_notify.notify_one();
     Ok(stats)
 }
 
@@ -12005,7 +12640,7 @@ fn export_library_to_path(
         .get()
         .ok_or_else(|| "Library database is not initialized.".to_owned())?;
     db.flush_pending()?;
-    let export = db.export_library(include_paths, env!("CARGO_PKG_VERSION"))?;
+    let export = db.export_library(include_paths, app_version())?;
     let bytes = serde_json::to_vec_pretty(&export)
         .map_err(|error| format!("encode library export: {error}"))?;
     if let Some(parent) = path.parent()
@@ -12082,6 +12717,7 @@ fn reload_in_memory_from_db(state: &AppState) -> Result<(), String> {
     if let Ok(snapshot) = current_party_snapshot(state) {
         state.publish_snapshot(&snapshot);
     }
+    state.metadata_notify.notify_one();
     Ok(())
 }
 
@@ -12293,8 +12929,11 @@ fn analyze_track_now(
         return Err("invalid track identifier".to_owned());
     }
     if provider == "local" {
-        state.collection.reanalyze(Some(vec![source_id.clone()]))?;
-        publish_collection_snapshot(&state);
+        // Retrying a track only clears its failed/on-demand state; no manual bulk job is
+        // queued. If the track is inside the current analysis window it starts immediately,
+        // otherwise it stays On demand until it re-enters the window.
+        state.collection.reset_cancelled_foreground(&source_id);
+        publish_collection_track_delta(&state, std::slice::from_ref(&source_id));
     }
     let key = track_key(&provider, &source_id);
     if let Ok(mut done) = state.analysis_local_done.lock() {
@@ -12408,12 +13047,14 @@ async fn stop_party(state: State<'_, AppState>) -> Result<RuntimeStatusDto, Stri
 #[tauri::command]
 fn pause_playback(state: State<'_, AppState>) -> PlaybackStatusDto {
     state.audio.pause();
+    wake_analysis_after_playback_change(state.inner());
     playback_status(&state)
 }
 
 #[tauri::command]
 fn resume_playback(state: State<'_, AppState>) -> PlaybackStatusDto {
     state.audio.resume();
+    state.analysis_notify.notify_one();
     playback_status(&state)
 }
 
@@ -12794,6 +13435,7 @@ fn remove_pending_proposal_inner(
     }
     handle_queue_state(state, &snapshot);
     sync_transition_override(state, &snapshot);
+    state.analysis_notify.notify_one();
     Ok(snapshot)
 }
 
@@ -13529,13 +14171,33 @@ fn dev_git_branch() -> Option<String> {
     option_env!("PARTY_PLAYER_GIT_BRANCH").and_then(sanitize_git_branch)
 }
 
+fn dev_git_commit() -> Option<String> {
+    option_env!("PARTY_PLAYER_GIT_COMMIT").and_then(|raw| {
+        let commit = raw.trim();
+        if (7..=40).contains(&commit.len())
+            && commit
+                .chars()
+                .all(|character| character.is_ascii_hexdigit())
+        {
+            Some(commit[..7].to_ascii_lowercase())
+        } else {
+            None
+        }
+    })
+}
+
+pub(crate) fn app_version() -> &'static str {
+    option_env!("PARTY_PLAYER_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
 #[tauri::command]
 fn get_app_info() -> AppInfoDto {
     AppInfoDto {
         name: "Party Player".to_owned(),
-        version: env!("CARGO_PKG_VERSION").to_owned(),
+        version: app_version().to_owned(),
         target: compile_target().to_owned(),
         git_branch: dev_git_branch(),
+        git_commit: dev_git_commit(),
     }
 }
 
@@ -13622,11 +14284,18 @@ fn configure_host_identity(state: &AppState) {
             "Host".to_owned()
         }
     };
-    if let Ok(mut settings) = state.settings.lock() {
+    let normalized = if let Ok(mut settings) = state.settings.lock() {
+        let changed =
+            settings.host_name != applied_name || settings.host_label != default_host_label();
         settings.host_name = applied_name;
         settings.host_label = default_host_label();
+        changed
+    } else {
+        false
+    };
+    if normalized {
+        persist_settings(state);
     }
-    persist_settings(state);
     if let Some(notice) = notice {
         state.emit_notice("warning", notice);
     }
@@ -13714,6 +14383,7 @@ fn set_pause_analysis_on_battery(
     };
     persist_settings(state);
     state.analysis_notify.notify_one();
+    state.metadata_notify.notify_one();
     Ok(updated)
 }
 
@@ -13726,19 +14396,17 @@ fn get_power_status(state: State<'_, AppState>) -> Option<PowerStatusDto> {
         .lock()
         .map(|settings| settings.pause_analysis_on_battery)
         .unwrap_or(true);
-    let playback_active = playback_is_active(state);
-    if !power_state.available && !playback_active {
+    if !power_state.available {
         return None;
     }
-    let background_paused =
-        playback_active || power::should_pause_background_analysis(&power_state, pause_on_battery);
-    let reason = if playback_active {
-        Some("Playback is active; background analysis is paused.".to_owned())
-    } else if background_paused {
+    // Pause-on-battery applies to automatic tag reading only. Playback never pauses tag
+    // reading or on-demand current/next DJ analysis; paused playback is never "active".
+    let background_paused = power::should_pause_background_analysis(&power_state, pause_on_battery);
+    let reason = if background_paused {
         if power_state.power_saver {
-            Some("Power saver is active; background analysis is paused.".to_owned())
+            Some("Power saver is active; tag reading is paused.".to_owned())
         } else {
-            Some("Running on battery; background analysis is paused.".to_owned())
+            Some("Running on battery; tag reading is paused.".to_owned())
         }
     } else {
         None
@@ -13753,6 +14421,196 @@ fn get_power_status(state: State<'_, AppState>) -> Option<PowerStatusDto> {
         background_paused,
         reason,
     })
+}
+
+fn followed_artist_refresh_due(last_attempt_secs: Option<u64>, now_secs: u64) -> bool {
+    match last_attempt_secs {
+        None | Some(0) => true,
+        Some(last) if now_secs < last => true,
+        Some(last) => now_secs.saturating_sub(last) >= FOLLOWED_ARTIST_REFRESH_INTERVAL_SECS,
+    }
+}
+
+fn sanitize_followed_artist(
+    name: &str,
+    provider: Option<&str>,
+) -> Result<(String, Option<String>), String> {
+    let clean = name.trim();
+    if clean.is_empty() || clean.chars().any(char::is_control) {
+        return Err("Enter an artist name.".to_owned());
+    }
+    let clean = sanitize_artist_metadata(Some(clean.to_owned()))
+        .ok_or_else(|| "Enter a valid artist name.".to_owned())?;
+    let provider = provider
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            let lower = value.to_ascii_lowercase();
+            match lower.as_str() {
+                "youtube" | "soundcloud" | "local" => lower,
+                _ => "youtube".to_owned(),
+            }
+        });
+    Ok((clean, provider))
+}
+
+fn followed_artists_snapshot(state: &AppState) -> Vec<FollowedArtist> {
+    state
+        .settings
+        .lock()
+        .map(|settings| settings.followed_artists.clone())
+        .unwrap_or_default()
+}
+
+async fn refresh_followed_artists_entries(
+    state: &AppState,
+    targets: Option<Vec<String>>,
+    only_due: bool,
+) -> Result<Vec<FollowedArtist>, String> {
+    static FOLLOWED_REFRESH_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let now = unix_secs_now();
+    let selected: Vec<FollowedArtist> = {
+        let mut settings = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock is poisoned".to_owned())?;
+        let mut selected = Vec::new();
+        for artist in &mut settings.followed_artists {
+            let matches = if let Some(targets) = targets.as_ref() {
+                targets
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&artist.name))
+            } else if only_due {
+                followed_artist_refresh_due(artist.last_attempt_secs, now)
+            } else {
+                true
+            };
+            if matches {
+                artist.refresh_generation = FOLLOWED_REFRESH_COUNTER
+                    .fetch_add(1, Ordering::Relaxed)
+                    .wrapping_add(1);
+                selected.push(artist.clone());
+            }
+        }
+        selected
+    };
+    if selected.is_empty() {
+        return Ok(followed_artists_snapshot(state));
+    }
+    let mut changed = false;
+    for artist in selected {
+        let discovery = Arc::clone(&state.discovery);
+        let query = artist.name.clone();
+        let artist_filter = artist.name.clone();
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            discovery.search_page_dto(
+                &query,
+                None,
+                FOLLOWED_ARTIST_TRACK_LIMIT,
+                Some(&artist_filter),
+            )
+        })
+        .await;
+        let (tracks, error) = match result {
+            Ok(Ok(page)) => (Some(page.results), None),
+            Ok(Err(error)) => (None, Some(format!("{error:?}"))),
+            Err(error) => (None, Some(format!("artist refresh task failed: {error}"))),
+        };
+        if let Ok(mut settings) = state.settings.lock()
+            && let Some(entry) = settings.followed_artists.iter_mut().find(|entry| {
+                entry.name.eq_ignore_ascii_case(&artist.name)
+                    && entry.refresh_generation == artist.refresh_generation
+            })
+        {
+            entry.last_attempt_secs = Some(now);
+            if let Some(tracks) = tracks {
+                entry.tracks = tracks;
+                entry.last_refreshed_secs = Some(now);
+                entry.last_error = None;
+            } else {
+                entry.last_error = error;
+            }
+            changed = true;
+        }
+    }
+    if changed {
+        persist_settings(state);
+    }
+    let list = followed_artists_snapshot(state);
+    state.emit_event("party://followed-artists", &list);
+    Ok(list)
+}
+
+#[tauri::command]
+fn get_followed_artists(state: State<'_, AppState>) -> Result<Vec<FollowedArtist>, String> {
+    Ok(followed_artists_snapshot(state.inner()))
+}
+
+#[tauri::command]
+async fn set_followed_artist(
+    state: State<'_, AppState>,
+    name: String,
+    provider: Option<String>,
+    followed: bool,
+) -> Result<Vec<FollowedArtist>, String> {
+    let state = state.inner().clone();
+    let (name, provider) = sanitize_followed_artist(&name, provider.as_deref())?;
+    let changed = {
+        let mut settings = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock is poisoned".to_owned())?;
+        if followed {
+            if let Some(entry) = settings
+                .followed_artists
+                .iter_mut()
+                .find(|entry| entry.name.eq_ignore_ascii_case(&name))
+            {
+                if provider.is_some() {
+                    entry.provider = provider;
+                }
+                false
+            } else {
+                settings.followed_artists.push(FollowedArtist {
+                    name: name.clone(),
+                    provider,
+                    followed_at_secs: unix_secs_now(),
+                    last_refreshed_secs: None,
+                    last_attempt_secs: None,
+                    last_error: None,
+                    tracks: Vec::new(),
+                    refresh_generation: 0,
+                });
+                true
+            }
+        } else {
+            let before = settings.followed_artists.len();
+            settings
+                .followed_artists
+                .retain(|entry| !entry.name.eq_ignore_ascii_case(&name));
+            settings.followed_artists.len() != before
+        }
+    };
+    if followed {
+        // Persist before the network refresh so a slow/failed refresh or app exit cannot
+        // drop a newly followed artist.
+        persist_settings(&state);
+        return refresh_followed_artists_entries(&state, Some(vec![name]), false).await;
+    }
+    if changed {
+        persist_settings(&state);
+    }
+    let list = followed_artists_snapshot(&state);
+    state.emit_event("party://followed-artists", &list);
+    Ok(list)
+}
+
+#[tauri::command]
+async fn refresh_followed_artists(
+    state: State<'_, AppState>,
+) -> Result<Vec<FollowedArtist>, String> {
+    let state = state.inner().clone();
+    refresh_followed_artists_entries(&state, None, false).await
 }
 
 #[tauri::command]
@@ -13770,16 +14628,78 @@ fn get_settings(state: State<'_, AppState>) -> AppSettings {
         .unwrap_or_default()
 }
 
+async fn refresh_followed_artists_due(state: AppState) {
+    let has_due = state
+        .settings
+        .lock()
+        .map(|settings| {
+            let now = unix_secs_now();
+            settings
+                .followed_artists
+                .iter()
+                .any(|artist| followed_artist_refresh_due(artist.last_attempt_secs, now))
+        })
+        .unwrap_or(false);
+    if !has_due {
+        return;
+    }
+    let _ = refresh_followed_artists_entries(&state, None, true).await;
+}
+
+fn write_text_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("settings.json");
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_file_name(format!(
+        ".{file_name}.{}.{}.{}.tmp",
+        std::process::id(),
+        unix_nanos_now(),
+        counter
+    ));
+    let write_result = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        });
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn persist_settings(state: &AppState) {
     let Some(path) = state.settings_path.get() else {
         return;
     };
-    let Ok(mut settings) = state.settings.lock().map(|settings| settings.clone()) else {
+    // Hold the settings lock across serialization and write so concurrent callers cannot
+    // overwrite a newer snapshot with a stale one.
+    let Ok(mut settings) = state.settings.lock() else {
         return;
     };
     settings.host_label = default_host_label();
-    if let Ok(text) = serde_json::to_string_pretty(&settings) {
-        let _ = fs::write(path, text);
+    if let Ok(text) = serde_json::to_string_pretty(&*settings)
+        && let Err(error) = write_text_atomic(path, &text)
+    {
+        eprintln!(
+            "settings persist failed: {}",
+            truncate_error_detail(&error.to_string(), ERROR_DETAIL_MAX_CHARS)
+        );
     }
 }
 
@@ -14425,6 +15345,7 @@ pub fn run() {
         .plugin(android_update::plugin())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
         .manage(update::PendingUpdate::default())
         .manage(AppState::new())
         .setup(|app| {
@@ -14532,17 +15453,75 @@ pub fn run() {
             prune_audio_cache(&cache_dir, MAX_AUDIO_CACHE_BYTES);
             let models_dir = cache_root.join("models");
             configure_analysis_engines(&state, &models_dir);
-            let settings_path = cache_root.join("settings.json");
-            if let Ok(text) = fs::read_to_string(&settings_path)
-                && let Ok(loaded) = serde_json::from_str::<AppSettings>(&text)
-            {
+            let app_data_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| cache_root.clone());
+            let app_data_ready = match fs::create_dir_all(&app_data_dir) {
+                Ok(()) => true,
+                Err(error) => {
+                    eprintln!(
+                        "history data dir unavailable: {}",
+                        truncate_error_detail(&error.to_string(), ERROR_DETAIL_MAX_CHARS)
+                    );
+                    false
+                }
+            };
+            let legacy_settings_path = cache_root.join("settings.json");
+            let settings_path = if app_data_ready {
+                app_data_dir.join("settings.json")
+            } else {
+                legacy_settings_path.clone()
+            };
+            let mut migrated_from_legacy = false;
+            let mut settings_file_unreadable = false;
+            let mut settings_text = None;
+            match fs::read_to_string(&settings_path) {
+                Ok(text) => settings_text = Some(text),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if settings_path != legacy_settings_path {
+                        match fs::read_to_string(&legacy_settings_path) {
+                            Ok(text) => {
+                                settings_text = Some(text);
+                                migrated_from_legacy = true;
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => {
+                                eprintln!("legacy settings read failed: {error}");
+                                settings_file_unreadable = true;
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!("settings read failed: {error}");
+                    settings_file_unreadable = true;
+                }
+            }
+            let loaded_settings = settings_text.and_then(|text| match serde_json::from_str::<AppSettings>(&text) {
+                Ok(loaded) => Some(loaded),
+                Err(error) => {
+                    eprintln!("settings parse failed: {error}");
+                    migrated_from_legacy = false;
+                    settings_file_unreadable = true;
+                    None
+                }
+            });
+            let migrate_settings = migrated_from_legacy && loaded_settings.is_some();
+            if let Some(loaded) = loaded_settings {
                 if let Ok(mut settings) = state.settings.lock() {
                     *settings = loaded.clone();
                     settings.host_label = default_host_label();
                 }
                 configure_analysis_reccobeats(&state, loaded.reccobeats_enabled);
             }
-            let _ = state.settings_path.set(settings_path);
+            let _ = state.settings_path.set(settings_path.clone());
+            if migrate_settings {
+                persist_settings(&state);
+                if settings_path.exists() {
+                    let _ = fs::remove_file(&legacy_settings_path);
+                }
+            }
             let support_first_seen_initialized = state
                 .settings
                 .lock()
@@ -14555,23 +15534,12 @@ pub fn run() {
                     }
                 })
                 .unwrap_or(false);
-            if support_first_seen_initialized {
+            if support_first_seen_initialized && !settings_file_unreadable {
                 persist_settings(&state);
             }
             let _ = state.cache_dir.set(cache_dir.clone());
             let _ = state.discovery_cache_dir.set(cache_root.join("discovery"));
             let _ = state.thumbnail_dir.set(thumbnail_dir);
-
-            let app_data_dir = app
-                .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| cache_root.clone());
-            if let Err(error) = fs::create_dir_all(&app_data_dir) {
-                eprintln!(
-                    "history data dir unavailable: {}",
-                    truncate_error_detail(&error.to_string(), ERROR_DETAIL_MAX_CHARS)
-                );
-            }
             update::configure_state_dir(&app_data_dir);
             update::reconcile_on_startup();
             let analysis_store_dir = app_data_dir.join("analysis");
@@ -14733,6 +15701,8 @@ pub fn run() {
             tauri::async_runtime::spawn(monitor_loop(state.clone()));
             tauri::async_runtime::spawn(controller_loop(state.clone()));
             tauri::async_runtime::spawn(analysis_loop(state.clone()));
+            tauri::async_runtime::spawn(metadata_loop(state.clone()));
+            tauri::async_runtime::spawn(refresh_followed_artists_due(state.clone()));
             tauri::async_runtime::spawn(provider_probe_loop(state.clone()));
             tauri::async_runtime::spawn(prefetch_loop(state.clone()));
             tauri::async_runtime::spawn(db_flush_loop(state));
@@ -14747,7 +15717,9 @@ pub fn run() {
             pick_collection_folders,
             rescan_collection_folder,
             remove_collection_folder,
-            reanalyze_collection,
+            set_tag_reading_paused,
+            stop_tag_reading,
+            stop_collection_background_analysis,
             toggle_current_like,
             toggle_track_like,
             get_storage_stats,
@@ -14799,6 +15771,9 @@ pub fn run() {
             set_host_identity,
             set_auto_fill_enabled,
             request_auto_fill,
+            get_followed_artists,
+            set_followed_artist,
+            refresh_followed_artists,
             set_pause_analysis_on_battery,
             get_power_status,
             set_auto_dj_profile,
@@ -15806,17 +16781,106 @@ mod tests {
             .into_iter()
             .map(|candidate| track_key(&candidate.provider, &candidate.source_id))
             .collect();
+        // Bounded window: current playback + the next two queued tracks only.
         assert_eq!(
             order,
-            vec![
-                "youtube:currentid",
-                "youtube:activea",
-                "youtube:activeb",
-                "youtube:futurenew",
-                "youtube:futureold",
-                "youtube:earlier",
-            ]
+            vec!["youtube:currentid", "youtube:activea", "youtube:activeb"]
         );
+        let mut queued_only = snapshot.clone();
+        queued_only.current_playback = None;
+        let queued_order: Vec<String> = analysis_candidate_order(&queued_only)
+            .into_iter()
+            .map(|candidate| track_key(&candidate.provider, &candidate.source_id))
+            .collect();
+        assert_eq!(queued_order, vec!["youtube:activea", "youtube:activeb"]);
+    }
+
+    #[test]
+    fn metadata_worker_pool_processes_probe_jobs_and_replies() {
+        let sender = spawn_metadata_worker(0).expect("spawn metadata worker");
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        sender
+            .send((
+                LocalSource::Path(PathBuf::from(
+                    "/nonexistent/party-player-metadata-worker-test.mp3",
+                )),
+                reply_tx,
+            ))
+            .expect("send probe job");
+        let update = reply_rx.blocking_recv().expect("worker reply");
+        assert_eq!(update.title, None);
+        assert_eq!(update.artist, None);
+    }
+
+    #[test]
+    fn collection_scan_activity_detects_queued_and_running_folders() {
+        let state = AppState::new();
+        assert!(!collection_scan_is_active(&state, "folder-a"));
+        {
+            let mut queue = state
+                .collection_scan_queue
+                .state
+                .lock()
+                .expect("scan queue");
+            queue.queued_keys.insert("folder-a".to_owned());
+        }
+        assert!(collection_scan_is_active(&state, "folder-a"));
+        assert!(!collection_scan_is_active(&state, "folder-b"));
+        {
+            let mut queue = state
+                .collection_scan_queue
+                .state
+                .lock()
+                .expect("scan queue");
+            queue.queued_keys.remove("folder-a");
+            queue.running = Some(("folder-b".to_owned(), Arc::new(AtomicBool::new(false))));
+        }
+        assert!(!collection_scan_is_active(&state, "folder-a"));
+        assert!(collection_scan_is_active(&state, "folder-b"));
+    }
+
+    #[test]
+    fn wake_analysis_clears_background_cooldown() {
+        let state = AppState::new();
+        state
+            .monitor
+            .lock()
+            .expect("monitor")
+            .background_cooldown_until = Some(std::time::Instant::now() + Duration::from_secs(30));
+        wake_analysis_after_playback_change(&state);
+        assert!(
+            state
+                .monitor
+                .lock()
+                .expect("monitor")
+                .background_cooldown_until
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn active_playback_predicate_ignores_paused_loaded_tracks() {
+        assert!(active_playback_state(
+            true, false, false, false, false, false
+        ));
+        assert!(!active_playback_state(
+            true, true, false, false, false, false
+        ));
+        assert!(!active_playback_state(
+            false, false, false, false, false, false
+        ));
+        assert!(!active_playback_state(
+            false, true, false, false, false, false
+        ));
+        assert!(active_playback_state(
+            false, false, true, false, false, false
+        ));
+        assert!(active_playback_state(
+            false, true, true, false, false, false
+        ));
+        assert!(active_playback_state(true, true, false, true, false, false));
+        assert!(active_playback_state(true, true, false, false, true, false));
+        assert!(active_playback_state(true, true, false, false, false, true));
     }
 
     #[test]
@@ -18605,6 +19669,198 @@ mod tests {
     }
 
     #[test]
+    fn discovery_suggestions_merge_local_history_and_youtube_providers() {
+        let (state, dir) = discovery_test_state("suggestions-merge-providers");
+        let mut history_entry = sample_history_entry(1);
+        history_entry.artist = Some("ODGPROD".to_owned());
+        history_entry.provider = "soundcloud".to_owned();
+        history_entry.cached = true;
+        history_entry.origin = Some("cache".to_owned());
+        *state.history.lock().expect("history") = vec![history_entry];
+        lock_unpoison(&state.discovery.recent_authors).insert(
+            normalize_artist_key("ODGPROD"),
+            RecentAuthorInfo {
+                display_name: "ODGPROD".to_owned(),
+                provider: "local".to_owned(),
+                cached: false,
+                local: true,
+            },
+        );
+        TestBackend::new()
+            .suggestions(|_query| {
+                Ok(vec![ProviderSuggestionItem {
+                    text: "ODGPROD - Topic".to_owned(),
+                    is_artist: true,
+                }])
+            })
+            .install(&state, "youtube");
+
+        let suggestions = state
+            .discovery
+            .suggestions_structured("odg", 8)
+            .expect("suggestions");
+        let artists: Vec<_> = suggestions
+            .iter()
+            .filter(|item| item.kind == "artist")
+            .collect();
+        assert_eq!(artists.len(), 1);
+        let artist = artists[0];
+        assert_eq!(artist.text, "ODGPROD");
+        assert_eq!(artist.artist.as_deref(), Some("ODGPROD"));
+        assert_eq!(artist.provider.as_deref(), Some("soundcloud"));
+        assert_eq!(
+            artist.providers,
+            vec![
+                "soundcloud".to_owned(),
+                "local".to_owned(),
+                "youtube".to_owned()
+            ]
+        );
+        assert!(artist.cached);
+        assert!(artist.local);
+        assert!(artist.icon_url.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_suggestions_reserve_room_for_youtube_before_local_fill() {
+        let (state, dir) = discovery_test_state("suggestions-reserve-youtube");
+        let history: Vec<_> = (0..8)
+            .map(|index| {
+                let mut entry = sample_history_entry(index + 1);
+                entry.artist = Some(format!("Alpha {index}"));
+                entry.provider = "soundcloud".to_owned();
+                entry
+            })
+            .collect();
+        *state.history.lock().expect("history") = history;
+        TestBackend::new()
+            .suggestions(|_query| {
+                Ok(vec![
+                    ProviderSuggestionItem {
+                        text: "Alpha YouTube".to_owned(),
+                        is_artist: true,
+                    },
+                    ProviderSuggestionItem {
+                        text: "alpha live".to_owned(),
+                        is_artist: false,
+                    },
+                ])
+            })
+            .install(&state, "youtube");
+
+        let suggestions = state
+            .discovery
+            .suggestions_structured("alpha", 8)
+            .expect("suggestions");
+        assert_eq!(suggestions.len(), 8);
+        let youtube_artist = suggestions
+            .iter()
+            .find(|item| item.kind == "artist" && item.text == "Alpha YouTube")
+            .expect("YouTube artist suggestion");
+        assert_eq!(youtube_artist.provider.as_deref(), Some("youtube"));
+        assert!(youtube_artist.providers.contains(&"youtube".to_owned()));
+        assert!(
+            suggestions
+                .iter()
+                .any(|item| item.kind == "query" && item.text == "alpha live")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_suggestions_youtube_query_merges_known_artist_provider() {
+        let (state, dir) = discovery_test_state("suggestions-youtube-query-merge");
+        let mut history_entry = sample_history_entry(1);
+        history_entry.artist = Some("ODGPROD".to_owned());
+        history_entry.provider = "soundcloud".to_owned();
+        history_entry.cached = true;
+        *state.history.lock().expect("history") = vec![history_entry];
+        TestBackend::new()
+            .suggestions(|_query| {
+                Ok(vec![ProviderSuggestionItem {
+                    text: "odgprod".to_owned(),
+                    is_artist: false,
+                }])
+            })
+            .install(&state, "youtube");
+
+        let suggestions = state
+            .discovery
+            .suggestions_structured("odg", 8)
+            .expect("suggestions");
+        assert_eq!(suggestions.len(), 1);
+        let artist = &suggestions[0];
+        assert_eq!(artist.kind, "artist");
+        assert_eq!(artist.text, "ODGPROD");
+        assert_eq!(artist.provider.as_deref(), Some("soundcloud"));
+        assert_eq!(
+            artist.providers,
+            vec!["soundcloud".to_owned(), "youtube".to_owned()]
+        );
+        assert!(artist.cached);
+        assert!(suggestions.iter().all(|item| item.kind != "query"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_suggestions_youtube_query_merges_pending_history_artist() {
+        let (state, dir) = discovery_test_state("suggestions-youtube-query-pending-merge");
+        let mut history = Vec::new();
+        for index in 0..3 {
+            let mut entry = sample_history_entry(index + 1);
+            entry.artist = Some(format!("Other {index}"));
+            entry.provider = "soundcloud".to_owned();
+            history.push(entry);
+        }
+        let mut odg = sample_history_entry(10);
+        odg.artist = Some("ODGPROD".to_owned());
+        odg.provider = "soundcloud".to_owned();
+        odg.cached = true;
+        history.push(odg);
+        *state.history.lock().expect("history") = history;
+        lock_unpoison(&state.discovery.recent_authors).insert(
+            normalize_artist_key("ODGPROD"),
+            RecentAuthorInfo {
+                display_name: "ODGPROD".to_owned(),
+                provider: "local".to_owned(),
+                cached: false,
+                local: true,
+            },
+        );
+        TestBackend::new()
+            .suggestions(|_query| {
+                Ok(vec![ProviderSuggestionItem {
+                    text: "ODGPROD".to_owned(),
+                    is_artist: false,
+                }])
+            })
+            .install(&state, "youtube");
+
+        let suggestions = state
+            .discovery
+            .suggestions_structured("o", 8)
+            .expect("suggestions");
+        let artist = suggestions
+            .iter()
+            .find(|item| item.kind == "artist" && item.text == "ODGPROD")
+            .expect("ODGPROD artist suggestion");
+        assert_eq!(artist.provider.as_deref(), Some("soundcloud"));
+        assert_eq!(
+            artist.providers,
+            vec![
+                "soundcloud".to_owned(),
+                "youtube".to_owned(),
+                "local".to_owned()
+            ]
+        );
+        assert!(artist.cached);
+        assert!(artist.local);
+        assert!(suggestions.iter().all(|item| item.kind != "query"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn discovery_quality_batch_validates_caches_negatives_and_bounds_concurrency() {
         let (state, dir) = discovery_test_state("quality");
         let now = Arc::new(AtomicU64::new(5_000));
@@ -19363,6 +20619,79 @@ mod tests {
                 .expect("roundtrip settings");
         assert_eq!(roundtrip, custom);
         assert_eq!(roundtrip.support_prompts.first_seen_unix, Some(1));
+    }
+
+    #[test]
+    fn atomic_settings_write_replaces_file_and_cleans_temp_files() {
+        let dir = temp_dir("settings-atomic");
+        let path = dir.join("settings.json");
+        write_text_atomic(&path, r#"{"version":1}"#).expect("first atomic write");
+        write_text_atomic(&path, r#"{"version":2}"#).expect("second atomic write");
+        assert_eq!(
+            fs::read_to_string(&path).expect("settings file"),
+            r#"{"version":2}"#
+        );
+        let temp_leftovers = fs::read_dir(&dir)
+            .expect("read temp dir")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("settings.json")
+                    && entry.file_name().to_string_lossy().ends_with(".tmp")
+            })
+            .count();
+        assert_eq!(temp_leftovers, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn followed_artist_refresh_due_is_daily_with_clock_rollback_handling() {
+        let day = FOLLOWED_ARTIST_REFRESH_INTERVAL_SECS;
+        let now = 10 * day;
+        assert!(followed_artist_refresh_due(None, now));
+        assert!(followed_artist_refresh_due(Some(0), now));
+        assert!(!followed_artist_refresh_due(Some(now - day + 1), now));
+        assert!(followed_artist_refresh_due(Some(now - day), now));
+        assert!(followed_artist_refresh_due(Some(now + 1), now));
+        assert!(!followed_artist_refresh_due(Some(now), now));
+        assert!(!followed_artist_refresh_due(Some(now - 60), now));
+    }
+
+    #[test]
+    fn followed_artist_settings_default_sanitize_and_roundtrip() {
+        let legacy: AppSettings = serde_json::from_str(
+            r#"{"auto_dj_profile":"smart","reccobeats_enabled":true,"allow_audio_upload":false}"#,
+        )
+        .expect("legacy settings");
+        assert!(legacy.followed_artists.is_empty());
+
+        let (name, provider) =
+            sanitize_followed_artist("  Daft Punk  ", Some("SoundCloud")).expect("artist");
+        assert_eq!(name, "Daft Punk");
+        assert_eq!(provider.as_deref(), Some("soundcloud"));
+        assert!(sanitize_followed_artist("   ", None).is_err());
+        assert!(sanitize_followed_artist("Bad\u{0000}Name", None).is_err());
+
+        let custom = AppSettings {
+            followed_artists: vec![FollowedArtist {
+                name: name.clone(),
+                provider,
+                followed_at_secs: 10,
+                last_refreshed_secs: Some(20),
+                last_attempt_secs: Some(21),
+                last_error: None,
+                tracks: Vec::new(),
+                refresh_generation: 0,
+            }],
+            ..AppSettings::default()
+        };
+        let roundtrip: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&custom).expect("serialize settings"))
+                .expect("roundtrip settings");
+        assert_eq!(roundtrip, custom);
+        assert_eq!(roundtrip.followed_artists[0].name, "Daft Punk");
     }
 
     #[test]

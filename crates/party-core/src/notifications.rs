@@ -131,25 +131,18 @@ impl DomainEvent {
     }
 }
 
-/// Reserved host participant identifier used to suppress self-action notification echoes.
-const HOST_PARTICIPANT_ID: &str = "host";
-
 /// Returns whether a domain event is actionable or exceptional enough to surface as a toast.
 ///
 /// Durable notification history still records every event and keeps existing categories and
 /// preferences; this narrower policy only decides toast eligibility (FR-020):
 /// - actionable join requests are toast-worthy;
-/// - skip votes opened by a guest are toast-worthy (host-opened/self-opened motions are not);
+/// - every opened skip vote is toast-worthy, whoever opened it (host or guest);
 /// - routine approvals, offline/quit/removed chatter, likes and pass/reject/expired results stay
 ///   in durable history without firing a toast.
 #[must_use]
 pub fn is_toast_worthy(event: &DomainEvent) -> bool {
     match &event.kind {
-        DomainEventKind::GuestJoinRequested => true,
-        DomainEventKind::SkipVoteOpened { .. } => event.actor.as_ref().is_some_and(|actor| {
-            let participant = actor.participant.trim();
-            !participant.is_empty() && participant != HOST_PARTICIPANT_ID
-        }),
+        DomainEventKind::GuestJoinRequested | DomainEventKind::SkipVoteOpened { .. } => true,
         DomainEventKind::GuestJoinApproved
         | DomainEventKind::GuestOffline
         | DomainEventKind::GuestQuit
@@ -709,7 +702,7 @@ mod tests {
     fn toast_policy_limits_toasts_to_actionable_events() {
         let preferences = NotificationPreferences::default();
 
-        // Actionable join requests and guest-opened skip votes are toast-worthy.
+        // Actionable join requests and all opened skip votes are toast-worthy.
         let join_request = actor_event(DomainEventKind::GuestJoinRequested);
         assert!(is_toast_worthy(&join_request));
         assert!(toast_eligible(&join_request, &preferences));
@@ -721,7 +714,7 @@ mod tests {
         assert!(is_toast_worthy(&guest_skip_opened));
         assert!(toast_eligible(&guest_skip_opened, &preferences));
 
-        // Host-opened/actor-less skip motions and self-opened host skip votes do not toast.
+        // Host-opened or actor-less skip motions also notify everywhere.
         let host_opened = DomainEvent::new(
             1,
             DomainEventKind::SkipVoteOpened {
@@ -729,7 +722,7 @@ mod tests {
                 eligible_voters: 3,
             },
         );
-        assert!(!is_toast_worthy(&host_opened));
+        assert!(is_toast_worthy(&host_opened));
         let host_actor_opened = DomainEvent::new(
             1,
             DomainEventKind::SkipVoteOpened {
@@ -738,7 +731,7 @@ mod tests {
             },
         )
         .with_actor("host", Some("Host".to_owned()));
-        assert!(!is_toast_worthy(&host_actor_opened));
+        assert!(is_toast_worthy(&host_actor_opened));
 
         // Routine presence, likes and vote results stay in durable history only.
         let quiet_kinds = [

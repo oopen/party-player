@@ -25,7 +25,10 @@ const LARGE_FILE_TIMEOUT_SECS: u64 = 600;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const MAX_APK_BYTES: u64 = 200 * 1024 * 1024;
 const UPDATE_NOTES_LIMIT: usize = 4000;
-const USER_AGENT: &str = concat!("party-player/", env!("CARGO_PKG_VERSION"));
+
+fn user_agent() -> String {
+    format!("party-player/{}", crate::app_version())
+}
 
 const INSTALL_METHOD_NONE: &str = "none";
 #[cfg_attr(not(desktop), allow(dead_code))]
@@ -374,7 +377,7 @@ pub(crate) fn reconcile_on_startup() {
         return;
     };
     let mut state = load_update_state_file(path);
-    if reconcile_state_with_version(&mut state, env!("CARGO_PKG_VERSION"))
+    if reconcile_state_with_version(&mut state, crate::app_version())
         && let Err(error) = save_update_state_file(path, &state)
     {
         eprintln!("update state startup reconciliation failed: {error}");
@@ -740,7 +743,7 @@ fn fetch_json_limited(
 ) -> Result<String, String> {
     let mut response = agent
         .get(url)
-        .header("User-Agent", USER_AGENT)
+        .header("User-Agent", user_agent())
         .header("Accept", accept)
         .call()
         .map_err(|error| format!("{label} request failed: {error}"))?;
@@ -836,7 +839,7 @@ pub async fn check_for_update(
     app: tauri::AppHandle,
     pending: tauri::State<'_, PendingUpdate>,
 ) -> Result<UpdateStatusDto, String> {
-    let current_version = env!("CARGO_PKG_VERSION").to_owned();
+    let current_version = crate::app_version().to_owned();
     let target = crate::compile_target().to_owned();
     let mut status = tauri::async_runtime::spawn_blocking(move || {
         check_release_blocking(&current_version, &target)
@@ -874,7 +877,7 @@ pub async fn check_for_update(
     if let Ok(path) = resolve_state_path(Some(&app))
         && let Ok(_guard) = UPDATE_STATE_LOCK.lock()
     {
-        let current_version = env!("CARGO_PKG_VERSION");
+        let current_version = crate::app_version();
         record_check_at(&path, &status, current_version);
     }
 
@@ -888,7 +891,7 @@ pub fn get_update_state(app: tauri::AppHandle) -> Result<UpdateStateDto, String>
     let _guard = UPDATE_STATE_LOCK
         .lock()
         .map_err(|_| "update state lock is poisoned".to_owned())?;
-    get_state_at(&path, env!("CARGO_PKG_VERSION"))
+    get_state_at(&path, crate::app_version())
 }
 
 /// Persists the target version before a desktop or Android install/restart is started.
@@ -912,7 +915,7 @@ pub fn take_update_installed_notification(app: tauri::AppHandle) -> Result<Optio
     let _guard = UPDATE_STATE_LOCK
         .lock()
         .map_err(|_| "update state lock is poisoned".to_owned())?;
-    take_installed_notification_at(&path, env!("CARGO_PKG_VERSION"))
+    take_installed_notification_at(&path, crate::app_version())
 }
 
 /// Persists (or clears with `None`/empty) a dismissed update banner tag across restarts.
@@ -1066,7 +1069,7 @@ fn download_update_file(
         let agent = build_agent(LARGE_FILE_TIMEOUT_SECS);
         let mut response = agent
             .get(url)
-            .header("User-Agent", USER_AGENT)
+            .header("User-Agent", user_agent())
             .header("Accept", "application/octet-stream")
             .call()
             .map_err(|error| format!("Update download failed: {error}"))?;

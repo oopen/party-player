@@ -14,7 +14,7 @@ import {
 } from './funding';
 
 describe('bundled funding data', () => {
-	it('loads the embedded pending configuration without network access', () => {
+	it('loads the embedded GitHub Sponsors configuration without network access', () => {
 		const fetchSpy = vi.fn(() => {
 			throw new Error('unexpected network request');
 		});
@@ -22,11 +22,16 @@ describe('bundled funding data', () => {
 		try {
 			const data = loadFundingData();
 			expect(data.schemaVersion).toBe(1);
-			expect(data.channels).toEqual([]);
-			expect(data.configured).toBe(false);
+			expect(data.channels).toHaveLength(1);
+			expect(data.channels[0]).toMatchObject({
+				id: 'github_sponsors',
+				username: 'oopen',
+				url: 'https://github.com/sponsors/oopen'
+			});
+			expect(data.configured).toBe(true);
 			expect(data.contributors).toEqual([]);
 			expect(data.supporters).toEqual([]);
-			expect(data.configUpdatedAt).toBe('2026-12-29T00:00:00Z');
+			expect(data.configUpdatedAt).toBe('2026-12-31T00:00:00Z');
 			expect(data.supportersUpdatedAt).toBe('2026-12-29T00:00:00Z');
 			expect(fetchSpy).not.toHaveBeenCalled();
 		} finally {

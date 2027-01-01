@@ -13,10 +13,12 @@ the party/TV screen never show funding links, reminder prompts or supporter data
   **Settings → Support & reminders**, and from the Master navigation.
 
 The Support page lists only funding channels that maintainers have actually configured
-and verified. At the moment funding accounts are still pending, so the page shows a
-clear pending-accounts notice instead of placeholder or dead links. When an official
-channel is enabled, it appears with its provider name and opens in your browser; Party
-Player never embeds a payment page or loads a funding platform inside the app.
+and verified. GitHub Sponsors is configured at
+[github.com/sponsors/oopen](https://github.com/sponsors/oopen). Other channels appear
+only when they are enabled; otherwise the page shows a clear pending-accounts notice
+instead of placeholder or dead links. Enabled channels appear with their provider name
+and open in your browser; Party Player never embeds a payment page or loads a funding
+platform inside the app.
 
 ## Non-financial ways to help
 

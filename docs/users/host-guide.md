@@ -43,6 +43,18 @@ The **Search** workspace is the home screen.
 - Type a song, artist or mood, choose a provider filter if needed and select a result
   to add it to the queue. Click an artist name or an artist suggestion to filter the
   results to that artist; remove the artist chip to return to the full result set.
+- Use **ArrowDown/ArrowUp** in the search field to preview suggestions in place; ArrowUp
+  past the first suggestion (or Escape/blur) restores the term you typed. Enter selects
+  the highlighted suggestion without submitting a previewed query early. Suggestions
+  merge the same artist across local library, history, SoundCloud and YouTube into one
+  row showing every available provider, and the list expands to fit the viewport without
+  unnecessary clipping.
+- Follow an artist from an artist filter/results header with **Follow**. **Followed
+  artists** stays visible in Search (with a compact hint when empty), keeps a persisted list
+  with cached latest tracks, refreshes automatically at startup at most once per day, and
+  offers a **Refresh** button for manual updates; follow toggles and cards let you reopen an
+  artist or unfollow it. Subscriptions are saved in app data immediately so folder changes,
+  restarts or cache cleanup do not remove them.
 - Paste a YouTube or SoundCloud track link into the search field (or share it to Party
   Player on Android / pass it to the desktop binary) to resolve the track and add it to
   the queue. Only allowlisted YouTube/SoundCloud hosts are accepted; the resolved row has
@@ -79,34 +91,53 @@ The **Sounds** workspace collects cached tracks from YouTube/SoundCloud and musi
 folders on the host device in one library.
 
 - **Music folders** in the Sounds header opens the folder manager dialog: add folders
-  with the multi-folder picker, enter a path manually, rescan/reanalyze or remove folders
-  without cluttering the library. Folders are scanned recursively for common audio formats
+  with the multi-folder picker, enter a path manually, rescan or remove folders without
+  cluttering the library. Clicking the activity bar below the header also opens this
+  dialog. Folders are scanned recursively for common audio formats
   (MP3, M4A/M4B/MP4 AAC/ALAC, AAC, FLAC, WAV PCM/ADPCM, CAF, OGG/OGA Vorbis/Opus, Opus,
   WebM, MKV with supported codecs). Embedded tags (title, artist, album, album artist,
   genre, year, track/disc, format) are read, with filename `Artist - Title` fallback.
 - Adding or rescanning folders runs in a low-priority background queue: the folder
   manager closes immediately after selection, folders show queued/scanning status, and
-  you can reopen it to add more folders while earlier scans and analyses continue.
+  you can reopen it to add more folders while earlier scans continue. Large folders
+  (including thousands of tracks on an Android SD card) are enumerated in batches with
+  no 10 000-track cap; the folder card shows how many tracks have been discovered while
+  scanning.
 - On Android, the folder picker uses the system Storage Access Framework (SAF) on
   internal storage and SD cards, keeping persistent read access without copying files.
-  Library rows show the detected container/codec, bitrate, bit depth and sample rate in
-  the coloured quality badge. SAF tracks use the same background analysis and waveform
-  pipeline as desktop folders by reading documents directly through their system
-  descriptors; no audio is copied into app storage.
-- New files are analyzed in the background for BPM, key, style tags, energy, vocal
-  score and loudness. A global progress bar below the top header on every tab shows
-  active scans, queued folders, analyzed/total tracks, percentage and pause reasons
-  (playback or battery policy), then hides automatically when work finishes. Per-row
-  progress and folder counts remain available in Sounds. Results persist in app data
-  across restarts. Analysis runs below playback/UI priority with bounded CPU threads;
-  interrupted tracks are retried instead of being saved as partial results.
+  Folder cards label the storage medium (Internal storage or SD card) so two folders
+  named `Music` stay distinguishable. Library rows show the detected container/codec,
+  bitrate, bit depth and sample rate in the coloured quality badge. SAF tracks are read
+  directly through their system descriptors; no audio is copied into app storage.
+- The library uses four clear concepts:
+  - **File scan** finds audio files in a folder without opening them.
+  - **Tag reading** automatically reads lightweight tags (title, artist, album, duration,
+    genre, year, format) in the background. A global progress bar below the header shows
+    progress without blocking navigation or audio; large libraries update in small
+    incremental batches. Reads that fail keep the filename fallback, and a folder or
+    track can be used immediately. You can **Pause**, **Resume** or **Stop** tag reading
+    from the activity bar; pending tags stay queued and resume later. Tag reading keeps
+    running while music is playing or paused, and only pauses on battery/power-saver if
+    the battery policy is enabled.
+  - **DJ analysis** computes BPM, beatgrid, key, style tags, energy, vocal score, loudness
+    and waveform **on demand only**: for the current track and the next two queued
+    tracks. Imported or unqueued tracks stay **On demand**; there is no full-library
+    background analysis and no manual full-library reanalysis button. Completed tracks are **DJ-ready**
+    and cached; failed tracks retry when they re-enter the current/queued window.
+  - If an older build left background DJ jobs behind, they are cleaned up automatically;
+    any residual job is shown as `Background DJ analysis · N tracks` with a **Stop**
+    button that clears it without touching playback or DJ-ready tracks.
+- Pausing playback never pauses tag reading or DJ analysis, and stopping, skipping or
+  removing playback immediately releases any pending work. Analysis runs below
+  playback/UI priority with bounded CPU threads; interrupted tracks are retried instead
+  of being saved as partial results. The activity bar shows the active phase, progress
+  and pause reasons; clicking it opens the **Music folders** dialog.
 - The native multi-folder picker is available on desktop (path entry remains available)
   and on Android via the system folder picker (internal storage or SD card). If a
   provider cannot grant persistent folder access, Party Player asks you to choose a
   folder from device storage instead of claiming access was revoked.
-- Use **Reanalyze all** or a folder's reanalyze button in the folder manager, or a row's
-  reanalyze button, to force fresh analysis. **Rescan** refreshes a folder after files
-  were added or removed.
+- **Rescan** refreshes a folder after files were added or removed. There is no manual
+  full-library or per-track reanalysis action: queue a track to analyze it on demand.
 - Search by title, artist, filename or folder, filter by source (all/cached/folders),
   style and artist, and sort by title, artist, duration, BPM or recent additions.
 - **Queue** adds a row to the normal fair queue. Local files use an opaque library ID;
@@ -126,7 +157,7 @@ Pending tracks are grouped into **sliding rounds**:
   from the previous round's last track.
 - **Up next** shows round separators, BPM/style metrics, and a per-track analysis
   progress bar with stage markers (Waveform, BPM, Style, Details, Done) while work is in
-  progress; completed analyses collapse to a compact **Analyzed** marker, with cache/
+  progress; completed analyses collapse to a compact **DJ-ready** marker, with cache/
   prefetch status and retry when analysis fails.
 - **History** is its own workspace: previous tracks appear once with their latest play
   first, older repeats are collapsed, search filters the unique list, and cached tracks

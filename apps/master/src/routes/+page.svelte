@@ -55,6 +55,7 @@
 		SkipForward,
 		Sparkles,
 		Square,
+		Star,
 		Tag,
 		Trash2,
 		TriangleExclamationPoint,
@@ -85,6 +86,7 @@
 		getCollection,
 		getCollectionFilterOptions,
 		getCurrentWaveform,
+		getFollowedArtists,
 		getHistory,
 		getLyrics,
 		getNotifications,
@@ -105,7 +107,6 @@
 		isUnsupportedCommandError,
 		historyFromSnapshot,
 		hostAddTrack,
-		hostVoteSkip,
 		kickParticipant,
 		makeQrSvg,
 		markAllNotificationsRead,
@@ -118,9 +119,9 @@
 		pickCollectionFolders,
 		publicInviteUrl,
 		queryCollection,
-		reanalyzeCollection,
 		rejectJoin,
 		recordSupportPromptShown,
+		refreshFollowedArtists,
 		removeCollectionFolder,
 		removePendingProposal,
 		requestSkipVote,
@@ -139,10 +140,12 @@
 		setAutoDjProfile,
 		setMixMode,
 		setAutoFillEnabled,
+		setFollowedArtist,
 		setHostIdentity,
 		setJoinPolicy,
 		setNotificationPreferences,
 		setPauseAnalysisOnBattery,
+		setTagReadingPaused,
 		requestAutoFill,
 		setPlaybackVolume,
 		setReccobeatsEnabled,
@@ -152,7 +155,9 @@
 		setUpdateBannerDismissed,
 		snoozeSupportPrompt,
 		startParty,
+		stopCollectionBackgroundAnalysis,
 		stopParty,
+		stopTagReading,
 		subscribePartyEvents,
 		takeUpdateInstalledNotification,
 		toggleCurrentLike,
@@ -164,10 +169,13 @@
 		type CacheClearScope,
 		type CollectionFilterOptions,
 		type CollectionFolder,
+		type CollectionMetadataDelta,
 		type CollectionQuery,
 		type CollectionQuerySort,
 		type CollectionSnapshot,
+		type CollectionSummary,
 		type CollectionTrack,
+		type FollowedArtist,
 		type GuestInviteView,
 		type GuestPresence,
 		type HistoryOutcome,
@@ -214,22 +222,32 @@
 		COLLECTION_PAGE_SIZE,
 		HOST_NAME_MAX_CHARS,
 		analysisPowerStatusCode,
+		artistSuggestionProviders,
 		autoFillPendingProposal,
 		localTrackQuality,
+		isCollectionPlaybackActive,
 		collectionActivityState,
 		collectionFolderScanPercent,
 		collectionFolderScanState,
+		collectionFolderStorageLabel,
 		collectionTagOptions,
 		collectionTrackSearchText,
 		effectiveYearRange,
 		formatByteSize,
+		mergeArtistSuggestions,
 		mergeCollectionPageItems,
 		mergeCollectionSnapshot,
+		mergeCollectionSummary,
+		mergeCollectionTrackUpdates,
 		mergeSortedFilterOptions,
+		advanceCollectionRevision,
+		isStaleCollectionRevision,
+		normalizeCollectionTrack,
 		normalizePowerState,
 		parseCollectionYear,
 		queryCollectionFallback,
 		resolveHostDisplayName,
+		searchSuggestionPreview,
 		resolveHostLabel,
 		trackFormatLabel,
 		trackLikeCount,
@@ -452,7 +470,7 @@
 			key: 'skip_votes',
 			label: 'Skip votes',
 			description:
-				'Skip votes and outcomes. Only guest-opened votes show a toast; results stay in history.'
+				'Skip votes and outcomes. Every opened vote shows a toast; results stay in history.'
 		},
 		{
 			key: 'likes',
@@ -615,14 +633,23 @@
 	let collectionQuerySeq = 0;
 	let collectionQueryTimer: ReturnType<typeof setTimeout> | undefined;
 	let collectionRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+	let collectionMetadataFlushTimer: ReturnType<typeof setTimeout> | undefined;
+	let collectionProgress = $state<CollectionSummary | null>(null);
+	let deferredCollectionProgress: CollectionSummary | null = null;
+	let collectionEventRevision = 0;
+	let pendingCollectionMetadataTracks = new Map<
+		string,
+		{ track: CollectionTrack; revision: number }
+	>();
 	let collectionManualPath = $state('');
 	let collectionPathOpen = $state(false);
 	let collectionPickBusy = $state(false);
 	let collectionPickError = $state<string | null>(null);
 	let collectionAddPathBusy = $state(false);
-	let collectionReanalyzeAllBusy = $state(false);
+	let tagReadingState = $state<'running' | 'paused' | 'stopped'>('running');
+	let tagReadingBusy = $state(false);
+	let backgroundAnalysisStopBusy = $state(false);
 	let collectionFolderBusyId = $state<string | null>(null);
-	let collectionTrackBusyId = $state<string | null>(null);
 	let confirmRemoveFolder = $state<CollectionFolder | null>(null);
 	let removeFolderBusy = $state(false);
 	let collectionFoldersOpen = $state(false);
@@ -673,7 +700,13 @@
 	let suggestions = $state<SearchSuggestion[]>([]);
 	let activeSuggestion = $state(-1);
 	let suggestionsOpen = $state(false);
+	let searchPreviewBase = $state<string | null>(null);
 	let searchFocused = $state(false);
+	let followedArtists = $state<FollowedArtist[]>([]);
+	let followedArtistsLoading = $state(false);
+	let followedArtistsRefreshing = $state(false);
+	let followedArtistBusy = $state<string | null>(null);
+	let followedArtistsError = $state<string | null>(null);
 	let searchHistory = $state<string[]>([]);
 	let knownDurations = $state<Record<string, number>>({});
 	let submittingKey = $state<string | null>(null);
@@ -766,7 +799,13 @@
 	// -----------------------------------------------------------------------
 
 	const partyName = $derived(snapshot?.party_name?.trim() || 'Party Player');
-	const devBranchLabel = $derived(sanitizeDevBranch(appInfo?.git_branch));
+	const devBranchLabel = $derived.by(() => {
+		const branch = sanitizeDevBranch(appInfo?.git_branch);
+		const commit = sanitizeDevCommit(appInfo?.git_commit);
+		if (!branch && !commit) return null;
+		if (branch && commit) return `${branch} @ ${commit}`;
+		return branch ?? `dev · ${commit}`;
+	});
 	const updateBannerVisible = $derived.by(() => {
 		if (
 			!booted ||
@@ -1240,11 +1279,9 @@
 			: null
 	);
 	const collectionPlaybackActive = $derived(
-		Boolean(playback && (playback.playing || playback.preparing)) || audioBusy || awaitingAudio
+		isCollectionPlaybackActive(playback, { audioBusy, awaitingAudio })
 	);
-	const collectionActivity = $derived(
-		collectionActivityState(collection, effectivePowerStatus, collectionPlaybackActive)
-	);
+
 	const autoFillStatusText = $derived.by(() => {
 		if (autoFillPending) {
 			return t('settings.autofill.statusPending', { title: autoFillPending.title });
@@ -1415,7 +1452,7 @@
 		});
 	});
 
-	const collectionFolders = $derived(collection?.folders ?? []);
+	const collectionFolders = $derived(collectionProgress?.folders ?? collection?.folders ?? []);
 	const collectionTracks = $derived(collection?.tracks ?? []);
 	const collectionServerTracks = $derived(
 		collectionServerSupported === true && collectionPageLoaded ? collectionPageItems : []
@@ -1423,8 +1460,10 @@
 	const collectionKnownTracks = $derived(
 		collectionTracks.length > 0 ? collectionTracks : collectionServerTracks
 	);
+	const searchSuggestionTerm = $derived((searchPreviewBase ?? query).trim());
+	const collectionSuggestionLimit = $derived(suggestions.length > 0 ? 3 : 4);
 	const collectionSearchSuggestions = $derived.by<CollectionTrack[]>(() => {
-		const raw = query.trim().toLowerCase();
+		const raw = searchSuggestionTerm.toLowerCase();
 		if (!raw) return [];
 		const terms = raw.split(/\s+/).filter(Boolean);
 		const seen = new Set<string>();
@@ -1448,10 +1487,10 @@
 					leftTitle.localeCompare(rightTitle, undefined, { sensitivity: 'base' })
 				);
 			})
-			.slice(0, 4);
+			.slice(0, collectionSuggestionLimit);
 	});
 	const remoteArtistSuggestions = $derived(
-		suggestions.filter(
+		mergeArtistSuggestions(suggestions).filter(
 			(suggestion) =>
 				suggestion.kind === 'artist' && Boolean(cleanArtist(suggestion.artist ?? suggestion.text))
 		)
@@ -1468,8 +1507,14 @@
 	);
 	const combinedSuggestions = $derived.by<SearchSuggestionItem[]>(() => {
 		const items: SearchSuggestionItem[] = [];
+		const seenKeys = new Set<string>();
+		const push = (item: SearchSuggestionItem) => {
+			if (seenKeys.has(item.key)) return;
+			seenKeys.add(item.key);
+			items.push(item);
+		};
 		for (const track of collectionSearchSuggestions) {
-			items.push({
+			push({
 				kind: 'collection',
 				key: `collection:${track.key}`,
 				track
@@ -1477,7 +1522,7 @@
 		}
 		for (const suggestion of remoteArtistSuggestions) {
 			const artist = cleanArtist(suggestion.artist ?? suggestion.text) ?? suggestion.text.trim();
-			items.push({
+			push({
 				kind: 'artist',
 				key: `artist:${artist.toLowerCase()}`,
 				suggestion: {
@@ -1491,7 +1536,7 @@
 		for (const suggestion of filteredQuerySuggestions) {
 			const text = suggestion.text.trim();
 			if (!text) continue;
-			items.push({
+			push({
 				kind: 'query',
 				key: `query:${text.toLowerCase()}`,
 				suggestion: { ...suggestion, kind: 'query', text }
@@ -1499,19 +1544,28 @@
 		}
 		return items;
 	});
+	const showArtistResultsHeader = $derived(
+		Boolean(submittedArtist && (searching || searched || results.length > 0))
+	);
 	const hasSuggestionDropdown = $derived(suggestionsOpen && combinedSuggestions.length > 0);
-	const collectionPendingCount = $derived(collection?.pending_count ?? 0);
-	const collectionAnalyzingCount = $derived(collection?.analyzing_count ?? 0);
+	const collectionPendingCount = $derived(
+		collectionProgress?.pending_count ?? collection?.pending_count ?? 0
+	);
+	const collectionAnalyzingCount = $derived(
+		collectionProgress?.analyzing_count ?? collection?.analyzing_count ?? 0
+	);
 	const collectionFolderStatsFromFolders = $derived.by(() => {
 		let tracks = 0;
 		let analyzed = 0;
 		let failed = 0;
+		let unanalyzed = 0;
 		for (const folder of collectionFolders) {
 			tracks += folder.track_count ?? 0;
 			analyzed += folder.analyzed_count ?? 0;
 			failed += folder.failed_count ?? 0;
+			unanalyzed += folder.unanalyzed_count ?? 0;
 		}
-		return { tracks, analyzed, failed };
+		return { tracks, analyzed, failed, unanalyzed };
 	});
 	const collectionCacheCount = $derived(
 		typeof collection?.cache_track_count === 'number'
@@ -1538,6 +1592,37 @@
 			: collectionTracks.length > 0
 				? collectionTracks.filter((track) => track.analysis_state === 'failed').length
 				: collectionFolderStatsFromFolders.failed
+	);
+	const collectionUnanalyzedCount = $derived(
+		typeof collectionProgress?.unanalyzed_count === 'number'
+			? collectionProgress.unanalyzed_count
+			: typeof collection?.unanalyzed_count === 'number'
+				? collection.unanalyzed_count
+				: collectionTracks.length > 0
+					? collectionTracks.filter((track) => track.analysis_state === 'unanalyzed').length
+					: collectionFolderStatsFromFolders.unanalyzed
+	);
+	const collectionActivitySource = $derived(
+		collection
+			? {
+					...collection,
+					folders: collectionFolders,
+					pending_count: collectionPendingCount,
+					analyzing_count: collectionAnalyzingCount,
+					unanalyzed_count: collectionUnanalyzedCount,
+					metadata_probed_count:
+						collectionProgress?.metadata_probed_count ?? collection.metadata_probed_count,
+					metadata_pending_count:
+						collectionProgress?.metadata_pending_count ?? collection.metadata_pending_count
+				}
+			: collection
+	);
+	const collectionActivity = $derived(
+		collectionActivityState(
+			collectionActivitySource,
+			effectivePowerStatus,
+			collectionPlaybackActive
+		)
 	);
 	const collectionTotalTracks = $derived(
 		typeof collection?.total_tracks === 'number' && collection.total_tracks > 0
@@ -2111,10 +2196,13 @@
 		try {
 			await analyzeTrackNow(provider, sourceId);
 			if (disposed) return;
-			toasts.success('Analysis queued', 'This track will be analyzed again shortly.');
+			toasts.success(
+				'DJ analysis retry',
+				'This track will be analyzed again when it is current or queued.'
+			);
 			void refreshTrackInsights();
 		} catch (err) {
-			if (!disposed) toasts.error("Couldn't queue analysis", err);
+			if (!disposed) toasts.error("Couldn't retry DJ analysis", err);
 		} finally {
 			const next = new Set(analysisRetryKeys);
 			next.delete(key);
@@ -2375,10 +2463,11 @@
 			const target = event.target as Node | null;
 			if (!target) return;
 			if (searchWrapEl && !searchWrapEl.contains(target)) {
-				if (searchFocused || suggestionsOpen) {
+				if (searchFocused || suggestionsOpen || searchPreviewBase !== null) {
 					searchFocused = false;
 					suggestionsOpen = false;
 					activeSuggestion = -1;
+					restoreSearchPreview();
 				}
 				if (searchInputEl && document.activeElement === searchInputEl) searchInputEl.blur();
 			}
@@ -2421,6 +2510,10 @@
 			if (qualityFlushTimer) clearTimeout(qualityFlushTimer);
 			if (collectionQueryTimer) clearTimeout(collectionQueryTimer);
 			if (collectionRefreshTimer) clearTimeout(collectionRefreshTimer);
+			if (collectionMetadataFlushTimer) clearTimeout(collectionMetadataFlushTimer);
+			collectionMetadataFlushTimer = undefined;
+			pendingCollectionMetadataTracks = new Map();
+			deferredCollectionProgress = null;
 			qualityFlushTimer = undefined;
 			qualityObserver?.disconnect();
 			qualityObserver = null;
@@ -2703,6 +2796,12 @@
 					onCollection: (next) => {
 						if (!disposed) applyCollectionSnapshot(next);
 					},
+					onCollectionProgress: (next) => {
+						if (!disposed) applyCollectionProgress(next);
+					},
+					onCollectionMetadata: (next) => {
+						if (!disposed) applyCollectionMetadataDelta(next);
+					},
 					onNotifications: (next) => {
 						if (!disposed) notifications = normalizeNotificationState(next);
 					},
@@ -2720,6 +2819,10 @@
 						if (!isNotificationToastWorthy(toast)) return;
 						const tone = toast.tone === 'success' || toast.tone === 'warning' ? toast.tone : 'info';
 						toasts.push(tone, toast.title || 'Notification', toast.detail || undefined);
+					},
+					onFollowedArtists: (next) => {
+						if (disposed) return;
+						applyFollowedArtists(next);
 					}
 				});
 				if (disposed) {
@@ -2780,6 +2883,13 @@
 		return `dev · ${short}`;
 	}
 
+	function sanitizeDevCommit(value: string | null | undefined): string | null {
+		if (typeof value !== 'string') return null;
+		const clean = value.trim().toLowerCase();
+		if (!/^[0-9a-f]{7,40}$/.test(clean)) return null;
+		return clean.slice(0, 7);
+	}
+
 	function noticeToastTitle(message: string, fallback: string): string {
 		const firstLine = message.split(/\r?\n/)[0]?.replace(/\s+/g, ' ').trim() ?? '';
 		if (!firstLine) return fallback;
@@ -2805,7 +2915,11 @@
 			) {
 				return false;
 			}
-			return detail.includes('wants to skip') || title.includes('skip request');
+			return (
+				title.includes('opened') ||
+				detail.includes('wants to skip') ||
+				detail.includes('voting is open')
+			);
 		}
 		if (toast.category === 'guest_presence') {
 			return (
@@ -3183,6 +3297,7 @@
 
 	async function bootstrap() {
 		booting = true;
+		followedArtistsLoading = true;
 		try {
 			const [
 				snap,
@@ -3196,7 +3311,8 @@
 				notificationSnapshot,
 				info,
 				updateStateSnapshot,
-				supportPromptSnapshot
+				supportPromptSnapshot,
+				followedSnapshot
 			] = await Promise.all([
 				getSnapshot(),
 				getPlaybackStatus(),
@@ -3209,13 +3325,15 @@
 				getNotifications().catch(() => null),
 				getAppInfo().catch(() => null),
 				getUpdateState().catch(() => null),
-				getSupportPromptState().catch(() => null)
+				getSupportPromptState().catch(() => null),
+				getFollowedArtists().catch(() => null)
 			]);
 			if (disposed) return;
 			snapshot = snap;
 			applyPlayback(audio);
 			runtime = rt;
 			if (settings) appSettings = settings;
+			if (followedSnapshot) applyFollowedArtists(followedSnapshot);
 			if (supportPromptSnapshot) supportPromptState = supportPromptSnapshot;
 			supportPromptLoaded = true;
 			supportRefreshLastAt = Date.now();
@@ -3239,6 +3357,7 @@
 			if (!disposed) {
 				booted = true;
 				booting = false;
+				followedArtistsLoading = false;
 				supportPromptLoaded = true;
 				void syncInstalledUpdateNotice();
 				scheduleAutomaticUpdateCheck();
@@ -3363,7 +3482,7 @@
 		}
 	}
 
-	async function skipAction(choice: 'yes' | 'no' = 'yes') {
+	async function skipAction() {
 		if (skipBusy || !current) return;
 		if (currentSkip && !currentSkip.open) {
 			toasts.error(
@@ -3378,7 +3497,7 @@
 		}
 		skipBusy = true;
 		try {
-			snapshot = choice === 'yes' ? await requestSkipVote() : await hostVoteSkip('no');
+			snapshot = await requestSkipVote();
 			// Skip state and outcomes are shown inline and in durable history; avoid toast echoes.
 			void pollPlayback();
 		} catch (err) {
@@ -3922,7 +4041,7 @@
 	}
 
 	async function requestAutoFillAction() {
-		if (autoFillRequestBusy) return;
+		if (autoFillRequestBusy || !autoFillEnabled) return;
 		autoFillRequestBusy = true;
 		try {
 			const next = await requestAutoFill();
@@ -4552,7 +4671,7 @@
 			collectionFoldersOpen = false;
 			collectionPathOpen = false;
 		}
-		if (next !== 'search') closeSuggestions();
+		if (next !== 'search') closeSuggestions({ restorePreview: true });
 		if (workspace === next) {
 			mobileQueueOpen = false;
 			return;
@@ -4570,11 +4689,18 @@
 		}
 		workspace = next;
 		if (next === 'sounds') {
+			flushPendingCollectionMetadataTracks();
 			if (!collection && !collectionLoading) void loadCollection();
 			if (collectionServerSupported !== false) {
 				void refreshCollectionQuery({ silent: collectionPageLoaded });
 				void loadCollectionFilterOptions();
 			}
+		} else {
+			if (collectionMetadataFlushTimer) {
+				clearTimeout(collectionMetadataFlushTimer);
+				collectionMetadataFlushTimer = undefined;
+			}
+			pendingCollectionMetadataTracks = new Map();
 		}
 		if (next === 'settings') {
 			void refreshPowerStatus();
@@ -4714,6 +4840,7 @@
 
 	function focusSearch() {
 		mobileQueueOpen = false;
+		restoreSearchPreview();
 		if (!isDesktop && workspace !== 'search') {
 			workspace = 'search';
 			void tick().then(() => mainEl?.scrollTo({ top: 0 }));
@@ -5048,7 +5175,7 @@
 			return;
 		}
 		if (event.key === 'Escape') {
-			closeSuggestions();
+			closeSuggestions({ restorePreview: true });
 			searchFocused = false;
 			volumeMenuOpen = false;
 			return;
@@ -5095,7 +5222,24 @@
 		}
 	}
 
-	function closeSuggestions() {
+	function resetSearchPreview() {
+		searchPreviewBase = null;
+	}
+
+	function restoreSearchPreview() {
+		if (searchPreviewBase !== null) {
+			query = searchPreviewBase;
+			searchPreviewBase = null;
+		}
+	}
+
+	function searchLookupTerm(): string {
+		return (searchPreviewBase ?? query).trim();
+	}
+
+	function closeSuggestions(options: { restorePreview?: boolean } = {}) {
+		if (options.restorePreview) restoreSearchPreview();
+		else resetSearchPreview();
 		if (suggestTimer) {
 			clearTimeout(suggestTimer);
 			suggestTimer = undefined;
@@ -5462,6 +5606,7 @@
 	}
 
 	function applyQueryValue(value: string) {
+		resetSearchPreview();
 		query = value;
 		if (suggestTimer) {
 			clearTimeout(suggestTimer);
@@ -5511,43 +5656,60 @@
 	async function loadSuggestions(value: string, seq: number) {
 		try {
 			const found = await searchMusicSuggestions(value);
-			if (disposed || seq !== suggestSeq || query.trim() !== value) return;
+			if (disposed || seq !== suggestSeq || searchLookupTerm() !== value) return;
 			suggestions = found.slice(0, 8);
-			activeSuggestion = -1;
+			if (searchPreviewBase === null) activeSuggestion = -1;
 			suggestionsOpen = suggestions.length > 0 || collectionSearchSuggestions.length > 0;
 		} catch {
-			if (seq === suggestSeq) {
+			if (seq === suggestSeq && searchLookupTerm() === value) {
 				suggestions = [];
-				activeSuggestion = -1;
+				if (searchPreviewBase === null) activeSuggestion = -1;
 				suggestionsOpen = collectionSearchSuggestions.length > 0;
 			}
 		}
 	}
 
+	function suggestionPreviewText(item: SearchSuggestionItem): string {
+		if (item.kind === 'collection') return item.track.title;
+		if (item.kind === 'artist') {
+			return (
+				item.suggestion.artist?.trim() ||
+				item.suggestion.text.trim() ||
+				artistSuggestionName(item.suggestion)
+			);
+		}
+		return item.suggestion.text.trim();
+	}
+
 	function onSearchKeydown(event: KeyboardEvent) {
 		if (event.key === 'Escape') {
-			if (suggestionsOpen || combinedSuggestions.length > 0) {
+			if (suggestionsOpen || combinedSuggestions.length > 0 || searchPreviewBase !== null) {
 				event.preventDefault();
+				restoreSearchPreview();
 				suggestionsOpen = false;
 				activeSuggestion = -1;
 			}
 			return;
 		}
 		if (combinedSuggestions.length === 0) return;
-		if (event.key === 'ArrowDown') {
+		if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+			const preview = searchSuggestionPreview({
+				key: event.key,
+				open: suggestionsOpen,
+				activeIndex: activeSuggestion,
+				currentValue: query,
+				baseValue: searchPreviewBase,
+				optionTexts: combinedSuggestions.map(suggestionPreviewText)
+			});
+			if (!preview.handled) return;
 			event.preventDefault();
-			if (!suggestionsOpen) {
-				suggestionsOpen = true;
-				activeSuggestion = 0;
-			} else {
-				activeSuggestion = (activeSuggestion + 1) % combinedSuggestions.length;
-			}
-		} else if (event.key === 'ArrowUp') {
-			if (!suggestionsOpen) return;
-			event.preventDefault();
-			activeSuggestion =
-				activeSuggestion <= 0 ? combinedSuggestions.length - 1 : activeSuggestion - 1;
-		} else if (event.key === 'Enter' && suggestionsOpen && activeSuggestion >= 0) {
+			searchPreviewBase = preview.baseValue;
+			activeSuggestion = preview.activeIndex;
+			if (preview.value !== query) query = preview.value;
+			if (event.key === 'ArrowDown') suggestionsOpen = true;
+			return;
+		}
+		if (event.key === 'Enter' && suggestionsOpen && activeSuggestion >= 0) {
 			const picked = combinedSuggestions[activeSuggestion];
 			if (picked) {
 				event.preventDefault();
@@ -5628,7 +5790,10 @@
 		if (!artist) return;
 		artistFilter = artist;
 		artistFilterMeta = {
-			provider: suggestion.provider ?? (suggestion.local ? 'local' : null),
+			provider:
+				suggestion.provider ??
+				artistSuggestionProviders(suggestion)[0] ??
+				(suggestion.local ? 'local' : null),
 			icon_url: suggestion.icon_url ?? null
 		};
 		query = suggestion.artist?.trim() || suggestion.text.trim() || artist;
@@ -5638,6 +5803,78 @@
 		selectWorkspace('search');
 		artistFilterLiveMessage = t('discovery.artistChipApplied', { artist });
 		void runSearch(query, { artist });
+	}
+
+	function followedArtistMatchKey(name: string | null | undefined): string {
+		return cleanArtist(name)?.trim().toLowerCase() ?? '';
+	}
+
+	function isArtistFollowed(name: string | null | undefined): boolean {
+		const key = followedArtistMatchKey(name);
+		if (!key) return false;
+		return followedArtists.some((entry) => followedArtistMatchKey(entry.name) === key);
+	}
+
+	function applyFollowedArtists(next: FollowedArtist[]) {
+		followedArtists = Array.isArray(next) ? next : [];
+		followedArtistsLoading = false;
+		followedArtistsError = null;
+	}
+
+	async function updateArtistFollow(name: string, provider: string | null, followed: boolean) {
+		const artist = normalizeArtistFilter(name);
+		if (!artist || followedArtistBusy) return;
+		followedArtistBusy = artist.toLowerCase();
+		try {
+			const next = await setFollowedArtist(artist, provider, followed);
+			if (disposed) return;
+			applyFollowedArtists(next);
+			toasts.success(
+				followed
+					? t('artists.followedToast', { artist })
+					: t('artists.unfollowedToast', { artist }),
+				followed ? t('artists.followedToastDetail') : t('artists.unfollowedToastDetail', { artist })
+			);
+		} catch (err) {
+			if (!disposed) {
+				const message = errorMessage(err);
+				followedArtistsError = message;
+				toasts.error(t('artists.followError'), message);
+			}
+		} finally {
+			if (!disposed) followedArtistBusy = null;
+		}
+	}
+
+	function toggleArtistFollow(name: string | null | undefined, provider: string | null = null) {
+		const artist = normalizeArtistFilter(name);
+		if (!artist || followedArtistBusy) return;
+		void updateArtistFollow(artist, provider, !isArtistFollowed(artist));
+	}
+
+	async function refreshFollowedArtistsAction() {
+		if (followedArtistsRefreshing || followedArtistsLoading) return;
+		followedArtistsRefreshing = true;
+		followedArtistsError = null;
+		try {
+			const next = await refreshFollowedArtists();
+			if (disposed) return;
+			applyFollowedArtists(next);
+			toasts.success(
+				t('artists.refreshed'),
+				next.length === 1
+					? t('artists.refreshedDetailOne')
+					: t('artists.refreshedDetail', { count: next.length })
+			);
+		} catch (err) {
+			if (!disposed) {
+				const message = errorMessage(err);
+				followedArtistsError = message;
+				toasts.error(t('artists.refreshError'), message);
+			}
+		} finally {
+			if (!disposed) followedArtistsRefreshing = false;
+		}
 	}
 
 	function openArtist(raw: string | null | undefined) {
@@ -6156,15 +6393,118 @@
 	// Sounds / collection library
 	// -----------------------------------------------------------------------
 
+	function collectionDeltaTracks(delta: CollectionMetadataDelta): CollectionTrack[] {
+		if (!delta || !Array.isArray(delta.tracks)) return [];
+		return delta.tracks
+			.map((track) => normalizeCollectionTrack(track))
+			.filter((track): track is CollectionTrack => track !== null);
+	}
+
+	function applyCollectionProgress(summary: CollectionSummary) {
+		if (!summary || typeof summary !== 'object') return;
+		if (typeof summary.pending_count !== 'number' || typeof summary.analyzing_count !== 'number') {
+			return;
+		}
+		if (!collection) {
+			const deferredRevision =
+				typeof deferredCollectionProgress?.revision === 'number'
+					? deferredCollectionProgress.revision
+					: 0;
+			if (!isStaleCollectionRevision(summary.revision, deferredRevision)) {
+				deferredCollectionProgress = summary;
+			}
+			return;
+		}
+		if (isStaleCollectionRevision(summary.revision, collectionEventRevision)) return;
+		collectionEventRevision = advanceCollectionRevision(summary.revision, collectionEventRevision);
+		collectionProgress = summary;
+	}
+
+	function flushPendingCollectionMetadataTracks() {
+		if (pendingCollectionMetadataTracks.size === 0 || !collection) return;
+		if (workspace !== 'sounds') return;
+		if (collectionMetadataFlushTimer) {
+			clearTimeout(collectionMetadataFlushTimer);
+			collectionMetadataFlushTimer = undefined;
+		}
+		if (!Array.isArray(collection.tracks) || collection.tracks.length === 0) return;
+		const updates = [...pendingCollectionMetadataTracks.values()]
+			.sort((left, right) => left.revision - right.revision)
+			.map((entry) => entry.track);
+		pendingCollectionMetadataTracks = new Map();
+		const tracks = mergeCollectionTrackUpdates(collection.tracks, updates, {
+			appendMissing: false
+		});
+		if (tracks !== collection.tracks) collection = { ...collection, tracks };
+	}
+
+	function scheduleCollectionMetadataFlush() {
+		if (collectionMetadataFlushTimer) return;
+		collectionMetadataFlushTimer = setTimeout(() => {
+			collectionMetadataFlushTimer = undefined;
+			flushPendingCollectionMetadataTracks();
+		}, 750);
+	}
+
+	function applyCollectionMetadataDelta(delta: CollectionMetadataDelta) {
+		if (!delta || typeof delta !== 'object') return;
+		if (!collection) return;
+		if (isStaleCollectionRevision(delta.revision, collectionEventRevision)) return;
+		if (workspace !== 'sounds') {
+			collectionEventRevision = advanceCollectionRevision(delta.revision, collectionEventRevision);
+			return;
+		}
+		const tracks = collectionDeltaTracks(delta);
+		if (tracks.length === 0) return;
+		collectionEventRevision = advanceCollectionRevision(delta.revision, collectionEventRevision);
+		const revision =
+			typeof delta.revision === 'number' && Number.isFinite(delta.revision)
+				? delta.revision
+				: collectionEventRevision;
+		if (collectionPageItems.length > 0) {
+			const updatedPage = mergeCollectionTrackUpdates(collectionPageItems, tracks, {
+				appendMissing: false
+			});
+			if (updatedPage !== collectionPageItems) collectionPageItems = updatedPage;
+		}
+		if (collection && (collection.tracks?.length ?? 0) > 0) {
+			for (const track of tracks) {
+				pendingCollectionMetadataTracks.set(track.key, { track, revision });
+			}
+			scheduleCollectionMetadataFlush();
+		}
+	}
+
 	function applyCollectionSnapshot(next: CollectionSnapshot) {
 		if (!next || typeof next !== 'object') return;
+		const eventRevision =
+			typeof next.revision === 'number' && Number.isFinite(next.revision) ? next.revision : null;
+		if (isStaleCollectionRevision(eventRevision, collectionEventRevision)) return;
+		const incomingTracks = Array.isArray(next.tracks) ? next.tracks : null;
+		if (incomingTracks) {
+			if (collectionMetadataFlushTimer) {
+				clearTimeout(collectionMetadataFlushTimer);
+				collectionMetadataFlushTimer = undefined;
+			}
+			pendingCollectionMetadataTracks = new Map();
+		}
 		const previous = collection;
 		const merged = mergeCollectionSnapshot(previous, next);
 		if (!merged) return;
 		collection = merged;
+		collectionProgress = null;
+		collectionEventRevision = advanceCollectionRevision(eventRevision, collectionEventRevision);
+		const deferred = deferredCollectionProgress;
+		deferredCollectionProgress = null;
+		if (deferred && !isStaleCollectionRevision(deferred.revision, collectionEventRevision)) {
+			collectionEventRevision = advanceCollectionRevision(
+				deferred.revision,
+				collectionEventRevision
+			);
+			collectionProgress = deferred;
+		}
 		collectionLoading = false;
 		collectionError = null;
-		const incomingTracks = Array.isArray(next.tracks) ? next.tracks : null;
 		if (incomingTracks && incomingTracks.length > 0 && collectionPageItems.length > 0) {
 			const byKey = new Map(incomingTracks.map((track) => [track.key, track]));
 			collectionPageItems = collectionPageItems.map((track) => byKey.get(track.key) ?? track);
@@ -6196,8 +6536,6 @@
 			}
 		}
 		const previousRevision = collectionPageRevision;
-		const eventRevision =
-			typeof next.revision === 'number' && Number.isFinite(next.revision) ? next.revision : null;
 		const eventHasRevision = eventRevision != null;
 		const nextRevision = eventRevision ?? previousRevision;
 		collectionPageRevision = nextRevision;
@@ -6278,6 +6616,15 @@
 			collectionPageItems = append
 				? mergeCollectionPageItems(collectionPageItems, page.items)
 				: page.items;
+			if (workspace === 'sounds' && pendingCollectionMetadataTracks.size > 0) {
+				const pendingTracks = [...pendingCollectionMetadataTracks.values()].map(
+					(entry) => entry.track
+				);
+				const replayed = mergeCollectionTrackUpdates(collectionPageItems, pendingTracks, {
+					appendMissing: false
+				});
+				if (replayed !== collectionPageItems) collectionPageItems = replayed;
+			}
 			collectionPageHasMore =
 				page.has_more ??
 				(page.next_offset != null
@@ -6523,14 +6870,12 @@
 			applyCollectionSnapshot(next);
 			if (collectionServerSupported !== false) scheduleCollectionRefresh();
 			if (changed) {
+				if (tagReadingState === 'stopped') tagReadingState = 'running';
 				collectionManualPath = '';
 				collectionPathOpen = false;
 				collectionPickError = null;
 				if (collectionFoldersOpen) closeCollectionFoldersDialog();
-				toasts.success(
-					'Music folders updated',
-					'New and changed tracks are scanned and analyzed in the background.'
-				);
+				toasts.success('Music folders updated', t('collection.folder.importToastDetail'));
 			}
 		} catch (err) {
 			if (disposed) return;
@@ -6551,11 +6896,12 @@
 			if (disposed) return;
 			applyCollectionSnapshot(next);
 			if (collectionServerSupported !== false) scheduleCollectionRefresh();
+			if (tagReadingState === 'stopped') tagReadingState = 'running';
 			collectionManualPath = '';
 			collectionPathOpen = false;
 			collectionPickError = null;
 			if (collectionFoldersOpen) closeCollectionFoldersDialog();
-			toasts.success('Folder added', 'Scanning and analyzing tracks in the background.');
+			toasts.success('Folder added', t('collection.folder.addToastDetail'));
 		} catch (err) {
 			if (!disposed) toasts.error("Couldn't add that folder", err);
 		} finally {
@@ -6571,79 +6917,12 @@
 			if (disposed) return;
 			applyCollectionSnapshot(next);
 			if (collectionServerSupported !== false) scheduleCollectionRefresh();
+			if (tagReadingState === 'stopped') tagReadingState = 'running';
 			toasts.success('Folder rescanned', folder.name);
 		} catch (err) {
 			if (!disposed) toasts.error("Couldn't rescan that folder", err);
 		} finally {
 			if (!disposed) collectionFolderBusyId = null;
-		}
-	}
-
-	async function reanalyzeCollectionFolderAction(folder: CollectionFolder) {
-		if (collectionFolderBusyId) return;
-		const sourceIds = collectionKnownTracks
-			.filter((track) => track.folder_id === folder.id && track.cached)
-			.map((track) => track.source_id);
-		if (sourceIds.length === 0) {
-			toasts.info('No tracks to reanalyze', `${folder.name} has no available audio files.`);
-			return;
-		}
-		collectionFolderBusyId = folder.id;
-		try {
-			const next = await reanalyzeCollection(sourceIds);
-			if (disposed) return;
-			applyCollectionSnapshot(next);
-			if (collectionServerSupported !== false) scheduleCollectionRefresh();
-			toasts.success(
-				'Reanalysis queued',
-				`${sourceIds.length} ${sourceIds.length === 1 ? 'track' : 'tracks'} in ${folder.name}.`
-			);
-		} catch (err) {
-			if (!disposed) toasts.error("Couldn't reanalyze that folder", err);
-		} finally {
-			if (!disposed) collectionFolderBusyId = null;
-		}
-	}
-
-	async function reanalyzeAllCollectionAction() {
-		if (collectionReanalyzeAllBusy) return;
-		const sourceIds = collectionKnownTracks
-			.filter((track) => track.origin === 'folder' && track.cached)
-			.map((track) => track.source_id);
-		if (sourceIds.length === 0) {
-			toasts.info('No local tracks to analyze', 'Add a folder with audio files first.');
-			return;
-		}
-		collectionReanalyzeAllBusy = true;
-		try {
-			const next = await reanalyzeCollection(sourceIds);
-			if (disposed) return;
-			applyCollectionSnapshot(next);
-			if (collectionServerSupported !== false) scheduleCollectionRefresh();
-			toasts.success(
-				'Reanalysis queued',
-				`${sourceIds.length} ${sourceIds.length === 1 ? 'track' : 'tracks'} will be analyzed again.`
-			);
-		} catch (err) {
-			if (!disposed) toasts.error("Couldn't queue reanalysis", err);
-		} finally {
-			if (!disposed) collectionReanalyzeAllBusy = false;
-		}
-	}
-
-	async function reanalyzeCollectionTrackAction(track: CollectionTrack) {
-		if (collectionTrackBusyId || !track.cached || track.origin !== 'folder') return;
-		collectionTrackBusyId = track.key;
-		try {
-			const next = await reanalyzeCollection([track.source_id]);
-			if (disposed) return;
-			applyCollectionSnapshot(next);
-			if (collectionServerSupported !== false) scheduleCollectionRefresh();
-			toasts.success('Analysis queued', track.title);
-		} catch (err) {
-			if (!disposed) toasts.error("Couldn't reanalyze that track", err);
-		} finally {
-			if (!disposed) collectionTrackBusyId = null;
 		}
 	}
 
@@ -6657,11 +6936,74 @@
 			applyCollectionSnapshot(next);
 			if (collectionServerSupported !== false) scheduleCollectionRefresh();
 			confirmRemoveFolder = null;
+			void tick().then(() => {
+				if (collectionFoldersOpen) collectionFoldersCloseEl?.focus();
+			});
 			toasts.info('Folder removed', `${folder.name} and its files stay on disk.`);
 		} catch (err) {
 			if (!disposed) toasts.error("Couldn't remove that folder", err);
 		} finally {
 			if (!disposed) removeFolderBusy = false;
+		}
+	}
+
+	async function pauseTagReadingAction() {
+		if (tagReadingBusy) return;
+		tagReadingBusy = true;
+		try {
+			const summary = await setTagReadingPaused(true);
+			if (disposed) return;
+			tagReadingState = 'paused';
+			if (summary) applyCollectionProgress(summary);
+		} catch (err) {
+			if (!disposed) toasts.error("Couldn't pause tag reading", err);
+		} finally {
+			if (!disposed) tagReadingBusy = false;
+		}
+	}
+
+	async function resumeTagReadingAction() {
+		if (tagReadingBusy) return;
+		tagReadingBusy = true;
+		try {
+			const summary = await setTagReadingPaused(false);
+			if (disposed) return;
+			tagReadingState = 'running';
+			if (summary) applyCollectionProgress(summary);
+		} catch (err) {
+			if (!disposed) toasts.error("Couldn't resume tag reading", err);
+		} finally {
+			if (!disposed) tagReadingBusy = false;
+		}
+	}
+
+	async function stopTagReadingAction() {
+		if (tagReadingBusy) return;
+		tagReadingBusy = true;
+		try {
+			const summary = await stopTagReading();
+			if (disposed) return;
+			tagReadingState = 'stopped';
+			if (summary) applyCollectionProgress(summary);
+		} catch (err) {
+			if (!disposed) toasts.error("Couldn't stop tag reading", err);
+		} finally {
+			if (!disposed) tagReadingBusy = false;
+		}
+	}
+
+	async function stopBackgroundAnalysisAction() {
+		if (backgroundAnalysisStopBusy) return;
+		backgroundAnalysisStopBusy = true;
+		try {
+			const next = await stopCollectionBackgroundAnalysis();
+			if (disposed) return;
+			applyCollectionSnapshot(next);
+			toasts.success('Background DJ analysis stopped', 'Non-finished tracks are back on demand.');
+		} catch (err) {
+			if (!disposed) toasts.error("Couldn't stop background DJ analysis", err);
+		} finally {
+			if (!disposed) backgroundAnalysisStopBusy = false;
 		}
 	}
 
@@ -6756,7 +7098,7 @@
 	<title
 		>{snapshot?.party_name && snapshot.party_name !== 'Party Player'
 			? `${snapshot.party_name} · Party Player`
-			: 'Party Player · Fair play. Loud.'}</title
+			: 'Party Player · Good music, fair turns'}</title
 	>
 	<meta
 		name="description"
@@ -7129,6 +7471,35 @@
 	</button>
 {/snippet}
 
+{#snippet artistFollowToggle(artist: string, provider: string | null, compact: boolean)}
+	{const followed = $derived(isArtistFollowed(artist))}
+	{const busy = $derived(followedArtistBusy === artist.trim().toLowerCase())}
+	<button
+		type="button"
+		class="inline-flex shrink-0 items-center gap-1 rounded-full border px-2 font-semibold transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 {followed
+			? 'border-amber-300/30 bg-amber-400/10 text-amber-100 hover:border-amber-300/40 hover:bg-amber-400/15'
+			: 'border-white/[0.1] bg-white/[0.04] text-white/70 hover:border-fuchsia-300/30 hover:bg-fuchsia-500/10 hover:text-white'} {compact
+			? 'h-7 text-[10.5px]'
+			: 'h-8 px-2.5 text-[11px]'}"
+		aria-pressed={followed}
+		aria-label={followed
+			? t('artists.unfollowAria', { artist })
+			: t('artists.followAria', { artist })}
+		title={followed
+			? t('artists.followingTitle', { artist })
+			: t('artists.followTitle', { artist })}
+		disabled={followedArtistBusy !== null || followedArtistsLoading}
+		onclick={() => toggleArtistFollow(artist, provider)}
+	>
+		{#if busy}
+			<LoaderCircle class="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+		{:else}
+			<Star class="h-3.5 w-3.5 {followed ? 'fill-current' : ''}" aria-hidden="true" />
+		{/if}
+		<span>{followed ? t('artists.following') : t('artists.follow')}</span>
+	</button>
+{/snippet}
+
 {#snippet searchField(mobile: boolean)}
 	<div bind:this={searchWrapEl} class="relative w-full {mobile ? '' : 'mx-auto max-w-[560px]'}">
 		<form
@@ -7178,6 +7549,8 @@
 						if (searchInputEl && document.activeElement === searchInputEl) return;
 						searchFocused = false;
 						suggestionsOpen = false;
+						activeSuggestion = -1;
+						restoreSearchPreview();
 					}, 120);
 				}}
 			/>
@@ -7204,13 +7577,13 @@
 		{#if hasSuggestionDropdown}
 			<ul
 				id="master-search-suggestions"
-				class="absolute inset-x-0 top-full z-50 mt-2 max-h-[min(60dvh,420px)] overflow-y-auto rounded-2xl border border-white/10 bg-[#15111f] p-1.5 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.9)]"
+				class="absolute inset-x-0 top-full z-50 mt-2 max-h-[calc(100dvh-7rem)] overflow-y-auto overscroll-contain rounded-2xl border border-white/10 bg-[#15111f] p-1.5 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.9)] lg:max-h-[calc(100dvh-5.5rem)]"
 				role="listbox"
 				aria-label={t('search.suggestionsLabel')}
 			>
 				{#if collectionSearchSuggestions.length > 0}
 					<li
-						class="px-3 pt-1.5 pb-1 text-[10px] font-bold tracking-[0.16em] text-white/35 uppercase"
+						class="px-3 pt-1 pb-0.5 text-[10px] font-bold tracking-[0.16em] text-white/35 uppercase"
 					>
 						{t('discovery.suggestions.collection')}
 					</li>
@@ -7227,7 +7600,7 @@
 							>
 								<button
 									type="button"
-									class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
+									class="flex w-full items-center gap-2.5 rounded-xl px-3 py-1.5 text-left focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
 									onmousedown={(event) => event.preventDefault()}
 									onclick={() => chooseCollectionSuggestion(track)}
 								>
@@ -7245,7 +7618,7 @@
 									</span>
 									<span class="min-w-0 flex-1">
 										<span class="flex min-w-0 items-center gap-1.5">
-											<span class="min-w-0 flex-1 truncate text-sm font-semibold text-white/90">
+											<span class="min-w-0 flex-1 truncate text-[13px] font-semibold text-white/90">
 												{track.title}
 											</span>
 											<SearchSourceBadges
@@ -7254,7 +7627,7 @@
 												compact
 											/>
 										</span>
-										<span class="mt-0.5 block truncate text-[11px] text-white/45">
+										<span class="mt-0.5 block truncate text-[10.5px] text-white/45">
 											{track.origin === 'cache'
 												? t('discovery.origin.cached')
 												: t('discovery.origin.local')}
@@ -7267,7 +7640,7 @@
 									</span>
 								</button>
 								{#if cleanArtist(track.artist)}
-									<div class="flex items-center gap-1.5 px-3 pb-2 text-[11px] text-white/45">
+									<div class="flex items-center gap-1.5 px-3 pb-1.5 text-[10.5px] text-white/45">
 										<ArtistLink
 											artist={track.artist}
 											onopen={openArtist}
@@ -7281,9 +7654,9 @@
 				{/if}
 				{#if remoteArtistSuggestions.length > 0}
 					<li
-						class="px-3 pt-1.5 pb-1 text-[10px] font-bold tracking-[0.16em] text-white/35 uppercase {collectionSearchSuggestions.length >
+						class="px-3 pt-1 pb-0.5 text-[10px] font-bold tracking-[0.16em] text-white/35 uppercase {collectionSearchSuggestions.length >
 						0
-							? 'mt-1 border-t border-white/[0.06] pt-2.5'
+							? 'mt-1 border-t border-white/[0.06] pt-1.5'
 							: ''}"
 					>
 						{t('discovery.suggestions.artists')}
@@ -7291,6 +7664,9 @@
 					{#each remoteArtistSuggestions as suggestion, artistIndex (artistSuggestionName(suggestion))}
 						{const suggestionIndex = $derived(collectionSearchSuggestions.length + artistIndex)}
 						{const displayArtist = $derived(artistSuggestionName(suggestion))}
+						{const providerNames = $derived(
+							artistSuggestionProviders(suggestion).map((provider) => providerLabel(provider))
+						)}
 						<li
 							id="master-search-suggestion-{suggestionIndex}"
 							role="option"
@@ -7298,7 +7674,7 @@
 						>
 							<button
 								type="button"
-								class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none {suggestionIndex ===
+								class="flex w-full items-center gap-2.5 rounded-xl px-3 py-1.5 text-left transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none {suggestionIndex ===
 								activeSuggestion
 									? 'bg-white/[0.09]'
 									: 'hover:bg-white/[0.06]'}"
@@ -7313,15 +7689,17 @@
 									size="sm"
 								/>
 								<span class="min-w-0 flex-1">
-									<span class="block truncate text-sm font-semibold text-white/90">
+									<span class="block truncate text-[13px] font-semibold text-white/90">
 										{displayArtist}
 									</span>
-									<span class="mt-0.5 flex items-center gap-1.5 text-[10.5px] text-white/45">
+									<span
+										class="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0 text-[10.5px] text-white/45"
+									>
 										<span>{t('discovery.suggestions.artistHint')}</span>
-										{#if suggestion.provider}
+										{#each providerNames as providerName (providerName)}
 											<span aria-hidden="true">·</span>
-											<span>{providerLabel(suggestion.provider)}</span>
-										{/if}
+											<span class="truncate">{providerName}</span>
+										{/each}
 									</span>
 								</span>
 								<SearchSourceBadges cached={suggestion.cached} local={suggestion.local} compact />
@@ -7331,9 +7709,9 @@
 				{/if}
 				{#if filteredQuerySuggestions.length > 0}
 					<li
-						class="px-3 pt-1.5 pb-1 text-[10px] font-bold tracking-[0.16em] text-white/35 uppercase {collectionSearchSuggestions.length >
+						class="px-3 pt-1 pb-0.5 text-[10px] font-bold tracking-[0.16em] text-white/35 uppercase {collectionSearchSuggestions.length >
 							0 || remoteArtistSuggestions.length > 0
-							? 'mt-1 border-t border-white/[0.06] pt-2.5'
+							? 'mt-1 border-t border-white/[0.06] pt-1.5'
 							: ''}"
 					>
 						{t('discovery.suggestions.online')}
@@ -7349,7 +7727,7 @@
 						>
 							<button
 								type="button"
-								class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-sm text-white/85 transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none {suggestionIndex ===
+								class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] text-white/85 transition focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none {suggestionIndex ===
 								activeSuggestion
 									? 'bg-white/[0.09]'
 									: 'hover:bg-white/[0.06]'}"
@@ -7557,10 +7935,10 @@
 
 <div
 	inert={notificationCenterOpen}
-	class="w-full overflow-hidden"
-	style="height: 100vh; height: 100dvh; padding-top: env(safe-area-inset-top);"
+	class="fixed inset-0 flex flex-col overflow-hidden"
+	style="padding-top: env(safe-area-inset-top);"
 >
-	<div class="flex h-full min-h-0 min-w-0 flex-col">
+	<div class="flex min-h-0 min-w-0 flex-1 flex-col">
 		<p class="sr-only" aria-live="polite">{liveMessage}</p>
 
 		<!-- Top persistent bar: single compact row on mobile, rich bar on desktop -->
@@ -7588,9 +7966,9 @@
 				<div class="min-w-0 flex-1 leading-tight">
 					<p
 						class="hidden truncate text-[10px] font-bold tracking-[0.2em] whitespace-nowrap text-white/40 uppercase sm:block"
-						title="Fair play. Loud."
+						title="Good music, fair turns"
 					>
-						Fair play. Loud.
+						Good music, fair turns
 					</p>
 					<h1
 						class="truncate text-[14px] font-extrabold tracking-tight text-white lg:mt-0.5 lg:text-[15px]"
@@ -7721,7 +8099,18 @@
 			</div>
 		</header>
 
-		<CollectionActivityBar activity={collectionActivity} />
+		<CollectionActivityBar
+			activity={collectionActivity}
+			onopen={() => openCollectionFoldersDialog()}
+			onpause={() => void pauseTagReadingAction()}
+			onresume={() => void resumeTagReadingAction()}
+			onstop={() => void stopTagReadingAction()}
+			onstopbackground={() => void stopBackgroundAnalysisAction()}
+			tagReadingPaused={tagReadingState === 'paused'}
+			tagReadingStopped={tagReadingState === 'stopped'}
+			{tagReadingBusy}
+			backgroundBusy={backgroundAnalysisStopBusy}
+		/>
 
 		{#if updateBannerVisible && updateStatus}
 			<UpdateBanner
@@ -7882,7 +8271,7 @@
 					</div>
 				{:else}
 					<div class="flex min-h-full flex-col">
-						<div class="min-w-0 flex-1">
+						<div class="min-w-0 flex-1 pb-2">
 							{#if workspace === 'search'}
 								<!-- ========================== SEARCH ========================== -->
 								<div class="mx-auto w-full max-w-[940px] lg:p-7">
@@ -7977,6 +8366,177 @@
 											{qualityLiveMessage}
 										</p>
 
+										<section
+											aria-labelledby={followedArtists.length > 0
+												? 'followed-artists-title'
+												: 'followed-artists-empty-title'}
+											aria-busy={followedArtistsLoading || followedArtistsRefreshing}
+											class="mt-2.5 rounded-2xl border border-white/[0.07] bg-white/[0.025] {followedArtists.length >
+											0
+												? 'px-3 py-2'
+												: 'px-3 py-1.5'}"
+										>
+											{#if followedArtists.length > 0}
+												<div class="flex flex-wrap items-center justify-between gap-2">
+													<div class="flex min-w-0 items-center gap-2">
+														<span
+															class="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-amber-300/20 bg-amber-400/10 text-amber-200"
+														>
+															<Star class="h-3 w-3" aria-hidden="true" />
+														</span>
+														<h3
+															id="followed-artists-title"
+															class="flex items-center gap-1.5 text-[12px] font-extrabold tracking-tight text-white"
+														>
+															{t('artists.followedTitle')}
+															<span
+																class="inline-flex h-5 min-w-5 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] px-1.5 font-mono text-[10px] font-semibold text-white/60 tabular-nums"
+															>
+																{followedArtists.length}
+															</span>
+														</h3>
+													</div>
+													<button
+														type="button"
+														class={buttonClass('secondary', 'xs')}
+														onclick={() => void refreshFollowedArtistsAction()}
+														disabled={followedArtistsRefreshing || followedArtistsLoading}
+														aria-label={t('artists.refreshAria')}
+														title={t('artists.refreshTitle')}
+													>
+														{#if followedArtistsRefreshing}
+															<LoaderCircle class="h-3 w-3 animate-spin" aria-hidden="true" />
+														{:else}
+															<RefreshCw class="h-3 w-3" aria-hidden="true" />
+														{/if}
+														{followedArtistsRefreshing
+															? t('artists.refreshing')
+															: t('artists.refresh')}
+													</button>
+												</div>
+
+												{#if followedArtistsError}
+													<p
+														role="alert"
+														class="mt-1.5 rounded-xl border border-rose-400/20 bg-rose-500/10 px-2.5 py-1 text-[10.5px] leading-relaxed text-rose-100/80"
+													>
+														{t('artists.errorStatus', { error: followedArtistsError })}
+													</p>
+												{/if}
+
+												<ul
+													class="mt-1.5 max-h-36 space-y-1 overflow-y-auto overscroll-contain pr-0.5"
+												>
+													{#each followedArtists as artist (artist.name.toLowerCase())}
+														{const busy = $derived(
+															followedArtistBusy === artist.name.trim().toLowerCase()
+														)}
+														{const refreshedDate = $derived(
+															formatSupportDate(artist.last_refreshed_secs)
+														)}
+														<li
+															class="flex items-center gap-2 rounded-xl border border-white/[0.05] bg-black/20 p-1.5"
+														>
+															<button
+																type="button"
+																class="flex min-w-0 flex-1 items-center gap-2 rounded-lg text-left focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none"
+																onclick={() => openArtist(artist.name)}
+																aria-label={t('artists.openArtist', {
+																	artist: artist.name
+																})}
+																title={t('artists.openArtistTitle', {
+																	artist: artist.name
+																})}
+															>
+																<ArtistIcon
+																	name={artist.name}
+																	provider={artist.provider}
+																	baseUrl={localBaseUrl}
+																	size="sm"
+																/>
+																<span class="min-w-0 flex-1">
+																	<span class="block truncate text-xs font-semibold text-white/90">
+																		{artist.name}
+																	</span>
+																	<span
+																		class="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] text-white/45"
+																	>
+																		<span>
+																			{artist.tracks.length === 1
+																				? t('artists.trackCountOne')
+																				: t('artists.trackCount', {
+																						count: artist.tracks.length
+																					})}
+																		</span>
+																		<span aria-hidden="true">·</span>
+																		<span>
+																			{#if refreshedDate}
+																				{t('artists.lastRefreshed', {
+																					date: refreshedDate
+																				})}
+																			{:else}
+																				{t('artists.neverRefreshed')}
+																			{/if}
+																		</span>
+																	</span>
+																	{#if artist.last_error}
+																		<span
+																			class="mt-0.5 block truncate text-[10px] text-rose-200/80"
+																			title={artist.last_error}
+																		>
+																			{t('artists.lastError', {
+																				error: artist.last_error
+																			})}
+																		</span>
+																	{/if}
+																</span>
+															</button>
+															<button
+																type="button"
+																class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.03] text-amber-200/80 transition hover:border-rose-400/30 hover:bg-rose-500/10 hover:text-rose-100 focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50"
+																onclick={() => toggleArtistFollow(artist.name, artist.provider)}
+																disabled={followedArtistBusy !== null}
+																aria-label={t('artists.unfollowAria', {
+																	artist: artist.name
+																})}
+																title={t('artists.unfollow')}
+															>
+																{#if busy}
+																	<LoaderCircle
+																		class="h-3.5 w-3.5 animate-spin"
+																		aria-hidden="true"
+																	/>
+																{:else}
+																	<Star class="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+																{/if}
+															</button>
+														</li>
+													{/each}
+												</ul>
+											{:else}
+												<div class="flex items-center gap-2">
+													<Star class="h-3.5 w-3.5 shrink-0 text-amber-200/80" aria-hidden="true" />
+													<h3 id="followed-artists-empty-title" class="sr-only">
+														{t('artists.followedTitle')}
+													</h3>
+													<p class="min-w-0 flex-1 text-[11px] leading-snug text-white/45">
+														{#if followedArtistsLoading}
+															<span class="inline-flex items-center gap-1.5">
+																<LoaderCircle class="h-3 w-3 animate-spin" aria-hidden="true" />
+																{t('artists.loading')}
+															</span>
+														{:else if followedArtistsError}
+															<span role="alert" class="text-rose-100/80">
+																{t('artists.errorStatus', { error: followedArtistsError })}
+															</span>
+														{:else}
+															{t('artists.emptyHintCompact')}
+														{/if}
+													</p>
+												</div>
+											{/if}
+										</section>
+
 										{#if artistFilter}
 											<div
 												class="mt-3 flex flex-wrap items-center gap-2 rounded-2xl border border-fuchsia-300/15 bg-fuchsia-500/[0.06] px-2.5 py-2 sm:px-3"
@@ -7993,10 +8553,13 @@
 												<span class="min-w-0 flex-1 text-[11px] text-white/45">
 													{t('search.artistFilterHint')}
 												</span>
+												{#if !showArtistResultsHeader}
+													{@render artistFollowToggle(artistFilter, artistChipProvider, true)}
+												{/if}
 											</div>
 										{/if}
 
-										{#if submittedArtist && (searching || searched || results.length > 0)}
+										{#if showArtistResultsHeader && submittedArtist}
 											<div
 												class="mt-3 flex flex-wrap items-center gap-2.5 rounded-2xl border border-fuchsia-300/15 bg-fuchsia-500/[0.05] px-3 py-2"
 											>
@@ -8039,6 +8602,7 @@
 																})}
 													</span>
 												{/if}
+												{@render artistFollowToggle(submittedArtist, artistChipProvider, true)}
 											</div>
 										{/if}
 
@@ -8342,6 +8906,7 @@
 														class={buttonClass('secondary', 'sm')}
 														disabled={loadingMore || searching}
 														onclick={() => void loadMore()}
+														aria-busy={loadingMore}
 														aria-label={loadMoreError ? t('search.tryAgain') : t('search.loadMore')}
 													>
 														{#if loadingMore}
@@ -8353,20 +8918,9 @@
 																? t('search.tryAgain')
 																: t('search.loadMore')}
 													</button>
-													{#if loadingMore}
-														<p
-															class="inline-flex items-center gap-2 text-xs text-white/45"
-															role="status"
-															aria-live="polite"
-														>
-															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-															{t('search.loadingMoreStatus')}
-														</p>
-													{:else}
-														<p class="sr-only" role="status" aria-live="polite">
-															{t('search.autoScrollHint')}
-														</p>
-													{/if}
+													<span class="sr-only" role="status" aria-live="polite">
+														{loadingMore ? t('search.loadingMoreStatus') : ''}
+													</span>
 													<div
 														bind:this={searchSentinelEl}
 														class="h-px w-full"
@@ -8389,8 +8943,7 @@
 												Sounds &amp; collection
 											</h2>
 											<p class="mt-1 max-w-2xl text-xs leading-relaxed text-white/50 sm:text-sm">
-												Your cached tracks and local music folders, analyzed for smart Auto-DJ
-												transitions.
+												{t('collection.sounds.subtitle')}
 											</p>
 										</div>
 										<button
@@ -8464,9 +9017,7 @@
 											<p
 												class="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-white/50 sm:text-sm"
 											>
-												Add music folders to scan and analyze local files, or play tracks you
-												already cached from YouTube and SoundCloud. On Android, folders are read
-												directly through system storage. Nothing is copied or uploaded.
+												{t('collection.empty.hint')}
 											</p>
 											<div class="mt-5 flex flex-wrap items-center justify-center gap-2">
 												<button
@@ -8583,13 +9134,17 @@
 													<p
 														class="text-[10.5px] font-semibold tracking-[0.12em] text-white/40 uppercase"
 													>
-														Analyzed
+														{t('collection.analysis.readyBadge')}
 													</p>
 													<p class="mt-0.5 truncate text-[10px] text-white/35">
 														{#if collectionAnalyzingCount + collectionPendingCount > 0}
 															{collectionAnalyzingCount + collectionPendingCount} in progress
 														{:else if collectionFailedCount > 0}
 															{collectionFailedCount} failed
+														{:else if collectionUnanalyzedCount > 0}
+															{t('collection.folder.unanalyzed', {
+																count: collectionUnanalyzedCount
+															})}
 														{:else}
 															BPM, style &amp; key
 														{/if}
@@ -8679,8 +9234,8 @@
 														/>
 														{t('sounds.likedOnly')}
 													</button>
-													<span class="text-[11px] text-white/40">
-														{#if collectionServerLoading || collectionServerLoadingMore}
+													<span class="text-[11px] text-white/40" aria-live="polite">
+														{#if collectionServerLoading}
 															<span class="inline-flex items-center gap-1.5">
 																<LoaderCircle class="h-3 w-3 animate-spin" />
 																{t('sounds.updating')}
@@ -8960,7 +9515,6 @@
 													{#each displayedCollectionTracks as track (track.key)}
 														{const qState = $derived(queueState(track.provider, track.source_id))}
 														{const queueBusy = $derived(qState === 'submitting')}
-														{const reanalyzing = $derived(collectionTrackBusyId === track.key)}
 														{const likeBusy = $derived(collectionLikeBusyKey === track.key)}
 														{const likedNow = $derived(trackLiked(track))}
 														{const likeCount = $derived(trackLikeCount(track))}
@@ -9100,7 +9654,8 @@
 																			class="inline-flex items-center gap-1 text-[10.5px] font-semibold text-fuchsia-200"
 																		>
 																			<LoaderCircle class="h-3 w-3 animate-spin" />
-																			Analyzing {collectionStageLabel(track.analysis_stage)}
+																			{t('collection.analysis.analyzingBadge')}
+																			{collectionStageLabel(track.analysis_stage)}
 																			{#if track.analysis_progress != null}
 																				{Math.round(clamp01(track.analysis_progress) * 100)}%
 																			{/if}
@@ -9112,7 +9667,15 @@
 																			<Clock3 class="h-3 w-3" />
 																			{track.origin === 'cache'
 																				? 'Not analyzed yet'
-																				: 'Queued for analysis'}
+																				: t('collection.analysis.queuedBadge')}
+																		</span>
+																	{:else if track.analysis_state === 'unanalyzed'}
+																		<span
+																			class="inline-flex items-center gap-1 text-[10.5px] text-white/45"
+																			title={t('collection.analysis.onDemand')}
+																		>
+																			<Activity class="h-3 w-3 opacity-60" />
+																			{t('collection.analysis.unanalyzedBadge')}
 																		</span>
 																	{:else if track.analysis_state === 'failed'}
 																		<span
@@ -9120,7 +9683,7 @@
 																			title={track.analysis_error ?? undefined}
 																		>
 																			<TriangleExclamationPoint class="h-3 w-3" />
-																			Analysis failed
+																			{t('collection.analysis.failedBadge')}
 																		</span>
 																	{:else}
 																		<span
@@ -9130,7 +9693,7 @@
 																				: undefined}
 																		>
 																			<CircleCheck class="h-3 w-3" />
-																			Analyzed
+																			{t('collection.analysis.readyBadge')}
 																		</span>
 																	{/if}
 																	{#if track.bpm != null}
@@ -9203,30 +9766,6 @@
 																		{likeCount}
 																	</span>
 																</button>
-																{#if track.origin === 'folder'}
-																	<button
-																		type="button"
-																		class={buttonClass(
-																			'ghost',
-																			'iconSm',
-																			'h-11 w-11 sm:h-9 sm:w-9'
-																		)}
-																		onclick={() => void reanalyzeCollectionTrackAction(track)}
-																		disabled={!track.cached ||
-																			reanalyzing ||
-																			track.analysis_state === 'analyzing'}
-																		title={!track.cached
-																			? 'File missing from disk'
-																			: 'Reanalyze this track'}
-																		aria-label="Reanalyze {track.title}"
-																	>
-																		{#if reanalyzing}
-																			<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-																		{:else}
-																			<RotateCw class="h-3.5 w-3.5" />
-																		{/if}
-																	</button>
-																{/if}
 																<button
 																	type="button"
 																	class={buttonClass(
@@ -9285,6 +9824,12 @@
 														class={buttonClass('secondary', 'sm', 'h-11 sm:h-9')}
 														onclick={() => void loadMoreCollectionAction()}
 														disabled={collectionServerLoading || collectionServerLoadingMore}
+														aria-busy={collectionServerLoadingMore}
+														aria-label={collectionRemainingCount > 0
+															? t('sounds.loadMoreRemaining', {
+																	remaining: collectionRemainingCount
+																})
+															: t('sounds.loadMore')}
 													>
 														{#if collectionServerLoadingMore}
 															<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
@@ -9298,15 +9843,9 @@
 																: t('sounds.loadMore')}
 														{/if}
 													</button>
-													{#if collectionServerLoadingMore}
-														<span
-															class="text-[11px] text-white/45"
-															role="status"
-															aria-live="polite"
-														>
-															{t('sounds.loadingMoreStatus')}
-														</span>
-													{/if}
+													<span class="sr-only" role="status" aria-live="polite">
+														{collectionServerLoadingMore ? t('sounds.loadingMoreStatus') : ''}
+													</span>
 												</div>
 											{/if}
 										</section>
@@ -10769,10 +11308,13 @@
 													class={buttonClass('secondary', 'sm', 'mt-2.5')}
 													disabled={autoFillRequestBusy ||
 														Boolean(current) ||
-														pendingProposals.length > 0}
+														pendingProposals.length > 0 ||
+														!autoFillEnabled}
 													title={current || pendingProposals.length > 0
 														? t('queue.addAutomaticallyUnavailable')
-														: t('settings.autofill.addNow')}
+														: !autoFillEnabled
+															? t('queue.autoFillDisabledTitle')
+															: t('settings.autofill.addNow')}
 													onclick={() => void requestAutoFillAction()}
 												>
 													{#if autoFillRequestBusy}
@@ -11648,7 +12190,7 @@
 											{#if appInfo}
 												<span aria-hidden="true">·</span>
 												<span class="font-mono text-white/40">
-													{formatVersionLabel(appInfo.version)} · {appInfo.target}
+													{formatVersionLabel(appInfo.version)}{devBranchLabel ? '-dev' : ''} · {appInfo.target}
 												</span>
 											{:else}
 												<span class="skeleton h-4 w-24 rounded-full"></span>
@@ -11863,20 +12405,6 @@
 																<span class="hidden xl:inline">Skip vote</span>
 															</button>
 
-															{#if currentSkipOpen && !hostHasVoted}
-																<button
-																	type="button"
-																	class={buttonClass('secondary', 'sm', 'px-2 sm:px-3')}
-																	onclick={() => void skipAction('no')}
-																	disabled={skipBusy}
-																	title="Vote Keep on the open skip vote"
-																	aria-label="Keep this track (vote No on the skip vote)"
-																>
-																	<ShieldCheck class="h-3.5 w-3.5" />
-																	<span class="hidden xl:inline">Keep</span>
-																</button>
-															{/if}
-
 															<button
 																type="button"
 																class={buttonClass('danger', 'sm', 'px-2 sm:px-3')}
@@ -11952,7 +12480,7 @@
 																<span
 																	class="hidden shrink-0 text-[10px] font-medium text-white/40 xl:inline"
 																>
-																	Analyzing…
+																	Preparing waveform…
 																</span>
 															{:else if waveformUnavailable}
 																<span
@@ -12282,13 +12810,58 @@
 								{t('queue.autoFillPendingChip')}
 							</span>
 						{/if}
-						<p
-							class="cursor-help text-[11.5px] leading-relaxed text-white/55"
-							title={fairnessTooltip}
+						<button
+							type="button"
+							role="switch"
+							aria-checked={appSettings ? autoFillEnabled : false}
+							aria-busy={!appSettings || autoFillBusy}
+							aria-label={t('queue.autoFillToggleAria')}
+							class="ml-auto inline-flex h-11 shrink-0 items-center gap-1.5 rounded-full border border-white/[0.07] bg-white/[0.03] px-3 text-left transition hover:border-white/15 hover:bg-white/[0.06] focus-visible:ring-2 focus-visible:ring-fuchsia-400/80 focus-visible:outline-none disabled:opacity-50 sm:h-8 sm:px-2.5"
+							disabled={autoFillBusy || !appSettings}
+							onclick={() => void toggleAutoFillEnabledAction()}
+							title={!appSettings
+								? t('queue.autoFillToggleLabel')
+								: autoFillEnabled
+									? t('queue.autoFillDisableTitle')
+									: t('queue.autoFillEnableTitle')}
 						>
-							{fairQueueHint}
-						</p>
+							<span class="text-[10.5px] font-semibold text-white/65">
+								{t('queue.autoFillToggleLabel')}
+							</span>
+							<span
+								class="text-[9.5px] font-bold tracking-wide uppercase {appSettings &&
+								autoFillEnabled
+									? 'text-sky-200'
+									: 'text-white/40'}"
+							>
+								{!appSettings
+									? '…'
+									: autoFillEnabled
+										? t('queue.autoFillStateOn')
+										: t('queue.autoFillStateOff')}
+							</span>
+							<span
+								class="relative inline-flex h-5 w-9 shrink-0 rounded-full border transition {appSettings &&
+								autoFillEnabled
+									? 'border-emerald-300/30 bg-emerald-400/30'
+									: 'border-white/10 bg-white/[0.06]'}"
+								aria-hidden="true"
+							>
+								<span
+									class="absolute top-1/2 h-3.5 w-3.5 -translate-y-1/2 rounded-full bg-white shadow transition-all {appSettings &&
+									autoFillEnabled
+										? 'left-[18px]'
+										: 'left-0.5'} {autoFillBusy ? 'animate-pulse' : ''}"
+								></span>
+							</span>
+						</button>
 					</div>
+					<p
+						class="cursor-help text-[11.5px] leading-relaxed text-white/55"
+						title={fairnessTooltip}
+					>
+						{fairQueueHint}
+					</p>
 				</header>
 
 				<div
@@ -12337,10 +12910,12 @@
 								<button
 									type="button"
 									class={buttonClass('primary', 'sm')}
-									disabled={autoFillRequestBusy || Boolean(current)}
+									disabled={autoFillRequestBusy || Boolean(current) || !autoFillEnabled}
 									title={current
 										? t('queue.addAutomaticallyUnavailable')
-										: t('queue.addAutomatically')}
+										: !autoFillEnabled
+											? t('queue.autoFillDisabledTitle')
+											: t('queue.addAutomatically')}
 									onclick={() => void requestAutoFillAction()}
 								>
 									{#if autoFillRequestBusy}
@@ -12560,7 +13135,10 @@
 
 <!-- Music folders management dialog -->
 {#if collectionFoldersOpen}
-	<div class="fixed inset-0 z-[65] flex items-center justify-center p-3 sm:p-4">
+	<div
+		class="fixed inset-0 z-[65] flex items-center justify-center p-3 sm:p-4"
+		inert={confirmRemoveFolder !== null}
+	>
 		<button
 			type="button"
 			class="absolute inset-0 cursor-default bg-black/75"
@@ -12594,7 +13172,7 @@
 							</span>
 						</h3>
 						<p class="mt-0.5 text-[11px] leading-snug text-white/45">
-							Add, rescan, reanalyze or remove local music folders. Files stay on disk.
+							Add, rescan or remove local music folders. Files stay on disk.
 						</p>
 					</div>
 				</div>
@@ -12635,20 +13213,6 @@
 					>
 						<FolderOpen class="h-4 w-4" />
 						Path
-					</button>
-					<button
-						type="button"
-						class={buttonClass('secondary', 'md', 'ml-auto h-10')}
-						onclick={() => void reanalyzeAllCollectionAction()}
-						disabled={collectionReanalyzeAllBusy || collectionFolderTrackCount === 0}
-						title="Reanalyze every available local track"
-					>
-						{#if collectionReanalyzeAllBusy}
-							<LoaderCircle class="h-3.5 w-3.5 animate-spin" />
-						{:else}
-							<RotateCw class="h-3.5 w-3.5" />
-						{/if}
-						Reanalyze all
 					</button>
 				</div>
 
@@ -12708,8 +13272,7 @@
 						</span>
 						<p class="mt-3 text-sm font-semibold text-white/80">No music folders yet</p>
 						<p class="mx-auto mt-1 max-w-sm text-xs leading-relaxed text-white/45">
-							Add folders to scan and analyze local audio files. On Android, pick a folder through
-							system storage; nothing is copied, and paths stay on this device.
+							{t('collection.folder.emptyHint')}
 						</p>
 					</div>
 				{:else}
@@ -12719,6 +13282,13 @@
 							{const folderScanState = $derived(collectionFolderScanState(folder))}
 							{const folderScanPercent = $derived(collectionFolderScanPercent(folder))}
 							{const folderScanActive = $derived(folderScanState !== 'idle')}
+							{const folderStorage = $derived(collectionFolderStorageLabel(folder))}
+							{const folderDiscoveredCount = $derived(
+								typeof folder.scan_discovered_count === 'number' &&
+									Number.isFinite(folder.scan_discovered_count)
+									? Math.max(0, Math.floor(folder.scan_discovered_count))
+									: null
+							)}
 							<li
 								class="rounded-2xl border border-white/[0.06] bg-white/[0.025] p-3"
 								aria-busy={folderBusy || folderScanState === 'scanning'}
@@ -12740,6 +13310,15 @@
 											<p class="truncate text-sm font-bold text-white" title={folder.name}>
 												{folder.name}
 											</p>
+											{#if folderStorage}
+												<span
+													class="inline-flex shrink-0 items-center rounded-full border border-sky-300/20 bg-sky-500/10 px-2 py-0.5 text-[9.5px] font-bold tracking-wide text-sky-100 uppercase"
+												>
+													{folderStorage === 'internal'
+														? t('collection.folder.storageInternal')
+														: t('collection.folder.storageSd')}
+												</span>
+											{/if}
 											{#if !folder.available}
 												<span
 													class="inline-flex shrink-0 items-center rounded-full border border-rose-400/25 bg-rose-500/10 px-2 py-0.5 text-[9.5px] font-bold tracking-wide text-rose-100 uppercase"
@@ -12787,22 +13366,66 @@
 										<div
 											class="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[10.5px] text-white/50"
 										>
-											<span>
-												{folder.track_count}
-												{folder.track_count === 1 ? 'track' : 'tracks'}
-											</span>
-											<span aria-hidden="true" class="text-white/25">·</span>
-											<span>{folder.analyzed_count} analyzed</span>
+											{#if folderScanActive && folderDiscoveredCount != null}
+												<span class="text-fuchsia-100/80">
+													{t('collection.folder.scanFound', {
+														count: folderDiscoveredCount
+													})}
+												</span>
+											{:else}
+												<span>
+													{t(
+														folder.track_count === 1
+															? 'collection.folder.trackCountOne'
+															: 'collection.folder.trackCount',
+														{ count: folder.track_count }
+													)}
+												</span>
+											{/if}
+											{#if folder.analyzed_count > 0 || (folder.unanalyzed_count ?? 0) === 0}
+												<span aria-hidden="true" class="text-white/25">·</span>
+												<span>
+													{t('collection.folder.analyzed', { count: folder.analyzed_count })}
+												</span>
+											{/if}
+											{#if (folder.unanalyzed_count ?? 0) > 0}
+												<div class="inline-flex items-center gap-1.5">
+													{#if folder.analyzed_count > 0}
+														<span aria-hidden="true" class="text-white/25">·</span>
+													{/if}
+													<span class="text-white/55">
+														{t('collection.folder.unanalyzed', {
+															count: folder.unanalyzed_count ?? 0
+														})}
+													</span>
+												</div>
+											{/if}
+											{#if (folder.metadata_probed_count ?? 0) > 0}
+												<span aria-hidden="true" class="text-white/25">·</span>
+												<span>
+													{t('collection.folder.metadata', {
+														probed: folder.metadata_probed_count ?? 0
+													})}
+												</span>
+											{/if}
+											{#if (folder.metadata_pending_count ?? 0) > 0}
+												<span aria-hidden="true" class="text-white/25">·</span>
+												<span class="text-white/55">
+													{t('collection.folder.metadataPending', {
+														count: folder.metadata_pending_count ?? 0
+													})}
+												</span>
+											{/if}
 											{#if folder.pending_count > 0}
 												<span aria-hidden="true" class="text-white/25">·</span>
 												<span class="text-fuchsia-200/80">
-													{folder.pending_count} pending
+													{t('collection.folder.pending', { count: folder.pending_count })}
 												</span>
 											{/if}
 											{#if folder.failed_count > 0}
 												<span aria-hidden="true" class="text-white/25">·</span>
 												<span class="text-rose-200/80">
-													{folder.failed_count} failed
+													{t('collection.folder.failed', { count: folder.failed_count })}
 												</span>
 											{/if}
 										</div>
@@ -12836,20 +13459,6 @@
 										</button>
 										<button
 											type="button"
-											class={buttonClass('ghost', 'iconSm', 'h-11 w-11 sm:h-9 sm:w-9')}
-											onclick={() => void reanalyzeCollectionFolderAction(folder)}
-											disabled={folderBusy || folder.track_count === 0}
-											title="Reanalyze this folder"
-											aria-label="Reanalyze {folder.name}"
-										>
-											{#if folderBusy}
-												<LoaderCircle class="h-4 w-4 animate-spin" />
-											{:else}
-												<RotateCw class="h-4 w-4" />
-											{/if}
-										</button>
-										<button
-											type="button"
 											class={buttonClass('dangerGhost', 'iconSm', 'h-11 w-11 sm:h-9 sm:w-9')}
 											onclick={() => (confirmRemoveFolder = folder)}
 											disabled={folderBusy}
@@ -12865,19 +13474,25 @@
 					</ul>
 				{/if}
 			</div>
-			<p
-				class="shrink-0 border-t border-white/[0.07] px-4 py-2.5 text-[11px] leading-relaxed text-white/40"
+			<div
+				class="shrink-0 space-y-1 border-t border-white/[0.07] px-4 py-2.5 text-[11px] leading-relaxed text-white/40"
 			>
-				On Android, folders are read directly through system storage without copying. Removing a
-				folder only updates the library; your files on disk are untouched.
-			</p>
+				<p>
+					On Android, folders are read directly through system storage without copying. Removing a
+					folder only updates the library; your files on disk are untouched.
+				</p>
+				<p>{t('collection.folder.onDemandHint')}</p>
+			</div>
 		</div>
 	</div>
 {/if}
 
 <!-- Expanded Now Playing modal: full-screen sheet on mobile, centered dialog on desktop -->
 {#if expandedOpen && current}
-	<div class="fixed inset-0 z-[60] flex items-end justify-center sm:items-center sm:p-4">
+	<div
+		class="fixed inset-0 z-[60] flex items-end justify-center sm:items-center sm:p-4"
+		inert={confirmModerateSkip}
+	>
 		<button
 			type="button"
 			class="absolute inset-0 cursor-default bg-black/75"
@@ -13184,23 +13799,6 @@
 								{/if}
 								Skip vote
 							</button>
-
-							{#if currentSkipOpen && !hostHasVoted}
-								<button
-									type="button"
-									class={buttonClass(
-										'secondary',
-										'lg',
-										'h-11 px-3.5 text-[13px] sm:h-12 sm:px-5 sm:text-sm'
-									)}
-									onclick={() => void skipAction('no')}
-									disabled={skipBusy}
-									title="Vote Keep on the open skip vote"
-								>
-									<ShieldCheck class="h-4 w-4" />
-									Keep
-								</button>
-							{/if}
 
 							<button
 								type="button"

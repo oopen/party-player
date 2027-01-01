@@ -26,19 +26,6 @@
 					? i18n.t('a11y.votedSkip')
 					: i18n.t('guest.player.skipNoticeYes')}
 			</Button>
-			<Button
-				variant="secondary"
-				size="sm"
-				disabled={!controller.isMember ||
-					!controller.skipEligibleForMe ||
-					controller.skipBusy ||
-					Boolean(controller.currentMyVote)}
-				onclick={() => controller.voteFromNotice('no')}
-			>
-				{controller.currentMyVote === 'no'
-					? i18n.t('a11y.votedKeep')
-					: i18n.t('guest.player.skipNoticeNo')}
-			</Button>
 			<IconButton
 				label={i18n.t('skip.noticeDismiss')}
 				size="sm"

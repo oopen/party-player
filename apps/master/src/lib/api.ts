@@ -1,7 +1,7 @@
 import { invoke, Channel } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { formatDuration as formatSharedDuration } from '@party-player/shared';
-import { normalizeSuggestions } from './discovery';
+import { cleanArtist, cleanText, normalizeSuggestions } from './discovery';
 import {
 	extractHostIdentityResult,
 	extractToggleLikeOutcome,
@@ -175,7 +175,7 @@ export interface AppSettings {
 	host_label?: string;
 	/** Queue auto-fill toggle; defaults to enabled. */
 	auto_fill_enabled?: boolean;
-	/** Pause background collection analysis on battery/low power; defaults to enabled. */
+	/** Pause automatic tag reading on battery/low power; defaults to enabled. */
 	pause_analysis_on_battery?: boolean;
 	/** Optional live power/scheduler snapshot when the backend includes it. */
 	power_state?: PowerState | Record<string, unknown> | null;
@@ -183,6 +183,8 @@ export interface AppSettings {
 	analysis_pause_reason?: string | null;
 	/** Local-only support reminder preferences (spec 025). */
 	support_prompts?: SupportPromptSettings;
+	/** Persisted followed artists (spec 029). */
+	followed_artists?: FollowedArtist[];
 }
 
 /** Host-only platform power state exposed for the Analysis settings panel. */
@@ -437,11 +439,24 @@ export interface MusicSearchPage {
 	duration_filter?: { enabled: boolean; minutes: number } | null;
 }
 
+/** Persisted followed-artist subscription with cached latest tracks (spec 029). */
+export interface FollowedArtist {
+	name: string;
+	provider: string | null;
+	followed_at_secs: number;
+	last_refreshed_secs: number | null;
+	last_attempt_secs: number | null;
+	last_error: string | null;
+	tracks: MusicSearchResult[];
+}
+
 export interface SearchSuggestion {
 	kind: 'artist' | 'query';
 	text: string;
 	artist?: string | null;
 	provider?: string | null;
+	/** Additive merged provider identifiers, primary provider first when present. */
+	providers?: string[];
 	icon_url?: string | null;
 	cached: boolean;
 	local: boolean;
@@ -458,7 +473,7 @@ export interface Waveform {
 	error?: string | null;
 }
 
-export type CollectionAnalysisState = 'pending' | 'analyzing' | 'done' | 'failed';
+export type CollectionAnalysisState = 'unanalyzed' | 'pending' | 'analyzing' | 'done' | 'failed';
 export type CollectionTrackOrigin = 'folder' | 'cache';
 
 export interface CollectionFolder {
@@ -477,6 +492,12 @@ export interface CollectionFolder {
 	/** Optional resumable scan metadata (spec 022). */
 	scan_state?: string | null;
 	scan_progress?: number | null;
+	/** Live number of entries discovered while a SAF scan is in progress (spec 030). */
+	scan_discovered_count?: number | null;
+	/** On-demand DJ analysis and background tag-probing counts (spec 030). */
+	unanalyzed_count?: number;
+	metadata_probed_count?: number;
+	metadata_pending_count?: number;
 }
 
 export interface CollectionTrack {
@@ -531,6 +552,8 @@ export interface CollectionTrack {
 	channels?: number | null;
 	quality?: QualityInfo | null;
 	waveform_available?: boolean;
+	/** Whether lightweight tag/duration metadata has been probed (spec 030). */
+	metadata_probed?: boolean;
 }
 
 export interface CollectionSnapshot {
@@ -545,6 +568,27 @@ export interface CollectionSnapshot {
 	cache_track_count?: number;
 	analyzed_track_count?: number;
 	failed_track_count?: number;
+	/** On-demand DJ analysis and background tag-probing counts (spec 030). */
+	unanalyzed_count?: number;
+	metadata_probed_count?: number;
+	metadata_pending_count?: number;
+}
+
+/** Lightweight collection progress event payload (spec 032; no track array). */
+export interface CollectionSummary {
+	folders?: CollectionFolder[];
+	pending_count: number;
+	analyzing_count: number;
+	revision?: number;
+	unanalyzed_count?: number;
+	metadata_probed_count?: number;
+	metadata_pending_count?: number;
+}
+
+/** Incremental track update emitted while background metadata is probed (spec 032). */
+export interface CollectionMetadataDelta {
+	revision?: number;
+	tracks: CollectionTrack[];
 }
 
 export type CollectionQuerySort =
@@ -656,6 +700,8 @@ export interface AppInfo {
 	target: string;
 	/** Current Git branch in development builds; absent/null in release builds. */
 	git_branch?: string | null;
+	/** Short Git commit in development builds; absent/null in release builds. */
+	git_commit?: string | null;
 }
 
 /** Persisted update lifecycle state owned by the backend (additive contract). */
@@ -764,7 +810,121 @@ export const searchMusicPage = (
 ) => invoke<MusicSearchPage>('search_music_page', { query, cursor, limit, artist });
 export async function searchMusicSuggestions(query: string): Promise<SearchSuggestion[]> {
 	const response = await invoke<unknown>('search_music_suggestions', { query });
-	return normalizeSuggestions(response);
+	return enrichSuggestionProviders(response, normalizeSuggestions(response));
+}
+
+function normalizeSuggestionProviders(primary: unknown, providers: unknown): string[] {
+	const result: string[] = [];
+	const seen = new Set<string>();
+	const add = (value: unknown) => {
+		if (typeof value !== 'string') return;
+		const clean = cleanText(value).toLowerCase();
+		if (!clean || seen.has(clean)) return;
+		seen.add(clean);
+		result.push(clean);
+	};
+	add(primary);
+	if (Array.isArray(providers)) {
+		for (const entry of providers) add(entry);
+	} else if (typeof providers === 'string') {
+		add(providers);
+	}
+	return result;
+}
+
+function rawSuggestionRecord(entry: unknown): {
+	key: string;
+	providers: string[];
+	cached: boolean;
+	local: boolean;
+} | null {
+	if (typeof entry === 'string') {
+		const text = cleanText(entry);
+		if (!text) return null;
+		return {
+			key: `query:${text.toLowerCase()}`,
+			providers: [],
+			cached: false,
+			local: false
+		};
+	}
+	if (!entry || typeof entry !== 'object') return null;
+	const record = entry as Record<string, unknown>;
+	const rawKind = typeof record.kind === 'string' ? record.kind.trim().toLowerCase() : '';
+	const artistText = cleanArtist(record.artist);
+	const rawText =
+		typeof record.text === 'string'
+			? record.text
+			: typeof record.label === 'string'
+				? record.label
+				: typeof record.query === 'string'
+					? record.query
+					: '';
+	const text = cleanText(rawText) || (artistText ?? '');
+	if (!text) return null;
+	const kind =
+		rawKind === 'artist'
+			? 'artist'
+			: rawKind === 'query'
+				? 'query'
+				: artistText
+					? 'artist'
+					: 'query';
+	const keyText = kind === 'artist' ? (artistText ?? text) : text;
+	return {
+		key: `${kind}:${keyText.toLowerCase()}`,
+		providers: normalizeSuggestionProviders(record.provider, record.providers),
+		cached: record.cached === true || Boolean(record.cached),
+		local: record.local === true || Boolean(record.local)
+	};
+}
+
+function enrichSuggestionProviders(
+	raw: unknown,
+	normalized: SearchSuggestion[]
+): SearchSuggestion[] {
+	let list: unknown = raw;
+	if (raw && !Array.isArray(raw) && typeof raw === 'object' && 'suggestions' in raw) {
+		list = (raw as { suggestions?: unknown }).suggestions;
+	}
+	const rawRecords = Array.isArray(list) ? list : [];
+	const byKey = new Map<string, { providers: string[]; cached: boolean; local: boolean }>();
+	for (const entry of rawRecords) {
+		const parsed = rawSuggestionRecord(entry);
+		if (!parsed) continue;
+		const existing = byKey.get(parsed.key);
+		if (existing) {
+			for (const provider of parsed.providers) {
+				if (!existing.providers.includes(provider)) existing.providers.push(provider);
+			}
+			existing.cached = existing.cached || parsed.cached;
+			existing.local = existing.local || parsed.local;
+		} else {
+			byKey.set(parsed.key, {
+				providers: [...parsed.providers],
+				cached: parsed.cached,
+				local: parsed.local
+			});
+		}
+	}
+	return normalized.map((suggestion) => {
+		const key =
+			suggestion.kind === 'artist'
+				? `artist:${(suggestion.artist ?? suggestion.text).toLowerCase()}`
+				: `query:${suggestion.text.toLowerCase()}`;
+		const extra = byKey.get(key);
+		const providers = normalizeSuggestionProviders(suggestion.provider, [
+			...(suggestion.providers ?? []),
+			...(extra?.providers ?? [])
+		]);
+		const next: SearchSuggestion = {
+			...suggestion,
+			cached: suggestion.cached || Boolean(extra?.cached),
+			local: suggestion.local || Boolean(extra?.local)
+		};
+		if (providers.length > 0) next.providers = providers;
+		return next;
+	});
 }
 export async function resolveMusicQuality(
 	items: QualityItemRequest[]
@@ -859,8 +1019,11 @@ export const rescanCollectionFolder = (folderId: string) =>
 	invoke<CollectionSnapshot>('rescan_collection_folder', { folderId });
 export const removeCollectionFolder = (folderId: string) =>
 	invoke<CollectionSnapshot>('remove_collection_folder', { folderId });
-export const reanalyzeCollection = (sourceIds: string[] | null = null) =>
-	invoke<CollectionSnapshot>('reanalyze_collection', { sourceIds });
+export const setTagReadingPaused = (paused: boolean) =>
+	invoke<CollectionSummary>('set_tag_reading_paused', { paused });
+export const stopTagReading = () => invoke<CollectionSummary>('stop_tag_reading');
+export const stopCollectionBackgroundAnalysis = () =>
+	invoke<CollectionSnapshot>('stop_collection_background_analysis');
 export const getProviderHealth = () => invoke<ProviderHealth>('get_provider_health');
 export const checkProviderHealth = () => invoke<ProviderHealth>('check_provider_health');
 export const setAutoDjProfile = (profile: AutoDjProfile) =>
@@ -870,6 +1033,158 @@ export const setReccobeatsEnabled = (enabled: boolean) =>
 	invoke<AppSettings>('set_reccobeats_enabled', { enabled });
 export const setSearchDurationFilter = (enabled: boolean, minutes: number) =>
 	invoke<AppSettings>('set_search_duration_filter', { enabled, minutes });
+
+// ---------------------------------------------------------------------------
+// Followed artist subscriptions (spec 029)
+// ---------------------------------------------------------------------------
+
+function followedText(value: unknown): string | null {
+	if (typeof value !== 'string') return null;
+	const clean = value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+	return clean || null;
+}
+
+function followedNumber(value: unknown): number | null {
+	if (typeof value === 'number' && Number.isFinite(value)) return value;
+	if (typeof value === 'string' && value.trim()) {
+		const parsed = Number(value);
+		if (Number.isFinite(parsed)) return parsed;
+	}
+	return null;
+}
+
+function followedSeconds(value: unknown): number | null {
+	const parsed = followedNumber(value);
+	return parsed != null && parsed >= 0 ? Math.floor(parsed) : null;
+}
+
+function normalizeSearchOriginValue(value: unknown): SearchOrigin | null {
+	return value === 'cache' || value === 'folder' ? value : null;
+}
+
+function normalizeQualityInfoValue(raw: unknown): QualityInfo | null {
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+	const record = raw as Record<string, unknown>;
+	const tierValue = record.tier;
+	const tier: QualityTier =
+		tierValue === 'lossless' ||
+		tierValue === 'high' ||
+		tierValue === 'medium' ||
+		tierValue === 'low' ||
+		tierValue === 'unknown'
+			? tierValue
+			: 'unknown';
+	const optionalNumber = (value: unknown): number | null => {
+		const parsed = followedNumber(value);
+		return parsed;
+	};
+	return {
+		tier,
+		codec: followedText(record.codec),
+		container: followedText(record.container),
+		bitrate_kbps: optionalNumber(record.bitrate_kbps),
+		sample_rate_hz: optionalNumber(record.sample_rate_hz),
+		bit_depth: optionalNumber(record.bit_depth),
+		channels: optionalNumber(record.channels),
+		protocol: followedText(record.protocol)
+	};
+}
+
+function normalizeFollowedTrack(raw: unknown): MusicSearchResult | null {
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+	const record = raw as Record<string, unknown>;
+	const provider = followedText(record.provider);
+	const sourceId = followedText(record.source_id) ?? followedText(record.sourceId);
+	if (!provider || !sourceId) return null;
+	const origin = normalizeSearchOriginValue(record.origin);
+	const rawSources = Array.isArray(record.sources) ? record.sources : [];
+	const sources: SearchSource[] = [];
+	for (const entry of rawSources) {
+		if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+		const sourceRecord = entry as Record<string, unknown>;
+		const sourceProvider = followedText(sourceRecord.provider);
+		const sourceIdValue =
+			followedText(sourceRecord.source_id) ?? followedText(sourceRecord.sourceId);
+		if (!sourceProvider || !sourceIdValue) continue;
+		sources.push({
+			provider: sourceProvider,
+			source_id: sourceIdValue,
+			cached: Boolean(sourceRecord.cached),
+			origin: normalizeSearchOriginValue(sourceRecord.origin),
+			quality: normalizeQualityInfoValue(sourceRecord.quality)
+		});
+	}
+	const duration = followedNumber(record.duration_secs);
+	const trackNumber = followedNumber(record.track_number);
+	const year = followedNumber(record.year);
+	return {
+		provider,
+		source_id: sourceId,
+		title: followedText(record.title) ?? sourceId,
+		artist: followedText(record.artist) ?? followedText(record.author),
+		duration_secs: duration != null && duration >= 0 ? duration : null,
+		thumbnail_url: followedText(record.thumbnail_url),
+		cached: Boolean(record.cached),
+		origin,
+		local: Boolean(record.local) || origin === 'folder',
+		album: followedText(record.album),
+		album_artist: followedText(record.album_artist),
+		track_number: trackNumber != null && trackNumber > 0 ? Math.floor(trackNumber) : null,
+		year: year != null && year >= 1000 && year <= 2999 ? Math.floor(year) : null,
+		merge_key: followedText(record.merge_key) ?? `${provider}:${sourceId}`,
+		sources,
+		quality: normalizeQualityInfoValue(record.quality)
+	};
+}
+
+/** Defensively normalizes the `FollowedArtist[]` payload from commands and events. */
+export function normalizeFollowedArtists(raw: unknown): FollowedArtist[] {
+	if (!Array.isArray(raw)) return [];
+	const result: FollowedArtist[] = [];
+	const seen = new Set<string>();
+	for (const entry of raw) {
+		if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+		const record = entry as Record<string, unknown>;
+		const name = followedText(record.name);
+		if (!name) continue;
+		const key = name.toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
+		const rawTracks = Array.isArray(record.tracks) ? record.tracks : [];
+		const tracks = rawTracks
+			.map((track) => normalizeFollowedTrack(track))
+			.filter((track): track is MusicSearchResult => track !== null);
+		result.push({
+			name,
+			provider: followedText(record.provider),
+			followed_at_secs: followedSeconds(record.followed_at_secs) ?? 0,
+			last_refreshed_secs: followedSeconds(record.last_refreshed_secs),
+			last_attempt_secs: followedSeconds(record.last_attempt_secs),
+			last_error: followedText(record.last_error),
+			tracks
+		});
+	}
+	return result;
+}
+
+export async function getFollowedArtists(): Promise<FollowedArtist[]> {
+	const raw = await invoke<unknown>('get_followed_artists');
+	return normalizeFollowedArtists(raw);
+}
+
+export async function setFollowedArtist(
+	name: string,
+	provider: string | null,
+	followed: boolean
+): Promise<FollowedArtist[]> {
+	const raw = await invoke<unknown>('set_followed_artist', { name, provider, followed });
+	return normalizeFollowedArtists(raw);
+}
+
+export async function refreshFollowedArtists(): Promise<FollowedArtist[]> {
+	const raw = await invoke<unknown>('refresh_followed_artists', {});
+	return normalizeFollowedArtists(raw);
+}
 
 // ---------------------------------------------------------------------------
 // Spec 022 commands (defensive against older backend builds)
@@ -1164,8 +1479,11 @@ export const PARTY_EVENT = {
 	history: 'party://history',
 	providers: 'party://providers',
 	collection: 'party://collection',
+	collectionProgress: 'party://collection-progress',
+	collectionMetadata: 'party://collection-metadata',
 	notifications: 'party://notifications',
-	notificationToast: 'party://notification-toast'
+	notificationToast: 'party://notification-toast',
+	followedArtists: 'party://followed-artists'
 } as const;
 
 export function onPartyState(handler: (snapshot: PartySnapshot) => void): Promise<UnlistenFn> {
@@ -1216,6 +1534,22 @@ export function onPartyCollection(
 	return listen<CollectionSnapshot>(PARTY_EVENT.collection, (event) => handler(event.payload));
 }
 
+export function onPartyCollectionProgress(
+	handler: (summary: CollectionSummary) => void
+): Promise<UnlistenFn> {
+	return listen<CollectionSummary>(PARTY_EVENT.collectionProgress, (event) =>
+		handler(event.payload)
+	);
+}
+
+export function onPartyCollectionMetadata(
+	handler: (delta: CollectionMetadataDelta) => void
+): Promise<UnlistenFn> {
+	return listen<CollectionMetadataDelta>(PARTY_EVENT.collectionMetadata, (event) =>
+		handler(event.payload)
+	);
+}
+
 export function onPartyNotifications(
 	handler: (state: NotificationState) => void
 ): Promise<UnlistenFn> {
@@ -1230,6 +1564,14 @@ export function onPartyNotificationToast(
 	);
 }
 
+export function onPartyFollowedArtists(
+	handler: (artists: FollowedArtist[]) => void
+): Promise<UnlistenFn> {
+	return listen<unknown>(PARTY_EVENT.followedArtists, (event) =>
+		handler(normalizeFollowedArtists(event.payload))
+	);
+}
+
 export interface PartyEventHandlers {
 	onState?: (snapshot: PartySnapshot) => void;
 	onPlayback?: (status: PlaybackStatus) => void;
@@ -1241,8 +1583,11 @@ export interface PartyEventHandlers {
 	onHistory?: (history: TrackHistoryEntry[]) => void;
 	onProviderHealth?: (health: ProviderHealth) => void;
 	onCollection?: (snapshot: CollectionSnapshot) => void;
+	onCollectionProgress?: (summary: CollectionSummary) => void;
+	onCollectionMetadata?: (delta: CollectionMetadataDelta) => void;
 	onNotifications?: (state: NotificationState) => void;
 	onNotificationToast?: (toast: NotificationToast) => void;
+	onFollowedArtists?: (artists: FollowedArtist[]) => void;
 }
 
 /**
@@ -1263,11 +1608,20 @@ export async function subscribePartyEvents(handlers: PartyEventHandlers): Promis
 			? onPartyProviderHealth(handlers.onProviderHealth)
 			: Promise.resolve(null),
 		handlers.onCollection ? onPartyCollection(handlers.onCollection) : Promise.resolve(null),
+		handlers.onCollectionProgress
+			? onPartyCollectionProgress(handlers.onCollectionProgress)
+			: Promise.resolve(null),
+		handlers.onCollectionMetadata
+			? onPartyCollectionMetadata(handlers.onCollectionMetadata)
+			: Promise.resolve(null),
 		handlers.onNotifications
 			? onPartyNotifications(handlers.onNotifications)
 			: Promise.resolve(null),
 		handlers.onNotificationToast
 			? onPartyNotificationToast(handlers.onNotificationToast)
+			: Promise.resolve(null),
+		handlers.onFollowedArtists
+			? onPartyFollowedArtists(handlers.onFollowedArtists)
 			: Promise.resolve(null)
 	]);
 	const active = unlisteners.filter((unlisten): unlisten is UnlistenFn => unlisten !== null);
