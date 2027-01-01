@@ -265,6 +265,17 @@ export const messages = {
 	'settings.host.errorGeneric': "Couldn't update the host identity",
 	'settings.host.badgeAria': 'Host badge: {label}',
 
+	// Party runtime controls (spec 044)
+	'settings.runtime.newRoom': 'Start new room',
+	'settings.runtime.newRoomButtonTitle': 'Remove all guests and clear the Up next queue',
+	'settings.runtime.newRoomTitle': 'Start a new room?',
+	'settings.runtime.newRoomMessage':
+		'All guests will be removed and their sessions revoked, and the Up next queue will be cleared. Your host name, library, likes, history and settings stay.',
+	'settings.runtime.newRoomConfirm': 'Start new room',
+	'settings.runtime.newRoomToast': 'New room started',
+	'settings.runtime.newRoomDetail': 'Guests were removed and the queue was cleared.',
+	'settings.runtime.newRoomError': "Couldn't start a new room",
+
 	// Tag reading and DJ analysis policy (spec 034)
 	'settings.analysis.title': 'Tag reading & DJ analysis',
 	'settings.analysis.subtitle':

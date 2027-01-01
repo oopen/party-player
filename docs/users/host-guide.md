@@ -25,7 +25,12 @@ searching for music, managing the queue and configuring Auto-DJ.
    preserved and reconnect automatically once the server is back. **Stop party** closes
    guest access and tears down the remote route; active guests receive an explicit
    `party-stopped` close and must join again after the host restarts the party.
-6. If the preferred port is unavailable, the party still starts on another port and the
+6. Closing and reopening the app resumes the current session automatically: the Room
+   members and pending joins, the current track and the exact Up next queue order are
+   restored, and guests reconnect with their existing session. Use **Start new room** in
+   the Party runtime controls to clear all participants, revoke guest sessions and empty
+   Up next; your host name, library, likes, history and settings stay.
+7. If the preferred port is unavailable, the party still starts on another port and the
    Master shows a warning asking you to reshare the new link/QR. The saved preferred port is
    kept and retried on the next start; use **Reset preferred port** in the host access
    controls if needed. If the OpenTunnel public URL changes after a restart, old tunnel
@@ -71,7 +76,9 @@ The **Search** workspace is the home screen.
 Long titles are shortened to the 120-character proposal limit. Duplicate or failed
 additions show clear feedback. Scrolling near the bottom of search results automatically
 loads more pages. Search rows and collection suggestions show a **Cached** badge for
-already cached music and a **Local** badge for local-folder tracks.
+already cached music and a **Local** badge for local-folder tracks. Guests can queue
+host local-folder tracks shown in search as long as the file remains available in your
+Sounds collection; no filesystem path is shared with guests.
 
 Format/quality badges use a visual scale from **red → orange → yellow → green**
 (neutral grey when unknown), computed from codec/container, bitrate and, when available,
@@ -269,13 +276,13 @@ joins, guests going offline, quitting or being removed, skip votes and track lik
 - **Room** consolidates join requests, join policy and moderation.
 - Choose who can join: open, approval required or closed.
 - Online presence requires a live heartbeat-verified WebSocket connection. A guest whose
-  phone sleeps, browser is closed or Wi-Fi drops is shown offline immediately and has a
-  15-minute grace period to reconnect without joining again.
-- If the grace period expires, the guest is removed from Room and their active queue turn
-  slot is released, while their session cookie stays valid so they can return under the
-  current join policy without scanning a new QR code.
-- Guests can use **Leave party** in Room to leave deliberately and release their queue slot.
-  Leaving does not stop the music currently playing, even if that guest proposed the track.
+  phone sleeps, browser is closed or Wi-Fi drops is shown offline immediately and remains
+  in Room indefinitely, with their session cookie and Up next tracks preserved so they can
+  return at any time without scanning a new QR code.
+- Guests can use **Leave party** in Room to leave the guest list deliberately. Their pending
+  queue entries stay in Up next and their session cookie remains valid so they can rejoin
+  under the current join policy later. Leaving does not stop the music currently playing,
+  even if that guest proposed the track.
 - Remove a guest from the Room panel; host overrides are attributed in history. Removed
   guests and revoked sessions are disconnected immediately.
 - **Host access controls** in the Share workspace let you **Rotate invite link** (old links
@@ -293,10 +300,11 @@ cursor hides automatically.
 ## Data and privacy
 
 Party Player stores settings, history, likes, cache, lyrics, analysis, the Sounds
-collection index, notification history and guest-server state locally. Guest-server state
-includes the invite token, signed guest sessions, signing secret, preferred port and server
-instance id so guests can reconnect after restarts; on Unix these files are user-only
-readable and tampered state is discarded safely. It does not send telemetry or create
+collection index, notification history, the persisted room/Up next session (in the local
+SQLite database) and guest-server state locally. Guest-server state includes the invite
+token, signed guest sessions, signing secret, preferred port and server instance id so
+guests can reconnect after restarts; on Unix these files are user-only readable and
+tampered state is discarded safely. It does not send telemetry or create
 accounts. Folder paths stay on the Master device; guest track references contain only
 provider, opaque ID, title and public metadata. Guest invites use a token in the URL
 fragment exchanged for a signed revocable session; tokens, sessions and signing secrets are

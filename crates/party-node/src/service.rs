@@ -33,6 +33,9 @@ pub const MAX_TRACK_ARTIST_CHARS: usize = 200;
 /// Reserved stable participant identifier of the party host.
 pub const HOST_PARTICIPANT_ID: &str = "host";
 
+/// Schema version of the persisted party session payload.
+pub const PARTY_SESSION_VERSION: u32 = 1;
+
 /// Legacy maximum length (Unicode scalar values) of the Host badge label.
 ///
 /// Retained for API compatibility; the badge label is permanently [`DEFAULT_HOST_LABEL`].
@@ -216,6 +219,10 @@ pub enum ServiceError {
     /// An auto-fill proposal cannot be added in the current queue state.
     #[error("auto-fill is not allowed: {0}")]
     AutoFillNotAllowed(String),
+
+    /// A persisted session payload has an unsupported version or invalid shape.
+    #[error("invalid persisted party session: {0}")]
+    InvalidSession(String),
 }
 
 /// Result of a guest join request.
@@ -448,7 +455,7 @@ pub struct PartySnapshot {
     pub host_label: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct PlaybackState {
     playback_id: PlaybackId,
     round: u32,
@@ -456,10 +463,53 @@ struct PlaybackState {
     auto_filled: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct SkipRequester {
     participant: ParticipantId,
     display_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedTrackMetadataEntry {
+    provider: String,
+    source_id: String,
+    metadata: TrackMetadata,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedTrackFeaturesEntry {
+    provider: String,
+    source_id: String,
+    features: TrackFeatures,
+}
+
+/// Versioned durable party state persisted by the Master across app restarts.
+///
+/// Runtime-only data (playback history, likes, live reachability and the event bus) is
+/// intentionally excluded: history/likes have their own persisted stores and reachability is
+/// rebuilt from live WebSocket presence on startup.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PersistedPartySession {
+    /// Schema version; unknown versions are rejected by `restore_persisted_session`.
+    pub version: u32,
+    party_name: String,
+    lobby: Lobby,
+    scheduler: FairTurnScheduler,
+    display_names: BTreeMap<ParticipantId, String>,
+    proposal_titles: BTreeMap<ProposalId, String>,
+    track_metadata: Vec<PersistedTrackMetadataEntry>,
+    audit: AuditLog,
+    host_participant: Option<ParticipantId>,
+    next_participant_seq: u64,
+    next_proposal_seq: u64,
+    next_playback_seq: u64,
+    current_playback: Option<PlaybackState>,
+    track_features: Vec<PersistedTrackFeaturesEntry>,
+    skip: Option<SkipMotion>,
+    skip_requester: Option<SkipRequester>,
+    auto_fill: Option<AutoFillProposal>,
+    next_auto_fill_seq: u64,
+    auto_fill_suppressed: bool,
 }
 
 /// In-memory party orchestration service.
@@ -935,6 +985,167 @@ impl PartyService {
         Ok(host)
     }
 
+    /// Exports the durable party state for restart recovery.
+    #[must_use]
+    pub fn persisted_session(&self) -> PersistedPartySession {
+        PersistedPartySession {
+            version: PARTY_SESSION_VERSION,
+            party_name: self.party_name.clone(),
+            lobby: self.lobby.clone(),
+            scheduler: self.scheduler.clone(),
+            display_names: self.display_names.clone(),
+            proposal_titles: self.proposal_titles.clone(),
+            track_metadata: self
+                .track_metadata
+                .iter()
+                .map(
+                    |((provider, source_id), metadata)| PersistedTrackMetadataEntry {
+                        provider: provider.clone(),
+                        source_id: source_id.clone(),
+                        metadata: metadata.clone(),
+                    },
+                )
+                .collect(),
+            audit: self.audit.clone(),
+            host_participant: self.host_participant.clone(),
+            next_participant_seq: self.next_participant_seq,
+            next_proposal_seq: self.next_proposal_seq,
+            next_playback_seq: self.next_playback_seq,
+            current_playback: self.current_playback.clone(),
+            track_features: self
+                .track_features
+                .iter()
+                .map(
+                    |((provider, source_id), features)| PersistedTrackFeaturesEntry {
+                        provider: provider.clone(),
+                        source_id: source_id.clone(),
+                        features: features.clone(),
+                    },
+                )
+                .collect(),
+            skip: self.skip.clone(),
+            skip_requester: self.skip_requester.clone(),
+            auto_fill: self.auto_fill.clone(),
+            next_auto_fill_seq: self.next_auto_fill_seq,
+            auto_fill_suppressed: self.auto_fill_suppressed,
+        }
+    }
+
+    /// Restores a previously exported party session into this service.
+    ///
+    /// The shared event bus is preserved; runtime-only fields (playback history, likes and
+    /// live reachability) start empty and are seeded by their own stores/presence transport.
+    /// Unknown versions or payloads without a valid host member are rejected without mutating
+    /// the current service so the caller can fall back to a clean room.
+    pub fn restore_persisted_session(
+        &mut self,
+        session: PersistedPartySession,
+    ) -> Result<(), ServiceError> {
+        if session.version != PARTY_SESSION_VERSION {
+            return Err(ServiceError::InvalidSession(format!(
+                "unsupported party session version {}",
+                session.version
+            )));
+        }
+        let host_valid = session.host_participant.as_ref().is_some_and(|host| {
+            session.lobby.is_approved(host) && session.scheduler.pending_count(host).is_some()
+        });
+        if !host_valid {
+            return Err(ServiceError::InvalidSession(
+                "persisted party session has no valid host member".to_owned(),
+            ));
+        }
+        let mut track_metadata = BTreeMap::new();
+        for entry in session.track_metadata {
+            if let Some(key) = Self::normalized_track_key(&entry.provider, &entry.source_id) {
+                track_metadata.insert(key, entry.metadata);
+            }
+        }
+        let mut track_features = BTreeMap::new();
+        for entry in session.track_features {
+            if let Some(key) = Self::normalized_track_key(&entry.provider, &entry.source_id) {
+                track_features.insert(key, entry.features);
+            }
+        }
+        let events = Arc::clone(&self.events);
+        let current_playback = session.current_playback;
+        let skip = session.skip;
+        let skip_requester = session.skip_requester;
+        let auto_fill = session.auto_fill;
+        *self = Self {
+            party_name: session.party_name,
+            lobby: session.lobby,
+            scheduler: session.scheduler,
+            display_names: session.display_names,
+            proposal_titles: session.proposal_titles,
+            track_metadata,
+            audit: session.audit,
+            host_participant: session.host_participant,
+            next_participant_seq: session.next_participant_seq,
+            next_proposal_seq: session.next_proposal_seq,
+            next_playback_seq: session.next_playback_seq,
+            current_playback,
+            history: VecDeque::new(),
+            track_features,
+            likes: BTreeMap::new(),
+            skip,
+            skip_requester,
+            reachable_participants: None,
+            events,
+            auto_fill,
+            next_auto_fill_seq: session.next_auto_fill_seq,
+            auto_fill_suppressed: session.auto_fill_suppressed,
+        };
+        Ok(())
+    }
+
+    /// Starts a fresh room: removes every guest participant, pending join request, queue
+    /// proposal, current playback, skip and auto-fill state while keeping the host identity,
+    /// join policy, library-level likes/track metadata/features and monotonic identifier
+    /// sequences (so new ids never collide with persisted history or revoked sessions).
+    pub fn start_new_room(&mut self) -> Result<ParticipantId, ServiceError> {
+        let host_name = self
+            .host_participant
+            .as_ref()
+            .and_then(|host| self.display_names.get(host).cloned())
+            .unwrap_or_else(default_host_label);
+        let party_name = self.party_name.clone();
+        let join_policy = self.lobby.policy();
+        let next_participant_seq = self.next_participant_seq;
+        let next_proposal_seq = self.next_proposal_seq;
+        let next_playback_seq = self.next_playback_seq;
+        let next_auto_fill_seq = self.next_auto_fill_seq;
+        let events = Arc::clone(&self.events);
+        let track_metadata = std::mem::take(&mut self.track_metadata);
+        let track_features = std::mem::take(&mut self.track_features);
+        let likes = std::mem::take(&mut self.likes);
+        *self = Self {
+            party_name,
+            lobby: Lobby::new(join_policy),
+            scheduler: FairTurnScheduler::default(),
+            display_names: BTreeMap::new(),
+            proposal_titles: BTreeMap::new(),
+            track_metadata,
+            audit: AuditLog::new(),
+            host_participant: None,
+            next_participant_seq,
+            next_proposal_seq,
+            next_playback_seq,
+            current_playback: None,
+            history: VecDeque::new(),
+            track_features,
+            likes,
+            skip: None,
+            skip_requester: None,
+            reachable_participants: None,
+            events,
+            auto_fill: None,
+            next_auto_fill_seq,
+            auto_fill_suppressed: false,
+        };
+        self.ensure_host_member(host_name)
+    }
+
     /// Returns the reserved host participant id once the host has been created.
     #[must_use]
     pub fn host_participant(&self) -> Option<&ParticipantId> {
@@ -1082,12 +1293,13 @@ impl PartyService {
         })
     }
 
-    /// Re-registers a returning session's existing participant identity after rejection, offline
-    /// grace removal or another transient absence.
+    /// Re-registers a returning session's existing participant identity after leave, rejection
+    /// or another transient absence.
     ///
     /// The participant id is preserved when it is free in the lobby; display-name uniqueness is
     /// checked against other identities only. The current join policy still applies (open lobby
-    /// admits immediately, approval-required queues a fresh pending request).
+    /// admits immediately, approval-required queues a fresh pending request). Pending proposals
+    /// preserved from an explicit leave keep their scheduler slot, so re-adding is idempotent.
     pub fn request_rejoin(
         &mut self,
         participant: ParticipantId,
@@ -1121,7 +1333,7 @@ impl PartyService {
         });
         let approved = outcome == JoinOutcome::Admitted;
         if approved {
-            self.scheduler.add_participant(participant.clone())?;
+            self.ensure_scheduler_participant(&participant)?;
             self.audit.record(AuditEvent::JoinAdmitted {
                 participant: participant.clone(),
             });
@@ -1146,14 +1358,24 @@ impl PartyService {
         })
     }
 
+    /// Adds a participant to the scheduler rotation unless it already has a preserved slot.
+    fn ensure_scheduler_participant(
+        &mut self,
+        participant: &ParticipantId,
+    ) -> Result<(), CoreError> {
+        if self.scheduler.contains_participant(participant) {
+            return Ok(());
+        }
+        self.scheduler.add_participant(participant.clone())
+    }
+
     /// Approves a pending join request and adds the participant to the rotation.
     pub fn approve_join(
         &mut self,
         participant: &ParticipantId,
     ) -> Result<JoinRequest, ServiceError> {
         let request = self.lobby.approve(participant)?;
-        self.scheduler
-            .add_participant(request.participant.clone())?;
+        self.ensure_scheduler_participant(&request.participant)?;
         self.audit.record(AuditEvent::JoinAdmitted {
             participant: request.participant.clone(),
         });
@@ -2213,16 +2435,28 @@ impl PartyService {
         Ok(())
     }
 
-    /// Removes an approved non-host participant after an explicit guest leave.
+    /// Removes an approved non-host participant from the room after an explicit guest leave.
     ///
-    /// The participant is removed from the lobby, scheduler rotation and pending queues, and
-    /// the display-name table. Current playback continues if the departing guest owned it;
-    /// only host moderation clears playback. Any open skip motion stays open for the remaining
+    /// The participant leaves the lobby/member list, but their scheduler slot and pending
+    /// proposals are preserved so their music stays in Up next. Current playback continues if
+    /// the departing guest owned it; only host moderation clears playback. The display-name
+    /// entry is kept for pending/history labels, any open skip motion keeps its remaining
     /// voters, no host-kick audit entry is recorded, and a [`DomainEventKind::GuestQuit`] event
     /// is emitted. The reserved host and non-members are rejected with
     /// [`ServiceError::NotApproved`].
     pub fn leave_participant(&mut self, participant: &ParticipantId) -> Result<(), ServiceError> {
-        let request = self.remove_approved_member(participant)?;
+        if self
+            .host_participant
+            .as_ref()
+            .is_some_and(|host| host == participant)
+            || !self.lobby.is_approved(participant)
+        {
+            return Err(ServiceError::NotApproved(participant.clone()));
+        }
+        let request = self
+            .lobby
+            .remove_approved(participant)
+            .map_err(ServiceError::from)?;
         self.publish_participant_event(
             DomainEventKind::GuestQuit,
             participant,
@@ -4925,13 +5159,22 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![host.clone(), bob.clone()]
         );
+        let pending_titles: Vec<&str> = snapshot
+            .pending_proposals
+            .iter()
+            .map(|proposal| proposal.title.as_str())
+            .collect();
+        assert!(
+            pending_titles.contains(&"A2") && pending_titles.contains(&"B1"),
+            "leaving must preserve the guest's pending music in Up next: {pending_titles:?}"
+        );
         assert_eq!(
             snapshot
                 .pending_proposals
                 .iter()
-                .map(|proposal| proposal.title.as_str())
-                .collect::<Vec<_>>(),
-            vec!["B1"]
+                .find(|proposal| proposal.title == "A2")
+                .map(|proposal| proposal.display_name.as_str()),
+            Some("Alice")
         );
         let history_entry = snapshot
             .history
@@ -4941,6 +5184,27 @@ mod tests {
         assert_eq!(history_entry.outcome, PlaybackOutcome::Playing);
         let audit_text = serde_json::to_string(&snapshot.audit).expect("audit json");
         assert!(!audit_text.contains("host_override"));
+
+        // Returning with the same identity re-admits the guest without duplicating the
+        // scheduler slot and keeps their pending queue entries intact.
+        let rejoined = service
+            .request_rejoin(alice.clone(), "Alice")
+            .expect("rejoin preserved identity");
+        assert_eq!(rejoined.participant, alice);
+        assert_eq!(rejoined.outcome, JoinOutcome::Admitted);
+        let snapshot = service.snapshot();
+        assert!(
+            snapshot
+                .members
+                .iter()
+                .any(|member| member.participant == alice)
+        );
+        let pending_titles: Vec<&str> = snapshot
+            .pending_proposals
+            .iter()
+            .map(|proposal| proposal.title.as_str())
+            .collect();
+        assert!(pending_titles.contains(&"A2") && pending_titles.contains(&"B1"));
 
         // The departed owner's track can still complete normally for history/audit coherence.
         assert!(
@@ -4956,11 +5220,13 @@ mod tests {
             .expect("history entry");
         assert_eq!(history_entry.outcome, PlaybackOutcome::Completed);
 
-        // The active turn slot is released and the remaining participant advances in-round.
+        // Preserved pending entries continue advancing in-round.
         let next = service.auto_advance().expect("advance").expect("next turn");
-        assert_eq!(next.participant, bob);
         assert_eq!(next.round, first_round);
-        assert_eq!(next.proposal.track.source_id, "B1");
+        assert!(matches!(
+            next.proposal.track.source_id.as_str(),
+            "A2" | "B1"
+        ));
 
         // Host, non-members, pending requests and unknown ids cannot leave.
         service.set_join_policy(JoinPolicy::ApprovalRequired);
@@ -4968,7 +5234,6 @@ mod tests {
         assert_eq!(pending.outcome, JoinOutcome::Pending);
         let _ = take_events(&captured);
         assert!(service.leave_participant(&host).is_err());
-        assert!(service.leave_participant(&alice).is_err());
         assert!(service.leave_participant(&pending.participant).is_err());
         assert!(
             service
@@ -5924,5 +6189,231 @@ mod tests {
             AuditEvent::ProposalRemoved { participant, proposal }
                 if participant == &other_host && proposal == &auto.proposal_id
         )));
+    }
+
+    #[test]
+    fn persisted_session_round_trips_room_queue_playback_and_features() {
+        let mut service =
+            PartyService::new_with_policy("Resume Party", JoinPolicy::ApprovalRequired);
+        let host = service.ensure_host_member("DJ Host").expect("host");
+        let alice = service.request_join("Alice").expect("alice");
+        service.approve_join(&alice.participant).expect("approve");
+        let bob = service.request_join("Bob").expect("bob");
+        service.approve_join(&bob.participant).expect("approve");
+        let waiting = service.request_join("Waiting").expect("pending");
+        assert_eq!(waiting.outcome, JoinOutcome::Pending);
+
+        service.set_track_artist("youtube", "vid1", "Artist One");
+        service.set_track_availability("youtube", "vid1", true, Some("cache"));
+        service
+            .submit_external_proposal(&host, "Host One", "youtube", "vid1")
+            .expect("host proposal");
+        service
+            .submit_external_proposal(&alice.participant, "Alice One", "youtube", "vid2")
+            .expect("alice one");
+        service
+            .submit_external_proposal(&alice.participant, "Alice Two", "youtube", "vid3")
+            .expect("alice two");
+        service
+            .submit_external_proposal(&bob.participant, "Bob One", "youtube", "vid4")
+            .expect("bob one");
+        service.set_track_features(
+            "youtube",
+            "vid1",
+            TrackFeatures {
+                bpm: Some(124.0),
+                bpm_confidence: 0.8,
+                confidence: 0.8,
+                ..TrackFeatures::default()
+            },
+        );
+        service.start_next_round().expect("round");
+        let current = service.next_turn().expect("turn").expect("current turn");
+        assert_eq!(current.proposal.track.source_id, "vid1");
+        service.open_skip_motion(0.0).expect("skip motion");
+        service
+            .toggle_track_like(&alice.participant, "youtube", "vid1")
+            .expect("like");
+
+        let before = service.snapshot();
+        let likes_before = service.all_track_likes();
+        let session = service.persisted_session();
+        let json = serde_json::to_string(&session).expect("serialize session");
+        let decoded: PersistedPartySession = serde_json::from_str(&json).expect("decode session");
+        let mut restored = PartyService::new_with_policy("Different", JoinPolicy::Open);
+        restored
+            .restore_persisted_session(decoded)
+            .expect("restore session");
+        // Likes are seeded from their own store after restore, like the Master does.
+        restored.seed_track_likes(likes_before.clone());
+        let after = restored.snapshot();
+
+        assert_eq!(after.party_name, "Resume Party");
+        assert_eq!(after.join_policy, JoinPolicy::ApprovalRequired);
+        assert_eq!(after.members, before.members);
+        assert_eq!(after.pending_joins, before.pending_joins);
+        assert_eq!(after.pending_proposals, before.pending_proposals);
+        assert_eq!(after.current_round, before.current_round);
+        assert_eq!(after.current_playback, before.current_playback);
+        assert_eq!(after.skip, before.skip);
+        assert_eq!(after.audit, before.audit);
+        assert!(after.history.is_empty());
+        assert_eq!(restored.host_display_name().as_deref(), Some("DJ Host"));
+        assert_eq!(restored.track_artist("youtube", "vid1"), Some("Artist One"));
+        assert_eq!(restored.all_track_likes(), likes_before);
+        assert_eq!(
+            after.pending_proposals[0].bpm,
+            before.pending_proposals[0].bpm
+        );
+        let pending_order_before: Vec<_> = before
+            .pending_proposals
+            .iter()
+            .map(|proposal| {
+                (
+                    proposal.round,
+                    proposal.proposal_id.clone(),
+                    proposal.participant.clone(),
+                    proposal.source_id.clone(),
+                )
+            })
+            .collect();
+        let pending_order_after: Vec<_> = after
+            .pending_proposals
+            .iter()
+            .map(|proposal| {
+                (
+                    proposal.round,
+                    proposal.proposal_id.clone(),
+                    proposal.participant.clone(),
+                    proposal.source_id.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(pending_order_after, pending_order_before);
+
+        // Two restores from equivalent payloads remain deterministic and preserve new ids.
+        let mut second = PartyService::new("Second");
+        second
+            .restore_persisted_session(
+                serde_json::from_str(&serde_json::to_string(&session).expect("json"))
+                    .expect("decode"),
+            )
+            .expect("restore second");
+        let new_join = second
+            .request_join("New Guest")
+            .expect("join after restore");
+        assert_ne!(new_join.participant.as_str(), "p-0");
+        let new_proposal = second
+            .submit_external_proposal(&host, "Fresh", "youtube", "vid9")
+            .expect("proposal after restore");
+        assert!(
+            before
+                .pending_proposals
+                .iter()
+                .all(|proposal| proposal.proposal_id != new_proposal.id)
+        );
+
+        // Direct check for an existing host name conflict is not relevant here; invalid
+        // versions and missing host members must leave the target service untouched.
+        let mut bad_version = service.persisted_session();
+        bad_version.version = PARTY_SESSION_VERSION + 1;
+        let mut target = PartyService::new("Target");
+        target.ensure_host_member("Host").expect("target host");
+        let target_before = target.snapshot();
+        assert!(matches!(
+            target.restore_persisted_session(bad_version),
+            Err(ServiceError::InvalidSession(_))
+        ));
+        assert_eq!(target.snapshot(), target_before);
+        let mut missing_host = service.persisted_session();
+        missing_host.host_participant = None;
+        assert!(matches!(
+            target.restore_persisted_session(missing_host),
+            Err(ServiceError::InvalidSession(_))
+        ));
+        assert_eq!(target.snapshot(), target_before);
+    }
+
+    #[test]
+    fn persisted_session_round_trips_pending_auto_fill() {
+        let mut service = PartyService::new("Auto Party");
+        service.ensure_host_member("Host").expect("host");
+        let auto = service
+            .set_auto_fill("Auto Track", "local", "auto-1", Some("Artist"))
+            .expect("auto fill");
+        let mut restored = PartyService::new("Other");
+        restored
+            .restore_persisted_session(
+                serde_json::from_str(
+                    &serde_json::to_string(&service.persisted_session()).expect("json"),
+                )
+                .expect("decode"),
+            )
+            .expect("restore");
+        let snapshot = restored.snapshot();
+        assert_eq!(snapshot.pending_proposals.len(), 1);
+        assert!(snapshot.pending_proposals[0].auto_filled);
+        assert_eq!(snapshot.pending_proposals[0].proposal_id, auto.proposal_id);
+        assert_eq!(snapshot.pending_proposals[0].title, "Auto Track");
+        assert_eq!(
+            restored
+                .auto_fill_pending()
+                .map(|pending| pending.proposal_id.as_str()),
+            Some(auto.proposal_id.as_str())
+        );
+    }
+
+    #[test]
+    fn start_new_room_clears_guests_queue_and_playback_but_keeps_host_library_state() {
+        let mut service = PartyService::new_with_policy("Room", JoinPolicy::ApprovalRequired);
+        let host = service.ensure_host_member("Host Name").expect("host");
+        let alice = service.request_join("Alice").expect("alice");
+        service.approve_join(&alice.participant).expect("approve");
+        let _waiting = service.request_join("Waiting").expect("pending");
+        service
+            .submit_external_proposal(&alice.participant, "Alice Song", "youtube", "vid1")
+            .expect("proposal");
+        service.set_track_artist("youtube", "vid1", "Artist");
+        service.set_track_availability("youtube", "vid1", true, Some("cache"));
+        service.set_track_features(
+            "youtube",
+            "vid1",
+            TrackFeatures {
+                bpm: Some(128.0),
+                ..TrackFeatures::default()
+            },
+        );
+        service
+            .toggle_track_like(&alice.participant, "youtube", "vid1")
+            .expect("like");
+        service.start_next_round().expect("round");
+        service.next_turn().expect("turn").expect("playing");
+        let old_new_guest_id = service
+            .request_join("Later Guest")
+            .expect("join")
+            .participant;
+        let likes_before = service.all_track_likes();
+
+        let new_host = service.start_new_room().expect("new room");
+        assert_eq!(new_host, host);
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.party_name, "Room");
+        assert_eq!(snapshot.join_policy, JoinPolicy::ApprovalRequired);
+        assert_eq!(snapshot.members.len(), 1);
+        assert_eq!(snapshot.members[0].participant, host);
+        assert_eq!(snapshot.members[0].display_name, "Host Name");
+        assert!(snapshot.members[0].is_host);
+        assert!(snapshot.pending_joins.is_empty());
+        assert!(snapshot.pending_proposals.is_empty());
+        assert!(snapshot.current_round.is_none());
+        assert!(snapshot.current_playback.is_none());
+        assert!(snapshot.skip.is_none());
+        assert!(snapshot.history.is_empty());
+        assert!(service.auto_fill_pending().is_none());
+        assert_eq!(service.all_track_likes(), likes_before);
+        assert_eq!(service.track_artist("youtube", "vid1"), Some("Artist"));
+        let next_guest = service.request_join("Fresh Guest").expect("fresh join");
+        assert_ne!(next_guest.participant, old_new_guest_id);
+        assert_ne!(next_guest.participant.as_str(), "p-0");
     }
 }

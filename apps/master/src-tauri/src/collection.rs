@@ -2948,6 +2948,46 @@ impl CollectionManager {
             .is_some_and(|track| track.analysis_state == "done" && track.analysis.is_some())
     }
 
+    /// Loads the full persisted DJ analysis record for a completed local track.
+    ///
+    /// The in-memory `analysis_records` map starts empty after a restart, while the
+    /// collection only keeps the lightweight summary. Rehydrating the full record is
+    /// required for Up-next insights and Auto-DJ features, and prevents already analyzed
+    /// local tracks from being skipped forever by the on-demand window.
+    pub fn analysis_record(&self, source_id: &str) -> Option<TrackAnalysisData> {
+        let (track, db, store_dir) = {
+            let inner = self.inner.lock().ok()?;
+            let track = inner
+                .index
+                .tracks
+                .iter()
+                .find(|track| track.source_id == source_id)?;
+            if track.analysis_state != "done" || track.analysis.is_none() {
+                return None;
+            }
+            (track.clone(), inner.db.clone(), inner.store_dir.clone())
+        };
+        let expected_size = (track.file_size > 0).then_some(track.file_size);
+        if let Some(db) = db {
+            if let Ok(Some(data)) = db.load_analysis("local", source_id, expected_size) {
+                return Some(data);
+            }
+            // Legacy rows can omit file size; still validate the stored record against
+            // itself so a malformed cache is never applied.
+            if expected_size.is_some()
+                && let Ok(Some(data)) = db.load_analysis("local", source_id, None)
+            {
+                return Some(data);
+            }
+        }
+        let store_dir = store_dir?;
+        let expected_size = expected_size.unwrap_or(track.file_size);
+        party_analysis::AnalysisEngine::read_valid_sidecar_file(
+            &local_sidecar_path(&store_dir, source_id),
+            expected_size,
+        )
+    }
+
     pub fn claim_metadata_batch(&self, limit: usize) -> Vec<(String, LocalSource)> {
         let limit = limit.max(1);
         let Ok(mut inner) = self.inner.lock() else {
@@ -5656,6 +5696,12 @@ mod tests {
             .expect("done track after reopen");
         assert_eq!(done.analysis_state, "done");
         assert_eq!(done.bpm, Some(122.0));
+        let loaded = reopened
+            .analysis_record(&done_id)
+            .expect("reload full local analysis record");
+        assert_eq!(loaded.bpm, Some(122.0));
+        assert_eq!(loaded.duration_secs, 100.0);
+        assert!(reopened.analysis_record(&failed_id).is_none());
         let failed = healed
             .tracks
             .iter()

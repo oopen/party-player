@@ -2372,7 +2372,7 @@ async fn websocket_external_proposal_validates_title_and_source_id() {
                 "provider": "local",
                 "source_id": "0123456789abcdef0123456789abcdef"
             }),
-            "unsupported media provider",
+            "local track is unavailable",
         ),
         (
             json!({ "type": "submit_proposal", "title": "No source" }),
@@ -3076,8 +3076,13 @@ impl GuestSearchProvider for BadgeProvider {
             .lock()
             .expect("badge calls")
             .push((provider.to_owned(), source_id.to_owned()));
-        match source_id {
-            "host-cached" => Some(GuestTrackBadges {
+        match (provider, source_id) {
+            ("local", "host-local") => Some(GuestTrackBadges {
+                cached: false,
+                origin: Some("folder".to_owned()),
+            }),
+            ("local", _) => None,
+            (_, "host-cached") => Some(GuestTrackBadges {
                 cached: true,
                 origin: Some("cache".to_owned()),
             }),
@@ -3087,6 +3092,71 @@ impl GuestSearchProvider for BadgeProvider {
             }),
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guest_can_queue_host_verified_local_track_only_when_available() {
+    let provider = Arc::new(BadgeProvider {
+        calls: Mutex::new(Vec::new()),
+    });
+    let server = TestServer::start_search(provider.clone());
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut stream).await;
+    let _alice = join_and_approve(&server, &mut stream, "Alice").await;
+
+    // Unknown local source ids are rejected instead of being trusted from the guest payload.
+    send_json(
+        &mut stream,
+        json!({
+            "type": "submit_proposal",
+            "title": "Missing local",
+            "provider": "local",
+            "source_id": "missing-local",
+            "cached": false,
+            "origin": "folder"
+        }),
+    )
+    .await;
+    assert_eq!(
+        expect_error(&mut stream).await,
+        "local track is unavailable"
+    );
+
+    // A host-verified available local track can be queued by the guest; availability and
+    // origin still come from the host badge hook, not the guest payload.
+    send_json(
+        &mut stream,
+        json!({
+            "type": "submit_proposal",
+            "title": "Host Local Song",
+            "provider": "local",
+            "source_id": "host-local",
+            "artist": "Local Artist",
+            "cached": true,
+            "origin": "cache",
+            "local": false
+        }),
+    )
+    .await;
+    let snapshot = expect_snapshot(&mut stream).await;
+    let proposal = snapshot
+        .pending_proposals
+        .iter()
+        .find(|proposal| proposal.source_id == "host-local")
+        .expect("local proposal");
+    assert_eq!(proposal.provider, "local");
+    assert_eq!(proposal.title, "Host Local Song");
+    assert_eq!(proposal.artist.as_deref(), Some("Local Artist"));
+    assert!(!proposal.cached);
+    assert_eq!(proposal.origin.as_deref(), Some("folder"));
+    assert!(
+        provider
+            .calls
+            .lock()
+            .expect("calls")
+            .contains(&("local".to_owned(), "host-local".to_owned()))
+    );
 }
 
 #[tokio::test]
@@ -5405,6 +5475,10 @@ fn subscribe_events(party: &SharedParty) -> Arc<Mutex<Vec<DomainEvent>>> {
     events
 }
 
+fn take_events(events: &Arc<Mutex<Vec<DomainEvent>>>) -> Vec<DomainEvent> {
+    std::mem::take(&mut *events.lock().expect("events"))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn websocket_heartbeat_pong_keeps_connection_alive_and_stale_closes_with_4004() {
     let timings = GuestServerTimings {
@@ -5687,7 +5761,7 @@ async fn offline_notification_debounces_cancels_on_reconnect_and_fires_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn offline_grace_expiry_removes_participant_releases_turn_and_preserves_session() {
+async fn offline_guest_stays_in_room_and_keeps_pending_queue() {
     let timings = GuestServerTimings {
         ping_interval: Duration::from_secs(10),
         stale_timeout: Duration::from_secs(5),
@@ -5716,17 +5790,22 @@ async fn offline_grace_expiry_removes_participant_releases_turn_and_preserves_se
     server.handle().notify_state_changed();
     expect_snapshot(&mut stream).await;
 
-    // Alice owns the active playback and pending queue when her offline grace expires.
-    send_json(
-        &mut stream,
-        json!({
-            "type": "submit_proposal",
-            "title": "Alice Track",
-            "source_id": "A2VpR8HahKc"
-        }),
-    )
-    .await;
-    expect_snapshot(&mut stream).await;
+    // Alice owns the active playback plus a pending track when she goes offline.
+    for (title, source) in [
+        ("Alice Track", "A2VpR8HahKc"),
+        ("Alice Next", "dQw4w9WgXcQ"),
+    ] {
+        send_json(
+            &mut stream,
+            json!({
+                "type": "submit_proposal",
+                "title": title,
+                "source_id": source,
+            }),
+        )
+        .await;
+        expect_snapshot(&mut stream).await;
+    }
     {
         let mut party = server.party.lock().expect("party");
         party.start_next_round().expect("round");
@@ -5743,56 +5822,53 @@ async fn offline_grace_expiry_removes_participant_releases_turn_and_preserves_se
         .expect("current playback")
         .playback_id;
 
+    let _ = take_events(&events);
     drop(stream);
-    wait_for(
-        || {
-            !server
-                .party
-                .lock()
-                .expect("party")
-                .snapshot()
-                .members
-                .iter()
-                .any(|member| member.participant == alice)
-        },
-        "offline grace expiry removal",
-    )
-    .await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
     let snapshot = server.party.lock().expect("party").snapshot();
+    assert!(
+        snapshot
+            .members
+            .iter()
+            .any(|member| member.participant == alice),
+        "offline guest must remain in the room indefinitely"
+    );
     let playing = snapshot
         .current_playback
         .as_ref()
-        .expect("offline grace expiry must not stop current playback");
+        .expect("offline guest keeps current playback");
     assert_eq!(playing.playback_id, playback_id);
     assert_eq!(playing.title, "Alice Track");
     assert_eq!(playing.display_name.as_deref(), Some("Alice"));
-    assert!(snapshot.pending_proposals.is_empty());
-    let history = snapshot
-        .history
+    assert_eq!(
+        snapshot
+            .pending_proposals
+            .iter()
+            .map(|proposal| proposal.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Alice Next"],
+        "offline guest must keep their music in Up next"
+    );
+    let presence = server.handle().presence();
+    let alice_presence = presence
         .iter()
-        .find(|entry| entry.playback_id == playback_id)
-        .expect("history entry");
-    assert_eq!(history.outcome, PlaybackOutcome::Playing);
+        .find(|entry| entry.participant == alice.as_str())
+        .expect("offline guest remains in presence");
+    assert!(!alice_presence.online);
+    let captured = take_events(&events);
+    assert!(
+        captured.iter().all(|event| !matches!(
+            &event.kind,
+            DomainEventKind::GuestRemoved { reason }
+                if reason == REMOVAL_REASON_OFFLINE_GRACE_EXPIRED
+                && event.actor.as_ref().is_some_and(|actor| actor.participant == alice.as_str())
+        )),
+        "offline guest must not be auto-removed"
+    );
 
-    wait_for(
-        || {
-            events.lock().expect("events").iter().any(|event| {
-                matches!(
-                    &event.kind,
-                    DomainEventKind::GuestRemoved { reason }
-                        if reason == REMOVAL_REASON_OFFLINE_GRACE_EXPIRED
-                ) && event
-                    .actor
-                    .as_ref()
-                    .is_some_and(|actor| actor.participant == alice.as_str())
-            })
-        },
-        "GuestRemoved offline_grace_expired event",
-    )
-    .await;
-
-    // Session, cookie and participant mapping survive grace expiry; a returning guest restores
-    // the same identity under the current join policy without scanning a new QR code.
+    // Session, cookie and participant mapping stay valid; reconnect restores the same member
+    // identity without scanning a new QR code, and the pending queue is untouched.
     assert_eq!(server.state(Some(&cookie)).status(), 200);
     let mut me = server
         .agent
@@ -5810,15 +5886,19 @@ async fn offline_grace_expiry_removes_participant_releases_turn_and_preserves_se
     )
     .await;
     let ack = expect_joined(&mut reconnect).await;
-    assert_eq!(
-        ack["participant"].as_str(),
-        Some(alice.as_str()),
-        "returning guest must restore its participant identity"
-    );
+    assert_eq!(ack["participant"].as_str(), Some(alice.as_str()));
     assert_eq!(ack["display_name"], "Alice");
-    assert_eq!(ack["pending"], true);
-    assert_eq!(ack["role"], "pending");
-    expect_snapshot(&mut reconnect).await;
+    assert_eq!(ack["pending"], false);
+    assert_eq!(ack["role"], "member");
+    let snapshot = server.party.lock().expect("party").snapshot();
+    assert_eq!(
+        snapshot
+            .pending_proposals
+            .iter()
+            .map(|proposal| proposal.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Alice Next"]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6199,7 +6279,7 @@ async fn revoke_all_sessions_closes_guest_and_screen_with_4003_and_returns_401()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn leave_party_removes_member_revokes_session_and_closes_with_4003_left() {
+async fn leave_party_removes_member_keeps_pending_queue_and_session_for_rejoin() {
     let state_path = temp_state_path("leave");
     let config = state_config(&state_path, Some(free_port()));
     let server = TestServer::start_with_config_timings(
@@ -6228,17 +6308,22 @@ async fn leave_party_removes_member_revokes_session_and_closes_with_4003_left() 
     server.handle().notify_state_changed();
     expect_snapshot(&mut stream).await;
 
-    // Alice owns the current playback when she explicitly leaves.
-    send_json(
-        &mut stream,
-        json!({
-            "type": "submit_proposal",
-            "title": "Alice Track",
-            "source_id": "A2VpR8HahKc"
-        }),
-    )
-    .await;
-    expect_snapshot(&mut stream).await;
+    // Alice owns the current playback plus a pending track when she explicitly leaves.
+    for (title, source) in [
+        ("Alice Track", "A2VpR8HahKc"),
+        ("Alice Next", "dQw4w9WgXcQ"),
+    ] {
+        send_json(
+            &mut stream,
+            json!({
+                "type": "submit_proposal",
+                "title": title,
+                "source_id": source,
+            }),
+        )
+        .await;
+        expect_snapshot(&mut stream).await;
+    }
     {
         let mut party = server.party.lock().expect("party");
         party.start_next_round().expect("round");
@@ -6273,17 +6358,59 @@ async fn leave_party_removes_member_revokes_session_and_closes_with_4003_left() 
     assert_eq!(playing.playback_id, playback_id);
     assert_eq!(playing.title, "Alice Track");
     assert_eq!(playing.display_name.as_deref(), Some("Alice"));
-    assert!(snapshot.pending_proposals.is_empty());
+    assert_eq!(
+        snapshot
+            .pending_proposals
+            .iter()
+            .map(|proposal| proposal.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Alice Next"],
+        "leaving must keep the guest's music in Up next"
+    );
     let history = snapshot
         .history
         .iter()
         .find(|entry| entry.playback_id == playback_id)
         .expect("history entry");
     assert_eq!(history.outcome, PlaybackOutcome::Playing);
-    assert_eq!(server.state(Some(&cookie)).status(), 401);
+    // The session cookie survives so the guest can return with the same identity.
+    assert_eq!(server.state(Some(&cookie)).status(), 200);
     let saved: Value = serde_json::from_str(&fs::read_to_string(&state_path).expect("state file"))
         .expect("state JSON");
-    assert_eq!(saved["sessions"], json!([]));
+    assert!(
+        !saved["sessions"]
+            .as_array()
+            .expect("sessions array")
+            .is_empty()
+    );
+
+    // Returning with the same cookie reuses the same participant id and keeps the queue.
+    let mut reconnect = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut reconnect).await;
+    send_json(
+        &mut reconnect,
+        json!({ "type": "join", "display_name": "Alice" }),
+    )
+    .await;
+    let ack = expect_joined(&mut reconnect).await;
+    assert_eq!(ack["participant"].as_str(), Some(alice.as_str()));
+    assert_eq!(ack["display_name"], "Alice");
+    assert_eq!(ack["pending"], true);
+    assert_eq!(ack["role"], "pending");
+    server
+        .party
+        .lock()
+        .expect("party")
+        .approve_join(&alice)
+        .expect("approve rejoined guest");
+    let snapshot = server.party.lock().expect("party").snapshot();
+    assert!(
+        snapshot
+            .pending_proposals
+            .iter()
+            .any(|proposal| proposal.title == "Alice Next"),
+        "rejoined guest must still own their pending queue entry"
+    );
 
     // Sessions that never joined cannot leave.
     let fresh_cookie = server.create_session();

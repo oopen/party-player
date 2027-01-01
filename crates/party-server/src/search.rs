@@ -4,8 +4,8 @@
 //! [`GuestSearchProvider`] implementation (for example an adapter over `party-media`'s
 //! shared discovery service) when starting the server. Keeping the trait in this crate avoids
 //! a dependency on any concrete search client. Each item carries its provider key so guests
-//! can queue YouTube or SoundCloud results, while structured artist/album/quality/source
-//! metadata stays bounded and host-verified.
+//! can queue YouTube, SoundCloud or host-verified local library results, while structured
+//! artist/album/quality/source metadata stays bounded and host-verified.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
