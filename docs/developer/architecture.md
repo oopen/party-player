@@ -104,10 +104,12 @@ Notification data never enters guest snapshots or WebSocket payloads.
    refresh presence. Clients reconnect with exponential backoff plus jitter, preserve their
    rendered state, show `Reconnecting…`, honor `Retry-After`, and clear sessions only on
    HTTP 401 or terminal `4001`/`4003` closes.
-4. A guest without a live heartbeat-verified socket is visible offline immediately; after a
-   15-minute grace period the participant is removed from Room and any active fair-queue turn
-   slot is released, while the persisted session/cookie is preserved. A 30 s debounced
-   `GuestOffline` event suppresses transient reconnect noise.
+4. A guest without a live heartbeat-verified socket is visible offline immediately and stays
+   in Room indefinitely with their session/cookie and pending Up next tracks preserved; they
+   can reconnect or rejoin at any time. An explicit leave removes the guest from Room while
+   keeping their queued music and session valid; host removal still clears their queue and
+   revokes their session. A 30 s debounced `GuestOffline` event suppresses transient reconnect
+   noise.
 5. Guest actions over WebSocket (`join`, `submit_proposal`, `vote`, `request_skip`,
    `leave_party`, `refresh`) are validated against the session and party state. REST endpoints
    (`/api/sync`, `/api/state`, `/api/playback`, `/api/waveform`, `/api/search`,
@@ -139,7 +141,8 @@ the session exchange.
   metadata exists, resolves artist/album metadata and lazy audio quality labels, and
   pages beyond 120 results with cursor fingerprints, repeated-cursor guards, LRU/TTL
   caches and in-flight request coalescing. Guests see the same merged DTOs with
-  host-verified Cached/Local badges.
+  host-verified Cached/Local badges and may queue host-verified available local tracks
+  using only their opaque source ids.
 - Downloads are bounded and cache-aware; progressive playback can begin from a growing
   container (Opus/WebM, fragmented MP4/AAC, MP3) with fallback to complete-file
   playback. Prefetch runs independently in queue order. Orphaned `.part` files are
@@ -153,6 +156,10 @@ the session exchange.
   queued tracks; there is no full-library background analysis and no manual full-library
   reanalysis UI or public command. Tracks leaving the window are cancelled back to `On demand`;
   completed results stay cached and failed tracks retry when they re-enter the window.
+  Persisted local analysis records are rehydrated into the bounded Up-next window on
+  startup/entry (SQLite or app-owned sidecar) so already DJ-ready local tracks keep their
+  insights and Auto-DJ features; if the collection row is done but the full record cannot
+  be loaded, the track is re-analyzed instead of being skipped forever.
   Legacy manual/pending jobs are purged on startup/migration (done analyses preserved),
   and any residual background job is surfaced in the activity bar with an explicit Stop
   action that clears the queue and resets non-done tracks. Cooperative
@@ -245,8 +252,14 @@ launches the system package installer after explicit user confirmation.
 
 ## Storage and data
 
-Party state is held in memory by the Master and synchronized to guests via WebSocket.
-Local persistence uses per-user application directories:
+Party state is authoritative in the Master and synchronized to guests via WebSocket. The
+durable room/queue session (lobby members and pending joins, sliding-round scheduler and
+Up next order, current playback, skip/auto-fill state, host-verified track metadata and
+monotonic identifiers) is versioned as JSON in the canonical SQLite `meta` table
+(`party_session_v1`), restored before the guest server starts and written when the party
+snapshot changes / on graceful exit. Runtime history and likes keep their dedicated SQLite
+tables and are seeded after restore; live reachability is rebuilt from presence. Local
+persistence uses per-user application directories:
 
 - **Application cache directory:** `audio/`, `thumbnails/`, `models/`, lyrics cache and
   related derived files.
@@ -271,7 +284,7 @@ Local persistence uses per-user application directories:
 | --- | --- | --- |
 | Guest listener | LAN HTTP + WebSocket | Invite exchange, HMAC-signed persisted revocable session cookie, heartbeat Ping/Pong presence, per-session rate limits, self-only CSP, no host routes, proxied thumbnails, untrusted metadata |
 | OpenTunnel route | HTTPS + WSS relay | Explicit host start, same guest authentication, no trust in forwarding headers, automatic teardown |
-| Host/admin plane | Tauri IPC only | Not exposed by the guest server or tunnel; host overrides recorded in history; local files use opaque IDs and guests cannot submit `local` provider tracks; notification history/commands are Master-only; invite rotation and session revocation act on active sockets |
+| Host/admin plane | Tauri IPC only | Not exposed by the guest server or tunnel; host overrides recorded in history; local files use opaque IDs and guests may submit `local` provider tracks only when the host collection confirms the id is available; notification history/commands are Master-only; invite rotation and session revocation act on active sockets |
 | LAN discovery | Optional mDNS | Safe TXT metadata only; no invite URL or secrets |
 | Outbound media | Master only | Guests never contact providers directly and cannot submit arbitrary URLs |
 | Updates | HTTPS to GitHub Releases | Signed desktop updater with signature verification; Android SHA-256 manifest check plus system installer confirmation |

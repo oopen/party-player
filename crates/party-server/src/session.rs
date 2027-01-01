@@ -428,6 +428,7 @@ impl SessionStore {
         }
     }
 
+    #[allow(dead_code)] // Retained for explicit host kick/revocation paths and session-store tests.
     pub(crate) fn remove_session(&self, session_id: &str) -> bool {
         let mut guard = self.lock();
         let removed = guard.sessions.remove(session_id).is_some();

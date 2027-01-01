@@ -782,6 +782,7 @@ export const getLyrics = (
 export const getRuntimeStatus = () => invoke<RuntimeStatus>('get_runtime_status');
 export const startParty = () => invoke<RuntimeStatus>('start_party');
 export const stopParty = () => invoke<RuntimeStatus>('stop_party');
+export const startNewRoom = () => invoke<PartySnapshot>('start_new_room');
 export const pausePlayback = () => invoke<PlaybackStatus>('pause_playback');
 export const resumePlayback = () => invoke<PlaybackStatus>('resume_playback');
 export const skipCurrent = () => invoke<PartySnapshot>('skip_current');

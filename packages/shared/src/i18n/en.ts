@@ -106,8 +106,9 @@ export const en = {
 		alreadyVotedNo: 'You already voted Keep on this track.',
 		sendFailed: "Couldn't send that to the party. Try again in a moment.",
 		enqueueFailed: "Couldn't add that track",
-		queueOnlyProviders: 'Only YouTube and SoundCloud tracks can be queued from a guest.',
-		localOnlyTitle: 'Local tracks can only be queued on the host',
+		queueOnlyProviders:
+			'Only YouTube, SoundCloud and host local tracks can be queued from a guest.',
+		localOnlyTitle: 'This local track is not available from the host',
 		unavailableTitle: 'This source cannot be queued from a guest',
 		noTitle: 'This track has no usable title.'
 	},
@@ -240,7 +241,7 @@ export const en = {
 		playing: 'Playing',
 		replay: 'Replay',
 		offline: 'Offline',
-		localOnly: 'Local only',
+		localOnly: 'Local',
 		unavailable: 'Unavailable',
 		submitTimeout: 'No response for your queue request. Try again in a moment.',
 		addAria: 'Add {title} to the queue',

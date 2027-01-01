@@ -55,14 +55,14 @@ pub struct ParticipantPriority {
     pub join_seq: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct ParticipantState {
     join_seq: u64,
     played_count: u64,
     last_played_seq: Option<u64>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct RoundState {
     /// Participants who already have a title in this round (pending or playing).
     members: BTreeSet<ParticipantId>,
@@ -71,7 +71,7 @@ struct RoundState {
 }
 
 /// Pure, deterministic sliding-round scheduler with acoustic ordering.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FairTurnScheduler {
     max_pending_per_participant: usize,
     participants: BTreeMap<ParticipantId, ParticipantState>,
@@ -125,6 +125,12 @@ impl FairTurnScheduler {
             scheduler.add_participant(participant)?;
         }
         Ok(scheduler)
+    }
+
+    /// Returns whether a participant is already registered in the scheduler rotation.
+    #[must_use]
+    pub fn contains_participant(&self, id: &ParticipantId) -> bool {
+        self.participants.contains_key(id)
     }
 
     /// Registers a new participant with zero played count.

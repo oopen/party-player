@@ -11,7 +11,6 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
-use party_core::ParticipantId;
 use party_core::events::{DomainEvent, DomainEventKind, EventBus};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1335,31 +1334,6 @@ fn publish_offline_events(state: &AppState, participants: &[String]) {
     }
 }
 
-fn expire_offline_participant(state: &AppState, participant: &str) {
-    state.forget_known_member(participant);
-    // Preserve both the session and its participant mapping so `/api/me` and idempotent join
-    // restore the same identity under the current join policy without a new QR/invite.
-    state.presence.forget_participant(participant);
-    let removed_snapshot = {
-        let mut party = match state.party.lock() {
-            Ok(party) => party,
-            Err(_) => return,
-        };
-        match party.remove_offline_participant(&ParticipantId::new(participant.to_owned())) {
-            Ok(()) => Some(party.snapshot()),
-            Err(_) => None,
-        }
-    };
-    if let Some(snapshot) = removed_snapshot {
-        if let Some(encoded) = encode_server_message(&ServerMessage::Snapshot {
-            data: Box::new(snapshot),
-        }) {
-            let _ = state.updates.send(encoded);
-        }
-        state.broadcast_presence();
-    }
-}
-
 fn housekeeping_tick(state: &AppState) {
     state.reconcile_removed_participants();
     let now = Instant::now();
@@ -1370,15 +1344,13 @@ fn housekeeping_tick(state: &AppState) {
     if !due.is_empty() {
         publish_offline_events(state, &due);
     }
-    let expired = state.presence.take_expired_offline(Instant::now());
-    for participant in expired {
-        expire_offline_participant(state, &participant);
-    }
     state.broadcast_presence();
 }
 
-/// Periodic server-runtime housekeeping: reconcile memberships, publish stable offline events,
-/// expire offline grace periods and coalesce visible presence broadcasts.
+/// Periodic server-runtime housekeeping: reconcile memberships, publish stable offline events
+/// and coalesce visible presence broadcasts. Offline guests are never auto-removed; their
+/// session cookie and pending queue entries stay available until the party stops or the host
+/// removes them explicitly.
 pub(crate) async fn housekeeping_loop(
     state: AppState,
     timings: GuestServerTimings,

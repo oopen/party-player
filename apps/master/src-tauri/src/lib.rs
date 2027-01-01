@@ -4775,6 +4775,93 @@ fn current_party_snapshot(state: &AppState) -> Result<PartySnapshot, String> {
     Ok(party.snapshot())
 }
 
+const PARTY_SESSION_META_KEY: &str = "party_session_v1";
+const MAX_PARTY_SESSION_BYTES: usize = 4 * 1024 * 1024;
+
+/// Restores the persisted room/queue into the shared party service from SQLite.
+///
+/// Invalid, unknown-version or oversized payloads are logged and ignored so the app still
+/// starts in a clean default host room.
+fn restore_party_session(state: &AppState) {
+    let Some(db) = state.db.get() else {
+        return;
+    };
+    let raw = match db.get_meta(PARTY_SESSION_META_KEY) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!(
+                "party session read failed: {}",
+                truncate_error_detail(&error, ERROR_DETAIL_MAX_CHARS)
+            );
+            return;
+        }
+    };
+    if raw.len() > MAX_PARTY_SESSION_BYTES {
+        eprintln!("party session ignored: persisted payload exceeds size limit");
+        return;
+    }
+    let session: party_node::PersistedPartySession = match serde_json::from_str(&raw) {
+        Ok(session) => session,
+        Err(error) => {
+            eprintln!(
+                "party session parse failed: {}",
+                truncate_error_detail(&error.to_string(), ERROR_DETAIL_MAX_CHARS)
+            );
+            return;
+        }
+    };
+    let mut party = match state.party.lock() {
+        Ok(party) => party,
+        Err(_) => {
+            eprintln!("party session restore failed: party state lock is poisoned");
+            return;
+        }
+    };
+    if let Err(error) = party.restore_persisted_session(session) {
+        eprintln!(
+            "party session restore failed: {}",
+            truncate_error_detail(&error.to_string(), ERROR_DETAIL_MAX_CHARS)
+        );
+    }
+}
+
+/// Persists the durable room/queue state to the canonical SQLite store.
+///
+/// Failures are logged and never interrupt playback or guest commands.
+fn persist_party_session(state: &AppState) {
+    let Some(db) = state.db.get() else {
+        return;
+    };
+    let session = match state.party.lock() {
+        Ok(party) => party.persisted_session(),
+        Err(_) => {
+            eprintln!("party session persist failed: party state lock is poisoned");
+            return;
+        }
+    };
+    let json = match serde_json::to_string(&session) {
+        Ok(json) => json,
+        Err(error) => {
+            eprintln!(
+                "party session serialize failed: {}",
+                truncate_error_detail(&error.to_string(), ERROR_DETAIL_MAX_CHARS)
+            );
+            return;
+        }
+    };
+    if json.len() > MAX_PARTY_SESSION_BYTES {
+        eprintln!("party session persist skipped: payload exceeds size limit");
+        return;
+    }
+    if let Err(error) = db.set_meta(PARTY_SESSION_META_KEY, &json) {
+        eprintln!(
+            "party session persist failed: {}",
+            truncate_error_detail(&error, ERROR_DETAIL_MAX_CHARS)
+        );
+    }
+}
+
 fn current_playback_id(state: &AppState) -> Option<String> {
     current_party_snapshot(state).ok().and_then(|snapshot| {
         snapshot
@@ -4887,6 +4974,8 @@ fn build_track_insights(state: &AppState, snapshot: &PartySnapshot) -> Vec<Track
                 playback.provider == provider && playback.source_id == source_id
             });
             let cached = cached_audio_path(state, &provider, &source_id);
+            let local_available =
+                provider == "local" && state.collection.local_source_for(&source_id).is_some();
             let cache_bytes = cached
                 .as_ref()
                 .and_then(|path| fs::metadata(path).ok())
@@ -4899,7 +4988,7 @@ fn build_track_insights(state: &AppState, snapshot: &PartySnapshot) -> Vec<Track
                 .1
                 .iter()
                 .any(|failed| failed == &(provider.clone(), source_id.clone()));
-            let cache_state = if cached.is_some() {
+            let cache_state = if cached.is_some() || local_available {
                 "cached"
             } else if prefetching {
                 "prefetching"
@@ -5302,6 +5391,7 @@ fn cleanup_on_exit(state: &AppState) {
     if let Some(handle) = handle {
         handle.shutdown();
     }
+    persist_party_session(state);
     if let Some(db) = state.db.get()
         && let Err(error) = db.flush_and_checkpoint()
     {
@@ -9596,13 +9686,13 @@ fn push_analysis_candidate(
 }
 
 /// Builds the bounded on-demand DJ analysis window from a snapshot:
-/// 1. current playback;
-/// 2. pending proposals in the active round, in ranked order;
-/// 3. new additions in other rounds (newest submission first);
-/// 4. remaining pending proposals in round/ranked order.
+/// current playback first, then the next [`ANALYSIS_LOOKAHEAD`] pending proposals
+/// in the exact playback order exposed by `snapshot.pending_proposals`.
 ///
-/// Only the current playback plus the next [`ANALYSIS_LOOKAHEAD`] queued tracks are
-/// candidates; everything else stays `On demand` until it enters this window.
+/// Everything else stays `On demand` until it enters this window. Pending proposals
+/// are already ordered by round and within-round playback order by the scheduler;
+/// re-ordering them here would analyze later tracks instead of the actual Up next
+/// queue and leave the next tracks stuck on demand.
 fn analysis_candidate_order(snapshot: &PartySnapshot) -> Vec<AnalysisCandidate> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
@@ -9615,60 +9705,15 @@ fn analysis_candidate_order(snapshot: &PartySnapshot) -> Vec<AnalysisCandidate> 
             &current.title,
         );
     }
-    let active_round = snapshot
-        .current_round
-        .as_ref()
-        .map(|round| round.number)
-        .or_else(|| {
-            snapshot
-                .pending_proposals
-                .first()
-                .map(|proposal| proposal.round)
-        });
-    if let Some(active_round) = active_round {
-        for proposal in snapshot
-            .pending_proposals
-            .iter()
-            .filter(|proposal| proposal.round == active_round)
-        {
-            push_analysis_candidate(
-                &mut candidates,
-                &mut seen,
-                &proposal.provider,
-                &proposal.source_id,
-                &proposal.title,
-            );
-        }
-        let mut newer: Vec<_> = snapshot
-            .pending_proposals
-            .iter()
-            .filter(|proposal| proposal.round > active_round)
-            .collect();
-        newer.sort_by_key(|entry| std::cmp::Reverse(entry.submitted_seq));
-        for proposal in newer {
-            push_analysis_candidate(
-                &mut candidates,
-                &mut seen,
-                &proposal.provider,
-                &proposal.source_id,
-                &proposal.title,
-            );
-        }
-        for proposal in snapshot
-            .pending_proposals
-            .iter()
-            .filter(|proposal| proposal.round < active_round)
-        {
-            push_analysis_candidate(
-                &mut candidates,
-                &mut seen,
-                &proposal.provider,
-                &proposal.source_id,
-                &proposal.title,
-            );
-        }
-    }
+    let window = if snapshot.current_playback.is_some() {
+        1 + ANALYSIS_LOOKAHEAD
+    } else {
+        ANALYSIS_LOOKAHEAD
+    };
     for proposal in &snapshot.pending_proposals {
+        if candidates.len() >= window {
+            break;
+        }
         push_analysis_candidate(
             &mut candidates,
             &mut seen,
@@ -9677,11 +9722,6 @@ fn analysis_candidate_order(snapshot: &PartySnapshot) -> Vec<AnalysisCandidate> 
             &proposal.title,
         );
     }
-    let window = if snapshot.current_playback.is_some() {
-        1 + ANALYSIS_LOOKAHEAD
-    } else {
-        ANALYSIS_LOOKAHEAD
-    };
     candidates.truncate(window);
     candidates
 }
@@ -9707,12 +9747,55 @@ fn read_valid_analysis_sidecar(
         .filter(|data| data.source.contains("local"))
 }
 
+fn analysis_record_loaded(state: &AppState, key: &str) -> bool {
+    state
+        .analysis_records
+        .lock()
+        .map(|records| records.contains_key(key))
+        .unwrap_or(true)
+}
+
+/// Whether a local track already has both its persisted collection state and full analysis
+/// record available in memory. A done collection row without a loaded record must remain
+/// eligible for preload/reanalysis instead of being skipped forever.
+fn local_analysis_ready(state: &AppState, key: &str, source_id: &str) -> bool {
+    state.collection.analysis_done(source_id) && analysis_record_loaded(state, key)
+}
+
 /// Applies a persisted analysis sidecar for a cached candidate without taking a worker lane.
 fn try_preload_cached_analysis(state: &AppState, provider: &str, source_id: &str) -> bool {
-    if provider == "local" {
+    let key = track_key(provider, source_id);
+    let inflight = state
+        .analysis_inflight
+        .lock()
+        .map(|inflight| inflight.contains_key(&key))
+        .unwrap_or(true);
+    if inflight {
         return false;
     }
-    let key = track_key(provider, source_id);
+    if provider == "local" {
+        if !state.collection.analysis_done(source_id) || analysis_record_loaded(state, &key) {
+            return false;
+        }
+        let Some(data) = state.collection.analysis_record(source_id) else {
+            return false;
+        };
+        if let Ok(mut done) = state.analysis_local_done.lock() {
+            done.insert(key.clone());
+        }
+        if let Ok(mut attempted) = state.analysis_meta_attempted.lock() {
+            attempted.insert(key.clone());
+        }
+        if let Ok(mut errors) = state.analysis_errors.lock() {
+            errors.remove(&key);
+        }
+        if let Ok(mut retry) = state.analysis_retry.lock() {
+            retry.remove(&key);
+        }
+        store_analysis_record_memory(state, &key, &data);
+        apply_analysis_features(state, provider, source_id, &data);
+        return true;
+    }
     let done = state
         .analysis_local_done
         .lock()
@@ -9721,20 +9804,8 @@ fn try_preload_cached_analysis(state: &AppState, provider: &str, source_id: &str
     if done {
         return false;
     }
-    let recorded = state
-        .analysis_records
-        .lock()
-        .map(|records| records.contains_key(&key))
-        .unwrap_or(true);
+    let recorded = analysis_record_loaded(state, &key);
     if recorded {
-        return false;
-    }
-    let inflight = state
-        .analysis_inflight
-        .lock()
-        .map(|inflight| inflight.contains_key(&key))
-        .unwrap_or(true);
-    if inflight {
         return false;
     }
     let Some(path) = cached_audio_path(state, provider, source_id) else {
@@ -10723,7 +10794,7 @@ fn foreground_analysis_pending(state: &AppState, candidates: &[AnalysisCandidate
         }
         if foreground_local_source(state, &candidate.provider, &candidate.source_id).is_some() {
             let done = if candidate.provider == "local" {
-                state.collection.analysis_done(&candidate.source_id)
+                local_analysis_ready(state, &key, &candidate.source_id)
             } else {
                 local_done.contains(&key)
             };
@@ -10854,7 +10925,7 @@ async fn analysis_loop(state: AppState) {
                         continue;
                     }
                     if candidate.provider == "local" {
-                        if state.collection.analysis_done(&candidate.source_id) {
+                        if local_analysis_ready(&state, &key, &candidate.source_id) {
                             continue;
                         }
                     } else if local_done.contains(&key) {
@@ -11904,6 +11975,7 @@ async fn monitor_loop(state: AppState) {
             }
             if should_emit {
                 state.emit_event("party://state", &snapshot);
+                persist_party_session(&state);
             }
             notify_analysis_candidates_changed(&state, &snapshot);
         }
@@ -13065,6 +13137,60 @@ fn start_party(state: State<'_, AppState>) -> Result<RuntimeStatusDto, String> {
 async fn stop_party(state: State<'_, AppState>) -> Result<RuntimeStatusDto, String> {
     let state = state.inner().clone();
     stop_party_inner(&state).await
+}
+
+async fn start_new_room_inner(state: &AppState) -> Result<PartySnapshot, String> {
+    cancel_prefetch(state);
+    cancel_active_download(state);
+    clear_loading(state);
+    clear_auto_dj_plans(state);
+    clear_transition_override(state);
+    restore_audio_focus_duck(state);
+    state.audio.stop_with_fade(0.4);
+    {
+        let mut controller = state.controller.lock().await;
+        controller.active_playback_id = None;
+        controller.handled_playback_id = None;
+    }
+    if let Ok(mut waveform) = state.waveform.lock() {
+        next_waveform_generation(state);
+        *waveform = WaveformState::default();
+    }
+    let snapshot = {
+        let mut party = state
+            .party
+            .lock()
+            .map_err(|_| "party state lock is poisoned".to_owned())?;
+        party.start_new_room().map_err(|error| error.to_string())?;
+        party.snapshot()
+    };
+    if let Ok(mut monitor) = state.monitor.lock() {
+        // A new room starts empty; do not let auto-fill immediately repopulate it.
+        monitor.auto_fill_armed = false;
+        monitor.was_queue_empty = true;
+        monitor.auto_fill_last_id = None;
+        monitor.auto_fill_replacement_used = false;
+        monitor.auto_fill_suppressed = false;
+    }
+    if let Ok(guard) = state.guest_server.lock()
+        && let Some(handle) = guard.as_ref()
+    {
+        handle.revoke_all_sessions();
+        handle.set_waveform(GuestWaveformView::default());
+    }
+    persist_party_session(state);
+    wake_analysis_after_playback_change(state);
+    state.publish_snapshot(&snapshot);
+    state.publish_presence();
+    let status = playback_status(state);
+    state.publish_guest_playback_now(&status);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn start_new_room(state: State<'_, AppState>) -> Result<PartySnapshot, String> {
+    let state = state.inner().clone();
+    start_new_room_inner(&state).await
 }
 
 #[tauri::command]
@@ -15674,6 +15800,9 @@ pub fn run() {
                     None
                 }
             };
+            // Resume the previous room and Up next before seeding likes, configuring the host
+            // identity and opening the guest server so persisted guest sessions rebind cleanly.
+            restore_party_session(&state);
 
             let history_path = app_data_dir.join("history.json");
             let loaded_history = match maybe_db.as_ref() {
@@ -15821,6 +15950,7 @@ pub fn run() {
             get_runtime_status,
             start_party,
             stop_party,
+            start_new_room,
             pause_playback,
             resume_playback,
             skip_current,
@@ -16821,9 +16951,28 @@ mod tests {
     }
 
     #[test]
-    fn analysis_priority_prefers_current_active_new_other_rounds() {
+    fn analysis_candidate_window_follows_exact_queue_order() {
         let state = AppState::new();
         let host = state.host_participant.clone();
+        let make_proposal =
+            |title: &str, source: &str, round: u32, seq: u64| party_node::PendingProposalView {
+                participant: host.clone(),
+                display_name: "Host".to_owned(),
+                proposal_id: ProposalId::new(title),
+                title: title.to_owned(),
+                submitted_seq: seq,
+                provider: "youtube".to_owned(),
+                source_id: source.to_owned(),
+                played_count: 0,
+                round,
+                bpm: None,
+                style_tags: Vec::new(),
+                analysis_confidence: 0.0,
+                artist: None,
+                cached: false,
+                origin: None,
+                auto_filled: false,
+            };
         let snapshot = {
             let mut party = state.party.lock().expect("party");
             party
@@ -16831,35 +16980,17 @@ mod tests {
                 .expect("current proposal");
             party.auto_advance().expect("advance").expect("turn");
             let mut snapshot = party.snapshot();
-            let make_proposal =
-                |title: &str, source: &str, round: u32, seq: u64| party_node::PendingProposalView {
-                    participant: host.clone(),
-                    display_name: "Host".to_owned(),
-                    proposal_id: ProposalId::new(title),
-                    title: title.to_owned(),
-                    submitted_seq: seq,
-                    provider: "youtube".to_owned(),
-                    source_id: source.to_owned(),
-                    played_count: 0,
-                    round,
-                    bpm: None,
-                    style_tags: Vec::new(),
-                    analysis_confidence: 0.0,
-                    artist: None,
-                    cached: false,
-                    origin: None,
-                    auto_filled: false,
-                };
             snapshot.current_round = Some(party_core::Round {
                 number: 2,
                 eligible_order: vec![host.clone()],
             });
+            // Mirrors provider snapshot order: rounds ascending, pending playback order
+            // within each round. submitted_seq is intentionally not the queue order.
             snapshot.pending_proposals = vec![
                 make_proposal("Active A", "activea", 2, 10),
-                make_proposal("Active B", "activeb", 2, 11),
-                make_proposal("Future Old", "futureold", 4, 5),
-                make_proposal("Future New", "futurenew", 4, 9),
-                make_proposal("Earlier", "earlier", 1, 20),
+                make_proposal("Future First", "futurefirst", 3, 2),
+                make_proposal("Future Second", "futuresecond", 3, 20),
+                make_proposal("Later", "later", 4, 30),
             ];
             snapshot
         };
@@ -16867,18 +16998,48 @@ mod tests {
             .into_iter()
             .map(|candidate| track_key(&candidate.provider, &candidate.source_id))
             .collect();
-        // Bounded window: current playback + the next two queued tracks only.
+        // Bounded window: current playback + the exact next two queued tracks only.
         assert_eq!(
             order,
-            vec!["youtube:currentid", "youtube:activea", "youtube:activeb"]
+            vec![
+                "youtube:currentid",
+                "youtube:activea",
+                "youtube:futurefirst"
+            ]
         );
+
+        // When the active round has no pending proposal, the first two future-round
+        // tracks still win over newer submissions later in the queue.
+        let mut next_round_only = snapshot.clone();
+        next_round_only.current_round = Some(party_core::Round {
+            number: 2,
+            eligible_order: vec![host.clone()],
+        });
+        next_round_only.pending_proposals = vec![
+            make_proposal("Future First", "futurefirst", 3, 2),
+            make_proposal("Future Second", "futuresecond", 3, 20),
+            make_proposal("Later", "later", 4, 30),
+        ];
+        let next_round_order: Vec<String> = analysis_candidate_order(&next_round_only)
+            .into_iter()
+            .map(|candidate| track_key(&candidate.provider, &candidate.source_id))
+            .collect();
+        assert_eq!(
+            next_round_order,
+            vec![
+                "youtube:currentid",
+                "youtube:futurefirst",
+                "youtube:futuresecond"
+            ]
+        );
+
         let mut queued_only = snapshot.clone();
         queued_only.current_playback = None;
         let queued_order: Vec<String> = analysis_candidate_order(&queued_only)
             .into_iter()
             .map(|candidate| track_key(&candidate.provider, &candidate.source_id))
             .collect();
-        assert_eq!(queued_order, vec!["youtube:activea", "youtube:activeb"]);
+        assert_eq!(queued_order, vec!["youtube:activea", "youtube:futurefirst"]);
     }
 
     #[test]
@@ -16967,6 +17128,101 @@ mod tests {
         assert!(active_playback_state(true, true, false, true, false, false));
         assert!(active_playback_state(true, true, false, false, true, false));
         assert!(active_playback_state(true, true, false, false, false, true));
+    }
+
+    #[test]
+    fn preload_restores_persisted_local_analysis_for_up_next() {
+        let dir = temp_dir("local-analysis-preload");
+        let folder = dir.join("Music");
+        fs::create_dir_all(&folder).expect("music dir");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../crates/party-audio/tests/fixtures/opus_stereo_tone.webm");
+        let audio_file = folder.join("Artist - Tone.webm");
+        fs::copy(&fixture, &audio_file).expect("copy fixture");
+        let store_dir = dir.join("analysis");
+
+        let first = AppState::new();
+        first
+            .collection
+            .configure(dir.join("collection.json"), store_dir.clone())
+            .expect("configure collection");
+        first
+            .collection
+            .add_folder(folder.to_str().expect("folder"))
+            .expect("add folder");
+        let source_id = first.collection.snapshot().tracks[0].source_id.clone();
+        let file_size = fs::metadata(&audio_file).expect("metadata").len();
+        let data = TrackAnalysisData {
+            file_size,
+            duration_secs: 120.0,
+            bpm: Some(123.0),
+            bpm_confidence: 0.9,
+            source: "local".to_owned(),
+            confidence: 0.8,
+            ..TrackAnalysisData::default()
+        };
+        first
+            .collection
+            .finish_job(&source_id, Ok(data.clone()))
+            .expect("finish local job");
+        fs::write(
+            store_dir.join(format!("local-{source_id}.analysis.v1")),
+            serde_json::to_string(&data).expect("serialize analysis"),
+        )
+        .expect("write local sidecar");
+
+        // Simulate an app restart: only the persisted collection index and sidecar survive,
+        // while the in-memory analysis record map starts empty.
+        let state = AppState::new();
+        state.cache_dir.set(dir.join("cache")).expect("cache dir");
+        state
+            .analysis_store_dir
+            .set(store_dir.clone())
+            .expect("analysis store dir");
+        state
+            .collection
+            .configure(dir.join("collection.json"), store_dir)
+            .expect("reopen collection");
+        let host = state.host_participant.clone();
+        {
+            let mut party = state.party.lock().expect("party");
+            party
+                .submit_external_proposal(&host, "Tone", "local", &source_id)
+                .expect("queue local track");
+        }
+        let key = track_key("local", &source_id);
+        let snapshot = current_party_snapshot(&state).expect("snapshot");
+        let before = build_track_insights(&state, &snapshot)
+            .into_iter()
+            .find(|insight| insight.key == key)
+            .expect("local insight before preload");
+        assert_eq!(before.analysis_state, "pending");
+        assert_eq!(before.cache_state, "cached");
+
+        assert!(preload_cached_analyses(&state));
+        let snapshot = current_party_snapshot(&state).expect("snapshot");
+        let after = build_track_insights(&state, &snapshot)
+            .into_iter()
+            .find(|insight| insight.key == key)
+            .expect("local insight after preload");
+        assert_eq!(after.analysis_state, "done");
+        assert_eq!(after.bpm, Some(123.0));
+        assert_eq!(after.analysis_source, "local");
+        assert_eq!(
+            snapshot.pending_proposals[0].bpm,
+            Some(123.0),
+            "persisted analysis features must be restored for queue ordering/Auto-DJ"
+        );
+        assert_eq!(
+            state
+                .analysis_records
+                .lock()
+                .expect("records")
+                .get(&key)
+                .and_then(|record| record.bpm),
+            Some(123.0)
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -18974,6 +19230,203 @@ mod tests {
             .take()
             .expect("handle")
             .shutdown();
+    }
+
+    fn seed_persisted_party(state: &AppState) -> party_core::ParticipantId {
+        let host = state.host_participant.clone();
+        let mut party = state.party.lock().expect("party");
+        party.set_join_policy(party_core::JoinPolicy::ApprovalRequired);
+        let alice = party.request_join("Alice").expect("alice request");
+        party
+            .approve_join(&alice.participant)
+            .expect("approve alice");
+        let _waiting = party.request_join("Waiting").expect("pending join");
+        party
+            .submit_external_proposal(&host, "Resume Track", "youtube", "resume-vid")
+            .expect("current proposal");
+        party
+            .submit_external_proposal(&alice.participant, "Alice Next", "youtube", "alice-vid")
+            .expect("queued proposal");
+        party.set_track_artist("youtube", "resume-vid", "Resume Artist");
+        party.set_track_availability("youtube", "resume-vid", true, Some("cache"));
+        party.start_next_round().expect("round");
+        party.next_turn().expect("turn").expect("playing");
+        alice.participant
+    }
+
+    #[test]
+    fn party_session_persists_and_restores_room_and_up_next_through_sqlite() {
+        let dir = temp_dir("party-session-db");
+        let db = PartyDb::open_quarantine(&dir.join(db::DB_FILE_NAME))
+            .expect("open db")
+            .db;
+        let state = AppState::new();
+        assert!(state.db.set(Arc::clone(&db)).is_ok());
+        let alice = seed_persisted_party(&state);
+
+        persist_party_session(&state);
+        let raw = db
+            .get_meta(PARTY_SESSION_META_KEY)
+            .expect("read meta")
+            .expect("persisted session");
+        assert!(raw.contains("Resume Track"));
+        assert!(raw.contains("Alice Next"));
+
+        let restored = AppState::new();
+        assert!(restored.db.set(Arc::clone(&db)).is_ok());
+        restore_party_session(&restored);
+        let snapshot = current_party_snapshot(&restored).expect("snapshot");
+        assert_eq!(snapshot.party_name, "Party Player");
+        assert_eq!(
+            snapshot.join_policy,
+            party_core::JoinPolicy::ApprovalRequired
+        );
+        let member_names: Vec<&str> = snapshot
+            .members
+            .iter()
+            .map(|member| member.display_name.as_str())
+            .collect();
+        assert_eq!(member_names, vec!["Host", "Alice"]);
+        assert_eq!(snapshot.pending_joins.len(), 1);
+        assert_eq!(snapshot.pending_joins[0].display_name, "Waiting");
+        let current = snapshot.current_playback.expect("current playback");
+        assert_eq!(current.title, "Resume Track");
+        assert_eq!(current.artist.as_deref(), Some("Resume Artist"));
+        assert_eq!(snapshot.pending_proposals.len(), 1);
+        assert_eq!(snapshot.pending_proposals[0].title, "Alice Next");
+        assert_eq!(snapshot.pending_proposals[0].participant, alice);
+        assert!(!snapshot.pending_proposals[0].auto_filled);
+
+        // Corrupt payloads fall back to a clean host room instead of crashing.
+        db.set_meta(PARTY_SESSION_META_KEY, "{not-json")
+            .expect("write corrupt");
+        let broken = AppState::new();
+        assert!(broken.db.set(Arc::clone(&db)).is_ok());
+        restore_party_session(&broken);
+        let clean = current_party_snapshot(&broken).expect("clean snapshot");
+        assert_eq!(clean.members.len(), 1);
+        assert!(clean.members[0].is_host);
+        assert!(clean.pending_joins.is_empty());
+        assert!(clean.pending_proposals.is_empty());
+        assert!(clean.current_playback.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_new_room_clears_party_persists_and_revokes_guest_sessions() {
+        let dir = temp_dir("new-room-reset");
+        let db = PartyDb::open_quarantine(&dir.join(db::DB_FILE_NAME))
+            .expect("open db")
+            .db;
+        let state = AppState::new();
+        assert!(state.db.set(Arc::clone(&db)).is_ok());
+        let _alice = seed_persisted_party(&state);
+
+        let handle = GuestServer::start(
+            Arc::clone(&state.party),
+            GuestServerConfig {
+                bind_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                port: 0,
+                enable_mdns: false,
+                advertised_host: Some("127.0.0.1".to_owned()),
+                preferred_port: None,
+                state_path: Some(dir.join("guest-server-state.json")),
+            },
+        )
+        .expect("guest server");
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(std::time::Duration::from_secs(10)))
+            .build()
+            .into();
+        let token = handle
+            .info()
+            .invite_url
+            .split_once('#')
+            .expect("invite token")
+            .1
+            .to_owned();
+        let session_response = agent
+            .post(&format!("{}/api/session", handle.info().local_url))
+            .header("Content-Type", "application/json")
+            .send(format!(r#"{{"token":"{token}"}}"#))
+            .expect("create session");
+        assert_eq!(session_response.status().as_u16(), 200);
+        let cookie = session_response
+            .headers()
+            .get("set-cookie")
+            .and_then(|value| value.to_str().ok())
+            .expect("cookie")
+            .split(';')
+            .next()
+            .expect("cookie pair")
+            .to_owned();
+        let status_before = agent
+            .get(&format!("{}/api/state", handle.info().local_url))
+            .header("Cookie", &cookie)
+            .call()
+            .expect("state before")
+            .status()
+            .as_u16();
+        assert_eq!(status_before, 200);
+        let local_url = handle.info().local_url.clone();
+        *state.guest_server.lock().expect("guest server") = Some(handle);
+        state.monitor.lock().expect("monitor").auto_fill_armed = true;
+
+        let snapshot =
+            tauri::async_runtime::block_on(start_new_room_inner(&state)).expect("start new room");
+        assert_eq!(snapshot.members.len(), 1);
+        assert!(snapshot.members[0].is_host);
+        assert!(snapshot.pending_joins.is_empty());
+        assert!(snapshot.pending_proposals.is_empty());
+        assert!(snapshot.current_playback.is_none());
+        assert!(snapshot.skip.is_none());
+        {
+            let monitor = state.monitor.lock().expect("monitor");
+            assert!(!monitor.auto_fill_armed);
+            assert!(monitor.was_queue_empty);
+        }
+
+        let status_after = agent
+            .get(&format!("{local_url}/api/state"))
+            .header("Cookie", &cookie)
+            .call()
+            .expect("state after")
+            .status()
+            .as_u16();
+        assert_eq!(status_after, 401, "new room revokes guest sessions");
+
+        let raw = db
+            .get_meta(PARTY_SESSION_META_KEY)
+            .expect("read meta")
+            .expect("persisted reset");
+        let _: party_node::PersistedPartySession =
+            serde_json::from_str(&raw).expect("persisted json");
+        assert!(!raw.contains("Alice"));
+        let restarted = AppState::new();
+        assert!(restarted.db.set(Arc::clone(&db)).is_ok());
+        restore_party_session(&restarted);
+        let restored = current_party_snapshot(&restarted).expect("snapshot");
+        assert_eq!(restored.members.len(), 1);
+        assert!(restored.pending_proposals.is_empty());
+        assert!(restored.current_playback.is_none());
+        // Run normal queue housekeeping: an empty new room must stay empty.
+        handle_queue_state(&state, &snapshot);
+        assert!(
+            current_party_snapshot(&state)
+                .expect("snapshot")
+                .pending_proposals
+                .is_empty()
+        );
+
+        state
+            .guest_server
+            .lock()
+            .expect("guest server")
+            .take()
+            .expect("handle")
+            .shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
