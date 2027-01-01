@@ -115,7 +115,9 @@ test('build scripts inject the resolved release version', () => {
 	assert.match(desktopText, /TAURI_ARGS\+=\(--config "\$TAURI_CONFIG"\)/);
 	assert.match(android, /TAURI_ARGS\+=\(--config "\$TAURI_CONFIG"\)/);
 	assert.match(android, /version-code/);
-	assert.match(android, /versionName:'\$\{VERSION\}'/);
+	assert.match(android, /grep -Fq "versionCode='\$\{VERSION_CODE\}'" <<<"\$badging"/);
+	assert.match(android, /grep -Fq "versionName='\$\{VERSION\}'" <<<"\$badging"/);
+	assert.doesNotMatch(android, /printf '%s\\n' "\$badging" \| grep -[A-Za-z]*q/);
 });
 
 test('verify-release rejects updater signatures signed for another version', () => {

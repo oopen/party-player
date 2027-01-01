@@ -264,13 +264,13 @@ for filename in "${COPIED[@]}"; do
   if [[ "$filename" == *.apk && -n "$AAPT2" ]]; then
     badging="$("$AAPT2" dump badging "$artifact")"
     printf '%s\n' "$badging" | grep -E '^(package:|minSdkVersion:|targetSdkVersion:|uses-permission:|native-code:|launchable-activity:)' || true
-    if ! printf '%s\n' "$badging" | grep -Fq "versionCode:'${VERSION_CODE}'" \
-      || ! printf '%s\n' "$badging" | grep -Fq "versionName:'${VERSION}'"; then
+    if ! grep -Fq "versionCode='${VERSION_CODE}'" <<<"$badging" \
+      || ! grep -Fq "versionName='${VERSION}'" <<<"$badging"; then
       echo "APK version mismatch in $filename: expected versionName='${VERSION}' versionCode='${VERSION_CODE}'" >&2
       exit 1
     fi
     if [[ "$MODE" == "debug" || "$DEBUG_SIGN" == 1 ]]; then
-      if ! printf '%s\n' "$badging" | grep -q "minSdkVersion:'26'"; then
+      if ! grep -Fq "minSdkVersion:'26'" <<<"$badging"; then
         echo "Unexpected minSdkVersion in $filename (expected 26)" >&2
         exit 1
       fi
