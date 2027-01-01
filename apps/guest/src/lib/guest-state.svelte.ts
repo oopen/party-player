@@ -1313,11 +1313,13 @@ export class GuestController {
 
 	queueStateFor(
 		item: GuestSearchItem
-	): 'idle' | 'submitting' | 'queued' | 'playing' | 'unavailable' | 'local' {
-		if (item.provider !== 'youtube' && item.provider !== 'soundcloud') {
-			return item.local || item.provider === 'local' || item.origin === 'folder'
-				? 'local'
-				: 'unavailable';
+	): 'idle' | 'submitting' | 'queued' | 'playing' | 'unavailable' {
+		if (
+			item.provider !== 'youtube' &&
+			item.provider !== 'soundcloud' &&
+			item.provider !== 'local'
+		) {
+			return 'unavailable';
 		}
 		const key = `${item.provider}:${item.source_id}`;
 		const authoritative = this.queuedTracks[key];
@@ -1327,7 +1329,11 @@ export class GuestController {
 	}
 
 	async queueItem(item: GuestSearchItem): Promise<void> {
-		if (item.provider !== 'youtube' && item.provider !== 'soundcloud') {
+		if (
+			item.provider !== 'youtube' &&
+			item.provider !== 'soundcloud' &&
+			item.provider !== 'local'
+		) {
 			this.toast('error', this.i18n.t('errors.queueOnlyProviders'));
 			return;
 		}

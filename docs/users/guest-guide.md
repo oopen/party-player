@@ -42,8 +42,9 @@ Use the **Search** tab:
   results with unknown duration are hidden and apply to everyone.
 - Long titles are shortened to fit the queue.
 - Scrolling to the bottom of search results loads more results automatically. Results
-  already cached on the host show a **Cached** badge; local-folder tracks show **Local**,
-  and quality/format badges use a red→orange→yellow→green scale based on codec, bitrate
+  already cached on the host show a **Cached** badge; local-folder tracks show **Local**
+  and can also be added to the queue when the host's collection still has the file.
+  Quality/format badges use a red→orange→yellow→green scale based on codec, bitrate
   and bit depth/sample rate (grey when unknown) with readable text labels.
 - When someone opens a skip vote, other guests receive a small notification naming them
   with quick **Skip** / **Keep** actions.

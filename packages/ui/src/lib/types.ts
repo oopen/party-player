@@ -20,8 +20,7 @@ export type ButtonSize = 'xs' | 'sm' | 'md' | 'lg' | 'icon' | 'iconSm';
 export type BadgeTone =
 	'neutral' | 'accent' | 'emerald' | 'amber' | 'rose' | 'sky' | 'fuchsia' | 'violet';
 
-export type SearchQueueState =
-	'idle' | 'submitting' | 'queued' | 'playing' | 'unavailable' | 'local';
+export type SearchQueueState = 'idle' | 'submitting' | 'queued' | 'playing' | 'unavailable';
 
 export type PlaybackStateKind = 'idle' | 'waiting' | 'playing' | 'paused' | 'loading';
 

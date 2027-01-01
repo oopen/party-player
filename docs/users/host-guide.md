@@ -71,7 +71,9 @@ The **Search** workspace is the home screen.
 Long titles are shortened to the 120-character proposal limit. Duplicate or failed
 additions show clear feedback. Scrolling near the bottom of search results automatically
 loads more pages. Search rows and collection suggestions show a **Cached** badge for
-already cached music and a **Local** badge for local-folder tracks.
+already cached music and a **Local** badge for local-folder tracks. Guests can queue
+host local-folder tracks shown in search as long as the file remains available in your
+Sounds collection; no filesystem path is shared with guests.
 
 Format/quality badges use a visual scale from **red → orange → yellow → green**
 (neutral grey when unknown), computed from codec/container, bitrate and, when available,

@@ -2372,7 +2372,7 @@ async fn websocket_external_proposal_validates_title_and_source_id() {
                 "provider": "local",
                 "source_id": "0123456789abcdef0123456789abcdef"
             }),
-            "unsupported media provider",
+            "local track is unavailable",
         ),
         (
             json!({ "type": "submit_proposal", "title": "No source" }),
@@ -3076,8 +3076,13 @@ impl GuestSearchProvider for BadgeProvider {
             .lock()
             .expect("badge calls")
             .push((provider.to_owned(), source_id.to_owned()));
-        match source_id {
-            "host-cached" => Some(GuestTrackBadges {
+        match (provider, source_id) {
+            ("local", "host-local") => Some(GuestTrackBadges {
+                cached: false,
+                origin: Some("folder".to_owned()),
+            }),
+            ("local", _) => None,
+            (_, "host-cached") => Some(GuestTrackBadges {
                 cached: true,
                 origin: Some("cache".to_owned()),
             }),
@@ -3087,6 +3092,71 @@ impl GuestSearchProvider for BadgeProvider {
             }),
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guest_can_queue_host_verified_local_track_only_when_available() {
+    let provider = Arc::new(BadgeProvider {
+        calls: Mutex::new(Vec::new()),
+    });
+    let server = TestServer::start_search(provider.clone());
+    let cookie = server.create_session();
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut stream).await;
+    let _alice = join_and_approve(&server, &mut stream, "Alice").await;
+
+    // Unknown local source ids are rejected instead of being trusted from the guest payload.
+    send_json(
+        &mut stream,
+        json!({
+            "type": "submit_proposal",
+            "title": "Missing local",
+            "provider": "local",
+            "source_id": "missing-local",
+            "cached": false,
+            "origin": "folder"
+        }),
+    )
+    .await;
+    assert_eq!(
+        expect_error(&mut stream).await,
+        "local track is unavailable"
+    );
+
+    // A host-verified available local track can be queued by the guest; availability and
+    // origin still come from the host badge hook, not the guest payload.
+    send_json(
+        &mut stream,
+        json!({
+            "type": "submit_proposal",
+            "title": "Host Local Song",
+            "provider": "local",
+            "source_id": "host-local",
+            "artist": "Local Artist",
+            "cached": true,
+            "origin": "cache",
+            "local": false
+        }),
+    )
+    .await;
+    let snapshot = expect_snapshot(&mut stream).await;
+    let proposal = snapshot
+        .pending_proposals
+        .iter()
+        .find(|proposal| proposal.source_id == "host-local")
+        .expect("local proposal");
+    assert_eq!(proposal.provider, "local");
+    assert_eq!(proposal.title, "Host Local Song");
+    assert_eq!(proposal.artist.as_deref(), Some("Local Artist"));
+    assert!(!proposal.cached);
+    assert_eq!(proposal.origin.as_deref(), Some("folder"));
+    assert!(
+        provider
+            .calls
+            .lock()
+            .expect("calls")
+            .contains(&("local".to_owned(), "host-local".to_owned()))
+    );
 }
 
 #[tokio::test]

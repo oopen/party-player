@@ -52,22 +52,16 @@
 	const duration = $derived(formatDuration(item.duration_secs, { fallback: '' }));
 	const provider = $derived(providerLabel(item.provider));
 	const isLocal = $derived(
-		queueState === 'local' ||
-			Boolean(item.local) ||
-			item.provider === 'local' ||
-			item.origin === 'folder'
+		Boolean(item.local) || item.provider === 'local' || item.origin === 'folder'
 	);
-	const resolvedQueueState = $derived(queueState === 'idle' && isLocal ? 'local' : queueState);
+	const resolvedQueueState = $derived(queueState);
 	const resolvedQuality = $derived(quality ?? item.quality ?? null);
 	const fallbackQualityLabel = $derived((qualityLabel ?? '').trim());
-	const disabled = $derived(
-		queueDisabled || resolvedQueueState !== 'idle' || !onAdd || item.provider === 'local'
-	);
+	const disabled = $derived(queueDisabled || resolvedQueueState !== 'idle' || !onAdd);
 	const label = $derived.by(() => {
 		if (resolvedQueueState === 'submitting') return i18n.t('queue.adding');
 		if (resolvedQueueState === 'queued') return i18n.t('queue.queued');
 		if (resolvedQueueState === 'playing') return i18n.t('queue.playing');
-		if (resolvedQueueState === 'local') return i18n.t('queue.localOnly');
 		if (resolvedQueueState === 'unavailable') return i18n.t('queue.unavailable');
 		return i18n.t('queue.queue');
 	});
@@ -75,12 +69,10 @@
 		if (resolvedQueueState === 'submitting') return i18n.t('queue.addingAria', { title });
 		if (resolvedQueueState === 'queued') return i18n.t('queue.queuedAria', { title });
 		if (resolvedQueueState === 'playing') return i18n.t('queue.playingAria', { title });
-		if (resolvedQueueState === 'local') return i18n.t('queue.localOnly');
 		if (resolvedQueueState === 'unavailable') return i18n.t('queue.unavailable');
 		return i18n.t('queue.addAria', { title });
 	});
 	const buttonTitle = $derived.by(() => {
-		if (resolvedQueueState === 'local') return i18n.t('errors.localOnlyTitle');
 		if (resolvedQueueState === 'unavailable') return i18n.t('errors.unavailableTitle');
 		if (resolvedQueueState === 'queued') return i18n.t('queue.alreadyQueued');
 		if (resolvedQueueState === 'playing') return i18n.t('queue.alreadyPlaying');

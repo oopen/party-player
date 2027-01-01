@@ -83,6 +83,7 @@ updates it locally. Do not commit it.
 | `specs/040-analysis-window-order` | Decision note: keep the bounded on-demand DJ analysis window (current + next 2) in exact Up-next queue order instead of reordering later rounds by submission time (implemented locally; validation pending) |
 | `specs/041-preserve-offline-guest-queue` | Decision note: never auto-remove offline guests, preserve guests' pending Up-next tracks and session cookies across offline/leave, allow rejoin with the same identity, and focus the guest name field when a QR/invite opens |
 | `specs/042-analysis-local-preload` | Decision note: rehydrate persisted local DJ analysis records into the Up-next window and self-heal when the collection says done but the full record is missing (implemented locally; validation pending) |
+| `specs/043-guest-local-queue` | Decision note: allow guests to queue host-verified available local library tracks from search while still rejecting unknown local ids and guest-spoofed availability flags |
 
 Historical specs are retained as the feature record. Do not rewrite merged specs to match
 later behavior; add a new spec or an architecture/decision note instead.

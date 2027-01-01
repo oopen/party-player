@@ -346,6 +346,20 @@ fn handle_submit_proposal(state: &AppState, session_id: &SessionId, text: &str) 
         Some(provider) => match provider.to_ascii_lowercase().as_str() {
             "youtube" => "youtube",
             "soundcloud" => "soundcloud",
+            "local" => {
+                // Guests may queue host local tracks only when the host search/collection
+                // adapter confirms that the opaque source id is still available. Never trust
+                // guest-supplied local/cached/origin flags.
+                let available = state
+                    .search
+                    .as_ref()
+                    .and_then(|search| search.track_badges("local", source_id))
+                    .is_some();
+                if !available {
+                    return ActionOutcome::Error("local track is unavailable".to_owned());
+                }
+                "local"
+            }
             _ => return ActionOutcome::Error("unsupported media provider".to_owned()),
         },
         None if source_id.bytes().all(|byte| byte.is_ascii_digit()) => "soundcloud",
