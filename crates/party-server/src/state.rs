@@ -10,9 +10,10 @@ use tokio::sync::{broadcast, mpsc, watch};
 use crate::lyrics::GuestLyricsProvider;
 use crate::session::SessionStore;
 use crate::{
-    GuestInviteView, GuestPlaybackView, GuestPresence, GuestServerTimings, GuestSyncView,
-    GuestWaveformView,
+    GuestInviteView, GuestPlaybackView, GuestPresence, GuestRelayConfig, GuestRelayProvider,
+    GuestServerTimings, GuestSyncView, GuestWaveformView,
     actions::{ServerMessage, encode_server_message},
+    relay::SharedRelayConfig,
     search::{GuestSearchProvider, GuestThumbnailProvider, SearchGate},
 };
 
@@ -476,10 +477,12 @@ pub(crate) struct AppState {
     pub(crate) playback: Arc<Mutex<GuestPlaybackView>>,
     pub(crate) waveform: Arc<Mutex<GuestWaveformView>>,
     pub(crate) invite: Arc<Mutex<GuestInviteView>>,
+    pub(crate) relay_config: SharedRelayConfig,
     pub(crate) shutdown: watch::Sender<bool>,
     pub(crate) search: Option<Arc<dyn GuestSearchProvider>>,
     pub(crate) thumbnails: Option<Arc<dyn GuestThumbnailProvider>>,
     pub(crate) lyrics: Option<Arc<dyn GuestLyricsProvider>>,
+    pub(crate) relay: Option<Arc<dyn GuestRelayProvider>>,
     pub(crate) search_gate: SearchGate,
     pub(crate) quality_gate: SearchGate,
     pub(crate) timings: GuestServerTimings,
@@ -519,6 +522,14 @@ impl AppState {
             })
     }
 
+    /// Returns the current non-secret relay configuration.
+    pub(crate) fn relay_config(&self) -> GuestRelayConfig {
+        self.relay_config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Returns the ready waveform for the current playback, if any.
     pub(crate) fn current_waveform(&self) -> Option<GuestWaveformView> {
         let current_id = self
@@ -542,6 +553,7 @@ impl AppState {
         let waveform = self.current_waveform();
         let presence = collect_presence(&self.party, &self.presence);
         let invite = self.invite_view();
+        let relay = self.relay_config();
         Ok(GuestSyncView {
             server_instance_id: self.sessions.server_instance_id(),
             snapshot,
@@ -549,6 +561,7 @@ impl AppState {
             waveform,
             presence,
             invite,
+            relay,
         })
     }
 

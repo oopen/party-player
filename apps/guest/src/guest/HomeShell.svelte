@@ -10,6 +10,7 @@
 	import MiniPlayer from './MiniPlayer.svelte';
 	import NowPlayingSheet from './NowPlayingSheet.svelte';
 	import QueueTab from './QueueTab.svelte';
+	import RelayConsent from './RelayConsent.svelte';
 	import RoomTab from './RoomTab.svelte';
 	import SearchTab from './SearchTab.svelte';
 	import SkipNotice from './SkipNotice.svelte';
@@ -104,6 +105,11 @@
 	<SkipNotice {controller} />
 	<main id="main" class="min-h-0 flex-1 overflow-y-auto px-3 pt-3 pb-4">
 		<div class="mx-auto w-full max-w-3xl">
+			{#if controller.isMember && controller.relay.shouldShow}
+				<div class="mb-3">
+					<RelayConsent {controller} />
+				</div>
+			{/if}
 			{#if activeTab === 'search'}
 				<SearchTab {controller} />
 			{:else if activeTab === 'queue'}

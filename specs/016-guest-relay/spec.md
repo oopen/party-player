@@ -4,7 +4,7 @@
 
 **Created**: 2026-12-28
 
-**Status**: Planned (not implemented)
+**Status**: In progress — pure core + detection/consent/privacy UI and host panel implemented (feature OFF by default; provider probe/offload and native helper pending)
 
 **Input**: Automatically detect each guest and party-screen device's IPv4/IPv6 egress
 capabilities and download throughput, compare only salted SHA-1 egress hashes with the Master,

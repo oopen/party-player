@@ -76,6 +76,7 @@ mod lyrics;
 mod mdns;
 mod net;
 mod qr;
+mod relay;
 mod search;
 mod session;
 mod state;
@@ -97,6 +98,10 @@ use tokio::sync::{broadcast, watch};
 pub use error::ServerError;
 pub use lyrics::{GuestLyrics, GuestLyricsLine, GuestLyricsProvider};
 pub use qr::qr_svg;
+pub use relay::{
+    GuestRelayConfig, GuestRelayLaneReport, GuestRelayProvider, GuestRelayStatusRequest,
+    GuestRelayStatusResponse,
+};
 pub use search::{
     ERROR_CODE_CURSOR_EXPIRED, ERROR_CODE_INVALID_ARTIST, ERROR_CODE_INVALID_QUALITY_BATCH,
     GuestQualityInfo, GuestQualityItem, GuestQualityRequest, GuestQualityResponse,
@@ -272,6 +277,9 @@ pub struct GuestSyncView {
     pub presence: Vec<GuestPresence>,
     /// Current invite links and QR codes.
     pub invite: GuestInviteView,
+    /// Non-secret relay configuration for automatic detection and consent prompts.
+    #[serde(default)]
+    pub relay: GuestRelayConfig,
 }
 
 /// Presence entry for one approved party member.
@@ -364,6 +372,7 @@ pub struct GuestServerHandle {
     waveform_updates: broadcast::Sender<Arc<String>>,
     invite: Arc<Mutex<GuestInviteView>>,
     invite_updates: broadcast::Sender<Arc<String>>,
+    relay_config: relay::SharedRelayConfig,
     presence: state::PresenceTracker,
     shutdown: watch::Sender<bool>,
     server_thread: Option<std::thread::JoinHandle<()>>,
@@ -508,6 +517,23 @@ impl GuestServerHandle {
         {
             let _ = self.invite_updates.send(encoded);
         }
+    }
+
+    /// Updates the non-secret relay configuration exposed to guests in the sync view.
+    pub fn set_relay_config(&self, config: GuestRelayConfig) {
+        *self
+            .relay_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = config;
+    }
+
+    /// Returns the current non-secret relay configuration.
+    #[must_use]
+    pub fn relay_config(&self) -> GuestRelayConfig {
+        self.relay_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Returns the invite links and QR codes for the read-only party screen.
@@ -700,6 +726,24 @@ impl GuestServer {
         lyrics: Option<Arc<dyn GuestLyricsProvider>>,
         timings: GuestServerTimings,
     ) -> Result<GuestServerHandle, ServerError> {
+        Self::start_with_services_and_timings_and_relay(
+            party, config, search, thumbnails, lyrics, None, timings,
+        )
+    }
+
+    /// Starts the server with optional backends, a relay status provider and explicit timings.
+    ///
+    /// When `relay` is `None` or the relay config is disabled, `POST /api/relay/status` validates
+    /// the request shape and returns an empty prompt list.
+    pub fn start_with_services_and_timings_and_relay(
+        party: Arc<Mutex<PartyService>>,
+        config: GuestServerConfig,
+        search: Option<Arc<dyn GuestSearchProvider>>,
+        thumbnails: Option<Arc<dyn GuestThumbnailProvider>>,
+        lyrics: Option<Arc<dyn GuestLyricsProvider>>,
+        relay: Option<Arc<dyn GuestRelayProvider>>,
+        timings: GuestServerTimings,
+    ) -> Result<GuestServerHandle, ServerError> {
         let advertised_host = config
             .advertised_host
             .as_deref()
@@ -755,6 +799,7 @@ impl GuestServer {
             lan_qr_svg: qr_svg.clone(),
             public_qr_svg: None,
         }));
+        let relay_config = Arc::new(Mutex::new(GuestRelayConfig::default()));
         let presence = PresenceTracker::with_timings(&timings);
         let known_approved = {
             let mut known = HashSet::new();
@@ -776,6 +821,8 @@ impl GuestServer {
             presence_updates: presence_updates.clone(),
             last_presence: Arc::new(Mutex::new(Vec::new())),
             invite: Arc::clone(&invite),
+            relay_config: Arc::clone(&relay_config),
+            relay,
             presence: presence.clone(),
             playback: Arc::clone(&playback),
             waveform: Arc::clone(&waveform),
@@ -855,6 +902,7 @@ impl GuestServer {
             waveform_updates,
             invite,
             invite_updates,
+            relay_config,
             presence,
             shutdown,
             server_thread: Some(server_thread),
@@ -1124,6 +1172,9 @@ mod tests {
         assert_send_sync::<GuestTrackBadges>();
         assert_send_sync::<GuestLyrics>();
         assert_send_sync::<GuestLyricsLine>();
+        assert_send_sync::<GuestRelayConfig>();
+        assert_send_sync::<GuestRelayLaneReport>();
+        assert_send_sync::<GuestRelayStatusResponse>();
         assert_send_sync::<ServerError>();
     }
 

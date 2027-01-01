@@ -63,6 +63,7 @@ import {
 	truncateProposalTitle
 } from './browser';
 import { registerGuestServiceWorker, type PwaRegistrationHandle } from './pwa';
+import { GuestRelayController } from './relay-state.svelte';
 import { ToastStore, type ToastTone } from '@party-player/ui';
 
 export type GuestView = 'setup' | 'join' | 'pending' | 'home';
@@ -166,6 +167,7 @@ export class GuestController {
 	qualityCache = $state<Record<string, GuestQualityResultItem>>({});
 	qualityPending = $state<Record<string, boolean>>({});
 	updateAvailable = $state(false);
+	readonly relay: GuestRelayController;
 
 	search!: SearchController<GuestSearchItem>;
 
@@ -200,6 +202,7 @@ export class GuestController {
 
 	constructor(i18n: GuestTranslator) {
 		this.i18n = i18n;
+		this.relay = new GuestRelayController();
 		this.search = createSearchController<GuestSearchItem>({
 			merge: (existing, incoming) => mergeSearchResults(existing, incoming),
 			search: (request) => this.performSearch(request),
@@ -481,6 +484,7 @@ export class GuestController {
 			this.myParticipantId &&
 			data.pending_joins.some((pending) => pending.participant === this.myParticipantId)
 		);
+		this.relay.setMember(this.isMember);
 		this.clearLikeBusy(false);
 		const currentPlayback = data.current_playback;
 		const skip =
@@ -516,6 +520,7 @@ export class GuestController {
 			// in the guest app (no QR HTML injection surface).
 			this.inviteHash = this.inviteHash || '';
 		}
+		this.relay.applyConfig(data.relay);
 	}
 
 	applyPlayback(data: GuestPlaybackView | null): void {
@@ -583,6 +588,8 @@ export class GuestController {
 		this.storeParticipant(null);
 		this.isMember = false;
 		this.isPending = false;
+		this.relay.setMember(false);
+		this.relay.applyConfig(null);
 		this.myVote = null;
 		this.clearSkipBusy();
 		this.clearLikeBusy(true);
@@ -1042,6 +1049,8 @@ export class GuestController {
 		this.storeParticipant(null);
 		this.isMember = false;
 		this.isPending = false;
+		this.relay.setMember(false);
+		this.relay.applyConfig(null);
 		this.myVote = null;
 		this.searchInput = '';
 		this.search.reset();
@@ -1807,6 +1816,7 @@ export class GuestController {
 			}
 			this.ws = null;
 		}
+		this.relay.dispose();
 		this.pwaHandle?.dispose();
 		this.pwaHandle = null;
 	}
