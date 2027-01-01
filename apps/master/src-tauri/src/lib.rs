@@ -21,6 +21,7 @@ mod support;
 mod update;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -88,6 +89,81 @@ type SoundCloudSlot = Arc<Mutex<Option<Arc<SoundCloudAnonProvider>>>>;
 type TrackHistoryEntryDto = HistoryDto;
 type NotificationEntry = NotificationDto;
 
+const MAX_ANALYSIS_RECORDS_IN_MEMORY: usize = 128;
+
+/// Bounded in-memory analysis records with insertion-order recency.
+///
+/// Readers keep using the familiar map API through `Deref`; writes go through the
+/// inherent `insert`/`insert_preserving` helpers so the eviction order stays in sync.
+#[derive(Debug, Default)]
+struct AnalysisRecordCache {
+    entries: HashMap<String, TrackAnalysisData>,
+    order: VecDeque<String>,
+}
+
+impl AnalysisRecordCache {
+    #[cfg(test)]
+    fn insert(&mut self, key: String, data: TrackAnalysisData) -> Option<TrackAnalysisData> {
+        self.insert_preserving(key, data, &[])
+    }
+
+    fn insert_preserving(
+        &mut self,
+        key: String,
+        data: TrackAnalysisData,
+        preserve: &[String],
+    ) -> Option<TrackAnalysisData> {
+        let replaced = self.entries.insert(key.clone(), data);
+        if let Some(position) = self.order.iter().position(|existing| existing == &key) {
+            self.order.remove(position);
+        }
+        self.order.push_back(key);
+        self.enforce_limit(preserve);
+        replaced
+    }
+
+    fn enforce_limit(&mut self, preserve: &[String]) {
+        let mut inspected = 0;
+        while self.entries.len() > MAX_ANALYSIS_RECORDS_IN_MEMORY && inspected < self.order.len() {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            inspected += 1;
+            if preserve.iter().any(|key| key == &oldest) {
+                self.order.push_back(oldest);
+            } else if self.entries.remove(&oldest).is_some() {
+                inspected = 0;
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &str) -> Option<TrackAnalysisData> {
+        if let Some(position) = self.order.iter().position(|existing| existing == key) {
+            self.order.remove(position);
+        }
+        self.entries.remove(key)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+}
+
+impl Deref for AnalysisRecordCache {
+    type Target = HashMap<String, TrackAnalysisData>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl DerefMut for AnalysisRecordCache {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.entries
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     party: Arc<Mutex<PartyService>>,
@@ -118,7 +194,7 @@ struct AppState {
     #[cfg(desktop)]
     media_controls: Arc<Mutex<Option<media_controls::MediaService>>>,
     analysis_lanes: Arc<Mutex<Vec<AnalysisLane>>>,
-    analysis_records: Arc<Mutex<HashMap<String, TrackAnalysisData>>>,
+    analysis_records: Arc<Mutex<AnalysisRecordCache>>,
     analysis_meta_attempted: Arc<Mutex<HashSet<String>>>,
     analysis_local_done: Arc<Mutex<HashSet<String>>>,
     analysis_inflight: Arc<Mutex<HashMap<String, AnalysisProgress>>>,
@@ -1451,7 +1527,7 @@ impl AppState {
             #[cfg(desktop)]
             media_controls: Arc::new(Mutex::new(None)),
             analysis_lanes: Arc::new(Mutex::new(analysis_lanes)),
-            analysis_records: Arc::new(Mutex::new(HashMap::new())),
+            analysis_records: Arc::new(Mutex::new(AnalysisRecordCache::default())),
             analysis_meta_attempted: Arc::new(Mutex::new(HashSet::new())),
             analysis_local_done: Arc::new(Mutex::new(HashSet::new())),
             analysis_inflight: Arc::new(Mutex::new(HashMap::new())),
@@ -9352,9 +9428,31 @@ fn apply_analysis_features(
     state.publish_snapshot(&snapshot);
 }
 
+fn analysis_cache_preserve_keys(state: &AppState) -> Vec<String> {
+    let Ok(snapshot) = current_party_snapshot(state) else {
+        return Vec::new();
+    };
+    analysis_candidate_order(&snapshot)
+        .into_iter()
+        .map(|candidate| track_key(&candidate.provider, &candidate.source_id))
+        .collect()
+}
+
 fn store_analysis_record_memory(state: &AppState, key: &str, data: &TrackAnalysisData) {
+    let may_evict = state
+        .analysis_records
+        .lock()
+        .map(|records| {
+            !records.contains_key(key) && records.len() >= MAX_ANALYSIS_RECORDS_IN_MEMORY
+        })
+        .unwrap_or(false);
+    let preserve = if may_evict {
+        analysis_cache_preserve_keys(state)
+    } else {
+        Vec::new()
+    };
     if let Ok(mut records) = state.analysis_records.lock() {
-        records.insert(key.to_owned(), data.clone());
+        records.insert_preserving(key.to_owned(), data.clone(), &preserve);
     }
 }
 
@@ -15537,10 +15635,48 @@ mod linux_desktop_tests {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_runtime_memory_defaults<F>(lookup: F) -> Vec<(&'static str, &'static str)>
+where
+    F: Fn(&str) -> Option<std::ffi::OsString>,
+{
+    let mut defaults = Vec::new();
+    if lookup("WEBKIT_DISABLE_DMABUF_RENDERER").is_none_or(|value| value.is_empty()) {
+        defaults.push(("WEBKIT_DISABLE_DMABUF_RENDERER", "1"));
+    }
+    if lookup("MALLOC_ARENA_MAX").is_none_or(|value| value.is_empty()) {
+        defaults.push(("MALLOC_ARENA_MAX", "2"));
+    }
+    defaults
+}
+
+#[cfg(target_os = "linux")]
+fn configure_linux_runtime_memory() {
+    let defaults = linux_runtime_memory_defaults(|key| std::env::var_os(key));
+    if defaults.is_empty() {
+        return;
+    }
+    use std::os::unix::process::CommandExt;
+    let Ok(executable) = std::env::current_exe() else {
+        eprintln!("Linux runtime memory defaults skipped: current executable unavailable");
+        return;
+    };
+    let mut command = std::process::Command::new(executable);
+    for (key, value) in &defaults {
+        command.env(key, value);
+    }
+    command.args(std::env::args_os().skip(1));
+    // `exec` replaces the current process so the main allocator and WebKit children both
+    // start with the defaults, while avoiding `unsafe` environment mutation in-process.
+    let error = command.exec();
+    eprintln!("Linux runtime memory re-exec failed: {error}");
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(target_os = "linux")]
     {
+        configure_linux_runtime_memory();
         // GTK 3 derives the Wayland app_id from the program name; keep it identical to the
         // desktop entry filename/StartupWMClass written by register_linux_desktop_integration.
         glib::set_prgname(Some(LINUX_DESKTOP_APP_ID));
@@ -21702,5 +21838,83 @@ mod tests {
             Some(&["host".to_owned()][..])
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_runtime_memory_defaults_preserve_explicit_overrides() {
+        use std::ffi::OsString;
+
+        assert_eq!(
+            linux_runtime_memory_defaults(|_| None),
+            vec![
+                ("WEBKIT_DISABLE_DMABUF_RENDERER", "1"),
+                ("MALLOC_ARENA_MAX", "2"),
+            ]
+        );
+        assert!(
+            linux_runtime_memory_defaults(|key| match key {
+                "WEBKIT_DISABLE_DMABUF_RENDERER" => Some(OsString::from("0")),
+                "MALLOC_ARENA_MAX" => Some(OsString::from("4")),
+                _ => None,
+            })
+            .is_empty()
+        );
+        assert_eq!(
+            linux_runtime_memory_defaults(|key| match key {
+                "MALLOC_ARENA_MAX" => Some(OsString::from("not-a-number")),
+                _ => None,
+            }),
+            vec![("WEBKIT_DISABLE_DMABUF_RENDERER", "1")]
+        );
+        assert_eq!(
+            linux_runtime_memory_defaults(|key| match key {
+                "WEBKIT_DISABLE_DMABUF_RENDERER" => Some(OsString::new()),
+                _ => None,
+            }),
+            vec![
+                ("WEBKIT_DISABLE_DMABUF_RENDERER", "1"),
+                ("MALLOC_ARENA_MAX", "2"),
+            ]
+        );
+    }
+
+    #[test]
+    fn analysis_record_cache_bounds_records_and_preserves_candidates() {
+        let mut cache = AnalysisRecordCache::default();
+        let current = "youtube:current".to_owned();
+        let next = "youtube:next".to_owned();
+        let preserve = vec![current.clone(), next.clone()];
+        cache.insert(current.clone(), TrackAnalysisData::default());
+        cache.insert(next.clone(), TrackAnalysisData::default());
+        for index in 0..(MAX_ANALYSIS_RECORDS_IN_MEMORY + 16) {
+            cache.insert_preserving(
+                format!("youtube:track-{index}"),
+                TrackAnalysisData::default(),
+                &preserve,
+            );
+        }
+        assert_eq!(cache.len(), MAX_ANALYSIS_RECORDS_IN_MEMORY);
+        assert!(cache.contains_key(&current));
+        assert!(cache.contains_key(&next));
+        assert!(!cache.contains_key("youtube:track-0"));
+        assert!(!cache.contains_key("youtube:track-15"));
+        assert!(cache.contains_key("youtube:track-18"));
+    }
+
+    #[test]
+    fn analysis_record_cache_refreshes_order_and_clears_consistently() {
+        let mut cache = AnalysisRecordCache::default();
+        for index in 0..MAX_ANALYSIS_RECORDS_IN_MEMORY {
+            cache.insert(format!("local:{index}"), TrackAnalysisData::default());
+        }
+        cache.insert("local:0".to_owned(), TrackAnalysisData::default());
+        cache.insert("local:new".to_owned(), TrackAnalysisData::default());
+        assert_eq!(cache.len(), MAX_ANALYSIS_RECORDS_IN_MEMORY);
+        assert!(cache.contains_key("local:0"));
+        assert!(!cache.contains_key("local:1"));
+        cache.clear();
+        assert!(cache.is_empty());
+        assert!(cache.order.is_empty());
     }
 }
