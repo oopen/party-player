@@ -2,7 +2,7 @@
 
 **Spec**: [spec.md](spec.md) | **Plan**: [plan.md](plan.md)
 
-**Status**: Planned (not implemented)
+**Status**: In progress — Phase 1 pure core and Phase 2 detection/consent/panel integration implemented (feature OFF by default; provider probe/offload and native helper pending)
 
 ## Phase 0 - Measurement, ADR and decisions (no feature code)
 
@@ -16,41 +16,41 @@
 
 ## Phase 1 - Pure relay core
 
-- [ ] T003 Create `crates/party-relay` workspace crate (document any new stable dependencies
+- [x] T003 Create `crates/party-relay` workspace crate (document any new stable dependencies
   in `docs/developer/versions.md`) with salted SHA-1 canonical IPv4/IPv6 hashing, optional
   salted IPv6 `/64` prefix hash, JS-compatible test vectors and clearing/redaction rules
   (FR-002, FR-005, FR-018).
-- [ ] T004 Implement lane/consent/eligibility state machine: per-device/session/party/family
+- [x] T004 Implement lane/consent/eligibility state machine: per-device/session/party/family
   consent, eligibility requiring different family hash + probe pass + >= 500 kbit/s, decline
   memory, IP-change automatic re-evaluation without re-prompt, pause/reassign/auto-resume,
   shared device quotas; deterministic fake-time tests (FR-002, FR-005, FR-006, FR-013, FR-016).
-- [ ] T005 Implement canonical signed job/chunk payloads, nonce/expiry/single-use and
+- [x] T005 Implement canonical signed job/chunk payloads, nonce/expiry/single-use and
   party/relay/provider binding with tamper/replay/wrong-relay/expiry tests (FR-008, FR-012).
-- [ ] T006 Implement provider domain allowlist and SSRF policy (HTTPS/443 only, no IP
+- [x] T006 Implement provider domain allowlist and SSRF policy (HTTPS/443 only, no IP
   literals/userinfo/off-allowlist redirects, public-IP-only DNS resolution with pinning, block
   loopback/private/ULA/link-local/CGNAT/multicast/metadata/IPv4-mapped IPv6, DNS rebinding)
   with exhaustive unit tests (FR-011).
-- [ ] T007 Implement chunk planner/reassembly state with property tests for out-of-order,
+- [x] T007 Implement chunk planner/reassembly state with property tests for out-of-order,
   parallel, duplicate, overlapping, missing/failed chunks, no-range whole-file fallback,
   bounded retries and max-size enforcement (FR-009, FR-016).
-- [ ] T008 Implement relay/provider capability matrix and scheduler/scoring (success rate,
+- [x] T008 Implement relay/provider capability matrix and scheduler/scoring (success rate,
   EWMA RTT/throughput, stability, load, quota, capability mode, IPv4/IPv6 lanes, ephemeral
   egress diversity, provider budgets/cooldowns/`Retry-After`, fallback order relays→other
   relay/family→Master, preemption/current-track fast fallback) with deterministic tests
   (FR-004, FR-013, FR-014, FR-015).
-- [ ] T009 Implement quota, pause/revoke/metered/low-battery/hidden-tab accounting rules with
+- [x] T009 Implement quota, pause/revoke/metered/low-battery/hidden-tab accounting rules with
   tests for soft/hard caps, concurrency/rate limits and immediate ineligibility (FR-007,
   FR-016).
 
 ## Phase 2 - Automatic detection, probe, privacy and consent UI
 
-- [ ] T010 Add relay feature config + per-party ephemeral salt to GuestSyncView/session sync
+- [x] T010 Add relay feature config + per-party ephemeral salt to GuestSyncView/session sync
   (non-secret config only; no raw IP/hash in guest payloads) and CSP `connect-src` exact
   allowlist for ipify (`api.ipify.org`, `api64.ipify.org`, `api6.ipify.org`), icanhazip
   (`ipv4.icanhazip.com`, `ipv6.icanhazip.com`), SeeIP (`ipv4.seeip.org/jsonip`,
   `ipv6.seeip.org/jsonip`) plus `'self'`; tests for CSP scope/secret exclusion (FR-001, FR-002,
   FR-008, FR-012).
-- [ ] T011 Implement guest/screen automatic background IPv4/IPv6 detection (no click) with
+- [x] T011 Implement guest/screen automatic background IPv4/IPv6 detection (no click) with
   ipify→icanhazip→SeeIP sequential fallback per family, 2–3 s timeouts, invalid/mismatched
   response handling, caching, re-detection on online/visibility/periodic/network change;
   pure-JS canonicalization+SHA-1 salted hash; raw IP never sent/logged (FR-001, FR-002).
@@ -58,7 +58,9 @@
   provider Range/CORS/206/readable-stream/redirect/forbidden-header check, sustained throughput,
   >= 500 kbit/s default eligibility, RTT/failure state, bandwidth caps, caching/re-probe) with
   browser/helper capability reports and honest unknown states (FR-003, FR-004, FR-007).
-- [ ] T013 Implement Master automatic detection orchestration/ephemeral hash comparison (Master
+  Progress: bounded Range throughput probe exists and is gated by `probe_urls`; URLs remain
+  empty until Phase 0 provider CORS/ToS approval, so lanes honestly report `probe_ok=false`.
+- [x] T013 Implement Master automatic detection orchestration/ephemeral hash comparison (Master
   own egress via same providers, hash-only comparison, in-memory lane state, party-end clearing,
   no raw IP/hash in logs/diagnostics/persistence) with redaction tests (FR-002, FR-005, FR-011,
   FR-018).
@@ -67,11 +69,17 @@
   used), IPv4/IPv6 share toggles, quotas/rate caps, pause/revoke, own usage/status; prompt only
   when eligible, decline remembered, no re-prompt on IP change; screen host consent via Master
   (FR-005, FR-006, FR-007, FR-017).
+  Progress: privacy card, automatic detection, family toggles, eligibility-gated prompt,
+  decline/pause/resume/revoke and own status implemented; configurable byte/rate quotas and
+  screen-specific host consent remain pending.
 - [ ] T015 Add Master relay panel and privacy boundary DTOs/events (`party://relays`): per
   client IPv4/IPv6 consent status and measured DL throughput plus opaque operational state
   (capability/active jobs/bytes/failures/cooldown/last heartbeat), host enable/disable/family
   disable/global caps, queue stats; no IP/hash fields displayed or sent; guest payload tests
   exclude host/other-client data (FR-004, FR-005, FR-017).
+  Progress: panel, host enable/disable toggle, per-lane consent/throughput/operational DTOs,
+  queue stats and no-IP/no-hash boundary implemented; per-family disable and configurable
+  global caps remain pending.
 
 ## Phase 3 - Browser Audio Fetch Relay and scheduler/fallback
 
@@ -122,9 +130,12 @@
   automatic detection, salted SHA-1 privacy boundary, 500 kbit/s eligibility, IPv4/IPv6 lanes,
   consent stability across IP changes, browser Audio Fetch Relay, fallback ordering, helper
   optionality and provider policy limits (FR-018).
-- [ ] T026 Run `just check-rust`, `just test-rust`, `just check-js`, `just test-js`,
+- [x] T026 Run `just check-rust`, `just test-rust`, `just check-js`, `just test-js`,
   `just check-all`, `just test-all`, `just check-docs`, `just check-versions` and
   `just build-web`; fix failures and add helper crate checks if added (FR-018).
+  Local validation passed (bounded sequential checks/tests) and a local debug arm64 APK was
+  built at `dist/android/party-player-master_0.2.3_debug_aarch64.apk` using the local arm64
+  NDK override; device soak (T027) remains pending.
 - [ ] T027 Manual/soak validation in `just dev-native` with desktop + phone(s)/TV: automatic
   detection without click, fallback provider chain, eligibility prompt only when different
   hash + >= 500 kbit/s, IP change without re-prompt, IPv4/IPv6 lane switch, revoke/pause/quotas,

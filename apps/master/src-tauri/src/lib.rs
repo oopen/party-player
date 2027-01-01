@@ -16,6 +16,7 @@ mod db;
 #[cfg(desktop)]
 mod media_controls;
 mod power;
+mod relay;
 mod support;
 mod update;
 
@@ -69,10 +70,11 @@ use party_node::{
 };
 use party_server::{
     GuestLyrics, GuestLyricsLine, GuestLyricsProvider, GuestPlaybackView, GuestPresence,
-    GuestQualityInfo, GuestQualityItem, GuestQualityResult, GuestQualityTier,
-    GuestSearchDurationFilter, GuestSearchItem, GuestSearchPage, GuestSearchProvider,
-    GuestSearchSource, GuestServer, GuestServerConfig, GuestServerHandle, GuestServerInfo,
-    GuestSuggestion, GuestThumbnail, GuestThumbnailProvider, GuestTrackBadges, GuestWaveformView,
+    GuestQualityInfo, GuestQualityItem, GuestQualityResult, GuestQualityTier, GuestRelayLaneReport,
+    GuestRelayProvider, GuestSearchDurationFilter, GuestSearchItem, GuestSearchPage,
+    GuestSearchProvider, GuestSearchSource, GuestServer, GuestServerConfig, GuestServerHandle,
+    GuestServerInfo, GuestServerTimings, GuestSuggestion, GuestThumbnail, GuestThumbnailProvider,
+    GuestTrackBadges, GuestWaveformView,
 };
 use party_tunnel::{OpenTunnelProvider, TunnelError, TunnelManager, TunnelStatus};
 use serde::{Deserialize, Serialize};
@@ -94,6 +96,7 @@ struct AppState {
     audio: AudioPlayer,
     guest_server: Arc<Mutex<Option<GuestServerHandle>>>,
     guest_state_path: Arc<OnceLock<PathBuf>>,
+    relay: Arc<relay::RelayManager>,
     notifications: Arc<Mutex<NotificationStore>>,
     notifications_path: Arc<OnceLock<PathBuf>>,
     tunnel: Arc<TunnelManager>,
@@ -378,6 +381,9 @@ struct AppSettings {
     support_prompts: support::SupportPromptSettings,
     #[serde(default)]
     followed_artists: Vec<FollowedArtist>,
+    /// Experimental consent-based guest relay; host-enabled and off by default.
+    #[serde(default)]
+    relay_enabled: bool,
 }
 
 const FOLLOWED_ARTIST_REFRESH_INTERVAL_SECS: u64 = 24 * 60 * 60;
@@ -418,6 +424,7 @@ impl Default for AppSettings {
             notifications: NotificationPreferences::default(),
             support_prompts: support::SupportPromptSettings::default(),
             followed_artists: Vec::new(),
+            relay_enabled: false,
         }
     }
 }
@@ -1421,6 +1428,7 @@ impl AppState {
             audio: AudioPlayer::new(),
             guest_server: Arc::new(Mutex::new(None)),
             guest_state_path: Arc::new(OnceLock::new()),
+            relay: Arc::new(relay::RelayManager::new()),
             notifications,
             notifications_path,
             tunnel: Arc::new(TunnelManager::new(OpenTunnelProvider::new())),
@@ -5089,14 +5097,29 @@ fn ensure_guest_server(state: &AppState) -> Result<u16, String> {
         party: Arc::clone(&state.party),
         soundcloud: Arc::clone(&state.soundcloud),
     });
-    let handle = GuestServer::start_with_services(
+    let relay_enabled = state
+        .settings
+        .lock()
+        .map(|settings| settings.relay_enabled)
+        .unwrap_or(false);
+    state.relay.set_enabled(relay_enabled);
+    let relay_provider: Arc<dyn GuestRelayProvider> = Arc::new(HostRelay {
+        state: state.clone(),
+    });
+    let handle = GuestServer::start_with_services_and_timings_and_relay(
         Arc::clone(&state.party),
         guest_server_config(state),
         Some(search),
         Some(thumbnails),
         Some(lyrics),
+        Some(relay_provider),
+        GuestServerTimings::default(),
     )
     .map_err(|error| format!("failed to start guest server: {error}"))?;
+    handle.set_relay_config(state.relay.guest_config());
+    if relay_enabled {
+        state.relay.refresh_master_egress();
+    }
     let info = handle.info();
     let port = info.port;
     let preferred_port_fallback = info.preferred_port_fallback;
@@ -14513,6 +14536,67 @@ fn set_pause_analysis_on_battery(
     Ok(updated)
 }
 
+struct HostRelay {
+    state: AppState,
+}
+
+impl GuestRelayProvider for HostRelay {
+    fn report_status(
+        &self,
+        participant: &str,
+        lanes: &[GuestRelayLaneReport],
+    ) -> Vec<party_relay::RelayFamily> {
+        let display_name = self.state.party.lock().ok().and_then(|party| {
+            party
+                .snapshot()
+                .members
+                .into_iter()
+                .find(|member| member.participant.as_str() == participant)
+                .map(|member| member.display_name)
+        });
+        let prompts = self
+            .state
+            .relay
+            .report_status(participant, display_name.as_deref(), lanes);
+        let snapshot = self.state.relay.snapshot();
+        self.state.emit_event("party://relays", &snapshot);
+        prompts
+    }
+}
+
+#[tauri::command]
+fn get_relay_state(state: State<'_, AppState>) -> relay::RelayStateDto {
+    state.relay.snapshot()
+}
+
+#[tauri::command]
+fn set_relay_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<relay::RelayStateDto, String> {
+    let state = state.inner().clone();
+    {
+        let mut settings = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock is poisoned".to_owned())?;
+        settings.relay_enabled = enabled;
+    }
+    persist_settings(&state);
+    state.relay.set_enabled(enabled);
+    if let Ok(guard) = state.guest_server.lock()
+        && let Some(handle) = guard.as_ref()
+    {
+        handle.set_relay_config(state.relay.guest_config());
+    }
+    if enabled {
+        state.relay.refresh_master_egress();
+    }
+    let snapshot = state.relay.snapshot();
+    state.emit_event("party://relays", &snapshot);
+    Ok(snapshot)
+}
+
 #[tauri::command]
 fn get_power_status(state: State<'_, AppState>) -> Option<PowerStatusDto> {
     let state = state.inner();
@@ -15906,6 +15990,8 @@ pub fn run() {
             refresh_followed_artists,
             set_pause_analysis_on_battery,
             get_power_status,
+            get_relay_state,
+            set_relay_enabled,
             set_auto_dj_profile,
             set_mix_mode,
             set_reccobeats_enabled,
@@ -19046,6 +19132,7 @@ mod tests {
                 lan_qr_svg: "<svg/>".to_owned(),
                 public_qr_svg: None,
             },
+            relay: party_server::GuestRelayConfig::default(),
         };
         let sync_json = serde_json::to_string(&sync_view).expect("serialize sync view");
         assert!(!sync_json.contains("Join request"));

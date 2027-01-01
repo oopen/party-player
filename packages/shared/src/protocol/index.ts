@@ -1,4 +1,5 @@
 import { cleanArtist, cleanText, safeSameOriginPath } from '../text';
+import { DISABLED_GUEST_RELAY_CONFIG, type GuestRelayConfig } from '../relay/protocol';
 import {
 	normalizeQualityInfo,
 	qualityLabel,
@@ -128,6 +129,7 @@ export interface GuestSyncView {
 	waveform: GuestWaveformView | null;
 	presence: GuestPresence[];
 	invite: GuestInviteView;
+	relay: GuestRelayConfig;
 }
 
 export interface PendingJoinView {
@@ -852,13 +854,34 @@ export function parseSync(raw: unknown): GuestSyncView | null {
 		lan_qr_svg: '',
 		public_qr_svg: null
 	};
+	const relaySource = record(source.relay);
+	const relay: GuestRelayConfig = {
+		enabled: booleanValue(relaySource?.enabled),
+		party_instance_id: stringValue(relaySource?.party_instance_id, 128),
+		salt_hex: stringValue(relaySource?.salt_hex, 64),
+		min_throughput_kbps:
+			typeof relaySource?.min_throughput_kbps === 'number' &&
+			Number.isFinite(relaySource.min_throughput_kbps) &&
+			relaySource.min_throughput_kbps > 0
+				? relaySource.min_throughput_kbps
+				: DISABLED_GUEST_RELAY_CONFIG.min_throughput_kbps,
+		detection_hosts: Array.isArray(relaySource?.detection_hosts)
+			? relaySource.detection_hosts
+					.filter((host): host is string => typeof host === 'string')
+					.slice(0, 32)
+			: [...DISABLED_GUEST_RELAY_CONFIG.detection_hosts],
+		probe_urls: Array.isArray(relaySource?.probe_urls)
+			? relaySource.probe_urls.filter((url): url is string => typeof url === 'string').slice(0, 8)
+			: []
+	};
 	return {
 		server_instance_id: stringValue(source.server_instance_id, 128),
 		snapshot,
 		playback,
 		waveform,
 		presence,
-		invite
+		invite,
+		relay
 	};
 }
 

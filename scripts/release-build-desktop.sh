@@ -50,9 +50,13 @@ if [[ "$(node scripts/release-version.mjs release)" == "1" ]]; then
 else
   unset PARTY_PLAYER_RELEASE_BUILD
 fi
-# Tauri merges TAURI_CONFIG into tauri.conf.json for version injection and, when
+# Tauri CLI merges --config into tauri.conf.json for version injection and, when
 # PARTY_PREBUILT_WEB=1, keeps the downloaded frontend instead of rebuilding it.
-export TAURI_CONFIG="$(node scripts/release-version.mjs tauri-config)"
+# Pass the override explicitly: relying on TAURI_CONFIG alone left desktop bundles
+# (and updater signatures) at the base manifest version.
+TAURI_CONFIG="$(node scripts/release-version.mjs tauri-config)"
+export TAURI_CONFIG
+TAURI_ARGS+=(--config "$TAURI_CONFIG")
 
 echo "Building desktop artifact: $name ($target, $bundle, version $VERSION)"
 pnpm --dir apps/master tauri "${TAURI_ARGS[@]}"

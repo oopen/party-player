@@ -56,7 +56,7 @@ updates it locally. Do not commit it.
 | `specs/013-history-workspace` | History workspace, deduplicated plays, Up next layout and analysis progress |
 | `specs/014-soundcloud-preview-seek` | Reject SoundCloud preview snippets, heal preview caches and clamp hardened seeks |
 | `specs/015-room-reliability` | Domain-event notifications, heartbeat presence, offline grace, stable server endpoint/restart reconnects (implemented locally) |
-| `specs/016-guest-relay` | Automatic salted-hash IPv4/IPv6 + throughput detection, consent-based browser Audio Fetch Relay, IPv4/IPv6 relay lanes, optional native helper and Master fallback (planned) |
+| `specs/016-guest-relay` | Automatic salted-hash IPv4/IPv6 + throughput detection, consent-based browser Audio Fetch Relay, IPv4/IPv6 relay lanes, optional native helper and Master fallback (pure core + detection/consent/privacy UI and host panel implemented, feature OFF; provider probe/offload and helper pending) |
 | `specs/017-smart-transition-cuts` | Smart Auto-DJ early intro/outro cuts, outro-aware handoffs, Echo out timing and long-cue analysis (implemented locally) |
 | `specs/018-party-ux-fixes` | Automatic search pagination, cached/local result badges, leave-party playback preservation, skip-vote guest notifications, guest search concurrency, party-screen HUD and Android folder-picker build fix (implemented locally) |
 | `specs/019-ci-flow` | CI/release deduplication, dependency caching, shared frontend build and main-artifact reuse for tag publishing implemented locally (CI/release matrix pending) |
@@ -85,6 +85,7 @@ updates it locally. Do not commit it.
 | `specs/042-analysis-local-preload` | Decision note: rehydrate persisted local DJ analysis records into the Up-next window and self-heal when the collection says done but the full record is missing (implemented locally; validation pending) |
 | `specs/043-guest-local-queue` | Decision note: allow guests to queue host-verified available local library tracks from search while still rejecting unknown local ids and guest-spoofed availability flags |
 | `specs/044-party-session-resume` | Resume Room and Up next across Master restarts from versioned SQLite party state, keep guest sessions bound, and add a confirmation-guarded Start new room action clearing guests and queue |
+| `specs/045-release-version-injection` | Decision note: pass the tag-derived Tauri config via explicit `--config` for desktop/Android bundles and fail release verification when updater signature version metadata disagrees with the tag |
 
 Historical specs are retained as the feature record. Do not rewrite merged specs to match
 later behavior; add a new spec or an architecture/decision note instead.

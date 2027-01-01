@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -110,6 +111,97 @@ test('build scripts inject the resolved release version', () => {
 	assert.match(android, /PARTY_PLAYER_VERSION="\$VERSION"/);
 	assert.match(android, /PARTY_PLAYER_RELEASE_BUILD/);
 	assert.match(android, /tauri-config/);
+	const desktopText = fs.readFileSync(path.join(root, 'scripts/release-build-desktop.sh'), 'utf8');
+	assert.match(desktopText, /TAURI_ARGS\+=\(--config "\$TAURI_CONFIG"\)/);
+	assert.match(android, /TAURI_ARGS\+=\(--config "\$TAURI_CONFIG"\)/);
+	assert.match(android, /version-code/);
+	assert.match(android, /versionName:'\$\{VERSION\}'/);
+});
+
+test('verify-release rejects updater signatures signed for another version', () => {
+	const suffix = 'v1.2.3';
+	const required = [
+		`party-player-master-linux-amd64-${suffix}`,
+		`party-player-master-linux-amd64-${suffix}.AppImage`,
+		`party-player-master-linux-amd64-${suffix}.AppImage.sig`,
+		`party-player-master-linux-arm64-${suffix}`,
+		`party-player-master-linux-arm64-${suffix}.AppImage`,
+		`party-player-master-linux-arm64-${suffix}.AppImage.sig`,
+		`party-player-master-windows-x64-${suffix}.exe`,
+		`party-player-master-windows-x64-${suffix}-setup.exe`,
+		`party-player-master-windows-x64-${suffix}-setup.exe.sig`,
+		`party-player-master-windows-arm64-${suffix}.exe`,
+		`party-player-master-windows-arm64-${suffix}-setup.exe`,
+		`party-player-master-windows-arm64-${suffix}-setup.exe.sig`,
+		`party-player-master-android-arm64-${suffix}.apk`,
+		`party-player-master-android-armv7-${suffix}.apk`,
+		`party-player-master-android-x86_64-${suffix}.apk`,
+		`party-player-master-android-x86-${suffix}.apk`,
+		`sbom-${suffix}.cdx.json`,
+		`party-player-${suffix}-release.json`,
+		'latest.json',
+		`SHA256SUMS-${suffix}`,
+	];
+	const fixture = (signedVersion) => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pp-release-verify-'));
+		const signature = Buffer.from(
+			`untrusted comment: signature from tauri secret key\nAAAA\n` +
+				`trusted comment: timestamp:1\tfile:Party Player_${signedVersion}_aarch64.AppImage\tversion:${signedVersion}\nAAAA\n`
+		).toString('base64');
+		for (const name of required) {
+			if (name === `SHA256SUMS-${suffix}`) continue;
+			let content = `fixture:${name}\n`;
+			if (name.endsWith('.sig')) content = signature;
+			if (name === 'latest.json') {
+				content = JSON.stringify({
+					version: '1.2.3',
+					platforms: {
+						'linux-x86_64': { signature, url: 'https://example.invalid/linux-x64' },
+						'linux-aarch64': { signature, url: 'https://example.invalid/linux-arm64' },
+						'windows-x86_64': { signature, url: 'https://example.invalid/windows-x64' },
+						'windows-aarch64': { signature, url: 'https://example.invalid/windows-arm64' }
+					}
+				});
+			}
+			if (name === `party-player-${suffix}-release.json`) {
+				content = JSON.stringify({
+					release_id: suffix,
+					builds: Array.from({ length: 12 }, (_, index) => ({ name: `build-${index}` }))
+				});
+			}
+			fs.writeFileSync(path.join(dir, name), content);
+		}
+		const lines = required
+			.filter((name) => name !== `SHA256SUMS-${suffix}`)
+			.map((name) => {
+				const hash = crypto
+					.createHash('sha256')
+					.update(fs.readFileSync(path.join(dir, name)))
+					.digest('hex');
+				return `${hash}  ${name}`;
+			});
+		fs.writeFileSync(path.join(dir, `SHA256SUMS-${suffix}`), `${lines.join('\n')}\n`);
+		return dir;
+	};
+	const verifier = path.join(root, 'scripts/verify-release.mjs');
+	const goodDir = fixture('1.2.3');
+	const badDir = fixture('0.2.3');
+	try {
+		const good = spawnSync(process.execPath, [verifier, suffix, goodDir], {
+			cwd: root,
+			encoding: 'utf8'
+		});
+		assert.equal(good.status, 0, good.stderr);
+		const bad = spawnSync(process.execPath, [verifier, suffix, badDir], {
+			cwd: root,
+			encoding: 'utf8'
+		});
+		assert.notEqual(bad.status, 0);
+		assert.match(bad.stderr, /updater signature version mismatch/);
+	} finally {
+		fs.rmSync(goodDir, { recursive: true, force: true });
+		fs.rmSync(badDir, { recursive: true, force: true });
+	}
 });
 
 test('release workflow builds and publishes the matrix from tag runs', () => {
