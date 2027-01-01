@@ -1082,12 +1082,13 @@ impl PartyService {
         })
     }
 
-    /// Re-registers a returning session's existing participant identity after rejection, offline
-    /// grace removal or another transient absence.
+    /// Re-registers a returning session's existing participant identity after leave, rejection
+    /// or another transient absence.
     ///
     /// The participant id is preserved when it is free in the lobby; display-name uniqueness is
     /// checked against other identities only. The current join policy still applies (open lobby
-    /// admits immediately, approval-required queues a fresh pending request).
+    /// admits immediately, approval-required queues a fresh pending request). Pending proposals
+    /// preserved from an explicit leave keep their scheduler slot, so re-adding is idempotent.
     pub fn request_rejoin(
         &mut self,
         participant: ParticipantId,
@@ -1121,7 +1122,7 @@ impl PartyService {
         });
         let approved = outcome == JoinOutcome::Admitted;
         if approved {
-            self.scheduler.add_participant(participant.clone())?;
+            self.ensure_scheduler_participant(&participant)?;
             self.audit.record(AuditEvent::JoinAdmitted {
                 participant: participant.clone(),
             });
@@ -1146,14 +1147,24 @@ impl PartyService {
         })
     }
 
+    /// Adds a participant to the scheduler rotation unless it already has a preserved slot.
+    fn ensure_scheduler_participant(
+        &mut self,
+        participant: &ParticipantId,
+    ) -> Result<(), CoreError> {
+        if self.scheduler.contains_participant(participant) {
+            return Ok(());
+        }
+        self.scheduler.add_participant(participant.clone())
+    }
+
     /// Approves a pending join request and adds the participant to the rotation.
     pub fn approve_join(
         &mut self,
         participant: &ParticipantId,
     ) -> Result<JoinRequest, ServiceError> {
         let request = self.lobby.approve(participant)?;
-        self.scheduler
-            .add_participant(request.participant.clone())?;
+        self.ensure_scheduler_participant(&request.participant)?;
         self.audit.record(AuditEvent::JoinAdmitted {
             participant: request.participant.clone(),
         });
@@ -2213,16 +2224,28 @@ impl PartyService {
         Ok(())
     }
 
-    /// Removes an approved non-host participant after an explicit guest leave.
+    /// Removes an approved non-host participant from the room after an explicit guest leave.
     ///
-    /// The participant is removed from the lobby, scheduler rotation and pending queues, and
-    /// the display-name table. Current playback continues if the departing guest owned it;
-    /// only host moderation clears playback. Any open skip motion stays open for the remaining
+    /// The participant leaves the lobby/member list, but their scheduler slot and pending
+    /// proposals are preserved so their music stays in Up next. Current playback continues if
+    /// the departing guest owned it; only host moderation clears playback. The display-name
+    /// entry is kept for pending/history labels, any open skip motion keeps its remaining
     /// voters, no host-kick audit entry is recorded, and a [`DomainEventKind::GuestQuit`] event
     /// is emitted. The reserved host and non-members are rejected with
     /// [`ServiceError::NotApproved`].
     pub fn leave_participant(&mut self, participant: &ParticipantId) -> Result<(), ServiceError> {
-        let request = self.remove_approved_member(participant)?;
+        if self
+            .host_participant
+            .as_ref()
+            .is_some_and(|host| host == participant)
+            || !self.lobby.is_approved(participant)
+        {
+            return Err(ServiceError::NotApproved(participant.clone()));
+        }
+        let request = self
+            .lobby
+            .remove_approved(participant)
+            .map_err(ServiceError::from)?;
         self.publish_participant_event(
             DomainEventKind::GuestQuit,
             participant,
@@ -4925,13 +4948,22 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![host.clone(), bob.clone()]
         );
+        let pending_titles: Vec<&str> = snapshot
+            .pending_proposals
+            .iter()
+            .map(|proposal| proposal.title.as_str())
+            .collect();
+        assert!(
+            pending_titles.contains(&"A2") && pending_titles.contains(&"B1"),
+            "leaving must preserve the guest's pending music in Up next: {pending_titles:?}"
+        );
         assert_eq!(
             snapshot
                 .pending_proposals
                 .iter()
-                .map(|proposal| proposal.title.as_str())
-                .collect::<Vec<_>>(),
-            vec!["B1"]
+                .find(|proposal| proposal.title == "A2")
+                .map(|proposal| proposal.display_name.as_str()),
+            Some("Alice")
         );
         let history_entry = snapshot
             .history
@@ -4941,6 +4973,27 @@ mod tests {
         assert_eq!(history_entry.outcome, PlaybackOutcome::Playing);
         let audit_text = serde_json::to_string(&snapshot.audit).expect("audit json");
         assert!(!audit_text.contains("host_override"));
+
+        // Returning with the same identity re-admits the guest without duplicating the
+        // scheduler slot and keeps their pending queue entries intact.
+        let rejoined = service
+            .request_rejoin(alice.clone(), "Alice")
+            .expect("rejoin preserved identity");
+        assert_eq!(rejoined.participant, alice);
+        assert_eq!(rejoined.outcome, JoinOutcome::Admitted);
+        let snapshot = service.snapshot();
+        assert!(
+            snapshot
+                .members
+                .iter()
+                .any(|member| member.participant == alice)
+        );
+        let pending_titles: Vec<&str> = snapshot
+            .pending_proposals
+            .iter()
+            .map(|proposal| proposal.title.as_str())
+            .collect();
+        assert!(pending_titles.contains(&"A2") && pending_titles.contains(&"B1"));
 
         // The departed owner's track can still complete normally for history/audit coherence.
         assert!(
@@ -4956,11 +5009,13 @@ mod tests {
             .expect("history entry");
         assert_eq!(history_entry.outcome, PlaybackOutcome::Completed);
 
-        // The active turn slot is released and the remaining participant advances in-round.
+        // Preserved pending entries continue advancing in-round.
         let next = service.auto_advance().expect("advance").expect("next turn");
-        assert_eq!(next.participant, bob);
         assert_eq!(next.round, first_round);
-        assert_eq!(next.proposal.track.source_id, "B1");
+        assert!(matches!(
+            next.proposal.track.source_id.as_str(),
+            "A2" | "B1"
+        ));
 
         // Host, non-members, pending requests and unknown ids cannot leave.
         service.set_join_policy(JoinPolicy::ApprovalRequired);
@@ -4968,7 +5023,6 @@ mod tests {
         assert_eq!(pending.outcome, JoinOutcome::Pending);
         let _ = take_events(&captured);
         assert!(service.leave_participant(&host).is_err());
-        assert!(service.leave_participant(&alice).is_err());
         assert!(service.leave_participant(&pending.participant).is_err());
         assert!(
             service

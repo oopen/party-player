@@ -127,6 +127,12 @@ impl FairTurnScheduler {
         Ok(scheduler)
     }
 
+    /// Returns whether a participant is already registered in the scheduler rotation.
+    #[must_use]
+    pub fn contains_participant(&self, id: &ParticipantId) -> bool {
+        self.participants.contains_key(id)
+    }
+
     /// Registers a new participant with zero played count.
     pub fn add_participant(&mut self, id: ParticipantId) -> Result<(), CoreError> {
         if self.participants.contains_key(&id) {

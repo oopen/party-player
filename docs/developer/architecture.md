@@ -104,10 +104,12 @@ Notification data never enters guest snapshots or WebSocket payloads.
    refresh presence. Clients reconnect with exponential backoff plus jitter, preserve their
    rendered state, show `Reconnecting…`, honor `Retry-After`, and clear sessions only on
    HTTP 401 or terminal `4001`/`4003` closes.
-4. A guest without a live heartbeat-verified socket is visible offline immediately; after a
-   15-minute grace period the participant is removed from Room and any active fair-queue turn
-   slot is released, while the persisted session/cookie is preserved. A 30 s debounced
-   `GuestOffline` event suppresses transient reconnect noise.
+4. A guest without a live heartbeat-verified socket is visible offline immediately and stays
+   in Room indefinitely with their session/cookie and pending Up next tracks preserved; they
+   can reconnect or rejoin at any time. An explicit leave removes the guest from Room while
+   keeping their queued music and session valid; host removal still clears their queue and
+   revokes their session. A 30 s debounced `GuestOffline` event suppresses transient reconnect
+   noise.
 5. Guest actions over WebSocket (`join`, `submit_proposal`, `vote`, `request_skip`,
    `leave_party`, `refresh`) are validated against the session and party state. REST endpoints
    (`/api/sync`, `/api/state`, `/api/playback`, `/api/waveform`, `/api/search`,

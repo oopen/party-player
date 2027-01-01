@@ -185,7 +185,8 @@ fn handle_leave_party(state: &AppState, session_id: &SessionId) -> ActionOutcome
         Ok(()) => {
             let snapshot = party.snapshot();
             drop(party);
-            state.sessions.remove_session(&session_id.0);
+            // Keep the session cookie/participant mapping so the guest can rejoin with the same
+            // identity at any time; only membership in the room and live connection are ended.
             state.presence.forget_participant(participant.as_str());
             state.forget_known_member(participant.as_str());
             state.connections.close_session(
