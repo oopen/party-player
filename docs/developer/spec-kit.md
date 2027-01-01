@@ -87,6 +87,7 @@ updates it locally. Do not commit it.
 | `specs/044-party-session-resume` | Resume Room and Up next across Master restarts from versioned SQLite party state, keep guest sessions bound, and add a confirmation-guarded Start new room action clearing guests and queue |
 | `specs/045-release-version-injection` | Decision note: pass the tag-derived Tauri config via explicit `--config` for desktop/Android bundles and fail release verification when updater signature version metadata disagrees with the tag |
 | `specs/046-apk-version-gate` | Decision note: fix the Android APK `aapt2` badging version gate (`versionCode=`/`versionName=` syntax and no `pipefail` SIGPIPE pipeline) |
+| `specs/047-runtime-memory` | Reduce Linux desktop idle memory with override-safe WebKitGTK/glibc defaults and a bounded in-memory analysis record cache |
 
 Historical specs are retained as the feature record. Do not rewrite merged specs to match
 later behavior; add a new spec or an architecture/decision note instead.
