@@ -30,5 +30,6 @@
   SQLite/reset tests included).
 - `just test-js` passed across shared/ui/master/guest workspaces.
 - `just check-docs` passed.
-- Full `just check-all` / `just test-all` and an APK/device restart validation remain to
-  be run on the integrated release branch before shipping.
+- Integrated `just check-all` and `just test-all` passed sequentially (Rust workspace +
+  rodio, JS shared/ui/master/guest, docs/scripts/workflows/web build).
+- APK/device restart validation remains pending on Fossibot before shipping a release.

@@ -1,6 +1,6 @@
 # Tasks: Resume Party Session Across App Restarts
 
-**Spec**: [spec.md](spec.md) | **Plan**: [plan.md](plan.md) | **Status**: Implemented; local validation complete (full check-all/test-all + device pending)
+**Spec**: [spec.md](spec.md) | **Plan**: [plan.md](plan.md) | **Status**: Implemented and locally validated (check-all + test-all green); device validation pending release
 
 ## Phase 1 - Domain persistence
 - [x] T001 Derive serde for scheduler state and add versioned `PersistedPartySession` with map-safe track metadata/features serialization in `party-core`/`party-node`.

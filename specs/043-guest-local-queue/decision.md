@@ -1,7 +1,7 @@
 # Decision Note: Let Guests Queue Host Local Library Tracks
 
 **Date**: 2027-01-01
-**Status**: Implemented locally; validation pending
+**Status**: Validated locally (check-all + test-all green); device validation pending release
 
 ## Context
 

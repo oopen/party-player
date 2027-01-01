@@ -1,7 +1,7 @@
 # Decision Note: Restore Persisted Local DJ Analysis for Up Next
 
 **Date**: 2027-01-01
-**Status**: Implemented locally; validation pending
+**Status**: Validated locally (check-all + test-all green); device validation pending release
 
 ## Context
 
@@ -35,7 +35,7 @@ The Up-next insights also reported local SAF tree tracks as missing audio becaus
 
 ## Validation
 
-- `party-core`/collection unit test asserting a done local DB row reloads its full record
+- Collection unit test asserting a done local DB row reloads its full record
   after reopening, while non-done rows do not.
 - Master test simulating an app restart with a persisted local index + sidecar and a queued
   Up-next track: before preload the insight is pending; after preload it is DJ-ready with
