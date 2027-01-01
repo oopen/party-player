@@ -111,10 +111,14 @@ tags must target a `main` commit whose CI run completed successfully.
 
 There is no Release matrix on ordinary `main` merges and no `workflow_run` trigger.
 Release builds resolve their version from the tag via `scripts/release-version.mjs`:
-desktop and Android builds set `TAURI_CONFIG` to `{"version":"x.y.z"}` and export
-`PARTY_PLAYER_VERSION`; Android additionally derives `versionName`/`versionCode` from
-the same version, and the SBOM generator records it. Development/rehearsal builds use
-the base manifest version and carry branch/commit metadata in the Rust app info.
+desktop and Android builds explicitly pass `--config '{"version":"x.y.z"}'` to the Tauri
+CLI (keeping `TAURI_CONFIG` exported for nested tooling) and export `PARTY_PLAYER_VERSION`;
+Android additionally derives `versionName`/`versionCode` from the same merged config, and
+the SBOM generator records the tag version. `release-verify` decodes every updater
+signature and checks that its embedded signed version matches the tag and
+`latest.json.version`, so a bundle built at the base manifest version can never be
+published. Development/rehearsal builds use the base manifest version and carry
+branch/commit metadata in the Rust app info.
 
 For tag builds, the `verify-source` job requires a plain `vMAJOR.MINOR.PATCH` tag on a
 commit reachable from `origin/main` with a completed successful `ci.yml` push run on

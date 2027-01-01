@@ -84,6 +84,7 @@ if [[ ! -d "$ROOT/node_modules" || ! -d "$ROOT/apps/master/node_modules" ]]; the
 fi
 
 VERSION="$(node "$ROOT/scripts/release-version.mjs" version)"
+VERSION_CODE="$(node "$ROOT/scripts/release-version.mjs" version-code)"
 export PARTY_PLAYER_VERSION="$VERSION"
 if [[ "$(node "$ROOT/scripts/release-version.mjs" release)" == "1" ]]; then
   export PARTY_PLAYER_RELEASE_BUILD=1
@@ -101,7 +102,8 @@ if [[ "${PARTY_PREBUILT_WEB:-0}" == "1" ]]; then
     exit 1
   fi
 fi
-export TAURI_CONFIG="$(node "$ROOT/scripts/release-version.mjs" tauri-config)"
+TAURI_CONFIG="$(node "$ROOT/scripts/release-version.mjs" tauri-config)"
+export TAURI_CONFIG
 STAMP="$(date +%s)"
 TAURI_ARGS=(android build)
 if [[ "$MODE" == "debug" ]]; then
@@ -116,6 +118,9 @@ if ((BUILD_AAB)); then
 fi
 TAURI_ARGS+=(--target "${TARGETS[@]}")
 TAURI_ARGS+=(--ci)
+# Explicitly pass the tag-derived config; Android Gradle reads versionName/versionCode
+# from the merged Tauri config, not from the TAURI_CONFIG environment variable alone.
+TAURI_ARGS+=(--config "$TAURI_CONFIG")
 
 # Optional release signing via the standard Android keystore.properties file.
 KEYSTORE_PROPS="$ROOT/apps/master/src-tauri/gen/android/keystore.properties"
@@ -259,6 +264,11 @@ for filename in "${COPIED[@]}"; do
   if [[ "$filename" == *.apk && -n "$AAPT2" ]]; then
     badging="$("$AAPT2" dump badging "$artifact")"
     printf '%s\n' "$badging" | grep -E '^(package:|minSdkVersion:|targetSdkVersion:|uses-permission:|native-code:|launchable-activity:)' || true
+    if ! printf '%s\n' "$badging" | grep -Fq "versionCode:'${VERSION_CODE}'" \
+      || ! printf '%s\n' "$badging" | grep -Fq "versionName:'${VERSION}'"; then
+      echo "APK version mismatch in $filename: expected versionName='${VERSION}' versionCode='${VERSION_CODE}'" >&2
+      exit 1
+    fi
     if [[ "$MODE" == "debug" || "$DEBUG_SIGN" == 1 ]]; then
       if ! printf '%s\n' "$badging" | grep -q "minSdkVersion:'26'"; then
         echo "Unexpected minSdkVersion in $filename (expected 26)" >&2

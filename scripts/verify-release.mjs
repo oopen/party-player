@@ -71,10 +71,39 @@ if (fs.existsSync(checksumsPath)) {
 	}
 }
 
+const expectedVersion = suffix.replace(/^v/, '');
+
+function signatureVersion(signature) {
+	const decoded = Buffer.from(signature.trim(), 'base64').toString('utf8');
+	const trusted = decoded
+		.split(/\r?\n/)
+		.find((line) => line.startsWith('trusted comment:'));
+	const match = trusted ? /\bversion:([0-9]+\.[0-9]+\.[0-9]+)\b/.exec(trusted) : null;
+	return match ? match[1] : null;
+}
+
+function checkSignatureVersion(label, signature) {
+	const signedVersion = signatureVersion(signature);
+	if (!signedVersion) {
+		errors.push(`updater signature has no version metadata: ${label}`);
+		return;
+	}
+	if (signedVersion !== expectedVersion) {
+		errors.push(
+			`updater signature version mismatch: ${label} signed for ${signedVersion}, expected ${expectedVersion}`
+		);
+	}
+}
+
 const latestPath = path.join(assetsDir, 'latest.json');
 if (fs.existsSync(latestPath)) {
 	try {
 		const latest = JSON.parse(fs.readFileSync(latestPath, 'utf8'));
+		if (latest.version !== expectedVersion) {
+			errors.push(
+				`latest.json version mismatch: ${latest.version ?? '<missing>'}, expected ${expectedVersion}`
+			);
+		}
 		const expectedTargets = [
 			'linux-x86_64',
 			'linux-aarch64',
@@ -86,19 +115,25 @@ if (fs.existsSync(latestPath)) {
 			if (!entry) errors.push(`latest.json missing platform: ${target}`);
 			else {
 				if (!entry.signature) errors.push(`latest.json empty signature: ${target}`);
+				else checkSignatureVersion(`latest.json ${target}`, entry.signature);
 				if (!entry.url) errors.push(`latest.json missing url: ${target}`);
-			}
-		}
-		const sigFiles = required.filter((name) => name.endsWith('.sig'));
-		for (const sig of sigFiles) {
-			const full = path.join(assetsDir, sig);
-			if (fs.existsSync(full) && fs.readFileSync(full, 'utf8').trim().length === 0) {
-				errors.push(`empty signature file: ${sig}`);
 			}
 		}
 	} catch (error) {
 		errors.push(`invalid latest.json: ${error.message ?? error}`);
 	}
+}
+
+const sigFiles = required.filter((name) => name.endsWith('.sig'));
+for (const sig of sigFiles) {
+	const full = path.join(assetsDir, sig);
+	if (!fs.existsSync(full)) continue;
+	const signature = fs.readFileSync(full, 'utf8').trim();
+	if (signature.length === 0) {
+		errors.push(`empty signature file: ${sig}`);
+		continue;
+	}
+	checkSignatureVersion(sig, signature);
 }
 
 const releaseManifestPath = path.join(assetsDir, `party-player-${suffix}-release.json`);
