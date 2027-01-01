@@ -67,7 +67,15 @@ flowchart LR
 ### Startup and party lifecycle
 
 On launch the Master initializes settings, history, likes, cached analysis, model warmup
-and the audio engine. Starting the party starts the embedded guest server preferring the
+and the audio engine. On Linux desktop, startup applies memory-conscious runtime defaults
+before GTK/WebKit initialization when the corresponding environment variables are unset:
+`WEBKIT_DISABLE_DMABUF_RENDERER=1` for the WebKitGTK shared-memory renderer path and
+`MALLOC_ARENA_MAX=2` (applied via a safe early re-exec so glibc reads the allocator
+limit at process start and WebKit children inherit it). Explicit non-empty environment
+values always take precedence. The in-memory analyzed-track record cache is bounded to 128
+entries with insertion-order eviction that protects the current playback and analysis
+lookahead candidates; persisted SQLite/sidecar analyses remain the reload source.
+Starting the party starts the embedded guest server preferring the
 persisted TCP port `43123` (default bind `0.0.0.0`), binds an ephemeral port with a host
 warning and unchanged preferred-port retry when it is unavailable, advertises mDNS
 `_partyplayer._tcp.local.` when possible and creates the OpenTunnel route using the actual
