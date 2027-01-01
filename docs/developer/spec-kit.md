@@ -81,6 +81,7 @@ updates it locally. Do not commit it.
 | `specs/038-scan-rescan-race` | Decision note: ignore a folder rescan while that folder is already queued/running so rescanning during the post-scan import phase cannot leave it orphaned as `Queued` (validated on Fossibot, `g0fd4ba2`) |
 | `specs/039-tag-versioned-release` | Tag-driven release version injection, tag-only Release matrix + publish, dev branch/commit display, optional version bump and docs-only push classification (validated by CI + Release rehearsal `53047065332`) |
 | `specs/040-analysis-window-order` | Decision note: keep the bounded on-demand DJ analysis window (current + next 2) in exact Up-next queue order instead of reordering later rounds by submission time (implemented locally; validation pending) |
+| `specs/043-guest-local-queue` | Decision note: allow guests to queue host-verified available local library tracks from search while still rejecting unknown local ids and guest-spoofed availability flags |
 
 Historical specs are retained as the feature record. Do not rewrite merged specs to match
 later behavior; add a new spec or an architecture/decision note instead.

@@ -139,7 +139,8 @@ the session exchange.
   metadata exists, resolves artist/album metadata and lazy audio quality labels, and
   pages beyond 120 results with cursor fingerprints, repeated-cursor guards, LRU/TTL
   caches and in-flight request coalescing. Guests see the same merged DTOs with
-  host-verified Cached/Local badges.
+  host-verified Cached/Local badges and may queue host-verified available local tracks
+  using only their opaque source ids.
 - Downloads are bounded and cache-aware; progressive playback can begin from a growing
   container (Opus/WebM, fragmented MP4/AAC, MP3) with fallback to complete-file
   playback. Prefetch runs independently in queue order. Orphaned `.part` files are
@@ -271,7 +272,7 @@ Local persistence uses per-user application directories:
 | --- | --- | --- |
 | Guest listener | LAN HTTP + WebSocket | Invite exchange, HMAC-signed persisted revocable session cookie, heartbeat Ping/Pong presence, per-session rate limits, self-only CSP, no host routes, proxied thumbnails, untrusted metadata |
 | OpenTunnel route | HTTPS + WSS relay | Explicit host start, same guest authentication, no trust in forwarding headers, automatic teardown |
-| Host/admin plane | Tauri IPC only | Not exposed by the guest server or tunnel; host overrides recorded in history; local files use opaque IDs and guests cannot submit `local` provider tracks; notification history/commands are Master-only; invite rotation and session revocation act on active sockets |
+| Host/admin plane | Tauri IPC only | Not exposed by the guest server or tunnel; host overrides recorded in history; local files use opaque IDs and guests may submit `local` provider tracks only when the host collection confirms the id is available; notification history/commands are Master-only; invite rotation and session revocation act on active sockets |
 | LAN discovery | Optional mDNS | Safe TXT metadata only; no invite URL or secrets |
 | Outbound media | Master only | Guests never contact providers directly and cannot submit arbitrary URLs |
 | Updates | HTTPS to GitHub Releases | Signed desktop updater with signature verification; Android SHA-256 manifest check plus system installer confirmation |
