@@ -4767,6 +4767,93 @@ fn current_party_snapshot(state: &AppState) -> Result<PartySnapshot, String> {
     Ok(party.snapshot())
 }
 
+const PARTY_SESSION_META_KEY: &str = "party_session_v1";
+const MAX_PARTY_SESSION_BYTES: usize = 4 * 1024 * 1024;
+
+/// Restores the persisted room/queue into the shared party service from SQLite.
+///
+/// Invalid, unknown-version or oversized payloads are logged and ignored so the app still
+/// starts in a clean default host room.
+fn restore_party_session(state: &AppState) {
+    let Some(db) = state.db.get() else {
+        return;
+    };
+    let raw = match db.get_meta(PARTY_SESSION_META_KEY) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!(
+                "party session read failed: {}",
+                truncate_error_detail(&error, ERROR_DETAIL_MAX_CHARS)
+            );
+            return;
+        }
+    };
+    if raw.len() > MAX_PARTY_SESSION_BYTES {
+        eprintln!("party session ignored: persisted payload exceeds size limit");
+        return;
+    }
+    let session: party_node::PersistedPartySession = match serde_json::from_str(&raw) {
+        Ok(session) => session,
+        Err(error) => {
+            eprintln!(
+                "party session parse failed: {}",
+                truncate_error_detail(&error.to_string(), ERROR_DETAIL_MAX_CHARS)
+            );
+            return;
+        }
+    };
+    let mut party = match state.party.lock() {
+        Ok(party) => party,
+        Err(_) => {
+            eprintln!("party session restore failed: party state lock is poisoned");
+            return;
+        }
+    };
+    if let Err(error) = party.restore_persisted_session(session) {
+        eprintln!(
+            "party session restore failed: {}",
+            truncate_error_detail(&error.to_string(), ERROR_DETAIL_MAX_CHARS)
+        );
+    }
+}
+
+/// Persists the durable room/queue state to the canonical SQLite store.
+///
+/// Failures are logged and never interrupt playback or guest commands.
+fn persist_party_session(state: &AppState) {
+    let Some(db) = state.db.get() else {
+        return;
+    };
+    let session = match state.party.lock() {
+        Ok(party) => party.persisted_session(),
+        Err(_) => {
+            eprintln!("party session persist failed: party state lock is poisoned");
+            return;
+        }
+    };
+    let json = match serde_json::to_string(&session) {
+        Ok(json) => json,
+        Err(error) => {
+            eprintln!(
+                "party session serialize failed: {}",
+                truncate_error_detail(&error.to_string(), ERROR_DETAIL_MAX_CHARS)
+            );
+            return;
+        }
+    };
+    if json.len() > MAX_PARTY_SESSION_BYTES {
+        eprintln!("party session persist skipped: payload exceeds size limit");
+        return;
+    }
+    if let Err(error) = db.set_meta(PARTY_SESSION_META_KEY, &json) {
+        eprintln!(
+            "party session persist failed: {}",
+            truncate_error_detail(&error, ERROR_DETAIL_MAX_CHARS)
+        );
+    }
+}
+
 fn current_playback_id(state: &AppState) -> Option<String> {
     current_party_snapshot(state).ok().and_then(|snapshot| {
         snapshot
@@ -5279,6 +5366,7 @@ fn cleanup_on_exit(state: &AppState) {
     if let Some(handle) = handle {
         handle.shutdown();
     }
+    persist_party_session(state);
     if let Some(db) = state.db.get()
         && let Err(error) = db.flush_and_checkpoint()
     {
@@ -11831,6 +11919,7 @@ async fn monitor_loop(state: AppState) {
             }
             if should_emit {
                 state.emit_event("party://state", &snapshot);
+                persist_party_session(&state);
             }
             notify_analysis_candidates_changed(&state, &snapshot);
         }
@@ -12992,6 +13081,60 @@ fn start_party(state: State<'_, AppState>) -> Result<RuntimeStatusDto, String> {
 async fn stop_party(state: State<'_, AppState>) -> Result<RuntimeStatusDto, String> {
     let state = state.inner().clone();
     stop_party_inner(&state).await
+}
+
+async fn start_new_room_inner(state: &AppState) -> Result<PartySnapshot, String> {
+    cancel_prefetch(state);
+    cancel_active_download(state);
+    clear_loading(state);
+    clear_auto_dj_plans(state);
+    clear_transition_override(state);
+    restore_audio_focus_duck(state);
+    state.audio.stop_with_fade(0.4);
+    {
+        let mut controller = state.controller.lock().await;
+        controller.active_playback_id = None;
+        controller.handled_playback_id = None;
+    }
+    if let Ok(mut waveform) = state.waveform.lock() {
+        next_waveform_generation(state);
+        *waveform = WaveformState::default();
+    }
+    let snapshot = {
+        let mut party = state
+            .party
+            .lock()
+            .map_err(|_| "party state lock is poisoned".to_owned())?;
+        party.start_new_room().map_err(|error| error.to_string())?;
+        party.snapshot()
+    };
+    if let Ok(mut monitor) = state.monitor.lock() {
+        // A new room starts empty; do not let auto-fill immediately repopulate it.
+        monitor.auto_fill_armed = false;
+        monitor.was_queue_empty = true;
+        monitor.auto_fill_last_id = None;
+        monitor.auto_fill_replacement_used = false;
+        monitor.auto_fill_suppressed = false;
+    }
+    if let Ok(guard) = state.guest_server.lock()
+        && let Some(handle) = guard.as_ref()
+    {
+        handle.revoke_all_sessions();
+        handle.set_waveform(GuestWaveformView::default());
+    }
+    persist_party_session(state);
+    wake_analysis_after_playback_change(state);
+    state.publish_snapshot(&snapshot);
+    state.publish_presence();
+    let status = playback_status(state);
+    state.publish_guest_playback_now(&status);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn start_new_room(state: State<'_, AppState>) -> Result<PartySnapshot, String> {
+    let state = state.inner().clone();
+    start_new_room_inner(&state).await
 }
 
 #[tauri::command]
@@ -15540,6 +15683,9 @@ pub fn run() {
                     None
                 }
             };
+            // Resume the previous room and Up next before seeding likes, configuring the host
+            // identity and opening the guest server so persisted guest sessions rebind cleanly.
+            restore_party_session(&state);
 
             let history_path = app_data_dir.join("history.json");
             let loaded_history = match maybe_db.as_ref() {
@@ -15687,6 +15833,7 @@ pub fn run() {
             get_runtime_status,
             start_party,
             stop_party,
+            start_new_room,
             pause_playback,
             resume_playback,
             skip_current,
@@ -18868,6 +19015,203 @@ mod tests {
             .take()
             .expect("handle")
             .shutdown();
+    }
+
+    fn seed_persisted_party(state: &AppState) -> party_core::ParticipantId {
+        let host = state.host_participant.clone();
+        let mut party = state.party.lock().expect("party");
+        party.set_join_policy(party_core::JoinPolicy::ApprovalRequired);
+        let alice = party.request_join("Alice").expect("alice request");
+        party
+            .approve_join(&alice.participant)
+            .expect("approve alice");
+        let _waiting = party.request_join("Waiting").expect("pending join");
+        party
+            .submit_external_proposal(&host, "Resume Track", "youtube", "resume-vid")
+            .expect("current proposal");
+        party
+            .submit_external_proposal(&alice.participant, "Alice Next", "youtube", "alice-vid")
+            .expect("queued proposal");
+        party.set_track_artist("youtube", "resume-vid", "Resume Artist");
+        party.set_track_availability("youtube", "resume-vid", true, Some("cache"));
+        party.start_next_round().expect("round");
+        party.next_turn().expect("turn").expect("playing");
+        alice.participant
+    }
+
+    #[test]
+    fn party_session_persists_and_restores_room_and_up_next_through_sqlite() {
+        let dir = temp_dir("party-session-db");
+        let db = PartyDb::open_quarantine(&dir.join(db::DB_FILE_NAME))
+            .expect("open db")
+            .db;
+        let state = AppState::new();
+        assert!(state.db.set(Arc::clone(&db)).is_ok());
+        let alice = seed_persisted_party(&state);
+
+        persist_party_session(&state);
+        let raw = db
+            .get_meta(PARTY_SESSION_META_KEY)
+            .expect("read meta")
+            .expect("persisted session");
+        assert!(raw.contains("Resume Track"));
+        assert!(raw.contains("Alice Next"));
+
+        let restored = AppState::new();
+        assert!(restored.db.set(Arc::clone(&db)).is_ok());
+        restore_party_session(&restored);
+        let snapshot = current_party_snapshot(&restored).expect("snapshot");
+        assert_eq!(snapshot.party_name, "Party Player");
+        assert_eq!(
+            snapshot.join_policy,
+            party_core::JoinPolicy::ApprovalRequired
+        );
+        let member_names: Vec<&str> = snapshot
+            .members
+            .iter()
+            .map(|member| member.display_name.as_str())
+            .collect();
+        assert_eq!(member_names, vec!["Host", "Alice"]);
+        assert_eq!(snapshot.pending_joins.len(), 1);
+        assert_eq!(snapshot.pending_joins[0].display_name, "Waiting");
+        let current = snapshot.current_playback.expect("current playback");
+        assert_eq!(current.title, "Resume Track");
+        assert_eq!(current.artist.as_deref(), Some("Resume Artist"));
+        assert_eq!(snapshot.pending_proposals.len(), 1);
+        assert_eq!(snapshot.pending_proposals[0].title, "Alice Next");
+        assert_eq!(snapshot.pending_proposals[0].participant, alice);
+        assert!(!snapshot.pending_proposals[0].auto_filled);
+
+        // Corrupt payloads fall back to a clean host room instead of crashing.
+        db.set_meta(PARTY_SESSION_META_KEY, "{not-json")
+            .expect("write corrupt");
+        let broken = AppState::new();
+        assert!(broken.db.set(Arc::clone(&db)).is_ok());
+        restore_party_session(&broken);
+        let clean = current_party_snapshot(&broken).expect("clean snapshot");
+        assert_eq!(clean.members.len(), 1);
+        assert!(clean.members[0].is_host);
+        assert!(clean.pending_joins.is_empty());
+        assert!(clean.pending_proposals.is_empty());
+        assert!(clean.current_playback.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_new_room_clears_party_persists_and_revokes_guest_sessions() {
+        let dir = temp_dir("new-room-reset");
+        let db = PartyDb::open_quarantine(&dir.join(db::DB_FILE_NAME))
+            .expect("open db")
+            .db;
+        let state = AppState::new();
+        assert!(state.db.set(Arc::clone(&db)).is_ok());
+        let _alice = seed_persisted_party(&state);
+
+        let handle = GuestServer::start(
+            Arc::clone(&state.party),
+            GuestServerConfig {
+                bind_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                port: 0,
+                enable_mdns: false,
+                advertised_host: Some("127.0.0.1".to_owned()),
+                preferred_port: None,
+                state_path: Some(dir.join("guest-server-state.json")),
+            },
+        )
+        .expect("guest server");
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(std::time::Duration::from_secs(10)))
+            .build()
+            .into();
+        let token = handle
+            .info()
+            .invite_url
+            .split_once('#')
+            .expect("invite token")
+            .1
+            .to_owned();
+        let session_response = agent
+            .post(&format!("{}/api/session", handle.info().local_url))
+            .header("Content-Type", "application/json")
+            .send(format!(r#"{{"token":"{token}"}}"#))
+            .expect("create session");
+        assert_eq!(session_response.status().as_u16(), 200);
+        let cookie = session_response
+            .headers()
+            .get("set-cookie")
+            .and_then(|value| value.to_str().ok())
+            .expect("cookie")
+            .split(';')
+            .next()
+            .expect("cookie pair")
+            .to_owned();
+        let status_before = agent
+            .get(&format!("{}/api/state", handle.info().local_url))
+            .header("Cookie", &cookie)
+            .call()
+            .expect("state before")
+            .status()
+            .as_u16();
+        assert_eq!(status_before, 200);
+        let local_url = handle.info().local_url.clone();
+        *state.guest_server.lock().expect("guest server") = Some(handle);
+        state.monitor.lock().expect("monitor").auto_fill_armed = true;
+
+        let snapshot =
+            tauri::async_runtime::block_on(start_new_room_inner(&state)).expect("start new room");
+        assert_eq!(snapshot.members.len(), 1);
+        assert!(snapshot.members[0].is_host);
+        assert!(snapshot.pending_joins.is_empty());
+        assert!(snapshot.pending_proposals.is_empty());
+        assert!(snapshot.current_playback.is_none());
+        assert!(snapshot.skip.is_none());
+        {
+            let monitor = state.monitor.lock().expect("monitor");
+            assert!(!monitor.auto_fill_armed);
+            assert!(monitor.was_queue_empty);
+        }
+
+        let status_after = agent
+            .get(&format!("{local_url}/api/state"))
+            .header("Cookie", &cookie)
+            .call()
+            .expect("state after")
+            .status()
+            .as_u16();
+        assert_eq!(status_after, 401, "new room revokes guest sessions");
+
+        let raw = db
+            .get_meta(PARTY_SESSION_META_KEY)
+            .expect("read meta")
+            .expect("persisted reset");
+        let _: party_node::PersistedPartySession =
+            serde_json::from_str(&raw).expect("persisted json");
+        assert!(!raw.contains("Alice"));
+        let restarted = AppState::new();
+        assert!(restarted.db.set(Arc::clone(&db)).is_ok());
+        restore_party_session(&restarted);
+        let restored = current_party_snapshot(&restarted).expect("snapshot");
+        assert_eq!(restored.members.len(), 1);
+        assert!(restored.pending_proposals.is_empty());
+        assert!(restored.current_playback.is_none());
+        // Run normal queue housekeeping: an empty new room must stay empty.
+        handle_queue_state(&state, &snapshot);
+        assert!(
+            current_party_snapshot(&state)
+                .expect("snapshot")
+                .pending_proposals
+                .is_empty()
+        );
+
+        state
+            .guest_server
+            .lock()
+            .expect("guest server")
+            .take()
+            .expect("handle")
+            .shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

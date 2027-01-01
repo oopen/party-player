@@ -25,7 +25,12 @@ searching for music, managing the queue and configuring Auto-DJ.
    preserved and reconnect automatically once the server is back. **Stop party** closes
    guest access and tears down the remote route; active guests receive an explicit
    `party-stopped` close and must join again after the host restarts the party.
-6. If the preferred port is unavailable, the party still starts on another port and the
+6. Closing and reopening the app resumes the current session automatically: the Room
+   members and pending joins, the current track and the exact Up next queue order are
+   restored, and guests reconnect with their existing session. Use **Start new room** in
+   the Party runtime controls to clear all participants, revoke guest sessions and empty
+   Up next; your host name, library, likes, history and settings stay.
+7. If the preferred port is unavailable, the party still starts on another port and the
    Master shows a warning asking you to reshare the new link/QR. The saved preferred port is
    kept and retried on the next start; use **Reset preferred port** in the host access
    controls if needed. If the OpenTunnel public URL changes after a restart, old tunnel
@@ -293,10 +298,11 @@ cursor hides automatically.
 ## Data and privacy
 
 Party Player stores settings, history, likes, cache, lyrics, analysis, the Sounds
-collection index, notification history and guest-server state locally. Guest-server state
-includes the invite token, signed guest sessions, signing secret, preferred port and server
-instance id so guests can reconnect after restarts; on Unix these files are user-only
-readable and tampered state is discarded safely. It does not send telemetry or create
+collection index, notification history, the persisted room/Up next session (in the local
+SQLite database) and guest-server state locally. Guest-server state includes the invite
+token, signed guest sessions, signing secret, preferred port and server instance id so
+guests can reconnect after restarts; on Unix these files are user-only readable and
+tampered state is discarded safely. It does not send telemetry or create
 accounts. Folder paths stay on the Master device; guest track references contain only
 provider, opaque ID, title and public metadata. Guest invites use a token in the URL
 fragment exchanged for a signed revocable session; tokens, sessions and signing secrets are

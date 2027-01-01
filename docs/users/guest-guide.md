@@ -11,11 +11,12 @@ download required.
 3. If the host requires approval, wait until your join request is accepted. Otherwise
    you join immediately.
 
-Your nickname is remembered for the next time you join. If the connection drops or the
-host restarts the party, the guest page keeps what it was showing, shows
-**Reconnecting…**, and rejoins automatically with exponential backoff. Your session and
-queued tracks are preserved. Only an explicit **Leave party**, a revoked session or the
-host stopping the party ends your session; a phone waking from sleep or a brief Wi-Fi drop
+Your nickname is remembered for the next time you join. If the connection drops, the
+host restarts the party or the host reopens the app, the room and Up next queue resume:
+the guest page keeps what it was showing, shows **Reconnecting…**, and rejoins
+automatically with exponential backoff. Your session and queued tracks are preserved. Only
+an explicit **Leave party**, a revoked session, the host starting a new room or the host
+stopping the party ends your session; a phone waking from sleep or a brief Wi-Fi drop
 reconnects on its own.
 
 If the host restarts the party on a different port or tunnel URL, old links may stop
