@@ -4879,6 +4879,8 @@ fn build_track_insights(state: &AppState, snapshot: &PartySnapshot) -> Vec<Track
                 playback.provider == provider && playback.source_id == source_id
             });
             let cached = cached_audio_path(state, &provider, &source_id);
+            let local_available =
+                provider == "local" && state.collection.local_source_for(&source_id).is_some();
             let cache_bytes = cached
                 .as_ref()
                 .and_then(|path| fs::metadata(path).ok())
@@ -4891,7 +4893,7 @@ fn build_track_insights(state: &AppState, snapshot: &PartySnapshot) -> Vec<Track
                 .1
                 .iter()
                 .any(|failed| failed == &(provider.clone(), source_id.clone()));
-            let cache_state = if cached.is_some() {
+            let cache_state = if cached.is_some() || local_available {
                 "cached"
             } else if prefetching {
                 "prefetching"
@@ -9634,12 +9636,55 @@ fn read_valid_analysis_sidecar(
         .filter(|data| data.source.contains("local"))
 }
 
+fn analysis_record_loaded(state: &AppState, key: &str) -> bool {
+    state
+        .analysis_records
+        .lock()
+        .map(|records| records.contains_key(key))
+        .unwrap_or(true)
+}
+
+/// Whether a local track already has both its persisted collection state and full analysis
+/// record available in memory. A done collection row without a loaded record must remain
+/// eligible for preload/reanalysis instead of being skipped forever.
+fn local_analysis_ready(state: &AppState, key: &str, source_id: &str) -> bool {
+    state.collection.analysis_done(source_id) && analysis_record_loaded(state, key)
+}
+
 /// Applies a persisted analysis sidecar for a cached candidate without taking a worker lane.
 fn try_preload_cached_analysis(state: &AppState, provider: &str, source_id: &str) -> bool {
-    if provider == "local" {
+    let key = track_key(provider, source_id);
+    let inflight = state
+        .analysis_inflight
+        .lock()
+        .map(|inflight| inflight.contains_key(&key))
+        .unwrap_or(true);
+    if inflight {
         return false;
     }
-    let key = track_key(provider, source_id);
+    if provider == "local" {
+        if !state.collection.analysis_done(source_id) || analysis_record_loaded(state, &key) {
+            return false;
+        }
+        let Some(data) = state.collection.analysis_record(source_id) else {
+            return false;
+        };
+        if let Ok(mut done) = state.analysis_local_done.lock() {
+            done.insert(key.clone());
+        }
+        if let Ok(mut attempted) = state.analysis_meta_attempted.lock() {
+            attempted.insert(key.clone());
+        }
+        if let Ok(mut errors) = state.analysis_errors.lock() {
+            errors.remove(&key);
+        }
+        if let Ok(mut retry) = state.analysis_retry.lock() {
+            retry.remove(&key);
+        }
+        store_analysis_record_memory(state, &key, &data);
+        apply_analysis_features(state, provider, source_id, &data);
+        return true;
+    }
     let done = state
         .analysis_local_done
         .lock()
@@ -9648,20 +9693,8 @@ fn try_preload_cached_analysis(state: &AppState, provider: &str, source_id: &str
     if done {
         return false;
     }
-    let recorded = state
-        .analysis_records
-        .lock()
-        .map(|records| records.contains_key(&key))
-        .unwrap_or(true);
+    let recorded = analysis_record_loaded(state, &key);
     if recorded {
-        return false;
-    }
-    let inflight = state
-        .analysis_inflight
-        .lock()
-        .map(|inflight| inflight.contains_key(&key))
-        .unwrap_or(true);
-    if inflight {
         return false;
     }
     let Some(path) = cached_audio_path(state, provider, source_id) else {
@@ -10650,7 +10683,7 @@ fn foreground_analysis_pending(state: &AppState, candidates: &[AnalysisCandidate
         }
         if foreground_local_source(state, &candidate.provider, &candidate.source_id).is_some() {
             let done = if candidate.provider == "local" {
-                state.collection.analysis_done(&candidate.source_id)
+                local_analysis_ready(state, &key, &candidate.source_id)
             } else {
                 local_done.contains(&key)
             };
@@ -10781,7 +10814,7 @@ async fn analysis_loop(state: AppState) {
                         continue;
                     }
                     if candidate.provider == "local" {
-                        if state.collection.analysis_done(&candidate.source_id) {
+                        if local_analysis_ready(&state, &key, &candidate.source_id) {
                             continue;
                         }
                     } else if local_done.contains(&key) {
@@ -16862,6 +16895,101 @@ mod tests {
         assert!(active_playback_state(true, true, false, true, false, false));
         assert!(active_playback_state(true, true, false, false, true, false));
         assert!(active_playback_state(true, true, false, false, false, true));
+    }
+
+    #[test]
+    fn preload_restores_persisted_local_analysis_for_up_next() {
+        let dir = temp_dir("local-analysis-preload");
+        let folder = dir.join("Music");
+        fs::create_dir_all(&folder).expect("music dir");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../crates/party-audio/tests/fixtures/opus_stereo_tone.webm");
+        let audio_file = folder.join("Artist - Tone.webm");
+        fs::copy(&fixture, &audio_file).expect("copy fixture");
+        let store_dir = dir.join("analysis");
+
+        let first = AppState::new();
+        first
+            .collection
+            .configure(dir.join("collection.json"), store_dir.clone())
+            .expect("configure collection");
+        first
+            .collection
+            .add_folder(folder.to_str().expect("folder"))
+            .expect("add folder");
+        let source_id = first.collection.snapshot().tracks[0].source_id.clone();
+        let file_size = fs::metadata(&audio_file).expect("metadata").len();
+        let data = TrackAnalysisData {
+            file_size,
+            duration_secs: 120.0,
+            bpm: Some(123.0),
+            bpm_confidence: 0.9,
+            source: "local".to_owned(),
+            confidence: 0.8,
+            ..TrackAnalysisData::default()
+        };
+        first
+            .collection
+            .finish_job(&source_id, Ok(data.clone()))
+            .expect("finish local job");
+        fs::write(
+            store_dir.join(format!("local-{source_id}.analysis.v1")),
+            serde_json::to_string(&data).expect("serialize analysis"),
+        )
+        .expect("write local sidecar");
+
+        // Simulate an app restart: only the persisted collection index and sidecar survive,
+        // while the in-memory analysis record map starts empty.
+        let state = AppState::new();
+        state.cache_dir.set(dir.join("cache")).expect("cache dir");
+        state
+            .analysis_store_dir
+            .set(store_dir.clone())
+            .expect("analysis store dir");
+        state
+            .collection
+            .configure(dir.join("collection.json"), store_dir)
+            .expect("reopen collection");
+        let host = state.host_participant.clone();
+        {
+            let mut party = state.party.lock().expect("party");
+            party
+                .submit_external_proposal(&host, "Tone", "local", &source_id)
+                .expect("queue local track");
+        }
+        let key = track_key("local", &source_id);
+        let snapshot = current_party_snapshot(&state).expect("snapshot");
+        let before = build_track_insights(&state, &snapshot)
+            .into_iter()
+            .find(|insight| insight.key == key)
+            .expect("local insight before preload");
+        assert_eq!(before.analysis_state, "pending");
+        assert_eq!(before.cache_state, "cached");
+
+        assert!(preload_cached_analyses(&state));
+        let snapshot = current_party_snapshot(&state).expect("snapshot");
+        let after = build_track_insights(&state, &snapshot)
+            .into_iter()
+            .find(|insight| insight.key == key)
+            .expect("local insight after preload");
+        assert_eq!(after.analysis_state, "done");
+        assert_eq!(after.bpm, Some(123.0));
+        assert_eq!(after.analysis_source, "local");
+        assert_eq!(
+            snapshot.pending_proposals[0].bpm,
+            Some(123.0),
+            "persisted analysis features must be restored for queue ordering/Auto-DJ"
+        );
+        assert_eq!(
+            state
+                .analysis_records
+                .lock()
+                .expect("records")
+                .get(&key)
+                .and_then(|record| record.bpm),
+            Some(123.0)
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

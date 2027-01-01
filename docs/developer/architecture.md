@@ -155,6 +155,10 @@ the session exchange.
   queued tracks; there is no full-library background analysis and no manual full-library
   reanalysis UI or public command. Tracks leaving the window are cancelled back to `On demand`;
   completed results stay cached and failed tracks retry when they re-enter the window.
+  Persisted local analysis records are rehydrated into the bounded Up-next window on
+  startup/entry (SQLite or app-owned sidecar) so already DJ-ready local tracks keep their
+  insights and Auto-DJ features; if the collection row is done but the full record cannot
+  be loaded, the track is re-analyzed instead of being skipped forever.
   Legacy manual/pending jobs are purged on startup/migration (done analyses preserved),
   and any residual background job is surfaced in the activity bar with an explicit Stop
   action that clears the queue and resets non-done tracks. Cooperative
