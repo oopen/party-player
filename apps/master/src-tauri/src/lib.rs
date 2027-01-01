@@ -9573,13 +9573,13 @@ fn push_analysis_candidate(
 }
 
 /// Builds the bounded on-demand DJ analysis window from a snapshot:
-/// 1. current playback;
-/// 2. pending proposals in the active round, in ranked order;
-/// 3. new additions in other rounds (newest submission first);
-/// 4. remaining pending proposals in round/ranked order.
+/// current playback first, then the next [`ANALYSIS_LOOKAHEAD`] pending proposals
+/// in the exact playback order exposed by `snapshot.pending_proposals`.
 ///
-/// Only the current playback plus the next [`ANALYSIS_LOOKAHEAD`] queued tracks are
-/// candidates; everything else stays `On demand` until it enters this window.
+/// Everything else stays `On demand` until it enters this window. Pending proposals
+/// are already ordered by round and within-round playback order by the scheduler;
+/// re-ordering them here would analyze later tracks instead of the actual Up next
+/// queue and leave the next tracks stuck on demand.
 fn analysis_candidate_order(snapshot: &PartySnapshot) -> Vec<AnalysisCandidate> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
@@ -9592,60 +9592,15 @@ fn analysis_candidate_order(snapshot: &PartySnapshot) -> Vec<AnalysisCandidate> 
             &current.title,
         );
     }
-    let active_round = snapshot
-        .current_round
-        .as_ref()
-        .map(|round| round.number)
-        .or_else(|| {
-            snapshot
-                .pending_proposals
-                .first()
-                .map(|proposal| proposal.round)
-        });
-    if let Some(active_round) = active_round {
-        for proposal in snapshot
-            .pending_proposals
-            .iter()
-            .filter(|proposal| proposal.round == active_round)
-        {
-            push_analysis_candidate(
-                &mut candidates,
-                &mut seen,
-                &proposal.provider,
-                &proposal.source_id,
-                &proposal.title,
-            );
-        }
-        let mut newer: Vec<_> = snapshot
-            .pending_proposals
-            .iter()
-            .filter(|proposal| proposal.round > active_round)
-            .collect();
-        newer.sort_by_key(|entry| std::cmp::Reverse(entry.submitted_seq));
-        for proposal in newer {
-            push_analysis_candidate(
-                &mut candidates,
-                &mut seen,
-                &proposal.provider,
-                &proposal.source_id,
-                &proposal.title,
-            );
-        }
-        for proposal in snapshot
-            .pending_proposals
-            .iter()
-            .filter(|proposal| proposal.round < active_round)
-        {
-            push_analysis_candidate(
-                &mut candidates,
-                &mut seen,
-                &proposal.provider,
-                &proposal.source_id,
-                &proposal.title,
-            );
-        }
-    }
+    let window = if snapshot.current_playback.is_some() {
+        1 + ANALYSIS_LOOKAHEAD
+    } else {
+        ANALYSIS_LOOKAHEAD
+    };
     for proposal in &snapshot.pending_proposals {
+        if candidates.len() >= window {
+            break;
+        }
         push_analysis_candidate(
             &mut candidates,
             &mut seen,
@@ -9654,11 +9609,6 @@ fn analysis_candidate_order(snapshot: &PartySnapshot) -> Vec<AnalysisCandidate> 
             &proposal.title,
         );
     }
-    let window = if snapshot.current_playback.is_some() {
-        1 + ANALYSIS_LOOKAHEAD
-    } else {
-        ANALYSIS_LOOKAHEAD
-    };
     candidates.truncate(window);
     candidates
 }
@@ -16735,9 +16685,28 @@ mod tests {
     }
 
     #[test]
-    fn analysis_priority_prefers_current_active_new_other_rounds() {
+    fn analysis_candidate_window_follows_exact_queue_order() {
         let state = AppState::new();
         let host = state.host_participant.clone();
+        let make_proposal =
+            |title: &str, source: &str, round: u32, seq: u64| party_node::PendingProposalView {
+                participant: host.clone(),
+                display_name: "Host".to_owned(),
+                proposal_id: ProposalId::new(title),
+                title: title.to_owned(),
+                submitted_seq: seq,
+                provider: "youtube".to_owned(),
+                source_id: source.to_owned(),
+                played_count: 0,
+                round,
+                bpm: None,
+                style_tags: Vec::new(),
+                analysis_confidence: 0.0,
+                artist: None,
+                cached: false,
+                origin: None,
+                auto_filled: false,
+            };
         let snapshot = {
             let mut party = state.party.lock().expect("party");
             party
@@ -16745,35 +16714,17 @@ mod tests {
                 .expect("current proposal");
             party.auto_advance().expect("advance").expect("turn");
             let mut snapshot = party.snapshot();
-            let make_proposal =
-                |title: &str, source: &str, round: u32, seq: u64| party_node::PendingProposalView {
-                    participant: host.clone(),
-                    display_name: "Host".to_owned(),
-                    proposal_id: ProposalId::new(title),
-                    title: title.to_owned(),
-                    submitted_seq: seq,
-                    provider: "youtube".to_owned(),
-                    source_id: source.to_owned(),
-                    played_count: 0,
-                    round,
-                    bpm: None,
-                    style_tags: Vec::new(),
-                    analysis_confidence: 0.0,
-                    artist: None,
-                    cached: false,
-                    origin: None,
-                    auto_filled: false,
-                };
             snapshot.current_round = Some(party_core::Round {
                 number: 2,
                 eligible_order: vec![host.clone()],
             });
+            // Mirrors provider snapshot order: rounds ascending, pending playback order
+            // within each round. submitted_seq is intentionally not the queue order.
             snapshot.pending_proposals = vec![
                 make_proposal("Active A", "activea", 2, 10),
-                make_proposal("Active B", "activeb", 2, 11),
-                make_proposal("Future Old", "futureold", 4, 5),
-                make_proposal("Future New", "futurenew", 4, 9),
-                make_proposal("Earlier", "earlier", 1, 20),
+                make_proposal("Future First", "futurefirst", 3, 2),
+                make_proposal("Future Second", "futuresecond", 3, 20),
+                make_proposal("Later", "later", 4, 30),
             ];
             snapshot
         };
@@ -16781,18 +16732,48 @@ mod tests {
             .into_iter()
             .map(|candidate| track_key(&candidate.provider, &candidate.source_id))
             .collect();
-        // Bounded window: current playback + the next two queued tracks only.
+        // Bounded window: current playback + the exact next two queued tracks only.
         assert_eq!(
             order,
-            vec!["youtube:currentid", "youtube:activea", "youtube:activeb"]
+            vec![
+                "youtube:currentid",
+                "youtube:activea",
+                "youtube:futurefirst"
+            ]
         );
+
+        // When the active round has no pending proposal, the first two future-round
+        // tracks still win over newer submissions later in the queue.
+        let mut next_round_only = snapshot.clone();
+        next_round_only.current_round = Some(party_core::Round {
+            number: 2,
+            eligible_order: vec![host.clone()],
+        });
+        next_round_only.pending_proposals = vec![
+            make_proposal("Future First", "futurefirst", 3, 2),
+            make_proposal("Future Second", "futuresecond", 3, 20),
+            make_proposal("Later", "later", 4, 30),
+        ];
+        let next_round_order: Vec<String> = analysis_candidate_order(&next_round_only)
+            .into_iter()
+            .map(|candidate| track_key(&candidate.provider, &candidate.source_id))
+            .collect();
+        assert_eq!(
+            next_round_order,
+            vec![
+                "youtube:currentid",
+                "youtube:futurefirst",
+                "youtube:futuresecond"
+            ]
+        );
+
         let mut queued_only = snapshot.clone();
         queued_only.current_playback = None;
         let queued_order: Vec<String> = analysis_candidate_order(&queued_only)
             .into_iter()
             .map(|candidate| track_key(&candidate.provider, &candidate.source_id))
             .collect();
-        assert_eq!(queued_order, vec!["youtube:activea", "youtube:activeb"]);
+        assert_eq!(queued_order, vec!["youtube:activea", "youtube:futurefirst"]);
     }
 
     #[test]
