@@ -60,6 +60,7 @@
   browser/helper capability reports and honest unknown states (FR-003, FR-004, FR-007).
   Progress: bounded Range throughput probe exists and is gated by `probe_urls`; URLs remain
   empty until Phase 0 provider CORS/ToS approval, so lanes honestly report `probe_ok=false`.
+  Phase 3 job/signature plumbing does not enable probes; Phase 0 approval is still required.
 - [x] T013 Implement Master automatic detection orchestration/ephemeral hash comparison (Master
   own egress via same providers, hash-only comparison, in-memory lane state, party-end clearing,
   no raw IP/hash in logs/diagnostics/persistence) with redaction tests (FR-002, FR-005, FR-011,
@@ -79,32 +80,53 @@
   exclude host/other-client data (FR-004, FR-005, FR-017).
   Progress: panel, host enable/disable toggle, per-lane consent/throughput/operational DTOs,
   queue stats and no-IP/no-hash boundary implemented; per-family disable and configurable
-  global caps remain pending.
+  global caps remain pending. Phase 3 uploads now update `bytes_relayed` on completion.
 
 ## Phase 3 - Browser Audio Fetch Relay and scheduler/fallback
 
 - [ ] T016 Implement signed job issuance for browser audio fetch (allowlisted provider URL/
   range, short TTL, nonce, relay/session binding, re-resolve on expiry/403/410) and job-token
   auth; provider signed URLs/tokens never logged (FR-008, FR-011, FR-012).
+  Progress: Master `RelayManager::issue_job` creates HMAC-signed allowlisted jobs behind
+  enabled + Phase 0 approval; authenticated `GET /api/relay/job` returns pending jobs only to
+  the bound participant; uploads require the signed-job signature token plus session binding;
+  signed URLs are never logged. Provider URL resolution/re-resolution on expiry/403/410 remains
+  pending with T019.
 - [ ] T017 Implement browser Audio Fetch Relay executor: CORS-capability-gated `fetch` with
   `credentials: 'omit'` and Range, `ReadableStream` bounded chunking, `AbortController` cancel/
   preemption, no generic proxy/arbitrary URLs/provider cookies; reconnect/resume behavior (FR-008,
   FR-009, FR-016).
+  Progress: guest `relay-executor.ts` polls `/api/relay/job`, validates allowlisted provider URLs
+  and expiry, fetches with `credentials: 'omit'` + Range, streams deterministic 256 KiB chunks
+  to `/api/relay/upload`, aborts on pause/revoke/decline/hidden/offline/config/member changes,
+  and updates usage jobs/bytes. Bounded retry/resume and reconnection behavior remain pending.
 - [ ] T018 Add authenticated same-origin `/api/relay/upload` route with deduplicated body:
   larger body limit only for this route, strict job/offset/sequence/replay/rate/byte/session
   validation, `.part` reassembly, content/size/MIME/decode/duration validation rejecting
   previews/truncated/HTML/oversized payloads, atomic cache finalize/cleanup, quotas (FR-009,
   FR-012, FR-016, FR-018).
+  Progress: `/api/relay/upload` added behind session auth with a 1 MiB route-specific body
+  limit and strict header/job/device/signature-token validation; Master reassembles chunks in
+  `.part`, validates sequence/offset/overlap/replay/total size, checks container magic,
+  decodes/probes duration and preview mismatch, rejects HTML/oversized payloads, atomically
+  renames and cleans parts on failure; missing per-relay/global rate/byte quotas remain pending.
 - [ ] T019 Integrate route-aware download/prefetch engine with IPv4/IPv6 lanes and fallback:
   prefer healthy eligible relays for bulk/prefetch, requeue failed lanes to other relay/family
   then Master, current/first-track short relay timeout + fast Master fallback, provider
   cooldown/`Retry-After`/budgets, hidden-tab release, re-resolution/expiry; preserve
   cancellation/cache bounds (FR-013, FR-014, FR-015, FR-016).
+  Progress: Master job issuance/upload sink and party-relay scheduler/fallback primitives are
+  ready; wiring into `prepare_audio_download`/`fetch_and_play`/`prefetch_loop`, provider URL
+  resolution and provider cooldown/re-resolution remain pending.
 - [ ] T020 Add deterministic integration tests with fake provider/CORS relay and fake
   chunk/upload endpoint: IPv4/IPv6 lane selection, 500 kbit/s threshold, different-hash
   eligibility, relay→relay/family→Master fallback, provider 429/403 cooldown, chunk
   reassembly/resume/replay/offset validation, timeout/expiry/current-track fallback, no
   provider secrets/logs (FR-013, FR-014, FR-015, FR-016, FR-018).
+  Progress: added offline tests for the authenticated job/upload routes (config/session gate,
+  header/body limit, disabled rejection) and Master signed-job upload/reassembly/validation
+  (out-of-order, replay/overlap/token/binding/offset, HTML/preview rejection, atomic finalize);
+  full fake-provider/CORS scheduler/fallback integration remains pending T019.
 
 ## Phase 4 - Optional native outbound-only helper
 

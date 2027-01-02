@@ -10,6 +10,7 @@ import {
 	type RelayFamily
 } from '@party-player/shared';
 import { reportRelayStatus } from './api';
+import { GuestRelayExecutor } from './relay-executor';
 
 export type GuestRelayNotice = 'detection_failed' | 'probe_pending' | 'probe_failed';
 
@@ -302,7 +303,10 @@ export class GuestRelayController {
 	});
 	promptFamilies = $state<RelayFamily[]>([]);
 	notice = $state<GuestRelayNotice | null>(null);
+	usageJobs = $state(0);
+	usageBytes = $state(0);
 
+	private executor: GuestRelayExecutor;
 	private hashes: Record<RelayFamily, string | null> = { ipv4: null, ipv6: null };
 	private suppressedPromptFamilies = new Set<RelayFamily>();
 	private lastLowBattery = false;
@@ -320,17 +324,47 @@ export class GuestRelayController {
 	private reportWanted = false;
 
 	constructor() {
+		this.executor = new GuestRelayExecutor({
+			canExecute: () => this.canExecuteJobs(),
+			onJobFinished: (bytes) => {
+				this.usageJobs += 1;
+				this.usageBytes += bytes;
+			},
+			onJobFailed: () => {}
+		});
 		this.start();
+	}
+
+	private canExecuteJobs(): boolean {
+		if (!this.active || this.paused) return false;
+		if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+		if (isDocumentHidden() || isConnectionMetered() || this.lastLowBattery) return false;
+		const minKbps =
+			this.config && this.config.min_throughput_kbps > 0
+				? this.config.min_throughput_kbps
+				: DEFAULT_MIN_THROUGHPUT_KBPS;
+		return FAMILIES.some((family) => {
+			const lane = this.lanes[family];
+			return (
+				lane.detected &&
+				lane.consent === 'accepted' &&
+				!lane.paused &&
+				lane.probeOk &&
+				lane.throughputKbps >= minKbps
+			);
+		});
 	}
 
 	private readonly handleOnline = (): void => {
 		if (!this.started || this.disposed || !this.active) return;
 		void this.refreshNow();
+		this.executor.updateEligibility();
 	};
 
 	private readonly handleOffline = (): void => {
 		if (!this.started || this.disposed) return;
 		this.cancelActiveRun();
+		this.executor.updateEligibility();
 	};
 
 	private readonly handleVisibility = (): void => {
@@ -339,14 +373,17 @@ export class GuestRelayController {
 			this.cancelActiveRun();
 			this.prunePromptFamilies();
 			void this.reportCurrentLanes();
+			this.executor.updateEligibility();
 		} else if (this.active) {
 			void this.refreshNow();
+			this.executor.updateEligibility();
 		}
 	};
 
 	private readonly handleConnectionChange = (): void => {
 		if (!this.started || this.disposed || !this.active) return;
 		void this.refreshNow();
+		this.executor.updateEligibility();
 	};
 
 	get enabled(): boolean {
@@ -384,6 +421,7 @@ export class GuestRelayController {
 		if (this.disposed || this.started) return;
 		this.started = true;
 		this.attachListeners();
+		this.executor.start();
 		if (this.active) {
 			this.ensureTimer();
 			void this.refreshNow();
@@ -395,6 +433,7 @@ export class GuestRelayController {
 		this.detachListeners();
 		this.stopTimer();
 		this.cancelActiveRun();
+		this.executor.stop();
 		this.resetRuntimeState();
 	}
 
@@ -403,6 +442,7 @@ export class GuestRelayController {
 		this.disposed = true;
 		this.reportWanted = false;
 		this.stop();
+		this.executor.dispose();
 		this.resetPartyState();
 		this.config = null;
 		this.member = false;
@@ -416,6 +456,7 @@ export class GuestRelayController {
 		const previous = this.config;
 		this.config = next;
 		this.cancelActiveRun();
+		this.executor.updateEligibility();
 
 		if (!next) {
 			this.stopTimer();
@@ -450,6 +491,7 @@ export class GuestRelayController {
 			this.stopTimer();
 		}
 		if (this.promptFamilies.length > 0) this.prunePromptFamilies();
+		this.executor.updateEligibility();
 	}
 
 	setMember(member: boolean): void {
@@ -458,6 +500,7 @@ export class GuestRelayController {
 		if (this.member === next) return;
 		this.member = next;
 		this.cancelActiveRun();
+		this.executor.updateEligibility();
 		if (!next) {
 			this.stopTimer();
 			this.resetRuntimeState();
@@ -466,6 +509,7 @@ export class GuestRelayController {
 		if (this.active) {
 			this.ensureTimer();
 			void this.refreshNow();
+			this.executor.updateEligibility();
 		}
 	}
 
@@ -568,6 +612,7 @@ export class GuestRelayController {
 		}
 		this.promptFamilies = this.promptFamilies.filter((family) => !selected.includes(family));
 		this.prunePromptFamilies();
+		this.executor.updateEligibility();
 		if (this.enabled && this.member) void this.reportCurrentLanes();
 	}
 
@@ -579,6 +624,7 @@ export class GuestRelayController {
 			this.suppressedPromptFamilies.add(family);
 		}
 		this.promptFamilies = [];
+		this.executor.updateEligibility();
 		if (this.enabled && this.member) void this.reportCurrentLanes();
 	}
 
@@ -590,6 +636,7 @@ export class GuestRelayController {
 		this.paused = true;
 		for (const family of FAMILIES) this.updateLane(family, { paused: true });
 		this.promptFamilies = [];
+		this.executor.updateEligibility();
 		if (this.enabled && this.member) void this.reportCurrentLanes();
 	}
 
@@ -598,6 +645,7 @@ export class GuestRelayController {
 		this.paused = true;
 		for (const family of FAMILIES) this.updateLane(family, { paused: true });
 		this.promptFamilies = [];
+		this.executor.updateEligibility();
 		if (this.enabled && this.member) void this.reportCurrentLanes();
 	}
 
@@ -606,6 +654,7 @@ export class GuestRelayController {
 		this.paused = false;
 		for (const family of FAMILIES) this.updateLane(family, { paused: false });
 		if (!this.enabled || !this.member) return;
+		this.executor.updateEligibility();
 		if (this.hashes.ipv4 || this.hashes.ipv6) {
 			void this.reportCurrentLanes();
 		} else {
@@ -824,6 +873,8 @@ export class GuestRelayController {
 
 	private resetPartyState(): void {
 		this.paused = false;
+		this.usageJobs = 0;
+		this.usageBytes = 0;
 		this.suppressedPromptFamilies.clear();
 		this.lastLowBattery = false;
 		this.hashes = { ipv4: null, ipv6: null };

@@ -5,9 +5,10 @@
 //! reviewed probe URLs. Lane reports contain hashed egress observations only and are validated
 //! before they are handed to the Master-provided [`GuestRelayProvider`].
 
+use std::fmt;
 use std::sync::Arc;
 
-use party_relay::{ConsentState, RelayFamily};
+use party_relay::{ConsentState, RelayFamily, SignedRelayJob};
 use serde::{Deserialize, Serialize};
 
 /// Exact detection host allowlist shared with the guest CSP and config.
@@ -107,10 +108,96 @@ pub struct GuestRelayStatusResponse {
     pub prompt_families: Vec<RelayFamily>,
 }
 
+/// Response body for `GET /api/relay/job`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayJobResponse {
+    /// Pending signed relay job for the requesting participant, if any.
+    pub job: Option<SignedRelayJob>,
+}
+
+/// Parsed metadata for one raw binary upload chunk to `POST /api/relay/upload`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayUploadChunkMeta {
+    /// Signed job identifier.
+    pub job_id: String,
+    /// Relay device identifier bound to the job (verified against the session participant).
+    pub relay_device_id: String,
+    /// Upload job token carried in `x-relay-token` (the signed job signature).
+    pub token: String,
+    /// Zero-based deterministic chunk sequence.
+    pub sequence: u32,
+    /// Byte offset relative to the start of the job range.
+    pub offset: u64,
+    /// Optional total payload size for this job.
+    pub total_size: Option<u64>,
+}
+
+/// Acknowledgement for one accepted upload chunk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayUploadAck {
+    /// Signed job identifier.
+    pub job_id: String,
+    /// Accepted chunk sequence.
+    pub sequence: u32,
+    /// Total bytes received so far for this job.
+    pub received_bytes: u64,
+    /// Whether the complete file was reassembled, validated and finalized.
+    pub complete: bool,
+}
+
+/// Sanitized upload/relay errors returned by the host provider to the guest HTTP layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelayUploadError {
+    Disabled,
+    Unsupported,
+    JobNotFound,
+    InvalidToken,
+    InvalidJob,
+    InvalidChunk(String),
+    Conflict(String),
+    TooLarge,
+    QuotaExceeded,
+    Internal,
+}
+
+impl fmt::Display for RelayUploadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Disabled => f.write_str("relay is disabled"),
+            Self::Unsupported => f.write_str("relay uploads are unavailable"),
+            Self::JobNotFound => f.write_str("relay job not found"),
+            Self::InvalidToken => f.write_str("invalid relay job token"),
+            Self::InvalidJob => f.write_str("invalid relay job"),
+            Self::InvalidChunk(message) => f.write_str(message),
+            Self::Conflict(message) => f.write_str(message),
+            Self::TooLarge => f.write_str("relay chunk is too large"),
+            Self::QuotaExceeded => f.write_str("relay quota exceeded"),
+            Self::Internal => f.write_str("relay upload failed"),
+        }
+    }
+}
+
+impl std::error::Error for RelayUploadError {}
+
 /// Master-provided relay status sink. Implementations must never log raw hashes or addresses.
 pub trait GuestRelayProvider: Send + Sync {
     /// Records the validated lane reports for `participant` and returns families to prompt.
     fn report_status(&self, participant: &str, lanes: &[GuestRelayLaneReport]) -> Vec<RelayFamily>;
+
+    /// Returns a pending signed relay job bound to `participant`, if any.
+    fn next_job(&self, _participant: &str) -> Option<SignedRelayJob> {
+        None
+    }
+
+    /// Validates and stores one raw upload chunk for a signed relay job.
+    fn upload_chunk(
+        &self,
+        _participant: &str,
+        _meta: &RelayUploadChunkMeta,
+        _data: &[u8],
+    ) -> Result<RelayUploadAck, RelayUploadError> {
+        Err(RelayUploadError::Unsupported)
+    }
 }
 
 /// Validates the shape and value ranges of a guest relay status report.
