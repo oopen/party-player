@@ -1,6 +1,11 @@
 <script lang="ts">
 	import { Button, Chip, Surface, useI18n } from '@party-player/ui';
-	import { formatThroughput, type ConsentState, type RelayFamily } from '@party-player/shared';
+	import {
+		formatBytes,
+		formatThroughput,
+		type ConsentState,
+		type RelayFamily
+	} from '@party-player/shared';
 	import type { GuestController } from '../lib/guest-state.svelte';
 	import type { GuestRelayNotice } from '../lib/relay-state.svelte';
 
@@ -167,7 +172,10 @@
 			{i18n.t('guest.relay.usageTitle')}
 		</span>
 		<span class="text-xs text-white/55">
-			{i18n.t('guest.relay.usageJobs')} · {i18n.t('guest.relay.usageBytes')}
+			{i18n.t('guest.relay.usageJobs', { count: relay.usageJobs })} · {i18n.t(
+				'guest.relay.usageBytes',
+				{ bytes: formatBytes(relay.usageBytes) }
+			)}
 		</span>
 	</div>
 </Surface>

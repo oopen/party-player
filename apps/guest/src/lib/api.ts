@@ -5,6 +5,9 @@ import {
 	parsePlayback,
 	parsePresence,
 	parseQualityResponse,
+	parseRelayJobResponse,
+	parseRelayUploadAck,
+	relayChunkHeaders,
 	parseSearchResponse,
 	parseSessionResponse,
 	parseSnapshot,
@@ -21,7 +24,9 @@ import {
 	type GuestSuggestion,
 	type GuestSyncView,
 	type PartySnapshot,
-	type RelayFamily
+	type RelayFamily,
+	type RelayJob,
+	type RelayUploadAck
 } from '@party-player/shared';
 
 export class GuestApiError extends Error {
@@ -288,6 +293,56 @@ export async function reportRelayStatus(
 		const promptFamilies = parsePromptFamilies(await readJson(response));
 		if (!promptFamilies) return null;
 		return { prompt_families: promptFamilies };
+	} catch {
+		return null;
+	}
+}
+
+export async function fetchNextRelayJob(signal?: AbortSignal): Promise<RelayJob | null> {
+	try {
+		const response = await fetch('/api/relay/job', {
+			method: 'GET',
+			credentials: 'same-origin',
+			headers: JSON_HEADERS,
+			cache: 'no-store',
+			signal
+		});
+		if (!response.ok) return null;
+		return parseRelayJobResponse(await readJson(response));
+	} catch {
+		return null;
+	}
+}
+
+export async function uploadRelayChunk(
+	job: Pick<RelayJob, 'jobId' | 'relayDeviceId' | 'signature'>,
+	sequence: number,
+	offset: number,
+	data: Uint8Array,
+	totalBytes: number | undefined,
+	signal?: AbortSignal
+): Promise<RelayUploadAck | null> {
+	try {
+		const headers = relayChunkHeaders(
+			{ jobId: job.jobId, relayDeviceId: job.relayDeviceId, sequence, offset },
+			job.signature,
+			totalBytes
+		);
+		const response = await fetch('/api/relay/upload', {
+			method: 'POST',
+			credentials: 'same-origin',
+			cache: 'no-store',
+			redirect: 'error',
+			signal,
+			headers: {
+				...headers,
+				'Content-Type': 'application/octet-stream',
+				Accept: 'application/json'
+			},
+			body: data as unknown as BodyInit
+		});
+		if (!response.ok) return null;
+		return parseRelayUploadAck(await readJson(response));
 	} catch {
 		return null;
 	}

@@ -16,12 +16,15 @@ import {
 	detectEgressFamily,
 	formatThroughput,
 	hostEgressHash,
+	isAllowedRelayJobUrl,
 	isRelayJobExpired,
 	laneActiveEligible,
 	laneBaseEligible,
 	laneHashDiffers,
 	lanePromptEligible,
 	parseDetectedIp,
+	parseRelayJobResponse,
+	parseRelayUploadAck,
 	pauseLane,
 	relayChunkCount,
 	relayChunkHeaders,
@@ -523,6 +526,8 @@ describe('relay chunk helpers', () => {
 		maxBytes: 25,
 		expiresAtSecs: 1000,
 		nonce: 'nonce-1',
+		sequence: 0,
+		createdAtSecs: 900,
 		signature: 'signature-1'
 	};
 
@@ -577,12 +582,16 @@ describe('relay chunk helpers', () => {
 			sequence: 0,
 			offset: 0
 		});
-		expect(relayChunkHeaders(chunk)).toEqual({
+		const token = 'a'.repeat(64);
+		expect(relayChunkHeaders(chunk, token, 25)).toEqual({
 			'x-relay-job-id': 'job-1',
 			'x-relay-device-id': 'device-1',
+			'x-relay-token': token,
 			'x-relay-sequence': '1',
-			'x-relay-offset': String(CHUNK_SIZE_BYTES)
+			'x-relay-offset': String(CHUNK_SIZE_BYTES),
+			'x-relay-total-size': '25'
 		});
+		expect(relayChunkHeaders(chunk, token)).not.toHaveProperty('x-relay-total-size');
 	});
 
 	it('validates upload chunk metadata against sequence, offset and job bounds', () => {
@@ -608,3 +617,109 @@ describe('relay chunk helpers', () => {
 		expect(validate({ ...validMeta, sequence: 2, offset: 20 })).toBe(false);
 	});
 });
+
+describe('relay job delivery and upload acknowledgements', () => {
+	const signature = 'a'.repeat(64);
+	const wireJob = {
+		job: {
+			job_id: 'job-1',
+			party_instance_id: 'party-1',
+			relay_device_id: 'device-1',
+			provider: 'soundcloud',
+			url: 'https://cf-hls-media.sndcdn.com/track.mp3',
+			range_start: 0,
+			range_end_inclusive: 24,
+			max_bytes: 25,
+			expires_at_secs: 1000,
+			nonce: 'nonce-1',
+			sequence: 0,
+			created_at_secs: 900
+		},
+		signature
+	};
+
+	it('parses signed job responses into camelCase jobs', () => {
+		expect(parseRelayJobResponse(wireJob)).toEqual({
+			jobId: 'job-1',
+			partyInstanceId: 'party-1',
+			relayDeviceId: 'device-1',
+			provider: 'soundcloud',
+			url: 'https://cf-hls-media.sndcdn.com/track.mp3',
+			rangeStart: 0,
+			rangeEndInclusive: 24,
+			maxBytes: 25,
+			expiresAtSecs: 1000,
+			nonce: 'nonce-1',
+			sequence: 0,
+			createdAtSecs: 900,
+			signature
+		});
+		expect(parseRelayJobResponse({ job: null })).toBeNull();
+		expect(parseRelayJobResponse({ ...wireJob, signature: 'not-a-signature' })).toBeNull();
+		expect(
+			parseRelayJobResponse({
+				...wireJob,
+				job: { ...wireJob.job, range_end_inclusive: null }
+			})
+		).toMatchObject({ rangeEndInclusive: null });
+		expect(
+			parseRelayJobResponse({
+				...wireJob,
+				job: { ...wireJob.job, provider: 'youtube' }
+			})
+		).toBeNull();
+	});
+
+	it('accepts only HTTPS reviewed provider media hostnames', () => {
+		expect(isAllowedRelayJobUrl('https://rr1.googlevideo.com/videoplayback?id=1', 'youtube')).toBe(
+			true
+		);
+		expect(isAllowedRelayJobUrl('https://cf-hls-media.sndcdn.com/a.mp3', 'soundcloud')).toBe(true);
+		expect(isAllowedRelayJobUrl('http://rr1.googlevideo.com/a', 'youtube')).toBe(false);
+		expect(isAllowedRelayJobUrl('https://user:pw@rr1.googlevideo.com/a', 'youtube')).toBe(false);
+		expect(isAllowedRelayJobUrl('https://1.2.3.4/a', 'youtube')).toBe(false);
+		expect(isAllowedRelayJobUrl('https://evil.example/a', 'youtube')).toBe(false);
+		expect(isAllowedRelayJobUrl('https://googlevideo.com.evil.test/a', 'youtube')).toBe(false);
+		expect(isAllowedRelayJobUrl('https://cf-hls-media.sndcdn.com/a.mp3', 'youtube')).toBe(false);
+	});
+
+	it('validates unbounded jobs against maxBytes and parses upload acks', () => {
+		const unbounded = { ...jobForTest(), rangeEndInclusive: null };
+		const meta = {
+			jobId: 'job-1',
+			relayDeviceId: 'device-1',
+			sequence: 0,
+			offset: 0,
+			byteLength: 10
+		};
+		expect(validateUploadChunkMeta(meta, unbounded, 25, 10)).toBe(true);
+		expect(validateUploadChunkMeta({ ...meta, byteLength: 11 }, unbounded, 25, 10)).toBe(false);
+		expect(
+			parseRelayUploadAck({
+				job_id: 'job-1',
+				sequence: 0,
+				received_bytes: 10,
+				complete: false
+			})
+		).toEqual({ jobId: 'job-1', sequence: 0, receivedBytes: 10, complete: false });
+		expect(parseRelayUploadAck({ job_id: 'job-1', complete: true })).toBeNull();
+	});
+});
+
+function jobForTest(): RelayJob {
+	return {
+		jobId: 'job-1',
+		partyInstanceId: 'party-1',
+		relayDeviceId: 'device-1',
+		provider: 'youtube',
+		url: 'https://rr1.googlevideo.com/a',
+		rangeStart: 0,
+		rangeEndInclusive: 24,
+		maxBytes: 25,
+		expiresAtSecs: 1000,
+		nonce: 'nonce-1',
+		sequence: 0,
+		createdAtSecs: 900,
+		signature: 'signature-1'
+	};
+}

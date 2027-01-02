@@ -517,8 +517,8 @@ export const en = {
 			pausedNotice: 'Sharing is paused.',
 			revokedNotice: 'Sharing has been revoked.',
 			usageTitle: 'Relay usage',
-			usageJobs: '0 jobs',
-			usageBytes: '0 bytes',
+			usageJobs: '{count} jobs',
+			usageBytes: '{bytes}',
 			noticeDetectionFailed: 'Connection check failed. Party features are unaffected.',
 			noticeProbePending: 'Throughput probe is not enabled yet — connection speed is unknown.',
 			noticeProbeFailed: 'Throughput probe failed — sharing is unavailable right now.'

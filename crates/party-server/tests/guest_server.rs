@@ -14,13 +14,15 @@ use futures_util::{SinkExt, StreamExt};
 use party_core::VoteOutcome;
 use party_core::events::{DomainEvent, DomainEventKind, REMOVAL_REASON_OFFLINE_GRACE_EXPIRED};
 use party_node::{PartyService, PartySnapshot, PlaybackOutcome};
+use party_relay::{ProviderKind, RelayFamily, RelayJob, SignedRelayJob};
 use party_server::{
     GUEST_PROTOCOL_VERSION, GuestInviteView, GuestLyrics, GuestLyricsLine, GuestLyricsProvider,
     GuestPlaybackView, GuestPresence, GuestQualityInfo, GuestQualityItem, GuestQualityResult,
-    GuestQualityTier, GuestSearchItem, GuestSearchPage, GuestSearchProvider, GuestSearchSource,
-    GuestServer, GuestServerConfig, GuestServerHandle, GuestServerInfo, GuestServerTimings,
-    GuestSuggestion, GuestThumbnail, GuestThumbnailProvider, GuestTrackBadges, GuestWaveformView,
-    SharedParty, qr_svg,
+    GuestQualityTier, GuestRelayConfig, GuestRelayLaneReport, GuestRelayProvider, GuestSearchItem,
+    GuestSearchPage, GuestSearchProvider, GuestSearchSource, GuestServer, GuestServerConfig,
+    GuestServerHandle, GuestServerInfo, GuestServerTimings, GuestSuggestion, GuestThumbnail,
+    GuestThumbnailProvider, GuestTrackBadges, GuestWaveformView, RelayUploadAck,
+    RelayUploadChunkMeta, RelayUploadError, SharedParty, qr_svg,
 };
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -177,6 +179,49 @@ impl TestServer {
             None,
             Some(lyrics),
         )
+    }
+
+    fn start_with_relay(relay: Arc<dyn GuestRelayProvider>) -> Self {
+        let party = Arc::new(Mutex::new(PartyService::new_with_policy(
+            "Test Party",
+            party_core::JoinPolicy::ApprovalRequired,
+        )));
+        let config = GuestServerConfig {
+            bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            enable_mdns: false,
+            advertised_host: Some("127.0.0.1".to_owned()),
+            preferred_port: None,
+            state_path: None,
+        };
+        let handle = GuestServer::start_with_services_and_timings_and_relay(
+            Arc::clone(&party),
+            config,
+            None,
+            None,
+            None,
+            Some(relay),
+            GuestServerTimings::default(),
+        )
+        .expect("start guest server with relay");
+        let token = handle
+            .info()
+            .invite_url
+            .split_once("/join#")
+            .expect("invite URL fragment")
+            .1
+            .to_owned();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(10)))
+            .build()
+            .into();
+        Self {
+            party,
+            handle: Some(handle),
+            token,
+            agent,
+        }
     }
 
     fn handle(&self) -> &GuestServerHandle {
@@ -6592,4 +6637,212 @@ fn built_js_bundles_keep_guest_protocol_and_screen_read_only_contracts() {
         assert!(!bundle.contains("unsafe-inline"));
         assert!(!bundle.contains("unsafe-eval"));
     }
+}
+
+struct FakeRelayProvider {
+    job: Mutex<Option<SignedRelayJob>>,
+    uploads: Mutex<Vec<(String, RelayUploadChunkMeta, Vec<u8>)>>,
+}
+
+impl FakeRelayProvider {
+    fn new(job: Option<SignedRelayJob>) -> Arc<Self> {
+        Arc::new(Self {
+            job: Mutex::new(job),
+            uploads: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn upload_count(&self) -> usize {
+        self.uploads.lock().expect("uploads").len()
+    }
+}
+
+impl GuestRelayProvider for FakeRelayProvider {
+    fn report_status(
+        &self,
+        _participant: &str,
+        _lanes: &[GuestRelayLaneReport],
+    ) -> Vec<RelayFamily> {
+        Vec::new()
+    }
+
+    fn next_job(&self, participant: &str) -> Option<SignedRelayJob> {
+        self.job
+            .lock()
+            .expect("job")
+            .clone()
+            .filter(|signed| signed.job.relay_device_id == participant)
+    }
+
+    fn upload_chunk(
+        &self,
+        participant: &str,
+        meta: &RelayUploadChunkMeta,
+        data: &[u8],
+    ) -> Result<RelayUploadAck, RelayUploadError> {
+        self.uploads.lock().expect("uploads").push((
+            participant.to_owned(),
+            meta.clone(),
+            data.to_vec(),
+        ));
+        Ok(RelayUploadAck {
+            job_id: meta.job_id.clone(),
+            sequence: meta.sequence,
+            received_bytes: data.len() as u64,
+            complete: meta.sequence == 1,
+        })
+    }
+}
+
+fn fake_relay_job(relay_device_id: &str) -> SignedRelayJob {
+    SignedRelayJob {
+        job: RelayJob {
+            job_id: "job-1".to_owned(),
+            party_instance_id: "party-1".to_owned(),
+            relay_device_id: relay_device_id.to_owned(),
+            provider: ProviderKind::YouTube,
+            url: "https://rr1.googlevideo.com/videoplayback?id=abc".to_owned(),
+            range_start: 0,
+            range_end_inclusive: Some(65_535),
+            max_bytes: 65_536,
+            expires_at_secs: 4_102_444_800,
+            nonce: "nonce-1".to_owned(),
+            sequence: 0,
+            created_at_secs: 1_700_000_000,
+        },
+        signature: "a".repeat(64),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_job_and_upload_routes_enforce_session_config_headers_and_body_limit() {
+    let provider = FakeRelayProvider::new(None);
+    let server = TestServer::start_with_relay(provider.clone());
+    let cookie = server.create_session();
+
+    // Bind the session to a party participant via the normal guest join flow.
+    let mut stream = connect_ws(server.port(), &cookie).await;
+    expect_snapshot(&mut stream).await;
+    send_json(
+        &mut stream,
+        json!({ "type": "join", "display_name": "Alice" }),
+    )
+    .await;
+    let snapshot = expect_snapshot(&mut stream).await;
+    let participant = snapshot.pending_joins[0].participant.to_string();
+    drop(stream);
+
+    // Disabled by default: job endpoint returns null and uploads are forbidden.
+    let mut response = server.get_with_cookie("/api/relay/job", Some(&cookie));
+    assert_eq!(response.status(), 200);
+    let body = json_body(&mut response);
+    assert!(body.get("job").is_some_and(Value::is_null));
+    let mut response = server
+        .agent
+        .post(&server.url("/api/relay/upload"))
+        .header("Cookie", &cookie);
+    response = response.header("Content-Type", "application/octet-stream");
+    let response = response.send(&[1_u8; 8][..]).expect("upload request");
+    assert_eq!(response.status(), 403);
+    let body = json_body(&mut { response });
+    assert_eq!(body["code"], "relay_disabled");
+    assert_eq!(provider.upload_count(), 0);
+
+    // Without a session cookie the route is unauthorized even when enabled.
+    server.handle().set_relay_config(GuestRelayConfig {
+        enabled: true,
+        ..GuestRelayConfig::default()
+    });
+    let mut response = server
+        .agent
+        .get(&server.url("/api/relay/job"))
+        .call()
+        .expect("unauthorized job request");
+    assert_eq!(response.status(), 401);
+    response
+        .body_mut()
+        .read_to_string()
+        .expect("unauthorized body");
+
+    // Enabled: expose the signed job only to the bound participant.
+    let job = fake_relay_job(&participant);
+    *provider.job.lock().expect("job") = Some(job.clone());
+    let mut response = server.get_with_cookie("/api/relay/job", Some(&cookie));
+    assert_eq!(response.status(), 200);
+    let body = json_body(&mut response);
+    assert_eq!(body["job"]["job"]["job_id"], "job-1");
+    assert_eq!(body["job"]["job"]["relay_device_id"], participant);
+    assert_eq!(body["job"]["signature"], "a".repeat(64));
+
+    // A route-specific body limit larger than 16 KiB accepts a 64 KiB raw chunk.
+    let chunk = vec![7_u8; 64 * 1024];
+    let upload = |body: &[u8], headers: &[(&str, String)]| {
+        let mut request = server
+            .agent
+            .post(&server.url("/api/relay/upload"))
+            .header("Cookie", &cookie)
+            .header("Content-Type", "application/octet-stream");
+        for (name, value) in headers {
+            request = request.header(*name, value.as_str());
+        }
+        request.send(body).expect("upload request")
+    };
+    let valid_headers = vec![
+        ("x-relay-job-id", "job-1".to_owned()),
+        ("x-relay-device-id", participant.clone()),
+        ("x-relay-token", "a".repeat(64)),
+        ("x-relay-sequence", "0".to_owned()),
+        ("x-relay-offset", "0".to_owned()),
+        ("x-relay-total-size", "65536".to_owned()),
+    ];
+    let mut response = upload(&chunk, &valid_headers);
+    assert_eq!(response.status(), 200);
+    let body = json_body(&mut response);
+    assert_eq!(body["job_id"], "job-1");
+    assert_eq!(body["received_bytes"], 65_536);
+    assert_eq!(provider.upload_count(), 1);
+    let (uploaded_by, meta, data) = provider
+        .uploads
+        .lock()
+        .expect("uploads")
+        .first()
+        .cloned()
+        .expect("recorded upload");
+    assert_eq!(uploaded_by, participant);
+    assert_eq!(meta.sequence, 0);
+    assert_eq!(meta.offset, 0);
+    assert_eq!(meta.total_size, Some(65_536));
+    assert_eq!(data, chunk);
+
+    // Missing required headers are rejected before reaching the provider.
+    let missing_headers = valid_headers
+        .iter()
+        .filter(|(name, _)| *name != "x-relay-job-id")
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut response = upload(&chunk, &missing_headers);
+    assert_eq!(response.status(), 400);
+    response
+        .body_mut()
+        .read_to_string()
+        .expect("missing header body");
+    assert_eq!(provider.upload_count(), 1);
+
+    // Over the 1 MiB route budget returns 413 without invoking the provider.
+    let too_large = vec![0_u8; 1024 * 1024 + 1];
+    let mut response = upload(&too_large, &valid_headers);
+    assert_eq!(response.status(), 413);
+    response
+        .body_mut()
+        .read_to_string()
+        .expect("too large body");
+    assert_eq!(provider.upload_count(), 1);
+
+    // Disabling relay blocks further uploads immediately.
+    server
+        .handle()
+        .set_relay_config(GuestRelayConfig::default());
+    let mut response = upload(&chunk, &valid_headers);
+    assert_eq!(response.status(), 403);
+    response.body_mut().read_to_string().expect("disabled body");
 }

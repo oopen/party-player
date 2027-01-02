@@ -100,7 +100,8 @@ pub use lyrics::{GuestLyrics, GuestLyricsLine, GuestLyricsProvider};
 pub use qr::qr_svg;
 pub use relay::{
     GuestRelayConfig, GuestRelayLaneReport, GuestRelayProvider, GuestRelayStatusRequest,
-    GuestRelayStatusResponse,
+    GuestRelayStatusResponse, RelayJobResponse, RelayUploadAck, RelayUploadChunkMeta,
+    RelayUploadError,
 };
 pub use search::{
     ERROR_CODE_CURSOR_EXPIRED, ERROR_CODE_INVALID_ARTIST, ERROR_CODE_INVALID_QUALITY_BATCH,

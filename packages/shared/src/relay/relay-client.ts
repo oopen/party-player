@@ -7,11 +7,20 @@ export interface RelayJob {
 	provider: ProviderKind;
 	url: string;
 	rangeStart: number;
-	rangeEndInclusive: number;
+	rangeEndInclusive: number | null;
 	maxBytes: number;
 	expiresAtSecs: number;
 	nonce: string;
+	sequence: number;
+	createdAtSecs: number;
 	signature: string;
+}
+
+export interface RelayUploadAck {
+	jobId: string;
+	sequence: number;
+	receivedBytes: number;
+	complete: boolean;
 }
 
 export interface RelayChunkMeta {
@@ -32,8 +41,10 @@ export interface RelayUploadChunkMeta extends RelayChunkMeta {
 export interface ChunkHeaders {
 	'x-relay-job-id': string;
 	'x-relay-device-id': string;
+	'x-relay-token': string;
 	'x-relay-sequence': string;
 	'x-relay-offset': string;
+	'x-relay-total-size'?: string;
 }
 
 export interface RelayChunkRange {
@@ -125,14 +136,23 @@ export function relayFetchChunk(
 	};
 }
 
-/** Lowercase upload headers derived from chunk metadata. */
-export function relayChunkHeaders(chunk: RelayChunkMeta): ChunkHeaders {
-	return {
+/** Lowercase upload headers derived from chunk metadata and the signed job token. */
+export function relayChunkHeaders(
+	chunk: RelayChunkMeta,
+	token: string,
+	totalBytes?: number
+): ChunkHeaders {
+	const headers: ChunkHeaders = {
 		'x-relay-job-id': chunk.jobId,
 		'x-relay-device-id': chunk.relayDeviceId,
+		'x-relay-token': token,
 		'x-relay-sequence': String(chunk.sequence),
 		'x-relay-offset': String(chunk.offset)
 	};
+	if (totalBytes !== undefined && isPositiveSafeInteger(totalBytes)) {
+		headers['x-relay-total-size'] = String(totalBytes);
+	}
+	return headers;
 }
 
 /**
@@ -154,12 +174,21 @@ export function validateUploadChunkMeta(
 	}
 	if (meta.byteLength > chunkSize) return false;
 	if (meta.offset !== meta.sequence * chunkSize) return false;
-	if (job.rangeEndInclusive < job.rangeStart) return false;
+	if (!isNonNegativeSafeInteger(job.rangeStart)) return false;
 	if (!isPositiveSafeInteger(job.maxBytes)) return false;
 
-	const rangeLength = job.rangeEndInclusive - job.rangeStart + 1;
-	if (!isPositiveSafeInteger(rangeLength)) return false;
-	let limit = Math.min(job.maxBytes, rangeLength);
+	let limit = job.maxBytes;
+	if (job.rangeEndInclusive !== null) {
+		if (
+			!isNonNegativeSafeInteger(job.rangeEndInclusive) ||
+			job.rangeEndInclusive < job.rangeStart
+		) {
+			return false;
+		}
+		const rangeLength = job.rangeEndInclusive - job.rangeStart + 1;
+		if (!isPositiveSafeInteger(rangeLength)) return false;
+		limit = Math.min(limit, rangeLength);
+	}
 	if (totalBytes !== undefined) {
 		if (!isNonNegativeSafeInteger(totalBytes)) return false;
 		limit = Math.min(limit, totalBytes);
@@ -168,4 +197,132 @@ export function validateUploadChunkMeta(
 	if (!Number.isSafeInteger(end) || end > limit) return false;
 	if (end < limit && meta.byteLength !== chunkSize) return false;
 	return true;
+}
+
+const RELAY_PROVIDER_DOMAINS: Record<ProviderKind, readonly string[]> = {
+	youtube: ['googlevideo.com', 'youtube.com'],
+	soundcloud: ['sndcdn.com', 'soundcloud.com']
+};
+
+/** Validates that a job URL is HTTPS on a reviewed provider media domain. */
+export function isAllowedRelayJobUrl(url: string, provider: ProviderKind): boolean {
+	if (typeof url !== 'string' || url.length === 0 || url.length > 4096) return false;
+	try {
+		const parsed = new URL(url);
+		if (parsed.protocol !== 'https:') return false;
+		if (parsed.username || parsed.password) return false;
+		if (parsed.port && parsed.port !== '443') return false;
+		const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+		if (!host || host === 'localhost' || /^\d+(?:\.\d+){3}$/.test(host) || host.includes(':')) {
+			return false;
+		}
+		return RELAY_PROVIDER_DOMAINS[provider].some(
+			(domain) => host === domain || host.endsWith(`.${domain}`)
+		);
+	} catch {
+		return false;
+	}
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+	return value && typeof value === 'object' && !Array.isArray(value)
+		? (value as Record<string, unknown>)
+		: null;
+}
+
+function requiredText(value: unknown, maxLength: number): string | null {
+	if (typeof value !== 'string') return null;
+	const trimmed = value.trim();
+	return trimmed.length > 0 && trimmed.length <= maxLength ? trimmed : null;
+}
+
+function nonNegativeInteger(value: unknown): number | null {
+	return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function positiveInteger(value: unknown): number | null {
+	const parsed = nonNegativeInteger(value);
+	return parsed !== null && parsed > 0 ? parsed : null;
+}
+
+function optionalNonNegativeInteger(value: unknown): number | null | undefined {
+	if (value === null || value === undefined) return null;
+	return nonNegativeInteger(value) ?? undefined;
+}
+
+/** Parses `GET /api/relay/job` into a validated camelCase job, or null. */
+export function parseRelayJobResponse(raw: unknown): RelayJob | null {
+	const response = asRecord(raw);
+	if (!response) return null;
+	const job = asRecord(response.job);
+	if (!job) return null;
+	const jobId = requiredText(job.job_id, 128);
+	const partyInstanceId = requiredText(job.party_instance_id, 128);
+	const relayDeviceId = requiredText(job.relay_device_id, 128);
+	const provider =
+		job.provider === 'youtube' || job.provider === 'soundcloud' ? job.provider : null;
+	const url = requiredText(job.url, 4096);
+	const rangeStart = nonNegativeInteger(job.range_start);
+	const rangeEndInclusive = optionalNonNegativeInteger(job.range_end_inclusive);
+	const maxBytes = positiveInteger(job.max_bytes);
+	const expiresAtSecs = nonNegativeInteger(job.expires_at_secs);
+	const nonce = requiredText(job.nonce, 128);
+	const sequence = nonNegativeInteger(job.sequence);
+	const createdAtSecs = nonNegativeInteger(job.created_at_secs);
+	const signature = requiredText(response.signature, 64);
+	if (
+		!jobId ||
+		!partyInstanceId ||
+		!relayDeviceId ||
+		!provider ||
+		!url ||
+		rangeStart === null ||
+		rangeEndInclusive === undefined ||
+		maxBytes === null ||
+		expiresAtSecs === null ||
+		!nonce ||
+		sequence === null ||
+		createdAtSecs === null ||
+		!signature ||
+		signature.length !== 64 ||
+		!/^[0-9a-f]+$/.test(signature) ||
+		!isAllowedRelayJobUrl(url, provider)
+	) {
+		return null;
+	}
+	if (rangeEndInclusive !== null && rangeEndInclusive < rangeStart) return null;
+	if (rangeEndInclusive !== null && rangeEndInclusive - rangeStart + 1 > maxBytes) return null;
+	return {
+		jobId,
+		partyInstanceId,
+		relayDeviceId,
+		provider,
+		url,
+		rangeStart,
+		rangeEndInclusive,
+		maxBytes,
+		expiresAtSecs,
+		nonce,
+		sequence,
+		createdAtSecs,
+		signature
+	};
+}
+
+/** Parses one `POST /api/relay/upload` acknowledgement. */
+export function parseRelayUploadAck(raw: unknown): RelayUploadAck | null {
+	const record = asRecord(raw);
+	if (!record) return null;
+	const jobId = requiredText(record.job_id, 128);
+	const sequence = nonNegativeInteger(record.sequence);
+	const receivedBytes = nonNegativeInteger(record.received_bytes);
+	if (
+		!jobId ||
+		sequence === null ||
+		receivedBytes === null ||
+		typeof record.complete !== 'boolean'
+	) {
+		return null;
+	}
+	return { jobId, sequence, receivedBytes, complete: record.complete };
 }

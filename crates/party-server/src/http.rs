@@ -1,6 +1,6 @@
 //! Axum router, HTTP handlers and the WebSocket session loop.
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Extension, Path as AxumPath, Query, Request, State};
@@ -23,7 +23,10 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::GUEST_PROTOCOL_VERSION;
 use crate::GuestServerTimings;
 use crate::actions::{ActionOutcome, ServerMessage, encode_server_message, handle_guest_message};
-use crate::relay::{GuestRelayStatusRequest, GuestRelayStatusResponse, validate_lanes};
+use crate::relay::{
+    GuestRelayStatusRequest, GuestRelayStatusResponse, RelayJobResponse, RelayUploadChunkMeta,
+    RelayUploadError, validate_lanes,
+};
 use crate::search::{
     ERROR_CODE_CURSOR_EXPIRED, ERROR_CODE_INVALID_ARTIST, ERROR_CODE_INVALID_QUALITY_BATCH,
     GuestQualityRequest, GuestQualityResponse, GuestQualityResult, GuestSearchDurationFilter,
@@ -39,8 +42,10 @@ mod embedded_assets {
     include!(concat!(env!("OUT_DIR"), "/guest_assets.rs"));
 }
 
-/// Maximum accepted HTTP request body size (16 KiB).
+/// Maximum accepted HTTP request body size for JSON/API requests (16 KiB).
 pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024;
+/// Maximum accepted raw upload body for `/api/relay/upload` (one relay chunk).
+pub(crate) const MAX_RELAY_UPLOAD_BYTES: usize = party_relay::MAX_CHUNK_SIZE as usize;
 /// Maximum accepted WebSocket message and frame size (8 KiB).
 pub(crate) const MAX_WS_MESSAGE_BYTES: usize = 8 * 1024;
 /// How long a rapid repeated search/suggest request waits for the session's in-flight slot.
@@ -171,14 +176,24 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .route("/api/suggest", post(api_suggest))
         .route("/api/quality", post(api_quality))
         .route("/api/relay/status", post(api_relay_status))
+        .route("/api/relay/job", get(api_relay_job))
         .route("/api/resolve-url", post(api_resolve_url))
         .route("/ws", get(ws_handler))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_session,
-        ));
+        ))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
 
-    Router::new()
+    let relay_upload = Router::new()
+        .route("/api/relay/upload", post(api_relay_upload))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_session,
+        ))
+        .layer(DefaultBodyLimit::max(MAX_RELAY_UPLOAD_BYTES));
+
+    let public = Router::new()
         .route("/", get(serve_embedded))
         .route("/join", get(serve_embedded))
         .route("/screen", get(serve_embedded))
@@ -189,8 +204,12 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .route("/icons/{*path}", get(serve_embedded))
         .route("/api/thumbnail/{provider}/{source_id}", get(api_thumbnail))
         .route("/api/session", post(create_session))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
+
+    Router::new()
+        .merge(public)
         .merge(protected)
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .merge(relay_upload)
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }
@@ -787,6 +806,159 @@ async fn api_relay_status(
     };
     let prompt_families = provider.report_status(participant.as_str(), &request.lanes);
     Json(GuestRelayStatusResponse { prompt_families }).into_response()
+}
+
+/// Returns a pending signed relay job for the authenticated participant, if any.
+///
+/// Jobs are only offered while the host has enabled relay support; provider details are never
+/// logged here and the response contains only the signed job envelope.
+async fn api_relay_job(
+    Extension(session_id): Extension<SessionId>,
+    State(state): State<AppState>,
+) -> Response {
+    let config = state.relay_config();
+    if !config.enabled {
+        return Json(RelayJobResponse { job: None }).into_response();
+    }
+    let Some(provider) = state.relay.clone() else {
+        return Json(RelayJobResponse { job: None }).into_response();
+    };
+    let Some(participant) = state.sessions.participant(&session_id.0) else {
+        return unauthorized();
+    };
+    let job = provider.next_job(participant.as_str());
+    Json(RelayJobResponse { job }).into_response()
+}
+
+fn relay_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn relay_upload_error_response(error: RelayUploadError) -> Response {
+    match error {
+        RelayUploadError::Disabled => error_response_with_code(
+            StatusCode::FORBIDDEN,
+            Some("relay_disabled"),
+            "relay is disabled",
+        ),
+        RelayUploadError::Unsupported => error_response_with_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("relay_unavailable"),
+            "relay uploads are unavailable",
+        ),
+        RelayUploadError::JobNotFound => error_response_with_code(
+            StatusCode::NOT_FOUND,
+            Some("relay_job_not_found"),
+            "relay job not found",
+        ),
+        RelayUploadError::InvalidToken => error_response_with_code(
+            StatusCode::FORBIDDEN,
+            Some("invalid_relay_token"),
+            "invalid relay job token",
+        ),
+        RelayUploadError::InvalidJob => error_response_with_code(
+            StatusCode::BAD_REQUEST,
+            Some("invalid_relay_job"),
+            "invalid relay job",
+        ),
+        RelayUploadError::InvalidChunk(message) => error_response_with_code(
+            StatusCode::BAD_REQUEST,
+            Some("invalid_relay_chunk"),
+            message,
+        ),
+        RelayUploadError::Conflict(message) => {
+            error_response_with_code(StatusCode::CONFLICT, Some("relay_chunk_conflict"), message)
+        }
+        RelayUploadError::TooLarge => error_response_with_code(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Some("relay_chunk_too_large"),
+            "relay chunk is too large",
+        ),
+        RelayUploadError::QuotaExceeded => error_response_with_code(
+            StatusCode::TOO_MANY_REQUESTS,
+            Some("relay_quota_exceeded"),
+            "relay quota exceeded",
+        ),
+        RelayUploadError::Internal => {
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "relay upload failed")
+        }
+    }
+}
+
+/// Accepts one authenticated raw chunk upload for a signed relay job.
+///
+/// The body is a bounded binary chunk; all job/offset/sequence/replay/size checks are delegated
+/// to the host provider, which owns the transient job registry and `.part` reassembly state.
+async fn api_relay_upload(
+    Extension(session_id): Extension<SessionId>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let config = state.relay_config();
+    if !config.enabled {
+        return relay_upload_error_response(RelayUploadError::Disabled);
+    }
+    let Some(provider) = state.relay.clone() else {
+        return relay_upload_error_response(RelayUploadError::Unsupported);
+    };
+    let Some(participant) = state.sessions.participant(&session_id.0) else {
+        return unauthorized();
+    };
+    let Some(job_id) = relay_header(&headers, "x-relay-job-id") else {
+        return error_response(StatusCode::BAD_REQUEST, "missing relay job id");
+    };
+    let Some(relay_device_id) = relay_header(&headers, "x-relay-device-id") else {
+        return error_response(StatusCode::BAD_REQUEST, "missing relay device id");
+    };
+    let Some(token) = relay_header(&headers, "x-relay-token") else {
+        return error_response(StatusCode::BAD_REQUEST, "missing relay token");
+    };
+    let Some(sequence_raw) = relay_header(&headers, "x-relay-sequence") else {
+        return error_response(StatusCode::BAD_REQUEST, "missing relay sequence");
+    };
+    let Some(offset_raw) = relay_header(&headers, "x-relay-offset") else {
+        return error_response(StatusCode::BAD_REQUEST, "missing relay offset");
+    };
+    if job_id.len() > 128
+        || relay_device_id.len() > 128
+        || token.len() != 64
+        || !token.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return error_response(StatusCode::BAD_REQUEST, "invalid relay upload metadata");
+    }
+    let Ok(sequence) = sequence_raw.parse::<u32>() else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid relay sequence");
+    };
+    let Ok(offset) = offset_raw.parse::<u64>() else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid relay offset");
+    };
+    let total_size = match relay_header(&headers, "x-relay-total-size") {
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(value) if value > 0 => Some(value),
+            _ => return error_response(StatusCode::BAD_REQUEST, "invalid relay total size"),
+        },
+        None => None,
+    };
+    if body.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "empty relay chunk");
+    }
+    let meta = RelayUploadChunkMeta {
+        job_id: job_id.to_owned(),
+        relay_device_id: relay_device_id.to_owned(),
+        token: token.to_ascii_lowercase(),
+        sequence,
+        offset,
+        total_size,
+    };
+    match provider.upload_chunk(participant.as_str(), &meta, body.as_ref()) {
+        Ok(ack) => Json(ack).into_response(),
+        Err(error) => relay_upload_error_response(error),
+    }
 }
 
 /// Proxies and caches a provider thumbnail against an allowlisted media host.

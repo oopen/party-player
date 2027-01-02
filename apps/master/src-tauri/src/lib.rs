@@ -75,7 +75,7 @@ use party_server::{
     GuestRelayProvider, GuestSearchDurationFilter, GuestSearchItem, GuestSearchPage,
     GuestSearchProvider, GuestSearchSource, GuestServer, GuestServerConfig, GuestServerHandle,
     GuestServerInfo, GuestServerTimings, GuestSuggestion, GuestThumbnail, GuestThumbnailProvider,
-    GuestTrackBadges, GuestWaveformView,
+    GuestTrackBadges, GuestWaveformView, RelayUploadAck, RelayUploadChunkMeta, RelayUploadError,
 };
 use party_tunnel::{OpenTunnelProvider, TunnelError, TunnelManager, TunnelStatus};
 use serde::{Deserialize, Serialize};
@@ -14659,6 +14659,27 @@ impl GuestRelayProvider for HostRelay {
         let snapshot = self.state.relay.snapshot();
         self.state.emit_event("party://relays", &snapshot);
         prompts
+    }
+
+    fn next_job(&self, participant: &str) -> Option<party_relay::SignedRelayJob> {
+        self.state.relay.next_job(participant)
+    }
+
+    fn upload_chunk(
+        &self,
+        participant: &str,
+        meta: &RelayUploadChunkMeta,
+        data: &[u8],
+    ) -> Result<RelayUploadAck, RelayUploadError> {
+        let ack = self
+            .state
+            .relay
+            .accept_upload_chunk(participant, meta, data)?;
+        if ack.complete {
+            let snapshot = self.state.relay.snapshot();
+            self.state.emit_event("party://relays", &snapshot);
+        }
+        Ok(ack)
     }
 }
 
